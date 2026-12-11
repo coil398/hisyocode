@@ -4,7 +4,7 @@ use hisyocode_core::agent::{Availability, StartParams};
 use hisyocode_core::model_catalog::{Model, ModelState};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::{collections::HashMap, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use hisyocode_core::session::PermissionMode;
 
@@ -44,6 +44,8 @@ struct SideValues {
 
 #[derive(Default)]
 pub(crate) struct SideSession {
+    pub(super) owner: Option<ThreadKey>,
+    parked: HashMap<Option<ThreadKey>, SideSession>,
     pub(crate) open: bool,
     pub(crate) provider: Option<ProviderId>,
     pub(crate) draft: String,
@@ -51,6 +53,7 @@ pub(crate) struct SideSession {
     key: Option<ThreadKey>,
     meta: Option<hisyocode_core::event_replay::ThreadMeta>,
     session: Option<Session>,
+    sent: Vec<(usize, String)>,
     events: usize,
     starting: bool,
     pending_permission: Option<PermissionMode>,
@@ -85,6 +88,7 @@ impl SideSession {
         self.key = None;
         self.meta = None;
         self.session = None;
+        self.sent.clear();
         self.events = 0;
         self.starting = false;
         self.pending_permission = None;
@@ -187,6 +191,68 @@ fn quoted(text: &str) -> String {
 }
 
 impl RootView {
+    pub(crate) fn carry_side_owner_to_displayed_thread(&mut self) {
+        self.side.owner = self.displayed_key();
+    }
+
+    /// 表示中のメインスレッドに対応するサイドセッションを選ぶ。
+    pub(crate) fn sync_side_owner(&mut self) {
+        if self.fill.prefs.side.carry_over { return; }
+        let shown = self.displayed_key();
+        if shown.as_ref().is_some_and(|key| self.side.key.as_ref() == Some(key)
+            || self.side.parked.values().any(|side| side.key.as_ref() == Some(key)))
+        {
+            return;
+        }
+        if shown == self.side.owner { return; }
+
+        let mut parked = std::mem::take(&mut self.side.parked);
+        let previous_owner = self.side.owner.clone();
+        let mut previous = std::mem::take(&mut self.side);
+        previous.parked.clear();
+        let mut next = parked.remove(&shown).unwrap_or_default();
+        next.owner = shown;
+        next.parked = parked;
+        next.open = previous.open;
+        next.drag = previous.drag;
+        next.menu = None;
+        previous.open = next.open;
+        previous.drag = next.drag;
+        previous.menu = None;
+        if previous.thread.is_some() || previous.starting || !previous.draft.is_empty()
+            || previous.pending_diff.is_some() || !previous.sent.is_empty() || previous.error.is_some()
+        {
+            previous.owner = previous_owner.clone();
+            next.parked.insert(previous_owner, previous);
+        }
+        self.side = next;
+        if self.side.provider.as_ref().is_none_or(|id| !self.side_providers().contains(id)) {
+            self.side.provider = self.fill.prefs.side.provider.as_ref()
+                .filter(|id| self.side_providers().contains(id)).cloned()
+                .or_else(|| self.side_default_provider());
+        }
+        if self.side.thread.is_some() {
+            self.side.events = usize::MAX;
+            self.drive_side_session();
+            self.side.scroll.scroll_to_bottom();
+        }
+    }
+
+    fn with_side_slot<R>(&mut self, token: &Arc<AtomicBool>, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if Arc::ptr_eq(&self.side.discarded, token) {
+            return Some(f(self));
+        }
+        let owner = self.side.parked.iter()
+            .find(|(_, side)| Arc::ptr_eq(&side.discarded, token))
+            .map(|(owner, _)| owner.clone())?;
+        let target = self.side.parked.remove(&owner)?;
+        let current = std::mem::replace(&mut self.side, target);
+        let result = f(self);
+        let target = std::mem::replace(&mut self.side, current);
+        self.side.parked.insert(owner, target);
+        Some(result)
+    }
+
     pub(crate) fn side_providers(&self) -> Vec<ProviderId> {
         self.live.providers.iter()
             .filter(|provider| matches!(provider.availability, Availability::Ready { .. }))
@@ -202,6 +268,7 @@ impl RootView {
     }
 
     pub(crate) fn open_side_session(&mut self) {
+        self.sync_side_owner();
         self.side.open = true;
         if self.side.provider.as_ref().is_none_or(|id| !self.side_providers().contains(id)) {
             self.side.provider = self.fill.prefs.side.provider.as_ref()
@@ -220,10 +287,12 @@ impl RootView {
     }
 
     pub(crate) fn toggle_side_session(&mut self) {
+        self.sync_side_owner();
         if self.side.open { self.close_side_session() } else { self.open_side_session() }
     }
 
     pub(crate) fn choose_side_provider(&mut self, provider: ProviderId) {
+        self.sync_side_owner();
         if self.side.provider.as_ref() != Some(&provider) {
             self.side.provider = Some(provider);
             self.side.reset();
@@ -261,12 +330,14 @@ impl RootView {
     }
 
     pub(crate) fn new_side_session(&mut self) {
+        self.sync_side_owner();
         self.side.reset();
         self.focus = Focus::Side;
     }
 
     /// メインの発言をサイドセッションの入力欄へ引用で渡す。
     pub(crate) fn pass_to_side_session(&mut self, text: &str) {
+        self.sync_side_owner();
         self.open_side_session();
         let quote = quoted(&hisyocode_core::scan::decode_message_entities(text));
         if quote.is_empty() { return; }
@@ -278,6 +349,7 @@ impl RootView {
 
     /// メインの入力欄の文をサイドセッションで送る。
     pub(crate) fn send_draft_to_side_session(&mut self) -> Result<(), String> {
+        self.sync_side_owner();
         let text = self.composer.prompt_text();
         if text.trim().is_empty() {
             self.open_side_session();
@@ -292,6 +364,7 @@ impl RootView {
     }
 
     pub(super) fn send_question_to_side_session(&mut self, question: &str) -> Result<(), String> {
+        self.sync_side_owner();
         self.open_side_session();
         let draft = std::mem::replace(&mut self.side.draft, question.to_owned());
         self.composer.set_draft("");
@@ -311,6 +384,7 @@ impl RootView {
     }
 
     pub(super) fn pass_diff_to_side_session(&mut self, title: String, diff_text: String) {
+        self.sync_side_owner();
         self.open_side_session();
         self.side.pending_diff = Some((title, diff_text));
     }
@@ -333,7 +407,7 @@ impl RootView {
         self.sidebar.last_undos = undos;
     }
 
-    fn stop_discarded_side_thread(&mut self, thread: ThreadId, notify: bool) -> Result<(), String> {
+    fn stop_discarded_side_thread(&mut self, thread: ThreadId, notify: bool, discarded: Arc<AtomicBool>) -> Result<(), String> {
         let client = self.live.client();
         self.run_side_job("side.discard", move || {
             let stopped = client.list().and_then(|live| {
@@ -343,10 +417,11 @@ impl RootView {
                 Ok(())
             });
             Ok(Box::new(move |root| {
-                match stopped {
-                    Ok(()) if notify => root.fill.note(SIDE_DISCARDED),
-                    Err(error) => root.side.error = Some(format!("サイドセッションを停止できませんでした: {error}")),
-                    Ok(()) => {}
+                if notify && stopped.is_ok() { root.fill.note(SIDE_DISCARDED); }
+                if let Err(error) = stopped {
+                    root.with_side_slot(&discarded, |root| {
+                        root.side.error = Some(format!("サイドセッションを停止できませんでした: {error}"));
+                    });
                 }
                 Ok(())
             }))
@@ -354,6 +429,7 @@ impl RootView {
     }
 
     pub(super) fn discard_side_session(&mut self) -> Result<(), String> {
+        self.sync_side_owner();
         if self.side.key.as_ref().is_some_and(|key| self.displayed_key().as_ref() == Some(key)) {
             self.side.reset();
             self.side.draft.clear();
@@ -361,6 +437,7 @@ impl RootView {
             return Ok(());
         }
         let thread = self.side.thread.clone();
+        let discarded = Arc::clone(&self.side.discarded);
         if let Some(key) = self.side.key() {
             self.hide_discarded_side_thread(key);
         }
@@ -369,16 +446,18 @@ impl RootView {
         self.close_side_session();
         if self.focus != Focus::Composer { self.focus_composer(); }
         if let Some(thread) = thread {
-            return self.stop_discarded_side_thread(thread, true);
+            return self.stop_discarded_side_thread(thread, true, discarded);
         }
         self.fill.note(SIDE_DISCARDED);
         Ok(())
     }
 
     pub(crate) fn maximize_side_session(&mut self) -> Result<(), String> {
+        self.sync_side_owner();
         let key = self.side.key().ok_or("まだ始まっていません")?;
         self.refresh_provisional_owned();
         self.side.open = false;
+        self.mark_side_thread(key.clone(), false);
         self.select_key(&key);
         self.focus_composer();
         Ok(())
@@ -484,9 +563,10 @@ impl RootView {
             self.finish_side_session_drag();
             return false;
         }
-        let viewport = f32::from(window.viewport_size().width.max(crate::theme::WIDE_W));
-        let chat = viewport - self.sidebar_width(viewport);
-        let max_width = (chat - f32::from(crate::theme::SIDE_FLOW_MIN_W)).max(SIDE_MIN_W);
+        let widths = self.window_widths(window);
+        let max_width = (widths.available - widths.sidebar
+            - if widths.panel_overlay { 0. } else { widths.panel }
+            - f32::from(crate::theme::SIDE_FLOW_MIN_W)).max(SIDE_MIN_W);
         let next = width + f32::from(start - event.position.x);
         self.fill.prefs.side.width = Some(next.clamp(SIDE_MIN_W, max_width).round() as u32);
         true
@@ -556,6 +636,7 @@ impl RootView {
     }
 
     pub(crate) fn send_side_session(&mut self) -> Result<(), String> {
+        self.sync_side_owner();
         self.send_side_prompt(false)
     }
 
@@ -611,6 +692,13 @@ impl RootView {
             Ok(shared_diff)
         };
         let discarded = Arc::clone(&self.side.discarded);
+        if literal || hisyocode_core::agent::parse_slash(&typed).is_none() {
+            let baseline = self.side.session.as_ref().map_or(0, |session| {
+                session.turns.iter().flat_map(|turn| &turn.items)
+                    .filter(|item| matches!(item, TurnItem::UserMessage { .. })).count()
+            }) + self.side.sent.len();
+            self.side.sent.push((baseline, typed.clone()));
+        }
         self.side.draft.clear();
         self.side.error = None;
         if let Some(thread) = self.side.thread.clone() {
@@ -618,11 +706,14 @@ impl RootView {
             let job = move || -> Result<RemoteCompletion, String> {
                 let sent = send(client.as_ref(), &thread, &discarded, &typed, &options);
                 Ok(Box::new(move |root| {
-                    if !Arc::ptr_eq(&root.side.discarded, &discarded) || root.side.thread.as_ref() != Some(&thread) {
-                        return Ok(());
-                    }
-                    if let Some(shared) = sent.map_err(|error| root.restore_failed_side_send(typed, attached, error))? {
-                        root.side.shared_diff = Some(shared);
+                    if let Some(result) = root.with_side_slot(&discarded, |root| {
+                        if root.side.thread.as_ref() != Some(&thread) { return Ok(()); }
+                        if let Some(shared) = sent.map_err(|error| root.restore_failed_side_send(typed, attached, error))? {
+                            root.side.shared_diff = Some(shared);
+                        }
+                        Ok::<(), String>(())
+                    }) {
+                        result?;
                     }
                     Ok(())
                 }))
@@ -640,36 +731,40 @@ impl RootView {
                 (thread, sent)
             });
             Ok(Box::new(move |root| {
-                if !Arc::ptr_eq(&root.side.discarded, &discarded) {
-                    if let Ok((thread, _)) = started {
-                        if discarded.load(Ordering::SeqCst) {
-                            let meta = Self::fresh_thread_meta(&thread, &provider, &params);
+                let mut started = Some(started);
+                let applied_params = params.clone();
+                let applied = root.with_side_slot(&discarded, |root| {
+                    root.side.starting = false;
+                    match started.take().expect("side start result") {
+                        Ok((thread, sent)) => {
+                            let meta = Self::fresh_thread_meta(&thread, &provider, &applied_params);
                             let preview = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &[]);
-                            root.hide_discarded_side_thread(ThreadKey::of(&preview));
-                            root.stop_discarded_side_thread(thread, false)?;
+                            let key = ThreadKey::of(&preview);
+                            let permission = root.side.pending_permission.take().unwrap_or(applied_params.permission_mode);
+                            root.save_thread_permission(key.clone(), permission);
+                            root.mark_side_thread(key.clone(), true);
+                            root.side.key = Some(key);
+                            root.provisional_owned.insert(thread.0.clone(), meta.clone());
+                            root.side.meta = Some(meta);
+                            root.side.thread = Some(thread);
+                            root.refresh_provisional_owned();
+                            if let Some(shared) = sent.map_err(|error| root.restore_failed_side_send(typed, attached, error))? {
+                                root.side.shared_diff = Some(shared);
+                            }
                         }
+                        Err(error) => return Err(root.restore_failed_side_send(typed, attached, error)),
                     }
-                    return Ok(());
-                }
-                root.side.starting = false;
-                match started {
-                    Ok((thread, sent)) => {
+                    Ok::<(), String>(())
+                });
+                if let Some(result) = applied {
+                    result?;
+                } else if let Some(Ok((thread, _))) = started.take() {
+                    if discarded.load(Ordering::SeqCst) {
                         let meta = Self::fresh_thread_meta(&thread, &provider, &params);
                         let preview = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &[]);
-                        let key = ThreadKey::of(&preview);
-                        let permission = root.side.pending_permission.take().unwrap_or(params.permission_mode);
-                        root.save_thread_permission(key.clone(), permission);
-                        root.side.key = Some(key);
-                        root.provisional_owned.insert(thread.0.clone(), meta.clone());
-                        root.side.meta = Some(meta);
-                        root.side.thread = Some(thread);
-                        root.drive_side_session();
-                        root.refresh_provisional_owned();
-                        if let Some(shared) = sent.map_err(|error| root.restore_failed_side_send(typed, attached, error))? {
-                            root.side.shared_diff = Some(shared);
-                        }
+                        root.hide_discarded_side_thread(ThreadKey::of(&preview));
+                        root.stop_discarded_side_thread(thread, false, Arc::clone(&discarded))?;
                     }
-                    Err(error) => return Err(root.restore_failed_side_send(typed, attached, error)),
                 }
                 Ok(())
             }))
@@ -678,6 +773,7 @@ impl RootView {
     }
 
     fn restore_failed_side_send(&mut self, text: String, diff: Option<(String, String)>, error: String) -> String {
+        self.side.sent.retain(|(_, sent)| sent != &text);
         self.side.shared = None;
         if self.side.pending_diff.is_none() { self.side.pending_diff = diff; }
         self.restore_side_draft(text);
@@ -705,6 +801,9 @@ impl RootView {
         self.side.events = window.events.len();
         let mut session = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &window.events);
         session.id.0 = thread.0.clone();
+        let user_messages = session.turns.iter().flat_map(|turn| &turn.items)
+            .filter(|item| matches!(item, TurnItem::UserMessage { .. })).count();
+        self.side.sent.retain(|(baseline, _)| *baseline >= user_messages);
         self.side.session = Some(session);
         self.side.scroll.scroll_to_bottom();
         true
@@ -888,6 +987,13 @@ impl RootView {
         div().id("side-session-panel").debug_selector(|| "side-session-panel".into())
             .relative().w(px(width)).h_full().min_h_0().flex_shrink_0().flex().flex_col()
             .bg(rgb(theme.bg[0])).text_color(rgb(theme.fg[0])).occlude()
+            .on_mouse_move(cx.listener(|root, event: &gpui::MouseMoveEvent, window, cx| {
+                if root.drag_side_session(event, window) { cx.notify(); }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|root, _, _, cx| {
+                root.finish_side_session_drag();
+                cx.notify();
+            }))
             .child(div().absolute().left_0().top_0().bottom_0().w(px(1.)).bg(rgb(theme.line)))
             .child(
                 div()
@@ -1081,10 +1187,16 @@ impl RootView {
     }
 
     fn render_side_transcript(&self, width: f32, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let column = div().flex().flex_col().gap(crate::theme::SP_2).text_size(crate::theme::TEXT_SM);
+        let column = div().w_full().min_w_0().flex().flex_col().gap(crate::theme::SP_2).text_size(crate::theme::TEXT_SM);
         let note = |text: String| div().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])).child(text);
+        let user_bubble = |text: String| div().w_full().min_w_0().flex().justify_end().child(
+            div().min_w_0().max_w(px(width * 0.8)).px(crate::theme::SP_2_5).py(crate::theme::SP_1_5)
+                .rounded(crate::theme::R_MD).bg(rgb(theme.bg[2])).child(text));
         let Some(session) = &self.side.session else {
             let mut column = column;
+            for (_, text) in &self.side.sent {
+                column = column.child(user_bubble(text.clone()));
+            }
             if self.side.starting {
                 column = column.child(note("起動中…".into()));
             }
@@ -1092,25 +1204,26 @@ impl RootView {
                 .text_color(rgb(theme.danger)).child(error)));
         };
         let mut column = column;
-        for turn in &session.turns {
+        for (turn_index, turn) in session.turns.iter().enumerate() {
             let mut tools = 0;
-            for item in &turn.items {
+            for (item_index, item) in turn.items.iter().enumerate() {
                 match item {
                     TurnItem::UserMessage { text } => {
                         let (label, text) = split_context(text);
                         if let Some(label) = label {
                             column = column.child(div().flex().justify_end().child(note(label.into())));
                         }
-                        column = column.child(div().flex().justify_end().child(
-                            div().max_w(px(width * 0.8)).px(crate::theme::SP_2_5).py(crate::theme::SP_1_5)
-                                .rounded(crate::theme::R_MD).bg(rgb(theme.bg[2])).child(text.to_owned())));
+                        column = column.child(user_bubble(text.to_owned())
+                            .debug_selector(move || format!("side-user-bubble-{turn_index}-{item_index}")));
                     }
                     TurnItem::AssistantMessage { text } => {
                         if tools > 0 {
                             column = column.child(note(format!("ツール {tools} 件")));
                             tools = 0;
                         }
-                        column = column.child(div().child(text.clone()));
+                        if let Some(body) = super::github_panel::body(text, theme, &format!("side-reply-{turn_index}-{item_index}")) {
+                            column = column.child(body.debug_selector(move || format!("side-reply-{turn_index}-{item_index}")));
+                        }
                     }
                     TurnItem::Error { message, .. } => {
                         column = column.child(div().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.danger)).child(message.clone()));
@@ -1123,6 +1236,10 @@ impl RootView {
             if tools > 0 {
                 column = column.child(note(format!("ツール {tools} 件")));
             }
+        }
+        for (sent_index, (_, text)) in self.side.sent.iter().enumerate() {
+            column = column.child(user_bubble(text.clone())
+                .debug_selector(move || format!("side-sent-bubble-{sent_index}")));
         }
         if self.side.waiting_approval() {
             column = column.child(div().flex().items_center().gap(crate::theme::SP_2)
@@ -1150,6 +1267,86 @@ mod tests {
         root.live = LivePanel::fake(hisyocode_core::agent::FakeScript::new("side-native"));
         root.live.refresh();
         root
+    }
+
+    fn two_main_threads(root: &mut RootView) -> (ThreadKey, ThreadKey) {
+        let a = super::super::tests::session("main-a", "A", TurnStatus::Completed);
+        let b = super::super::tests::session("main-b", "B", TurnStatus::Completed);
+        let a_key = ThreadKey::of(&a);
+        let b_key = ThreadKey::of(&b);
+        root.list = SessionList::new(vec![a, b]);
+        root.select_key(&a_key);
+        (a_key, b_key)
+    }
+
+    #[test]
+    fn side_sessions_are_restored_per_main_thread() {
+        let mut root = fake_root();
+        let (a, b) = two_main_threads(&mut root);
+
+        root.open_side_session();
+        root.side.draft = "A の質問".into();
+        root.send_side_session().unwrap();
+        let a_side = root.side.key().expect("A side thread started");
+        root.side.draft = "A の下書き".into();
+        root.select_key(&b);
+        root.sync_side_owner();
+        assert_eq!(root.side.key(), None);
+        assert!(root.side.draft.is_empty());
+
+        root.side.draft = "B の質問".into();
+        root.send_side_session().unwrap();
+        let b_side = root.side.key().expect("B side thread started");
+        root.side.draft = "B の下書き".into();
+        assert_ne!(a_side, b_side);
+
+        root.select_key(&a);
+        root.sync_side_owner();
+        assert_eq!(root.side.key(), Some(a_side));
+        assert_eq!(root.side.draft, "A の下書き");
+        root.select_key(&b);
+        root.sync_side_owner();
+        assert_eq!(root.side.key(), Some(b_side));
+        assert_eq!(root.side.draft, "B の下書き");
+    }
+
+    #[test]
+    fn side_session_carry_over_keeps_one_session_when_switching_threads() {
+        let mut root = fake_root();
+        let (_, b) = two_main_threads(&mut root);
+        root.fill.prefs.side.carry_over = true;
+        let side_key = ThreadKey::of(&super::super::tests::session("side", "サイド", TurnStatus::Completed));
+        root.side.key = Some(side_key.clone());
+        root.side.draft = "下書き".into();
+
+        root.select_key(&b);
+        root.sync_side_owner();
+
+        assert_eq!(root.side.key(), Some(side_key));
+        assert_eq!(root.side.draft, "下書き");
+    }
+
+    #[test]
+    fn side_start_result_returns_to_parked_owner_after_thread_switch() {
+        let mut root = fake_root();
+        let (a, b) = two_main_threads(&mut root);
+        root.desktop_services = true;
+        root.open_side_session();
+        root.side.draft = "起動中の質問".into();
+        root.send_side_session().unwrap();
+        let (_, launch) = root.local_jobs.pop().unwrap();
+        let complete = launch().unwrap();
+
+        root.select_key(&b);
+        root.sync_side_owner();
+        complete(&mut root).unwrap();
+
+        let parked = root.side.parked.get(&Some(a)).expect("A side slot parked");
+        assert!(parked.thread.is_some());
+        assert!(parked.key.is_some());
+        assert!(root.side.thread.is_none());
+        assert!(root.side.key.is_none());
+        assert_eq!(root.displayed_key(), Some(b));
     }
 
     #[test]
@@ -1214,7 +1411,7 @@ mod tests {
         let side = root.side.thread.clone().unwrap();
         let side_key = root.side.key().unwrap();
         assert_ne!(side, main);
-        assert!(root.project_sections().iter().any(|(_, _, keys)| keys.contains(&side_key)));
+        assert!(!root.project_sections().iter().any(|(_, _, keys)| keys.contains(&side_key)));
 
         root.dispatch("side.discard").unwrap();
         assert!(!root.side.open);
@@ -1248,6 +1445,7 @@ mod tests {
         root.send_side_session().unwrap();
         let key = root.side.key().unwrap();
         let thread = root.side.thread.clone().unwrap();
+        assert!(!root.project_sections().iter().any(|(_, _, keys)| keys.contains(&key)));
         root.maximize_side_session().unwrap();
         assert_eq!(root.displayed_key(), Some(key.clone()));
 
@@ -1610,6 +1808,62 @@ mod tests {
     }
 
     #[gpui::test]
+    fn side_transcript_keeps_user_and_long_reply_inside_panel(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| fake_root());
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        view.update(cx, |root, cx| {
+            root.open_side_session();
+            let mut session = super::super::tests::session("side-layout", "幅の確認", TurnStatus::Completed);
+            session.turns[0].items = vec![
+                TurnItem::UserMessage { text: "表の確認をお願いします".into() },
+                TurnItem::AssistantMessage {
+                    text: format!("|{}|\n|{}|\n|{}|\n\n{}",
+                        (0..10).map(|i| format!(" 列{i} ")).collect::<String>(),
+                        (0..10).map(|_| " --- |").collect::<String>(),
+                        (0..10).map(|i| format!(" 値{i} ")).collect::<String>(),
+                        "長い行".repeat(80)),
+                },
+            ];
+            root.side.session = Some(session);
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let panel = cx.debug_bounds("side-session-panel").expect("サイド列が描画されています");
+        let user = cx.debug_bounds("side-user-bubble-0-0").expect("自分の発言が描画されています");
+        let reply = cx.debug_bounds("side-reply-0-1").expect("返答が描画されています");
+        assert!(user.right() <= panel.right(), "user={user:?}, panel={panel:?}");
+        assert!(reply.right() <= panel.right(), "reply={reply:?}, panel={panel:?}");
+    }
+
+    #[test]
+    fn side_send_shows_prompt_until_it_arrives_in_history() {
+        let mut root = fake_root();
+        root.open_side_session();
+        root.side.draft = "すぐ見える発言".into();
+        root.send_side_session().unwrap();
+        assert_eq!(root.side.sent.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), ["すぐ見える発言"]);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !root.side.sent.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "送信した発言が履歴へ移りませんでした");
+            root.drive_side_session();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(root.side.session.as_ref().is_some_and(|session| session.turns.iter()
+            .flat_map(|turn| &turn.items)
+            .any(|item| matches!(item, TurnItem::UserMessage { text } if text == "すぐ見える発言"))));
+    }
+
+    #[test]
+    fn side_slash_command_is_not_shown_as_a_user_bubble() {
+        let mut root = fake_root();
+        root.open_side_session();
+        root.side.draft = "/compact".into();
+        root.send_side_session().unwrap();
+        assert!(root.side.sent.is_empty());
+    }
+
+    #[gpui::test]
     fn side_panel_flows_beside_the_conversation_and_folds_the_right_panel(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| fake_root());
         cx.simulate_resize(gpui::size(px(900.), px(800.)));
@@ -1645,5 +1899,54 @@ mod tests {
         let widths = cx.update(|window, cx| view.read(cx).window_widths(window));
         assert_eq!(widths.side, 440.);
         view.read_with(cx, |root, _| assert_eq!(root.fill.prefs.side.width, Some(440)));
+    }
+
+    #[gpui::test]
+    fn side_session_column_can_shrink_after_growing(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| fake_root());
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        view.update(cx, |root, cx| {
+            root.toggle_side_session();
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+        let start = cx.debug_bounds("side-session-resize").expect("resize handle drawn").center();
+        let wide_end = gpui::point(start.x - px(200.), start.y);
+        cx.simulate_event(gpui::MouseDownEvent { position: start, click_count: 1, ..Default::default() });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: wide_end, pressed_button: Some(gpui::MouseButton::Left), ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent { position: wide_end, click_count: 1, ..Default::default() });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let wide = cx.update(|window, cx| view.read(cx).window_widths(window).side);
+
+        let start = cx.debug_bounds("side-session-resize").expect("resize handle redrawn").center();
+        let narrow_end = gpui::point(start.x + px(120.), start.y);
+        cx.simulate_event(gpui::MouseDownEvent { position: start, click_count: 1, ..Default::default() });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: narrow_end, pressed_button: Some(gpui::MouseButton::Left), ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent { position: narrow_end, click_count: 1, ..Default::default() });
+
+        let final_width = cx.update(|window, cx| view.read(cx).window_widths(window).side);
+        assert_eq!(final_width, wide - 120., "wide={wide}, final={final_width}");
+        view.read_with(cx, |root, _| assert_eq!(root.fill.prefs.side.width, Some(final_width as u32)));
+    }
+
+    #[gpui::test]
+    fn side_session_column_keeps_right_panel_before_widening(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = fake_root();
+            root.show_panel_tab(PanelTab::Subagents);
+            root.toggle_side_session();
+            root.fill.prefs.side.width = Some(2000);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        let widths = cx.update(|window, cx| view.read(cx).window_widths(window));
+        assert!(widths.panel > 0., "panel={}, conversation={}", widths.panel, widths.conversation);
+        assert!(widths.conversation >= f32::from(crate::theme::SIDE_FLOW_MIN_W),
+            "panel={}, conversation={}", widths.panel, widths.conversation);
     }
 }

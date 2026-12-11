@@ -139,23 +139,23 @@ impl RootView {
         let side_min = side_session::SIDE_MIN_W;
         let preferred_side = self.fill.prefs.side.width.map_or(side_session::SIDE_W, |width| width as f32);
         let split = self.conversation_split_shown();
-        let side = if self.side_session_shown()
-            && (!split || chat - side_min >= f32::from(crate::theme::SIDE_FLOW_MIN_W))
-        {
-            preferred_side.min((chat - f32::from(crate::theme::SIDE_FLOW_MIN_W)).max(side_min)).min(chat * 0.9)
-        } else {
-            0.
-        };
+        let side_allowed = self.side_session_shown()
+            && (!split || chat - side_min >= f32::from(crate::theme::SIDE_FLOW_MIN_W));
         let wanted_panel = self.right_panel_width(chat);
         let panel_overlay = available <= f32::from(crate::theme::NARROW_W)
-            || split && chat - wanted_panel - side < f32::from(crate::theme::SIDE_FLOW_MIN_W);
+            || split && chat - wanted_panel - (if side_allowed { side_min } else { 0. }) < f32::from(crate::theme::SIDE_FLOW_MIN_W);
         // サイドセッションを開いている間は、会話に最小幅を残せない右パネルを畳む。
-        let panel = if side > 0. && (panel_overlay || chat - wanted_panel - side < f32::from(crate::theme::SIDE_FLOW_MIN_W)) {
+        let panel = if side_allowed && (panel_overlay || chat - wanted_panel - side_min < f32::from(crate::theme::SIDE_FLOW_MIN_W)) {
             0.
         } else {
             wanted_panel
         };
         let flowing_panel = if panel_overlay { 0. } else { panel };
+        let side = if side_allowed {
+            preferred_side.min((chat - flowing_panel - f32::from(crate::theme::SIDE_FLOW_MIN_W)).max(side_min)).min(chat * 0.9)
+        } else {
+            0.
+        };
         let conversation = chat - flowing_panel - side;
         let gutter = f32::from(crate::theme::SP_4) * 2.;
         let widest = match self.fill.prefs.chat_width {

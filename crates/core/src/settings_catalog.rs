@@ -117,6 +117,7 @@ impl Page {
                         Row("default-permission", "既定の承認方法", ""),
                         Row("features.toggleAutoWorktree", "worktree を自動で作る", ""),
                         Row("features.toggleSendKey", "Shift+Enter で送信", ""),
+                        Row("side.toggleCarryOver", "スレッドを切り替えてもサイドセッションを引き継ぐ", "オフならスレッドごとに別のサイドセッションになる"),
                         Row("voice-input", "音声入力", ""),
                         Row("features.toggleSuggest", "次に送る文を提案", ""),
                     ],

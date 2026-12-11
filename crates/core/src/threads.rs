@@ -92,6 +92,9 @@ pub struct ThreadMeta {
     /// pin された並び。小さいほど先。
     #[serde(default)]
     pub pin: Option<u32>,
+    /// サイドセッションのスレッド。一覧に出さない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub side_session: bool,
     /// Active の手動位置。小さいほど先。
     #[serde(default)]
     pub order: Option<u32>,
@@ -136,6 +139,7 @@ impl Default for ThreadMeta {
             title: None,
             generated_title: Default::default(),
             pin: None,
+            side_session: false,
             order: None,
             placement: Placement::Active,
             auto_settle: AutoSettle::Follow,
@@ -919,6 +923,9 @@ pub fn sections_sorted(
     for session in sessions {
         let key = ThreadKey::of(session);
         let meta = store.threads.get(&key);
+        if meta.is_some_and(|meta| meta.side_session) {
+            continue;
+        }
         match resolved(session, meta, now) {
             Placement::Archived { at } => archived.push((at, key)),
             Placement::Deleted { .. } => {}
@@ -999,7 +1006,7 @@ pub fn project_groups_sorted(
     for session in sessions {
         let key = ThreadKey::of(session);
         let meta = store.threads.get(&key);
-        if is_deleted(meta) || is_archived(meta) {
+        if meta.is_some_and(|meta| meta.side_session) || is_deleted(meta) || is_archived(meta) {
             continue;
         }
         let at = if sort == crate::sidebar_layout::ThreadSort::Created {
@@ -2523,6 +2530,7 @@ mod tests {
         store.set_title(key.clone(), "  題  ", 4);
         store.pin(key.clone(), 5);
         store.threads.get_mut(&key).unwrap().order = Some(3);
+        store.threads.get_mut(&key).unwrap().side_session = true;
         store.snooze(key.clone(), 99, 6);
         store.set_auto_settle(key.clone(), AutoSettle::Never, 7);
         let other = key_of(AgentKind::Claude, "gone");
@@ -2539,6 +2547,7 @@ mod tests {
         assert_eq!(loaded.threads[&key].order, Some(3));
         assert_eq!(loaded.threads[&key].placement, Placement::Snoozed { until: 99 });
         assert_eq!(loaded.threads[&key].auto_settle, AutoSettle::Never);
+        assert!(loaded.threads[&key].side_session);
         assert_eq!(loaded.threads[&key].changed_at, 7);
         let raw = fs::read_to_string(threads_path(base)).unwrap();
         assert!(!raw.contains("gone"));
@@ -2735,6 +2744,39 @@ mod tests {
         assert_eq!(groups[2].1, vec![key_of(AgentKind::Claude, "loose")]);
         assert_eq!(project_label(&sessions[0]), "docs");
         assert_eq!(project_label(&sessions[3]), "その他");
+    }
+
+    #[test]
+    fn side_session_threads_are_hidden_from_every_list() {
+        let mut side = bare(AgentKind::Codex, "side");
+        side.cwd = Some(PathBuf::from("/tmp/example/project"));
+        side.updated_at = Some(20);
+        let mut regular = bare(AgentKind::Codex, "regular");
+        regular.cwd = Some(PathBuf::from("/tmp/example/project"));
+        regular.updated_at = Some(10);
+        let sessions = [side, regular];
+        let side_key = key_of(AgentKind::Codex, "side");
+        let regular_key = key_of(AgentKind::Codex, "regular");
+        let mut store = MetaStore::default();
+        store.threads.entry(side_key.clone()).or_default().side_session = true;
+
+        let sections = sections(&sessions, &store, 100);
+        let listed: Vec<_> = sections
+            .pinned
+            .iter()
+            .chain(&sections.working)
+            .chain(&sections.active)
+            .chain(&sections.snoozed)
+            .chain(&sections.settled)
+            .chain(&sections.archived)
+            .collect();
+        assert!(!listed.contains(&&side_key));
+        assert!(listed.contains(&&regular_key));
+
+        let groups = project_groups(&sessions, &store);
+        let project_threads: Vec<_> = groups.iter().flat_map(|(_, keys)| keys).collect();
+        assert!(!project_threads.contains(&&side_key));
+        assert!(project_threads.contains(&&regular_key));
     }
 
     #[test]

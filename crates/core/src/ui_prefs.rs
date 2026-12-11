@@ -41,6 +41,9 @@ pub struct SideChoice {
     pub watch: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watch_diff: bool,
+    /// スレッドを切り替えてもサイドセッションを引き継ぐ。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carry_over: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1000,6 +1003,7 @@ mod tests {
             permission: Some(crate::session::PermissionMode::Auto),
         });
         prefs.side.watch = true;
+        prefs.side.carry_over = true;
         save(&home, &prefs).unwrap();
         assert_eq!(load(&home).side, prefs.side);
         let _ = fs::remove_dir_all(home);

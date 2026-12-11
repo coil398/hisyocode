@@ -482,6 +482,21 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "サイドセッションの履歴を残さず閉じる" => {
             "Close side session and discard history"
         }
+        "スレッドを切り替えてもサイドセッションを引き継ぐ" => {
+            "Keep the side session when switching threads"
+        }
+        "オフならスレッドごとに別のサイドセッションになる" => {
+            "When off, each thread has its own side session"
+        }
+        "サイドセッションの引き継ぎを切り替え" => {
+            "Toggle side session carry-over"
+        }
+        "スレッドを切り替えてもサイドセッションを引き継ぎます" => {
+            "The side session will carry over when switching threads"
+        }
+        "スレッドごとに別のサイドセッションにします" => {
+            "Side sessions will be separate for each thread"
+        }
         "スレッド情報" => "Thread info",
         "他の PC を外す" => "Disconnect a PC",
         "前のスレッド" => "Previous thread",

@@ -508,6 +508,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.snoozeUntilReset", "上限リセットまでスヌーズ"),
         ("features.toggleWorking", "実行中の見出しを切り替え"),
         ("features.toggleSendKey", "送信キーを切り替え（Enter / Shift+Enter）"),
+        ("side.toggleCarryOver", "サイドセッションの引き継ぎを切り替え"),
         ("detail.cards", "詳細カードを出す"),
         ("preset.save", "プリセットを保存"),
         ("preset.apply", "プリセットを適用"),

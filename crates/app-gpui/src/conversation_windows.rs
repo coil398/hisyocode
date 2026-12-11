@@ -254,7 +254,7 @@ impl RootView {
             commands.push(("conversation.full", FULL_LABEL, Icon::Maximize2));
             commands.push(("conversation.swap", SWAP_LABEL, Icon::ArrowUpDown));
         } else {
-            commands.push(("conversation.split", SPLIT_LABEL, Icon::PanelRight));
+            commands.push(("conversation.split", SPLIT_LABEL, Icon::Columns2));
         }
         commands
             .into_iter()

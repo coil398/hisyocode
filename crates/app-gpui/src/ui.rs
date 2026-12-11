@@ -60,6 +60,7 @@ lucide_icons! {
     ChevronRight => "chevron-right",
     CircleAlert => "circle-alert",
     CircleStop => "circle-stop",
+    Columns2 => "columns-2",
     Copy => "copy",
     Download => "download",
     Ellipsis => "ellipsis",

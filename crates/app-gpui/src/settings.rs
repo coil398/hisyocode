@@ -2598,6 +2598,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "git.setBranchInstructions" => commands(lang, cx, &[("git.setBranchInstructions", "編集")], theme).into_any_element(),
         "features.toggleWorking" => toggle(cx, id, label, root.fill.prefs.show_working, theme, id).into_any_element(),
         "features.toggleSendKey" => toggle(cx, id, label, root.fill.prefs.shift_enter_sends, theme, id).into_any_element(),
+        "side.toggleCarryOver" => toggle(cx, id, label, root.fill.prefs.side.carry_over, theme, id).into_any_element(),
         "composer.toggleAutoCompact" => toggle(cx, id, label, root.fill.prefs.claude_auto_compact, theme, id).into_any_element(),
         "features.toggleCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.enabled, theme, id).into_any_element(),
         "features.toggleCodexCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.codex_enabled, theme, id).into_any_element(),
@@ -5024,7 +5025,7 @@ mod tests {
             root.settings.select_page(Page::General);
             root
         });
-        cx.simulate_resize(gpui::size(px(1280.), px(1800.)));
+        cx.simulate_resize(gpui::size(px(1280.), px(2400.)));
         let click = |cx: &mut gpui::VisualTestContext, selector| {
             cx.update(|window, cx| window.draw(cx).clear());
             let target = cx.debug_bounds(selector).unwrap().center();
@@ -5102,6 +5103,7 @@ mod tests {
                     "default-permission",
                     "features.toggleAutoWorktree",
                     "features.toggleSendKey",
+                    "side.toggleCarryOver",
                     "voice-input",
                     "features.toggleSuggest",
                     "features.toggleAutoTitle",

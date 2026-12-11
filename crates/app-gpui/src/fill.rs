@@ -320,6 +320,19 @@ impl RootView {
             "thread.snoozeUntilReset" => self.snooze_until_reset(),
             "features.toggleWorking" => self.toggle_working(),
             "features.toggleSendKey" => self.toggle_send_key(),
+            "side.toggleCarryOver" => {
+                self.fill.prefs.side.carry_over ^= true;
+                if !self.fill.prefs.side.carry_over {
+                    self.carry_side_owner_to_displayed_thread();
+                }
+                self.save_ui_preferences().map(|()| {
+                    self.fill.note(if self.fill.prefs.side.carry_over {
+                        "スレッドを切り替えてもサイドセッションを引き継ぎます"
+                    } else {
+                        "スレッドごとに別のサイドセッションにします"
+                    });
+                })
+            }
             "git.toggleKeepDefaultFresh" => {
                 self.fill.prefs.keep_default_fresh ^= true;
                 self.save_ui_preferences()

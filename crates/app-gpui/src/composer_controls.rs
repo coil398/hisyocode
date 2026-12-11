@@ -1297,6 +1297,16 @@ impl RootView {
         }
     }
 
+    pub(super) fn mark_side_thread(&mut self, key: ThreadKey, side: bool) {
+        let now = self.sidebar.now_ms;
+        let meta = self.sidebar.store.threads.entry(key).or_default();
+        if meta.side_session != side {
+            meta.side_session = side;
+            meta.changed_at = now;
+            self.sidebar.persist_now();
+        }
+    }
+
     pub(super) fn save_thread_model_effort(&mut self, key: ThreadKey, model: Option<String>, effort: Option<String>) {
         let meta = self.sidebar.store.threads.entry(key).or_default();
         if meta.model_override != model || meta.effort != effort {

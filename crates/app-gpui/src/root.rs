@@ -12791,6 +12791,7 @@ impl Render for RootView {
         #[cfg(any(target_os = "macos", test))]
         crate::app_menu::apply_language(self.fill.prefs.language, cx);
         self.sync_provider_switch(Some(cx));
+        self.sync_side_owner();
         self.release_conversation_preview_images(window);
         if self.rollback_dialog_thread.as_ref().is_some_and(|key| self.displayed_key().as_ref() != Some(key)) {
             self.close_rollback_dialog();
@@ -14105,6 +14106,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     root.palette.invalidate_search();
                     cx.notify();
                 }
+                root.sync_side_owner();
                 if root.drive_side_session() {
                     cx.notify();
                 }
