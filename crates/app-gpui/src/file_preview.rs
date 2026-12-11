@@ -789,9 +789,12 @@ impl RootView {
                             });
                             let mut picture = div().relative().w(bounds.size.width).h(bounds.size.height)
                                 .when_some(image, |picture, image| {
+                                    let image_id = image.id.0;
                                     picture.occlude()
                                         .debug_selector(|| "file-preview-image".into())
-                                        .child(img(image).size_full())
+                                        .child(crate::transcript_image::preview_image(
+                                            img(image).size_full(), ("file-preview-image", image_id), window, cx,
+                                        ))
                                 })
                                 .child(button)
                                 .into_any_element();

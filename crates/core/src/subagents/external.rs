@@ -21,6 +21,22 @@ mod shell;
 const START_WINDOW_MS: u64 = 30_000;
 type FileStamp = (u64, std::time::SystemTime);
 
+pub(crate) fn output_images(
+    command: &str,
+    cwd: Option<&Path>,
+    home: &Path,
+) -> Vec<crate::conversation_image::ConversationImage> {
+    if !command.contains("open") {
+        return Vec::new();
+    }
+    shell::open_images(command, cwd.map(Path::to_owned), home)
+        .into_iter()
+        .map(|path| {
+            crate::conversation_image::ConversationImage::reference(&path.to_string_lossy(), "")
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
     command: String,

@@ -21,6 +21,7 @@ pub(super) enum Change {
     Delta(usize),
     ApprovalReview(usize),
     Push,
+    OpenImages(Box<[crate::conversation_image::ConversationImage]>),
     PrependAttachment(usize),
     Subagent(usize),
     Hook { slot: usize, started_at: Option<Timestamp> },
@@ -166,6 +167,11 @@ fn apply_change(
             record_work_item_id(turn, *slot, event.seq, 0);
         }
         Change::Push => push_event_item(turn, event, pushed_item(event).ok_or_else(unexpected_record)?),
+        Change::OpenImages(images) => push_event_item(
+            turn,
+            event,
+            TurnItem::OutputImages { images: images.to_vec(), tool: true },
+        ),
         Change::PrependAttachment(slot) => {
             if *slot > turn.items.len() {
                 return Err(unexpected_record());

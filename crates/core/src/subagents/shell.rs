@@ -24,10 +24,39 @@ pub(super) fn launches(
             home,
         },
         at,
-        &mut launches,
+        &mut |program, args, shell, _| {
+            if let Some(launch) = launch(program, args, shell, at) {
+                launches.push(launch);
+            }
+        },
         0,
+        false,
     );
     launches
+}
+
+pub(super) fn open_images(command: &str, cwd: Option<PathBuf>, home: &Path) -> Vec<PathBuf> {
+    let mut images = Vec::new();
+    visit(
+        command,
+        Shell {
+            cwd,
+            vars: HashMap::new(),
+            home,
+        },
+        None,
+        &mut |program, args, shell, open_chain| {
+            if open_chain && program == "open" && args.iter().all(|arg| !arg.starts_with('-')) {
+                images.extend(args.iter().filter_map(|arg| {
+                    let path = shell.path(arg)?;
+                    is_image_path(&path).then_some(path)
+                }));
+            }
+        },
+        0,
+        true,
+    );
+    images
 }
 
 #[derive(Clone)]
@@ -81,18 +110,21 @@ impl Shell<'_> {
     }
 }
 
-fn visit(
+fn visit<'a>(
     command: &str,
-    mut shell: Shell<'_>,
+    mut shell: Shell<'a>,
     at: Option<Timestamp>,
-    launches: &mut Vec<Launch>,
+    on_invocation: &mut impl FnMut(&str, &[String], &Shell<'a>, bool),
     depth: usize,
+    parent_open_chain: bool,
 ) {
     if depth > 8 {
         return;
     }
     let mut groups = Vec::new();
-    for (part, separator) in segments(command) {
+    let parts = segments(command);
+    let open_chain = parent_open_chain && is_open_chain(&parts);
+    for (part, separator) in parts {
         if let Some(words) = shlex::split(&part) {
             if let Some((program, args)) = invocation(&words, &mut shell) {
                 match program {
@@ -106,22 +138,21 @@ fn visit(
                                 &script[1].replace(LITERAL_DOLLAR, "$"),
                                 shell.clone(),
                                 at,
-                                launches,
+                                on_invocation,
                                 depth + 1,
+                                open_chain,
                             );
                         }
                     }
                     _ => {
-                        if let Some(launch) = launch(program, args, &shell, at) {
-                            launches.push(launch);
-                        }
+                        on_invocation(program, args, &shell, open_chain);
                     }
                 }
             }
         }
         match separator {
-            '(' => groups.push(shell.clone()),
-            ')' => {
+            Separator::GroupOpen => groups.push(shell.clone()),
+            Separator::GroupClose => {
                 if let Some(previous) = groups.pop() {
                     shell = previous;
                 }
@@ -131,8 +162,43 @@ fn visit(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Separator {
+    And,
+    Or,
+    Pipe,
+    Background,
+    Semi,
+    Newline,
+    GroupOpen,
+    GroupClose,
+    End,
+}
+
+fn is_open_chain(parts: &[(String, Separator)]) -> bool {
+    let last_command = parts.iter().rposition(|(part, _)| !part.trim().is_empty()).unwrap_or(0);
+    parts.iter().enumerate().all(|(index, (part, separator))| match separator {
+        Separator::And | Separator::End => true,
+        Separator::Newline => {
+            (part.trim().is_empty()
+                && index > 0
+                && matches!(parts[index - 1].1, Separator::And))
+                || index >= last_command
+        }
+        _ => false,
+    })
+}
+
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(extension.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+        })
+}
+
 /// Split shell lists without treating quoted prompts, substitutions or heredocs as commands.
-fn segments(command: &str) -> Vec<(String, char)> {
+fn segments(command: &str) -> Vec<(String, Separator)> {
     static HEREDOC: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"^<<(-?)[ \t]*['"]?([a-zA-Z0-9_]+)['"]?"#).unwrap());
     let mut parts = Vec::new();
@@ -198,8 +264,21 @@ fn segments(command: &str) -> Vec<(String, char)> {
                 }
             }
             word.push(' ');
+        } else if ch == '&' && input.next_if(|(_, next)| *next == '&').is_some() {
+            parts.push((std::mem::take(&mut word), Separator::And));
+        } else if ch == '|' && input.next_if(|(_, next)| *next == '|').is_some() {
+            parts.push((std::mem::take(&mut word), Separator::Or));
         } else if matches!(ch, '\n' | ';' | '|' | '&' | '(' | ')') {
-            parts.push((std::mem::take(&mut word), ch));
+            let separator = match ch {
+                '\n' => Separator::Newline,
+                ';' => Separator::Semi,
+                '|' => Separator::Pipe,
+                '&' => Separator::Background,
+                '(' => Separator::GroupOpen,
+                ')' => Separator::GroupClose,
+                _ => unreachable!(),
+            };
+            parts.push((std::mem::take(&mut word), separator));
             if ch == '\n' {
                 for (strip_tabs, delimiter) in heredocs.drain(..) {
                     while let Some((start, _)) = input.peek().copied() {
@@ -223,7 +302,7 @@ fn segments(command: &str) -> Vec<(String, char)> {
             word.push(ch);
         }
     }
-    parts.push((word, '\n'));
+    parts.push((word, Separator::End));
     parts
 }
 
@@ -383,4 +462,42 @@ fn option<'a>(args: &[&'a str], names: &[&str]) -> Option<&'a str> {
             .flatten()
             .filter(|value| !value.starts_with('-'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn images(command: &str) -> Vec<PathBuf> {
+        open_images(
+            command,
+            Some(PathBuf::from("/work/project")),
+            Path::new("/home/user"),
+        )
+    }
+
+    #[test]
+    fn open_images_require_a_standalone_open_or_an_and_chain() {
+        assert_eq!(images("open image.gif"), [PathBuf::from("/work/project/image.gif")]);
+        assert_eq!(
+            images("D=/tmp/images && cd $D && python3 -c 'print(1)' && open image.gif && ls image.gif"),
+            [PathBuf::from("/tmp/images/image.gif")],
+        );
+        assert_eq!(images("open image.gif\n"), [PathBuf::from("/work/project/image.gif")]);
+        assert_eq!(
+            images("prepare &&\n open image.gif"),
+            [PathBuf::from("/work/project/image.gif")],
+        );
+        for command in [
+            "true || open image.gif",
+            "open image.gif; true",
+            "open image.gif\ntrue",
+            "open image.gif | cat",
+            "open image.gif & true",
+            "(open image.gif)",
+            "bash -c 'open image.gif; true'",
+        ] {
+            assert!(images(command).is_empty(), "{command}");
+        }
+    }
 }

@@ -633,6 +633,7 @@ impl Composer {
                         let path = item.path.clone();
                         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
                         let image = item.is_image();
+                        let animated = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("gif"));
                         let is_dir = item.is_dir;
                         let tooltip = if image {
                             label("画像として送信 · クリックで書き込み").to_owned()
@@ -642,7 +643,7 @@ impl Composer {
                             format!("{} · {}", label("ファイルのパスを参照として送信"), path.display())
                         };
                         let open_path = path.clone();
-                        div().when(image, |chip| chip.image_cache(crate::ui::file_image_cache(&path)))
+                        div().when(image && !animated, |chip| chip.image_cache(crate::ui::file_image_cache(&path)))
                             .id(("composer-attachment", index)).flex().items_center().gap_1()
                             .h(px(36.)).max_w(px(200.)).px_1().rounded(crate::theme::R_SM)
                             .bg(rgb(theme.bg[2])).text_size(crate::theme::TEXT_MICRO)
@@ -655,8 +656,14 @@ impl Composer {
                                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                                         root.open_annotation(&open_path, window, cx);
                                     }))
-                                    .child(gpui::img(path.clone()).size(px(28.))
-                                        .object_fit(gpui::ObjectFit::Contain))))
+                                    .map(|thumbnail| {
+                                        if animated {
+                                            thumbnail.child(crate::transcript_image::file_thumbnail(path.clone()).size(px(28.)))
+                                        } else {
+                                            thumbnail.child(gpui::img(path.clone()).size(px(28.))
+                                                .object_fit(gpui::ObjectFit::Contain))
+                                        }
+                                    })))
                             .when(!image, |chip| chip.child(crate::ui::icon(
                                 if is_dir { crate::ui::Icon::Folder } else { crate::ui::Icon::File }, px(14.), theme.fg[1])))
                             .child(crate::theme::single_line(name))
@@ -821,6 +828,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&pdf);
         let _ = std::fs::remove_file(&image);
+    }
+
+    #[test]
+    fn attached_gif_stays_in_image_paths_as_the_original_file() {
+        let gif_bytes = [
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02,
+            0x44, 0x01, 0x00, 0x3b,
+        ];
+        let gif = temp_file("motion.gif", &gif_bytes);
+        let mut composer = Composer::new();
+
+        composer.attach(&gif).unwrap();
+
+        assert_eq!(composer.image_paths(), [gif.clone()]);
+        assert_eq!(std::fs::read(&gif).unwrap(), gif_bytes);
+        let _ = std::fs::remove_file(&gif);
     }
 
     #[test]

@@ -5747,13 +5747,14 @@ impl ClaudeBuild {
         if kind == "user" || role == "user" {
             let exit = claude_result_exit(v);
             for block in blocks {
-                self.note_bash_result(block, exit);
+                let open_images = self.note_bash_result(block, exit);
                 if block["type"] == "tool_result" {
                     let previews = crate::conversation_preview::from_tool(&block["content"]);
                     if !previews.is_empty() {
                         self.push_item(block, at, TurnItem::OutputPreviews { previews });
                     }
-                    let images = crate::conversation_image::content_images(&block["content"]);
+                    let mut images = crate::conversation_image::content_images(&block["content"]);
+                    images.extend(open_images);
                     if !images.is_empty() {
                         self.push_item(block, at, TurnItem::OutputImages { images, tool: true });
                     }
@@ -5907,18 +5908,39 @@ impl ClaudeBuild {
         self.bash.entry(id.to_string()).or_insert((marker_idx, item_idx));
     }
 
-    fn note_bash_result(&mut self, block: &Value, record_exit: Option<i32>) {
+    fn note_bash_result(
+        &mut self,
+        block: &Value,
+        record_exit: Option<i32>,
+    ) -> Vec<crate::conversation_image::ConversationImage> {
         if block.get("type").and_then(|x| x.as_str()) != Some("tool_result") {
-            return;
+            return Vec::new();
         }
         let Some(id) = block.get("tool_use_id").and_then(|x| x.as_str()) else {
-            return;
+            return Vec::new();
         };
         let Some(&(marker_idx, item_idx)) = self.bash.get(id) else {
-            return;
+            return Vec::new();
         };
         let error_flag = block.get("is_error").and_then(Value::as_bool);
         let is_error = error_flag == Some(true);
+        let images = if error_flag == Some(false) && record_exit.is_none_or(|code| code == 0) {
+            self.trace.markers.get(marker_idx)
+                .and_then(|marker| marker.items.get(item_idx))
+                .and_then(|(_, item)| match item {
+                    TurnItem::Command { command, context, .. } => Some(
+                        crate::subagents::external::output_images(
+                            command,
+                            context.cwd.as_deref(),
+                            &crate::sys::home_dir(),
+                        ),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if is_error {
             let file = self
                 .trace
@@ -5935,17 +5957,17 @@ impl ClaudeBuild {
                     }
                 }
                 self.bash.remove(id);
-                return;
+                return Vec::new();
             }
         }
         let Some(marker) = self.trace.markers.get_mut(marker_idx) else {
-            return;
+            return Vec::new();
         };
         let Some((_, item)) = marker.items.get_mut(item_idx) else {
-            return;
+            return Vec::new();
         };
         let TurnItem::Command { exit_code, output, end, .. } = item else {
-            return;
+            return Vec::new();
         };
         *end = match error_flag {
             Some(true) => crate::session::CommandEnd::Failed,
@@ -5960,6 +5982,7 @@ impl ClaudeBuild {
                 *output = Some(trunc_output(&text));
             }
         }
+        images
     }
 }
 
@@ -9649,6 +9672,66 @@ mod tests {
         assert!(agent.turns.iter().any(|turn| turn.text == notification));
         assert!(agent.turns.iter().any(|turn| turn.text == "<system-reminder>note</system-reminder>"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn claude_successful_open_command_adds_only_image_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = format!(
+            "D={} && cd $D && python3 -c 'subprocess.run(...)' && open gen-C-3.png motion-C-3.gif && ls -l gen-C-3.png motion-C-3.gif",
+            dir.path().display(),
+        );
+        let lines = [
+            serde_json::json!({
+                "type": "user", "sessionId": "open-images", "timestamp": "2026-12-11T08:24:00Z",
+                "cwd": dir.path(), "message": {"role": "user", "content": "画像を作って開く"}
+            }),
+            serde_json::json!({
+                "type": "assistant", "sessionId": "open-images", "timestamp": "2026-12-11T08:24:01Z",
+                "cwd": dir.path(), "message": {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": "open-ok", "name": "Bash", "input": {"command": command}
+                }]}
+            }),
+            serde_json::json!({
+                "type": "user", "sessionId": "open-images", "timestamp": "2026-12-11T08:24:02Z",
+                "message": {"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": "open-ok",
+                    "content": ".rw-r--r-- 1 user staff 1100000 gen-C-3.png\n.rw-r--r-- 1 user staff 826000 motion-C-3.gif",
+                    "is_error": false
+                }]}
+            }),
+            serde_json::json!({
+                "type": "assistant", "sessionId": "open-images", "timestamp": "2026-12-11T08:24:03Z",
+                "cwd": dir.path(), "message": {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": "open-failed", "name": "Bash", "input": {"command": command}
+                }]}
+            }),
+            serde_json::json!({
+                "type": "user", "sessionId": "open-images", "timestamp": "2026-12-11T08:24:04Z",
+                "message": {"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": "open-failed", "content": "failed", "is_error": true
+                }]}
+            }),
+        ]
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let path = write_jsonl(dir.path(), "claude-open.jsonl", &lines);
+        let agent = parse_jsonl(&path, "claude", 1, 1, true).unwrap();
+        let outputs: Vec<_> = agent
+            .claude
+            .markers
+            .iter()
+            .flat_map(|marker| marker.items.iter())
+            .filter_map(|(_, item)| match item {
+                TurnItem::OutputImages { images, tool: true } => Some(images),
+                _ => None,
+            })
+            .flatten()
+            .map(|image| image.filename())
+            .collect();
+        assert_eq!(outputs, ["gen-C-3.png", "motion-C-3.gif"]);
     }
 
     #[test]

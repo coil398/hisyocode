@@ -8,9 +8,10 @@ use std::{
 
 use gpui::{
     canvas, div, img, point, prelude::*, px, rgb, size, AnyElement, Bounds, ClickEvent,
-    ClipboardItem, Context, Corners, Div, Global, ObjectFit, Pixels, RenderImage, StyledImage,
-    WeakEntity, Window,
+    App, ClipboardItem, Context, Corners, Div, ElementId, Global, ImageCacheProvider,
+    Img, ObjectFit, Pixels, RenderImage, StyledImage, WeakEntity, Window,
 };
+use image::{AnimationDecoder, ImageDecoder};
 use hisyocode_core::conversation_image::{ConversationImage, Format, ImageContext, ImageSource};
 use hisyocode_core::threads::ThreadKey;
 
@@ -25,6 +26,46 @@ const THUMBNAIL_ENTRIES: usize = 96;
 const DIMENSION_ENTRIES: usize = 4096;
 const DECODE_JOBS: usize = 2;
 const LIGHTBOX_VIEWPORT_RATIO: f32 = 0.9;
+const ANIMATION_FULL_BYTES: usize = 96 * 1024 * 1024;
+
+fn animate_images(window: &Window, cx: &App) -> bool {
+    window.is_window_active() && !theme::reduce_motion(cx)
+}
+
+pub(crate) fn preview_image(
+    picture: Img,
+    id: impl Into<ElementId>,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    if animate_images(window, cx) {
+        picture.id(id).into_any_element()
+    } else {
+        picture.into_any_element()
+    }
+}
+
+pub(crate) fn file_thumbnail(path: PathBuf) -> impl IntoElement + Styled {
+    let mut cache = ui::file_image_cache(&path);
+    let resource = path.into();
+    canvas(
+        move |bounds, window, cx| {
+            if !bounds.intersects(&window.content_mask().bounds) {
+                return None;
+            }
+            let image = cache.provide(window, cx).load(&resource, window, cx)?.ok()?;
+            let id = ("file-thumbnail", image.id.0);
+            let mut picture = preview_image(img(image).size_full().object_fit(ObjectFit::Contain), id, window, cx);
+            picture.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+            Some(picture)
+        },
+        |_, picture, window, cx| {
+            if let Some(mut picture) = picture {
+                picture.paint(window, cx);
+            }
+        },
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeSize {
@@ -127,7 +168,13 @@ enum State {
 impl State {
     fn bytes(&self) -> usize {
         match self {
-            Self::Ready(image, _) => image.as_bytes(0).map_or(0, |bytes| bytes.len()),
+            Self::Ready(image, _) => (0..image.frame_count())
+                .filter_map(|index| image.as_bytes(index))
+                .fold(0usize, |total, bytes| {
+                    total
+                        .saturating_add(bytes.len())
+                        .saturating_add(std::mem::size_of::<image::Frame>())
+                }),
             _ => 0,
         }
     }
@@ -499,7 +546,7 @@ impl gpui::RenderOnce for Thumbnail {
                         return None;
                     }
                     match request_image(request, root, window, cx) {
-                        Some(State::Ready(image, _)) => Some(Some(image)),
+                        Some(State::Ready(image, ready_at)) => Some(Some((image, ready_at))),
                         Some(State::Failed) => None,
                         _ => Some(None),
                     }
@@ -524,13 +571,19 @@ impl gpui::RenderOnce for Thumbnail {
                         rgb(theme.line),
                         gpui::BorderStyle::Solid,
                     ));
-                    if let Some(image) = state {
+                    if let Some((image, ready_at)) = state {
                         let inner = bounds.dilate(-px(1.));
+                        let frame_index = if image.frame_count() > 1 && animate_images(window, _cx) {
+                            window.request_animation_frame();
+                            animation_frame(&image, ready_at, _cx.background_executor().now())
+                        } else {
+                            0
+                        };
                         let _ = window.paint_image(
                             inner,
                             Corners::all(theme::R_CARD - px(1.)),
                             image,
-                            0,
+                            frame_index,
                             false,
                         );
                     }
@@ -578,14 +631,120 @@ fn decode_image(request: &Request) -> Option<(Arc<RenderImage>, Option<(u32, u32
         .then(|| loaded.dimensions())
         .flatten();
     let (width, height) = request.size.limits();
-    let mut pixels = loaded.decode(width, height)?.into_rgba8();
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
+    let mut frames = if loaded.format == Format::Gif {
+        let budget = match request.size {
+            DecodeSize::Thumbnail(..) => THUMBNAIL_BYTES,
+            DecodeSize::Full => ANIMATION_FULL_BYTES,
+        };
+        decode_gif(&loaded, width, height, budget)?
+    } else {
+        vec![image::Frame::new(loaded.decode(width, height)?.into_rgba8())]
+    };
+    for frame in &mut frames {
+        for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
     }
-    Some((
-        Arc::new(RenderImage::new([image::Frame::new(pixels)])),
-        original,
-    ))
+    Some((Arc::new(RenderImage::new(frames)), original))
+}
+
+fn decode_gif(
+    loaded: &hisyocode_core::conversation_image::LoadedImage,
+    width: u32,
+    height: u32,
+    max_bytes: usize,
+) -> Option<Vec<image::Frame>> {
+    let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&loaded.bytes)).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    decoder.set_limits(limits).ok()?;
+    let mut frames: Vec<image::Frame> = Vec::new();
+    let mut decoded_bytes = 0usize;
+    let (source_width, source_height) = decoder.dimensions();
+    let mut output_size = (width.min(source_width), height.min(source_height));
+    let output_dimensions = |bounds: (u32, u32)| {
+        let scale = (f64::from(bounds.0) / f64::from(source_width))
+            .min(f64::from(bounds.1) / f64::from(source_height))
+            .min(1.);
+        (
+            (f64::from(source_width) * scale).round().max(1.) as u32,
+            (f64::from(source_height) * scale).round().max(1.) as u32,
+        )
+    };
+    let thumbnail_gif_frame = |pixels: image::RgbaImage, dimensions: (u32, u32)| {
+        if pixels.dimensions() != dimensions {
+            image::DynamicImage::ImageRgba8(pixels)
+                .thumbnail_exact(dimensions.0, dimensions.1)
+                .into_rgba8()
+        } else {
+            pixels
+        }
+    };
+    let frame_bytes = |pixels: &image::RgbaImage| {
+        pixels
+            .as_raw()
+            .len()
+            .saturating_add(std::mem::size_of::<image::Frame>())
+    };
+    for frame in decoder.into_frames() {
+        let frame = frame.ok()?;
+        let delay = frame.delay();
+        let mut pixels = thumbnail_gif_frame(frame.into_buffer(), output_dimensions(output_size));
+        loop {
+            let next_bytes = decoded_bytes
+                .checked_add(frame_bytes(&pixels))
+                .filter(|bytes| *bytes <= max_bytes);
+            if let Some(next_bytes) = next_bytes {
+                decoded_bytes = next_bytes;
+                break;
+            }
+            if output_size == (1, 1) {
+                return None;
+            }
+            output_size = ((output_size.0 / 2).max(1), (output_size.1 / 2).max(1));
+            let output_dimensions = output_dimensions(output_size);
+            for frame in &mut frames {
+                let delay = frame.delay();
+                let old_pixels = std::mem::replace(
+                    frame.buffer_mut(),
+                    image::RgbaImage::new(0, 0),
+                );
+                let pixels = thumbnail_gif_frame(old_pixels, output_dimensions);
+                *frame = image::Frame::from_parts(pixels, 0, 0, delay);
+            }
+            decoded_bytes = frames.iter().fold(0usize, |total, frame| {
+                total.saturating_add(frame_bytes(frame.buffer()))
+            });
+            pixels = thumbnail_gif_frame(pixels, output_dimensions);
+        }
+        frames.push(image::Frame::from_parts(pixels, 0, 0, delay));
+    }
+    (!frames.is_empty()).then_some(frames)
+}
+
+fn animation_frame(image: &RenderImage, started_at: Instant, now: Instant) -> usize {
+    if image.frame_count() < 2 {
+        return 0;
+    }
+    let frame_delay = |index| Duration::from(image.delay(index)).max(Duration::from_millis(10));
+    let total = (0..image.frame_count()).fold(Duration::ZERO, |total, index| {
+        total.saturating_add(frame_delay(index))
+    });
+    let elapsed_nanos = now.saturating_duration_since(started_at).as_nanos() % total.as_nanos();
+    let mut elapsed = Duration::new(
+        (elapsed_nanos / 1_000_000_000) as u64,
+        (elapsed_nanos % 1_000_000_000) as u32,
+    );
+    for index in 0..image.frame_count() {
+        let delay = frame_delay(index);
+        if elapsed < delay {
+            return index;
+        }
+        elapsed -= delay;
+    }
+    0
 }
 
 fn request_image(
@@ -802,7 +961,11 @@ impl RootView {
                     .min(f32::from(available_height) / natural.height);
                 let width = px(natural.width * scale);
                 let height = px(natural.height * scale);
-                let picture = img(image).w(width).h(height).object_fit(ObjectFit::Contain);
+                let image_id = image.id.0;
+                let picture = preview_image(
+                    img(image).w(width).h(height).object_fit(ObjectFit::Contain),
+                    ("transcript-image-lightbox-image", image_id), window, cx,
+                );
                 div()
                     .id("image-content")
                     .debug_selector(|| "transcript-full-image".into())
@@ -1420,6 +1583,71 @@ mod tests {
                 assert_eq!(fitted.center().y, bounds.center().y);
             }
         });
+    }
+
+    #[test]
+    fn decodes_gif_with_consistent_aspect_ratio_frames_and_delays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("animated.gif");
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        let frames = [
+            image::Rgba([0, 0, 255, 255]),
+            image::Rgba([255, 0, 0, 255]),
+        ]
+        .into_iter()
+        .map(|color| {
+            image::Frame::from_parts(
+                image::RgbaImage::from_pixel(1000, 503, color),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(30, 1),
+            )
+        });
+        image::codecs::gif::GifEncoder::new(&mut encoded)
+            .encode_frames(frames)
+            .unwrap();
+        std::fs::write(&path, encoded.into_inner()).unwrap();
+        let context = Arc::new(ImageContext {
+            cwd: Some(dir.path().to_owned()),
+            location: Default::default(),
+        });
+        let request = Request::new(
+            ConversationImage::reference("animated.gif", ""),
+            context.clone(),
+            DecodeSize::Thumbnail(510, 360),
+        );
+
+        let (image, original) = decode_image(&request).unwrap();
+        assert_eq!(original, Some((1000, 503)));
+        assert_eq!(image.frame_count(), 2);
+        assert_eq!(image.size(0).map(u32::from), size(510, 257));
+        assert_eq!(image.size(1).map(u32::from), size(510, 257));
+        assert_ne!(image.as_bytes(0), image.as_bytes(1));
+        assert_eq!(Duration::from(image.delay(0)), Duration::from_millis(30));
+
+        let loaded = request.image.load(&request.context).unwrap();
+        let frames = decode_gif(&loaded, 510, 360, 700_000).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].buffer().dimensions(), (255, 128));
+        assert_eq!(frames[1].buffer().dimensions(), (255, 128));
+        assert_ne!(frames[0].buffer(), frames[1].buffer());
+        assert_eq!(Duration::from(frames[0].delay()), Duration::from_millis(30));
+        assert_eq!(Duration::from(frames[1].delay()), Duration::from_millis(30));
+        let image = RenderImage::new(frames);
+        let started_at = Instant::now();
+        assert_eq!(animation_frame(&image, started_at, started_at), 0);
+        assert_eq!(
+            animation_frame(&image, started_at, started_at + Duration::from_millis(30)),
+            1
+        );
+        assert_eq!(
+            animation_frame(&image, started_at, started_at + Duration::from_millis(59)),
+            1
+        );
+        assert_eq!(
+            animation_frame(&image, started_at, started_at + Duration::from_millis(60)),
+            0
+        );
     }
 
     #[gpui::test]

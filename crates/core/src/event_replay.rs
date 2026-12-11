@@ -747,7 +747,7 @@ impl ReplayState {
             title_from_event, prompt_title, model_from_event, hook_runs, hook_preamble, cache_compacting, ..
         } = self;
         let Session {
-            agent, title, title_from_provider, model: ModelSelection { model, .. }, started_at, updated_at, context,
+            agent, cwd: session_cwd, title, title_from_provider, model: ModelSelection { model, .. }, started_at, updated_at, context,
             context_updated_at, turns, usage: total_usage, goal, ..
         } = session;
         let is_claude = *agent == AgentKind::Claude;
@@ -1005,6 +1005,42 @@ impl ReplayState {
                     }
                     if source.is_some() {
                         record(pos, Change::Item { slot, part, prefix: prefix.map(Box::from) });
+                    }
+                    if part == 0
+                        && is_claude
+                        && *phase == ItemPhase::Completed
+                        && matches!(kind, ItemKind::Other { name } if name == "tool_result")
+                        && outcome.is_none()
+                        && exit_code.is_none_or(|code| code == 0)
+                    {
+                        let completed = turn.items.get(slot).and_then(|item| match item {
+                            TurnItem::Command { command, context, end, .. }
+                                if matches!(end, CommandEnd::Finished | CommandEnd::Succeeded) =>
+                            {
+                                Some((command.clone(), context.cwd.clone()))
+                            }
+                            _ => None,
+                        });
+                        let Some((command, command_cwd)) = completed else {
+                            continue;
+                        };
+                        let images = crate::subagents::external::output_images(
+                            &command,
+                            command_cwd.as_deref().or(session_cwd.as_deref()),
+                            &crate::sys::home_dir(),
+                        );
+                        let key = format!("open-images:{item_id}");
+                        let duplicate = items.get(&key)
+                            .filter(|(owner, _)| *owner == pos)
+                            .and_then(|(_, image_slot)| turn.items.get(*image_slot))
+                            .is_some_and(|item| matches!(item,
+                                TurnItem::OutputImages { images: prior, tool: true } if prior == &images
+                            ));
+                        if !images.is_empty() && !duplicate {
+                            items.insert(key, (pos, turn.items.len()));
+                            turn.items.push(TurnItem::OutputImages { images: images.clone(), tool: true });
+                            record(pos, Change::OpenImages(images.into_boxed_slice()));
+                        }
                     }
                 }
             }
@@ -2622,6 +2658,76 @@ mod tests {
             at_ms: 1000 + seq,
             event,
         }
+    }
+
+    #[test]
+    fn old_claude_open_command_is_visible_after_windowed_history_restore() {
+        let base = tmp();
+        let images_dir = tempfile::tempdir().unwrap();
+        let id = "h-open-images";
+        let meta = ThreadMeta {
+            side_session: false,
+            account_profile: None,
+            thread_id: id.into(),
+            agent: "claude".into(),
+            cwd: Some("/tmp".into()),
+            location: Some(Location::Native),
+            title: None,
+            native_session_id: Some("claude-open-images".into()),
+            model: None,
+            parent: None,
+        };
+        save_meta(&base, &meta).unwrap();
+        let mut seq = 0;
+        let mut add = |event| {
+            seq += 1;
+            append_item(&base, id, seq, event);
+        };
+        add(AgentEvent::Started { native_session_id: "claude-open-images".into(), model: "claude".into() });
+        for turn in 0..5 {
+            let turn_id = format!("claude-{turn}");
+            add(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
+            add(AgentEvent::Item {
+                turn_id: turn_id.clone(), item_id: format!("user-{turn}"), phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage, text: "画像を作る".into(), exit_code: None, outcome: None,
+            });
+            if turn == 0 {
+                let command = format!(
+                    "D={} && cd $D && python3 -c 'subprocess.run(...)' && open gen-C-3.png motion-C-3.gif && ls -l gen-C-3.png motion-C-3.gif",
+                    images_dir.path().display(),
+                );
+                add(AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: "toolu-open".into(), phase: ItemPhase::Started,
+                    kind: ItemKind::Command, text: command, exit_code: None, outcome: None,
+                });
+                add(AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: "toolu-open".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::Other { name: "tool_result".into() },
+                    text: "gen-C-3.png\nmotion-C-3.gif".into(), exit_code: None, outcome: None,
+                });
+                add(AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: "toolu-failed".into(), phase: ItemPhase::Started,
+                    kind: ItemKind::Command, text: "open failed.png".into(), exit_code: None, outcome: None,
+                });
+                add(AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: "toolu-failed".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::Other { name: "tool_result".into() }, text: "failed".into(),
+                    exit_code: None, outcome: Some(ItemOutcome::Failed),
+                });
+            }
+            add(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed });
+        }
+
+        let mut history = History::new(&base, id);
+        history.refresh().unwrap();
+        history.set_window(0..1).unwrap();
+        let session = history.snapshot(None).0;
+        let outputs: Vec<_> = session.turns[0].items.iter().filter_map(|item| match item {
+            TurnItem::OutputImages { images, tool: true } => Some(images),
+            _ => None,
+        }).flatten().map(|image| image.filename()).collect();
+        assert_eq!(outputs, ["gen-C-3.png", "motion-C-3.gif"]);
+        let _ = fs::remove_dir_all(base);
     }
 
     /// Claude が作業中のターンに取り込んだ追送は、同じターンの中で返信より前に並び、
