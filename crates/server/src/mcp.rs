@@ -1726,10 +1726,10 @@ mod archive_tests {
         result.unwrap();
         let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
         assert!(!matches!(store.threads.get(&key).map(|meta| &meta.placement), Some(Placement::Archived { .. })));
-        assert!(call_linked(&supervisor, home.path(), json!({"scope":"read", "tool":"thread_archive",
-            "arguments":{"thread_id":id}}), || true, Some(&sidebar)).is_err());
-        assert!(call_linked(&supervisor, home.path(), json!({"scope":"supervised", "tool":"thread_archive",
-            "arguments":{"thread_id":"h-missing"}}), || true, Some(&sidebar)).is_err());
+        assert_eq!(call_linked(&supervisor, home.path(), json!({"scope":"read", "tool":"thread_archive",
+            "arguments":{"thread_id":id}}), || true, Some(&sidebar)).unwrap_err(), "権限がありません");
+        assert_eq!(call_linked(&supervisor, home.path(), json!({"scope":"supervised", "tool":"thread_archive",
+            "arguments":{"thread_id":"h-missing"}}), || true, Some(&sidebar)).unwrap_err(), "スレッドが見つかりません");
         let after_rejections = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
         assert_eq!(after_rejections.threads, store.threads);
 
