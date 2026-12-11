@@ -2065,6 +2065,19 @@ pub(crate) struct ThreadLimit<'a> {
 }
 
 impl ThreadLimit<'_> {
+    /// アカウント行のツールチップ。「使用量 Max（5 分前）」の下に枠ごとの使用率。
+    pub(crate) fn tooltip_text(&self, now_ms: u64) -> String {
+        let age = hisyocode_core::session::relative_time(self.at_ms, now_ms);
+        let heading = match self.snapshot.plan.as_deref().and_then(hisyocode_core::usage::plan_label) {
+            Some(plan) => format!("使用量 {plan}（{age}）"),
+            None => format!("使用量（{age}）"),
+        };
+        std::iter::once(heading)
+            .chain(self.snapshot.windows.iter().map(|window| hisyocode_core::usage::window_summary(window, now_ms)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub(super) fn render(&self, now_ms: u64, theme: Theme) -> Div {
         div().debug_selector(|| "thread-info-usage".into()).flex().flex_col().gap_2()
             .border_t_1().border_color(rgb(theme.line)).pt_2()
@@ -2532,6 +2545,22 @@ mod limit_tests {
         let probed = known_limit(10, 72.);
         assert!(page.limits.merge(None, &ubuntu, "codex", None, &probed));
         assert_eq!(page.limits.local[0].state, probed);
+    }
+
+    #[test]
+    fn account_usage_tooltips_use_the_selected_account() {
+        let mut root = RootView::new();
+        let now = root.sidebar.now_ms;
+        for (account, percent) in [(None, 23.), (Some("work"), 84.)] {
+            let state = known_limit(now, percent);
+            root.usage_page.limits.merge(None, &Location::Native, "claude", account, &state);
+        }
+
+        let default = root.account_usage_tooltip("claude", None);
+        assert!(default.contains("23.0% 使用"), "{default}");
+        let work = root.account_usage_tooltip("claude", Some("work"));
+        assert!(work.contains("84.0% 使用"), "{work}");
+        assert_eq!(root.account_usage_tooltip("claude", Some("other")), "使用量はまだ届いていません");
     }
 
     fn known_limit(at_ms: u64, used_percent: f32) -> UsageState {

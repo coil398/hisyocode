@@ -10647,6 +10647,16 @@ impl RootView {
         self.usage_page.thread_limit(None, &self.live, &location, provider, self.thread_account_profile(session))
     }
 
+    /// モデル選択のアカウント行に出す、そのアカウントの使用量。
+    pub(crate) fn account_usage_tooltip(&self, provider: &str, account: Option<&str>) -> String {
+        let location = self.composer_location();
+        let limit = match self.composer_remote() {
+            Some(remote) => self.usage_page.thread_limit(Some(&remote.remote.id), &remote.panel, &location, provider, account),
+            None => self.usage_page.thread_limit(None, &self.live, &location, provider, account),
+        };
+        limit.map_or_else(|| "使用量はまだ届いていません".into(), |limit| limit.tooltip_text(self.sidebar.now_ms))
+    }
+
     fn thread_header_data(&self) -> ThreadHeaderData<'_> {
         let remote = self.selected_remote();
         let session = self.transcript_session();

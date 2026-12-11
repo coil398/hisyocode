@@ -818,10 +818,12 @@ impl RootView {
                                     .children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
                                         let is_selected = name.as_deref() == selected;
                                         let label = self.account_label(provider.as_str(), name.as_deref());
+                                        let usage = self.account_usage_tooltip(provider.as_str(), name.as_deref());
                                         let provider = provider.clone();
                                         let selector = format!("{}-profile-{index}", provider.as_str());
                                         crate::ui::menu_row(("account-profile", index), None, label, is_selected, true, theme)
                                             .debug_selector(move || selector)
+                                            .tooltip(crate::theme::tooltip(usage))
                                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                                 if !fresh {
                                                     if let Err(error) = root.switch_thread_account(name.clone()) {
