@@ -927,14 +927,16 @@ fn resume_secretary_thread(
 
     let session = crate::event_replay::replay(base, &thread.0)?;
     let store = MetaStore::load(base)?;
-    let meta = store.threads.get(&ThreadKey::of(&session));
-    if crate::threads::is_deleted(meta) {
+    let owned_meta = store.threads.get(&ThreadKey::with_id(&session, &thread.0));
+    let resume_meta = store.threads.get(&ThreadKey::of(&session));
+    if crate::threads::is_deleted(owned_meta) || crate::threads::is_deleted(resume_meta) {
         return Err("このスレッドは削除されています".into());
     }
     let provider = session.agent.runtime_name();
     let declared = crate::mode_filter::declared_for(provider);
-    let permission = meta
+    let permission = owned_meta
         .and_then(|meta| meta.permission_mode.clone())
+        .or_else(|| resume_meta.and_then(|meta| meta.permission_mode.clone()))
         .or_else(|| {
             supervisor
                 .start_meta(thread)
@@ -1162,6 +1164,68 @@ mod secretary_queue_tests {
     #[test]
     fn secretary_send_resumes_a_persisted_interrupted_thread_once() {
         restart_and_send(THREAD);
+    }
+
+    #[test]
+    fn secretary_send_resume_uses_permission_saved_by_owned_thread_id() {
+        use crate::session::PermissionMode;
+        use crate::threads::{MetaStore, ThreadKey, ThreadMeta};
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let thread_id = ThreadId(THREAD.into());
+        let hint = MetaHint {
+            agent: "claude".into(),
+            cwd: Some(home.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        for (seq, event) in [
+            AgentEvent::Started {
+                native_session_id: NATIVE.into(),
+                model: "claude-model".into(),
+            },
+            AgentEvent::TurnStarted {
+                turn_id: "interrupted".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            event_replay::persist(
+                home,
+                &ThreadEvent {
+                    thread_id: thread_id.clone(),
+                    seq: seq as u64 + 1,
+                    at_ms: 1,
+                    event,
+                },
+                Some(&hint),
+            )
+            .unwrap();
+        }
+        let mut script = FakeScript::new(NATIVE);
+        script.provider_id = Some("claude".into());
+        let adapter = Arc::new(FakeAdapter::new(script));
+        let supervisor = Supervisor::new(vec![adapter]);
+
+        let session = event_replay::replay(home, THREAD).unwrap();
+        assert_ne!(session.id.0, THREAD);
+        let mut store = MetaStore::load(home).unwrap();
+        store.threads.insert(
+            ThreadKey::with_id(&session, THREAD),
+            ThreadMeta {
+                permission_mode: Some(PermissionMode::FullAccess),
+                ..Default::default()
+            },
+        );
+        store.save(home).unwrap();
+
+        write_inbox(home, &json!({"op": "send", "id": THREAD, "text": "再開"}));
+        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        assert_eq!(
+            supervisor.start_meta(&thread_id).unwrap().1.permission_mode,
+            PermissionMode::FullAccess
+        );
     }
 
     #[test]
