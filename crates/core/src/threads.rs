@@ -848,7 +848,7 @@ fn next_pin(threads: &BTreeMap<ThreadKey, ThreadMeta>, key: &ThreadKey) -> u32 {
 }
 
 /// Seed the permission selected at launch without replacing a saved desktop choice.
-pub(crate) fn remember_launch_permission(
+pub fn remember_launch_permission(
     base: &Path,
     id: &crate::agent::ThreadId,
     provider: &str,
@@ -856,7 +856,7 @@ pub(crate) fn remember_launch_permission(
     now: Timestamp,
 ) -> Result<(), &'static str> {
     let _lease = write_lease(base)?;
-    let key = ThreadKey(format!("{provider}/{}", id.0));
+    let key = ThreadKey::for_runtime(provider, &id.0);
     let mut store = MetaStore::load(base)?;
     let meta = store.threads.entry(key).or_default();
     if meta.permission_mode.is_none() {

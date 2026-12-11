@@ -843,6 +843,11 @@ fn call(
                 check_send_permission(scope, saved_mode.as_ref(), caller_mode.as_ref())?;
                 let permission = resumed_permission(scope, saved_mode, caller_mode.as_ref());
                 if permission == PermissionMode::Supervised { require_approvals(supervisor, &provider)?; }
+                hisyocode_core::dlog::kv("mcp.send_resume", &[
+                    ("thread", &thread_id.0),
+                    ("scope", scope.as_str()),
+                    ("mode", &format!("{permission:?}")),
+                ]);
                 let (params, seq) = event_replay::owned_start_params(
                     home,
                     &thread_id,
@@ -1224,7 +1229,7 @@ fn launch(
                 additional_folders,
                 model: args.model,
                 effort: args.effort,
-                permission_mode: permission,
+                permission_mode: permission.clone(),
                 initial_prompt: (!supervised).then(|| args.prompt.clone()),
                 resume_native_id: None,
                 service_tier: None,
@@ -1242,6 +1247,11 @@ fn launch(
             hide_if_empty(supervisor, home, &id);
             return Err(error);
         }
+    }
+    if let Err(error) = hisyocode_core::threads::remember_launch_permission(
+        home, &id, provider.as_str(), permission, hisyocode_core::storage::now_ms(),
+    ) {
+        hisyocode_core::dlog::err("thread.permission", &format!("thread={} {error}", id.0));
     }
     hisyocode_core::account_profiles::remember_launch(
         home, &provider.0, &location_used, account_profile.as_deref(),
@@ -1280,13 +1290,20 @@ fn send_prompt(
     let meta = supervisor.start_meta(thread);
     let target_mode = current_permission(supervisor, home, thread, live_thread(supervisor, thread).as_ref());
     if let Some((_, params, _)) = &meta {
-        if let Some(mode) = restore_auto_on_send(scope, &params.permission_mode, target_mode.as_ref()) {
+        if let Some(mode) = restore_permission_on_send(scope, &params.permission_mode, target_mode.as_ref(), caller_mode) {
             supervisor.set_permission_mode(thread, mode).map_err(|error| error.to_string())?;
+            hisyocode_core::dlog::kv("mcp.send_restore", &[
+                ("thread", &thread.0),
+                ("scope", scope.as_str()),
+                ("previous_mode", &format!("{:?}", params.permission_mode)),
+                ("mode", &format!("{mode:?}")),
+            ]);
+            return supervisor.send(thread, prompt).map_err(|error| error.to_string());
         }
     }
     let explicit_mode = scope == Scope::Supervised
         && meta.as_ref().is_some_and(|(provider, _, _)| matches!(provider.as_str(), "claude" | "codex"))
-        && target_mode != caller_mode.cloned();
+        && target_mode.as_ref() != caller_mode;
     if explicit_mode {
         supervisor.send_prompt_with_options(
             thread,
@@ -1349,9 +1366,8 @@ fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
 }
 
 fn resumed_permission(scope: Scope, saved: Option<PermissionMode>, caller: Option<&PermissionMode>) -> PermissionMode {
-    if saved.as_ref().is_some_and(|mode| Some(mode) == caller) { return saved.unwrap(); }
-    match (scope, saved) {
-        (Scope::Full, Some(mode @ (PermissionMode::Auto | PermissionMode::AutoReview))) => mode,
+    match saved {
+        Some(mode) if scope == Scope::Full || Some(&mode) == caller => mode,
         _ => PermissionMode::Supervised,
     }
 }
@@ -1363,11 +1379,17 @@ fn check_send_permission(scope: Scope, saved: Option<&PermissionMode>, caller: O
     Ok(())
 }
 
-fn restore_auto_on_send<'a>(scope: Scope, live: &PermissionMode, saved: Option<&'a PermissionMode>) -> Option<&'a PermissionMode> {
-    // A previous supervised resume may have left a live process in default mode.
-    // Only a fully authorized connector may restore the user's saved automatic review mode.
-    saved.filter(|mode| scope == Scope::Full && *mode != live
-        && matches!(mode, PermissionMode::Auto | PermissionMode::AutoReview))
+fn restore_permission_on_send<'a>(
+    scope: Scope,
+    live: &PermissionMode,
+    saved: Option<&'a PermissionMode>,
+    caller: Option<&PermissionMode>,
+) -> Option<&'a PermissionMode> {
+    saved.filter(|mode| *mode != live && match scope {
+        Scope::Full => true,
+        Scope::Supervised => **mode == PermissionMode::Supervised || Some(*mode) == caller,
+        Scope::Read => false,
+    })
 }
 
 #[cfg(test)]
@@ -1454,6 +1476,15 @@ mod resume_permissions_tests {
 
     #[test]
     fn cold_mcp_send_preserves_auto_after_a_manual_connector_attempt() {
+        assert_cold_mcp_send_preserves_permission("auto", PermissionMode::Auto);
+    }
+
+    #[test]
+    fn cold_mcp_send_preserves_claude_full_access_after_a_manual_connector_attempt() {
+        assert_cold_mcp_send_preserves_permission("full_access", PermissionMode::FullAccess);
+    }
+
+    fn assert_cold_mcp_send_preserves_permission(launch_mode: &str, mode: PermissionMode) {
         use hisyocode_core::agent::{FakeAdapter, FakeScript};
         let home = tempfile::tempdir().unwrap();
         let make_supervisor = || {
@@ -1464,13 +1495,13 @@ mod resume_permissions_tests {
             supervisor
         };
         let first = make_supervisor();
-        let started = launch(&first, home.path(), Scope::Full, parse(json!({
-            "folder":home.path(), "provider":"claude", "permission_mode":"auto", "prompt":"before"
-        })).unwrap(), None).unwrap();
+        let started = call(&first, home.path(), Scope::Full, "thread_launch", json!({
+            "folder":home.path(), "provider":"claude", "permission_mode":launch_mode, "prompt":"before"
+        }), || true, None).unwrap();
         let id = ThreadId(started["thread_id"].as_str().unwrap().to_owned());
         first.shutdown();
         let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
-        assert_eq!(store.threads[&ThreadKey(format!("claude/{}", id.0))].permission_mode, Some(PermissionMode::Auto));
+        assert_eq!(store.threads[&ThreadKey(format!("claude/{}", id.0))].permission_mode.as_ref(), Some(&mode));
         let mut meta = event_replay::load_meta(home.path(), &id.0).unwrap();
         meta.native_session_id = Some("resume-fixture".into());
         event_replay::save_meta(home.path(), &meta).unwrap();
@@ -1481,20 +1512,20 @@ mod resume_permissions_tests {
         assert!(error.contains("承認は手動"), "{error}");
         assert!(after.list().is_empty(), "the denied send must not start a manual process");
         call(&after, home.path(), Scope::Full, "thread_send", args, || true, None).unwrap();
-        assert_eq!(after.start_meta(&id).unwrap().1.permission_mode, PermissionMode::Auto);
+        assert_eq!(after.start_meta(&id).unwrap().1.permission_mode, mode);
     }
 
     #[test]
-    fn full_send_repairs_a_live_runtime_that_lost_its_saved_auto_mode() {
+    fn full_send_repairs_a_live_runtime_that_lost_its_saved_mode() {
         let manual = &PermissionMode::Supervised;
-        for mode in [PermissionMode::Auto, PermissionMode::AutoReview] {
-            assert_eq!(restore_auto_on_send(Scope::Full, manual, Some(&mode)), Some(&mode));
-            assert_eq!(restore_auto_on_send(Scope::Full, &mode, Some(&mode)), None);
-            assert_eq!(restore_auto_on_send(Scope::Supervised, manual, Some(&mode)), None);
-            assert_eq!(restore_auto_on_send(Scope::Read, manual, Some(&mode)), None);
+        for mode in [PermissionMode::AutoEdits, PermissionMode::Auto, PermissionMode::AutoReview, PermissionMode::FullAccess] {
+            assert_eq!(restore_permission_on_send(Scope::Full, manual, Some(&mode), None), Some(&mode));
+            assert_eq!(restore_permission_on_send(Scope::Full, &mode, Some(&mode), None), None);
+            assert_eq!(restore_permission_on_send(Scope::Supervised, manual, Some(&mode), None), None);
+            assert_eq!(restore_permission_on_send(Scope::Read, manual, Some(&mode), None), None);
         }
-        assert_eq!(restore_auto_on_send(Scope::Full, manual, Some(&PermissionMode::FullAccess)), None);
-        assert_eq!(restore_auto_on_send(Scope::Full, manual, None), None);
+        assert_eq!(restore_permission_on_send(Scope::Full, &PermissionMode::FullAccess, Some(manual), None), Some(manual));
+        assert_eq!(restore_permission_on_send(Scope::Full, manual, None, None), None);
     }
 
     #[test]
@@ -1574,8 +1605,16 @@ mod resume_permissions_tests {
 
         stop(&supervisor, &target);
         send(Scope::Full, None).unwrap();
-        assert_eq!(supervisor.start_meta(&target).unwrap().1.permission_mode, PermissionMode::Supervised);
+        assert_eq!(supervisor.start_meta(&target).unwrap().1.permission_mode, PermissionMode::FullAccess);
         assert_eq!(saved_mode(), Some(PermissionMode::FullAccess));
+
+        // Recreate a process left in manual mode with a still-saved full-access selection.
+        stop(&supervisor, &target);
+        let saved = thread_session(&supervisor, home.path(), &target, None).unwrap();
+        let (params, seq) = event_replay::owned_start_params(
+            home.path(), &target, &saved, PermissionMode::Supervised, &Default::default(), true,
+        ).unwrap();
+        supervisor.resume_owned(&ProviderId("codex".into()), params, target.clone(), seq).unwrap();
         let restricted_caller = supervisor.mcp_caller(&target).unwrap();
         let args = json!({"thread_id": sender, "prompt": "send from the resumed thread"});
         let error = call(&supervisor, home.path(), Scope::Supervised, "thread_send", args, || true, Some(&restricted_caller)).unwrap_err();
@@ -1614,14 +1653,15 @@ mod resume_permissions_tests {
     }
 
     #[test]
-    fn full_connector_resumes_saved_auto_without_promoting_other_modes() {
+    fn full_connector_resumes_the_saved_mode() {
+        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::AutoEdits), None), PermissionMode::AutoEdits);
         assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::Auto), None), PermissionMode::Auto);
         assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::AutoReview), None), PermissionMode::AutoReview);
         for scope in [Scope::Read, Scope::Supervised] {
             assert_eq!(resumed_permission(scope, Some(PermissionMode::AutoReview), None), PermissionMode::Supervised);
             assert_eq!(resumed_permission(scope, Some(PermissionMode::Auto), None), PermissionMode::Supervised);
         }
-        for saved in [None, Some(PermissionMode::Supervised), Some(PermissionMode::FullAccess)] {
+        for saved in [None, Some(PermissionMode::Supervised)] {
             assert_eq!(resumed_permission(Scope::Full, saved, None), PermissionMode::Supervised);
         }
     }
