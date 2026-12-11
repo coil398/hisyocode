@@ -1172,16 +1172,20 @@ fn launch(
     caller_mode: Option<PermissionMode>,
 ) -> Result<Value, String> {
     let provider = ProviderId(args.provider.clone());
-    let permission = match args.permission_mode {
-        Some(LaunchPermission::Supervised) => PermissionMode::Supervised,
-        Some(LaunchPermission::AutoEdits) => PermissionMode::AutoEdits,
-        Some(LaunchPermission::AutoReview) => PermissionMode::AutoReview,
-        Some(LaunchPermission::Auto) => PermissionMode::Auto,
-        Some(LaunchPermission::FullAccess) => PermissionMode::FullAccess,
-        None => caller_mode.as_ref().filter(|mode| {
-            hisyocode_core::mode_filter::allowed(hisyocode_core::mode_filter::declared_for(&provider.0).as_deref()).contains(mode)
-        }).cloned().unwrap_or(PermissionMode::Supervised),
+    let requested_permission = match args.permission_mode {
+        Some(LaunchPermission::Supervised) => Some(PermissionMode::Supervised),
+        Some(LaunchPermission::AutoEdits) => Some(PermissionMode::AutoEdits),
+        Some(LaunchPermission::AutoReview) => Some(PermissionMode::AutoReview),
+        Some(LaunchPermission::Auto) => Some(PermissionMode::Auto),
+        Some(LaunchPermission::FullAccess) => Some(PermissionMode::FullAccess),
+        None => caller_mode.clone(),
     };
+    let allowed_permissions = hisyocode_core::mode_filter::allowed(
+        hisyocode_core::mode_filter::declared_for(&provider.0).as_deref(),
+    );
+    let permission = requested_permission
+        .filter(|mode| allowed_permissions.contains(mode))
+        .unwrap_or(PermissionMode::Supervised);
     if scope < Scope::Full && permission != PermissionMode::Supervised && caller_mode.as_ref() != Some(&permission) {
         return Err("この承認方法には「すべて許可」権限が必要です".into());
     }
@@ -1556,6 +1560,28 @@ mod resume_permissions_tests {
         let id = started["thread_id"].as_str().unwrap();
         let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
         assert_eq!(store.threads[&ThreadKey(format!("codex/{id}"))].permission_mode, Some(PermissionMode::AutoReview));
+    }
+
+    #[test]
+    fn explicit_launch_permission_is_filtered_by_provider_support() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        let home = tempfile::tempdir().unwrap();
+        let launch_for = |provider: &str, permission_mode: &str| {
+            let mut script = FakeScript::new("native");
+            script.provider_id = Some(provider.into());
+            let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+            event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+            let started = launch(&supervisor, home.path(), Scope::Full, parse(json!({
+                "folder":home.path(), "provider":provider, "permission_mode":permission_mode, "prompt":"hello"
+            })).unwrap(), None).unwrap();
+            let id = ThreadId(started["thread_id"].as_str().unwrap().to_owned());
+            let mode = supervisor.start_meta(&id).unwrap().1.permission_mode;
+            supervisor.shutdown();
+            mode
+        };
+
+        assert_eq!(launch_for("grok", "auto"), PermissionMode::Supervised);
+        assert_eq!(launch_for("claude", "full_access"), PermissionMode::FullAccess);
     }
 
     #[test]

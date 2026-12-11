@@ -1576,12 +1576,12 @@ mod tests {
         let bypass = json!({"folder":home,"provider":"fake","prompt":"begin","permission_mode":"full_access"});
         assert_eq!(
             client.call(&supervised, "thread_launch", bypass)["isError"],
-            true
+            false
         );
         let review = json!({"folder":home,"provider":"codex","prompt":"begin","permission_mode":"auto_review"});
         assert_eq!(client.call(&supervised, "thread_launch", review)["isError"], true);
         let wrong_provider = json!({"folder":home,"provider":"fake","prompt":"begin","permission_mode":"auto_review"});
-        assert_eq!(client.call(&full, "thread_launch", wrong_provider)["isError"], true);
+        assert_eq!(client.call(&full, "thread_launch", wrong_provider)["isError"], false);
         let launched = ok(&supervised, "thread_launch", args);
         let id = launched["thread_id"].as_str().unwrap();
         let split = json!({"thread_id":id,"request":"Ship it","instructions":"Read only",
