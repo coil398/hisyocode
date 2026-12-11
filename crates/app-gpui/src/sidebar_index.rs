@@ -652,7 +652,7 @@ impl RootView {
     pub(super) fn apply_phone_sidebar_edits(&mut self) -> bool {
         use hisyocode_server::phone_sidebar::Edit;
         let phone_sidebar = self.settings.phone_sidebar.clone();
-        phone_sidebar.apply_edits(|key, edit| {
+        phone_sidebar.apply_edits(|key, edit, reply| {
             if !matches!(&edit, Edit::LastPermission { .. })
                 && (self.list.index_of(&key).is_none() || threads::is_deleted(self.sidebar.store.threads.get(&key)))
             {
@@ -665,6 +665,10 @@ impl RootView {
                     Ok(())
                 }
                 Edit::Archive => self.archive_keys_now(&[key]),
+                Edit::McpArchive => {
+                    self.begin_mcp_archive_check(key, reply);
+                    Ok(())
+                }
                 Edit::Permission { provider, mode } => {
                     self.remember_permission(Some(ProviderId(provider)), &mode);
                     self.save_thread_permission(key, mode);
@@ -931,6 +935,52 @@ mod tests {
                 index == done_index || !keys.contains(&key)
             }));
         }
+    }
+
+    #[test]
+    fn mcp_archive_uses_desktop_sidebar_and_persists_placement() {
+        let home = tempfile::tempdir().unwrap();
+        let session = crate::root::tests::session("mcp-archive", "MCP archive", TurnStatus::Completed);
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.sidebar = crate::sidebar::Sidebar::load_from(home.path().to_owned());
+        root.sidebar.start_background_saves();
+        root.settings.phone_sidebar = hisyocode_server::phone_sidebar::PhoneSidebar::default();
+        let sidebar = root.settings.phone_sidebar.clone();
+        let request_key = key.clone();
+        let request = std::thread::spawn(move || sidebar.edit_mcp_archive(request_key));
+        while !request.is_finished() {
+            root.apply_phone_sidebar_edits();
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+        request.join().unwrap().unwrap();
+        assert!(root.is_archived_thread(&key));
+        let saved = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert!(matches!(saved.threads[&key].placement,
+            hisyocode_core::threads::Placement::Archived { .. }));
+    }
+
+    #[test]
+    fn mcp_archive_returns_running_warning_without_archiving() {
+        let home = tempfile::tempdir().unwrap();
+        let session = crate::root::tests::session("mcp-running", "作業中", TurnStatus::Running);
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.sidebar = crate::sidebar::Sidebar::load_from(home.path().to_owned());
+        root.sidebar.start_background_saves();
+        root.settings.phone_sidebar = hisyocode_server::phone_sidebar::PhoneSidebar::default();
+        let sidebar = root.settings.phone_sidebar.clone();
+        let request_key = key.clone();
+        let request = std::thread::spawn(move || sidebar.edit_mcp_archive(request_key));
+        while !request.is_finished() {
+            root.apply_phone_sidebar_edits();
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+        let error = request.join().unwrap().unwrap_err();
+        assert!(error.contains("作業中"), "{error}");
+        assert!(!root.is_archived_thread(&key));
+        assert!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads.get(&key)
+            .is_none_or(|meta| !matches!(meta.placement, hisyocode_core::threads::Placement::Archived { .. })));
     }
 }
 

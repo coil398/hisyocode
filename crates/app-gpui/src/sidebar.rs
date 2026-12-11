@@ -52,6 +52,7 @@ enum MetadataUpdate {
     Snapshot(MetaStore),
     AutoPlacement { candidates: Vec<AutoPlacementCandidate>, archive: bool, closed_pr: bool },
     PinChange { key: ThreadKey, change: threads::ThreadPin },
+    ConfirmArchive { key: ThreadKey, reply: hisyocode_server::phone_sidebar::EditReply },
 }
 
 #[derive(Debug)]
@@ -107,6 +108,15 @@ pub struct Sidebar {
 
 fn archive_off() -> AutoArchivePolicy {
     AutoArchivePolicy { enabled: false, idle_hours: hisyocode_core::extra::archive_after_hours() }
+}
+
+fn archive_persisted(base: &Path, key: &ThreadKey) -> Result<(), String> {
+    let store = MetaStore::load(base).map_err(|_| "アーカイブを保存できませんでした".to_owned())?;
+    if threads::is_archived(store.threads.get(key)) {
+        Ok(())
+    } else {
+        Err("アーカイブを保存できませんでした".into())
+    }
 }
 
 impl Default for Sidebar {
@@ -213,6 +223,11 @@ impl Sidebar {
                         let _ = auto_reply.send(AutoPlacementResult {
                             keys: candidates.into_iter().map(|candidate| candidate.key).collect(), archived,
                         });
+                        finished.fetch_add(1, Ordering::Release);
+                        continue;
+                    }
+                    MetadataUpdate::ConfirmArchive { key, reply } => {
+                        reply.complete(archive_persisted(&base, &key));
                         finished.fetch_add(1, Ordering::Release);
                         continue;
                     }
@@ -742,6 +757,21 @@ impl Sidebar {
 
     pub(crate) fn take_writer(&mut self) -> Option<Arc<SidebarWriter>> {
         self.writer.take()
+    }
+
+    pub(crate) fn confirm_archive_saved(
+        &mut self,
+        key: ThreadKey,
+        reply: hisyocode_server::phone_sidebar::EditReply,
+    ) {
+        let sent = self.writer.as_ref().and_then(|writer| writer.sender.as_ref()).is_some_and(|sender| {
+            sender.send((MetadataUpdate::ConfirmArchive { key: key.clone(), reply: reply.clone() }, Vec::new(), self.now_ms)).is_ok()
+        });
+        if sent {
+            self.sent += 1;
+            return;
+        }
+        reply.complete(archive_persisted(&self.base(), &key));
     }
 
     fn persist_or_enqueue(&mut self, changed: Option<&[Undo]>, ops: Vec<PendingOp>) {

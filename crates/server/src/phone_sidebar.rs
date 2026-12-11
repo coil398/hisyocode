@@ -20,8 +20,27 @@ struct State {
 pub enum Edit {
     Rename(String),
     Archive,
+    McpArchive,
     Permission { provider: String, mode: PermissionMode },
     LastPermission { provider: String, mode: PermissionMode },
+}
+
+#[derive(Clone, Debug)]
+pub struct EditReply {
+    pub deadline: Instant,
+    reply: mpsc::Sender<Result<(), String>>,
+}
+
+impl EditReply {
+    pub fn is_expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    pub fn complete(self, result: Result<(), String>) {
+        if !self.is_expired() {
+            let _ = self.reply.send(result);
+        }
+    }
 }
 
 struct EditRequest {
@@ -101,9 +120,22 @@ impl PhoneSidebar {
             .map_err(|_| "PC が応答しませんでした".to_owned())?
     }
 
+    pub fn edit_mcp_archive(&self, key: ThreadKey) -> Result<(), String> {
+        let (reply, result) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        self.0.edits.lock().unwrap().push(EditRequest {
+            key,
+            edit: Edit::McpArchive,
+            reply,
+            deadline,
+        });
+        result.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "PC が応答しませんでした".to_owned())?
+    }
+
     pub fn apply_edits(
         &self,
-        mut apply: impl FnMut(ThreadKey, Edit) -> Result<(), String>,
+        mut apply: impl FnMut(ThreadKey, Edit, EditReply) -> Result<(), String>,
     ) -> bool {
         let edits = std::mem::take(&mut *self.0.edits.lock().unwrap());
         let mut changed = false;
@@ -115,9 +147,12 @@ impl PhoneSidebar {
         } in edits
         {
             if Instant::now() < deadline {
-                let result = apply(key, edit);
+                let deferred = matches!(&edit, Edit::McpArchive);
+                let result = apply(key, edit, EditReply { deadline, reply: reply.clone() });
                 changed |= result.is_ok();
-                let _ = reply.send(result);
+                if !deferred || result.is_err() {
+                    let _ = reply.send(result);
+                }
             }
         }
         changed

@@ -459,7 +459,7 @@ pub(crate) fn rpc(
             } else if tool.name.starts_with("browser_") {
                 browser_call(home, tool.name, args, &active)
             } else if let Some(supervisor) = supervisor {
-                call_external(supervisor, home, scope, tool.name, args, remotes, active, caller)
+                call_external(supervisor, home, scope, tool.name, args, remotes, active, caller, settings.sidebar)
             } else {
                 Err("スレッドに接続できません".into())
             };
@@ -660,6 +660,7 @@ pub(crate) fn call_linked(
     home: &Path,
     request: Value,
     active: impl Fn() -> bool,
+    sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
     let request: LinkedCall = parse(request)?;
     let tool = TOOLS
@@ -675,15 +676,11 @@ pub(crate) fn call_linked(
     if matches!(tool.name, "settings_list" | "settings_set") {
         return Err("設定は対象 PC の MCP に直接接続して操作します".into());
     }
-    call(
-        supervisor,
-        home,
-        request.scope,
-        tool.name,
-        request.arguments,
-        active,
-        None,
-    )
+    if tool.name == "thread_archive" {
+        let id = request.arguments.get("thread_id").and_then(Value::as_str).ok_or("引数を確認")?;
+        return archive_on_desktop(supervisor, home, id, sidebar);
+    }
+    call(supervisor, home, request.scope, tool.name, request.arguments, active, None)
 }
 
 fn call_external(
@@ -695,6 +692,7 @@ fn call_external(
     remotes: Option<&RemoteCall>,
     active: impl Fn() -> bool,
     caller: Option<&str>,
+    sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
     let explicit_remote = args["remote"].as_str().map(str::to_owned);
     let remote_thread = args["thread_id"]
@@ -778,7 +776,12 @@ fn call_external(
         }
         return Ok(result);
     }
-    let mut result = call(supervisor, home, scope, name, args, active, caller)?;
+    let mut result = if name == "thread_archive" {
+        archive_on_desktop(supervisor, home,
+            args.get("thread_id").and_then(Value::as_str).ok_or("引数を確認")?, sidebar)?
+    } else {
+        call(supervisor, home, scope, name, args, active, caller)?
+    };
     if name == "workspace_list" {
         let computers = if remotes.is_some() {
             hisyocode_core::links::remotes()?
@@ -879,15 +882,15 @@ fn call(
                 .map_err(|e| e.to_string())?;
             Ok(json!({"ok":true}))
         }
-        "thread_archive" | "thread_unarchive" => {
+        "thread_unarchive" => {
             let Thread { thread_id } = parse(args)?;
             let key = work_split_parent(supervisor, home, thread_id)?;
             let now = hisyocode_core::storage::now_ms();
             hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
-                if name == "thread_unarchive" && !hisyocode_core::threads::is_archived(store.threads.get(&key)) {
+                if !hisyocode_core::threads::is_archived(store.threads.get(&key)) {
                     return (Err("アーカイブされていません".to_owned()), false);
                 }
-                let undo = if name == "thread_archive" { store.archive(key.clone(), now) } else { store.unarchive(key.clone(), now) };
+                let undo = store.unarchive(key.clone(), now);
                 let changed = store.threads.get(&key) != undo.previous.as_ref();
                 (Ok(()), changed)
             }).map_err(str::to_owned)??;
@@ -953,6 +956,17 @@ fn work_split_parent(supervisor: &Supervisor, home: &Path, id: String) -> Result
     let session = session(supervisor, home, &id, info.as_ref())?.session;
     visible_thread_permission(home, &session, Some(&id))?;
     Ok(ThreadKey::with_id(&session, &id.0))
+}
+
+fn archive_on_desktop(
+    supervisor: &Supervisor,
+    home: &Path,
+    id: &str,
+    sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
+) -> Result<Value, String> {
+    let key = work_split_parent(supervisor, home, id.to_owned())?;
+    sidebar.ok_or("デスクトップでアーカイブしてください")?.edit_mcp_archive(key)?;
+    Ok(json!({"ok":true}))
 }
 
 fn live_meta(supervisor: &Supervisor, info: &ThreadInfo) -> Option<ThreadMeta> {
@@ -1420,7 +1434,7 @@ mod work_split_tests {
             Ok(json!({"plans":[{"plan":{"id":"remote"}}]}))
         });
         let result = call_external(&Supervisor::new(Vec::new()), home.path(), Scope::Read, "work_split_list",
-            json!({"thread_id":"@pc:h-parent"}), Some(&remote), || true, None).unwrap();
+            json!({"thread_id":"@pc:h-parent"}), Some(&remote), || true, None, None).unwrap();
         let plans = result["plans"].as_array().unwrap();
         assert_eq!(plans.len(), 2);
         assert_eq!(plans[0]["plan"]["id"], "remote");
@@ -1642,6 +1656,7 @@ mod archive_tests {
     #[test]
     fn archive_and_unarchive_round_trip() {
         use hisyocode_core::{agent::{FakeAdapter, FakeScript}, threads::Placement};
+        use crate::phone_sidebar::{Edit, PhoneSidebar};
         let home = tempfile::tempdir().unwrap();
         let mut script = FakeScript::new("native");
         script.provider_id = Some("codex".into());
@@ -1653,9 +1668,35 @@ mod archive_tests {
         let id = started["thread_id"].as_str().unwrap().to_owned();
         let key = ThreadKey(format!("codex/{id}"));
 
-        call(&supervisor, home.path(), Scope::Supervised, "thread_archive", json!({"thread_id":id}), || true, None).unwrap();
+        let sidebar = PhoneSidebar::default();
+        let result = std::thread::scope(|scope| {
+            let request = scope.spawn(|| call_linked(&supervisor, home.path(), json!({"scope":"supervised",
+                "tool":"thread_archive", "arguments":{"thread_id":id}}), || true, Some(&sidebar)));
+            while !request.is_finished() {
+                sidebar.apply_edits(|received, edit, reply| {
+                    assert_eq!(received, key);
+                    assert!(matches!(edit, Edit::McpArchive));
+                    reply.complete(Ok(()));
+                    Ok(())
+                });
+                std::thread::park_timeout(std::time::Duration::from_millis(1));
+            }
+            request.join().unwrap()
+        });
+        result.unwrap();
         let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
-        assert!(matches!(store.threads[&key].placement, Placement::Archived { .. }));
+        assert!(!matches!(store.threads.get(&key).map(|meta| &meta.placement), Some(Placement::Archived { .. })));
+        assert!(call_linked(&supervisor, home.path(), json!({"scope":"read", "tool":"thread_archive",
+            "arguments":{"thread_id":id}}), || true, Some(&sidebar)).is_err());
+        assert!(call_linked(&supervisor, home.path(), json!({"scope":"supervised", "tool":"thread_archive",
+            "arguments":{"thread_id":"h-missing"}}), || true, Some(&sidebar)).is_err());
+        let after_rejections = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(after_rejections.threads, store.threads);
+
+        hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {
+            let undo = store.archive(key.clone(), 1);
+            ((), store.threads.get(&key) != undo.previous.as_ref())
+        }).unwrap();
         call(&supervisor, home.path(), Scope::Supervised, "thread_unarchive", json!({"thread_id":id}), || true, None).unwrap();
         let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
         assert_eq!(store.threads[&key].placement, Placement::Active);
