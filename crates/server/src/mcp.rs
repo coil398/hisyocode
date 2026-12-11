@@ -1316,8 +1316,6 @@ fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(
 fn caller_permission(supervisor: &Supervisor, home: &Path, key: &str) -> Option<PermissionMode> {
     let (id, running_mode) = supervisor.thread_for_mcp_caller(key)?;
     let mode = current_permission(supervisor, home, &id, live_thread(supervisor, &id).as_ref());
-    // A connector can resume a FullAccess thread in Supervised mode. Its saved
-    // preference cannot grant the resumed process FullAccess on other threads.
     if mode == Some(PermissionMode::FullAccess) && running_mode != PermissionMode::FullAccess {
         return None;
     }
