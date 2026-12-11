@@ -27,7 +27,7 @@ impl RootView {
             self.clear_shimmer_label("queue-send");
         }
         let held = self.queue_is_held();
-        if items.is_empty() && !held {
+        if items.is_empty() {
             return div().into_any_element();
         }
 
@@ -329,6 +329,30 @@ impl RootView {
 mod tests {
     use super::*;
     use hisyocode_core::session::TurnStatus;
+
+    #[gpui::test]
+    fn empty_held_queue_does_not_render_panel(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = crate::root::test_session("queue-empty-held", "キュー", TurnStatus::Running);
+            let key = ThreadKey::of(&session);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            let item = root.queue.enqueue(key.clone(), "送信予定", 1).unwrap();
+            root.queue.hold(&key);
+            root.queue.remove(&item.id).unwrap();
+            assert!(root.queue.threads[&key].held);
+            assert!(root.queue.threads[&key].items.is_empty());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("queue-panel").is_none());
+        view.read_with(cx, |root, _| {
+            let key = root.queue_key().unwrap();
+            assert!(root.queue.threads[&key].held);
+            assert!(root.queue.threads[&key].items.is_empty());
+        });
+    }
 
     #[gpui::test]
     fn queue_rows_collapse_and_reopen_without_changing_items(cx: &mut gpui::TestAppContext) {
