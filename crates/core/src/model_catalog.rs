@@ -168,8 +168,22 @@ fn discovery() -> MutexGuard<'static, Discovery> {
     DISCOVERY.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// 実機のエージェントへモデルを問い合わせるか。試験では `HISYOCODE_MODEL_DISCOVERY=0` にする。既定は行う。
+fn discovery_enabled() -> bool {
+    match std::env::var("HISYOCODE_MODEL_DISCOVERY") {
+        Ok(value) => {
+            let value = value.trim().to_ascii_lowercase();
+            !matches!(value.as_str(), "0" | "false" | "off" | "no")
+        }
+        Err(_) => true,
+    }
+}
+
 /// Refresh is explicit for Settings. Other callers only start the initial fetch.
 pub fn request_refresh(force: bool) {
+    if !discovery_enabled() {
+        return;
+    }
     let mut state = discovery();
     if state.catalog.refreshing || (state.started && !force) {
         return;
