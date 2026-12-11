@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{ExternalPaths, Animation, AnimationExt,
@@ -8652,35 +8653,92 @@ impl RootView {
     }
 
     pub(super) fn archive_keys(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
-        let base = self.worktree_home().join(".hisyocode");
-        let paths: Vec<_> = keys.iter().filter_map(|key| {
-            let session = self.sidebar_session(key)?;
-            let paths = session.cwd.iter().chain(session.git.iter().filter_map(|git| git.worktree.as_ref()))
-                .cloned().map(|path| (path, self.live.session_location(session)))
-                .chain(self.saved_worktree_folders(session, key))
-                .filter_map(|(path, location)| worktrees::managed_worktree_root(&base, &path, &location))
-                .collect::<BTreeSet<_>>();
-            (!paths.is_empty()).then(|| (key.clone(), paths))
-        }).collect();
+        let paths = keys.iter().filter_map(|key| self.archive_worktree_paths(key).map(|paths| (key.clone(), paths)))
+            .filter(|(_, paths)| !paths.is_empty()).collect::<Vec<_>>();
         if paths.is_empty() {
             return self.confirm_archive_keys(keys, BTreeMap::new());
         }
         let keys = keys.to_vec();
         let inspect = move || {
-            use hisyocode_core::checkpoint::ArchiveGitStatus;
-            let mut checked = BTreeMap::new();
-            paths.into_iter().filter_map(|(key, paths)| {
-                let warnings = ArchiveGitStatus::warnings(paths.into_iter().map(|path| {
-                    *checked.entry(path.clone()).or_insert_with(|| ArchiveGitStatus::inspect(&path))
-                }));
-                (!warnings.is_empty()).then(|| (key, warnings.join("、")))
-            }).collect()
+            Self::inspect_archive_changes(paths)
         };
         self.local_jobs.push(("thread.archive.inspect", Box::new(move || {
             let changes = inspect();
             Ok(Box::new(move |root| root.confirm_archive_keys(&keys, changes)))
         })));
         Ok(())
+    }
+
+    pub(super) fn begin_mcp_archive_check(
+        &mut self,
+        key: ThreadKey,
+        reply: hisyocode_server::phone_sidebar::EditReply,
+    ) {
+        if reply.is_expired() {
+            return;
+        }
+        let Some(paths) = self.archive_worktree_paths(&key) else {
+            reply.complete(Err("スレッドが見つかりません".into()));
+            return;
+        };
+        if paths.is_empty() {
+            self.finish_mcp_archive_check(key, BTreeMap::new(), reply);
+            return;
+        }
+        self.local_jobs.push(("thread.archive.inspect", Box::new(move || {
+            let changes = Self::inspect_archive_changes(vec![(key.clone(), paths)]);
+            Ok(Box::new(move |root| {
+                root.finish_mcp_archive_check(key, changes, reply);
+                Ok(())
+            }))
+        })));
+    }
+
+    fn finish_mcp_archive_check(
+        &mut self,
+        key: ThreadKey,
+        changes: BTreeMap<ThreadKey, String>,
+        reply: hisyocode_server::phone_sidebar::EditReply,
+    ) {
+        if reply.is_expired() {
+            return;
+        }
+        let warnings = self.archive_warning_details(std::slice::from_ref(&key), changes);
+        if !warnings.is_empty() {
+            reply.complete(Err(format!("確認が必要です:\n{}", warnings.join("\n"))));
+            return;
+        }
+        if self.list.index_of(&key).is_none() || threads::is_deleted(self.sidebar.store.threads.get(&key)) {
+            reply.complete(Err("スレッドが見つかりません".into()));
+            return;
+        }
+        if let Err(error) = self.archive_keys_now(std::slice::from_ref(&key)) {
+            reply.complete(Err(error));
+            return;
+        }
+        self.sidebar.confirm_archive_saved(key, reply);
+    }
+
+    fn archive_worktree_paths(&self, key: &ThreadKey) -> Option<BTreeSet<PathBuf>> {
+        let session = self.sidebar_session(key)?;
+        let base = self.worktree_home().join(".hisyocode");
+        Some(session.cwd.iter()
+            .chain(session.git.iter().filter_map(|git| git.worktree.as_ref()))
+            .cloned().map(|path| (path, self.live.session_location(session)))
+            .chain(self.saved_worktree_folders(session, key))
+            .filter_map(|(path, location)| worktrees::managed_worktree_root(&base, &path, &location))
+            .collect())
+    }
+
+    fn inspect_archive_changes(paths: Vec<(ThreadKey, BTreeSet<PathBuf>)>) -> BTreeMap<ThreadKey, String> {
+        use hisyocode_core::checkpoint::ArchiveGitStatus;
+        let mut checked = BTreeMap::new();
+        paths.into_iter().filter_map(|(key, paths)| {
+            let warnings = ArchiveGitStatus::warnings(paths.into_iter().map(|path| {
+                *checked.entry(path.clone()).or_insert_with(|| ArchiveGitStatus::inspect(&path))
+            }));
+            (!warnings.is_empty()).then(|| (key, warnings.join("、")))
+        }).collect()
     }
 
     fn show_next_archive_check(&mut self) -> Result<(), String> {
@@ -8691,12 +8749,26 @@ impl RootView {
         Ok(())
     }
 
-    fn confirm_archive_keys(&mut self, keys: &[ThreadKey], mut changes: BTreeMap<ThreadKey, String>) -> Result<(), String> {
+    fn confirm_archive_keys(&mut self, keys: &[ThreadKey], changes: BTreeMap<ThreadKey, String>) -> Result<(), String> {
         if self.pending_confirm.is_some() {
             self.pending_archive_checks.push_back((keys.to_vec(), changes));
             return Ok(());
         }
-        let warnings: Vec<_> = keys.iter().filter_map(|key| {
+        let warnings = self.archive_warning_details(keys, changes);
+        if warnings.is_empty() {
+            return self.archive_keys_now(keys);
+        }
+        self.pending_confirm = Some(PendingConfirm {
+            command: "thread.archive".into(),
+            title: "会話をアーカイブしますか？".into(),
+            detail: warnings.join("\n"),
+            thread_keys: keys.to_vec(),
+        });
+        Ok(())
+    }
+
+    fn archive_warning_details(&self, keys: &[ThreadKey], mut changes: BTreeMap<ThreadKey, String>) -> Vec<String> {
+        keys.iter().filter_map(|key| {
             let session = self.sidebar_session(key)?;
             let mut states = Vec::new();
             match self.sidebar_row_status(key) {
@@ -8709,17 +8781,7 @@ impl RootView {
             }
             states.extend(changes.remove(key));
             (!states.is_empty()).then(|| format!("{}（{}）", self.presented_title(session), states.join("、")))
-        }).collect();
-        if warnings.is_empty() {
-            return self.archive_keys_now(keys);
-        }
-        self.pending_confirm = Some(PendingConfirm {
-            command: "thread.archive".into(),
-            title: "会話をアーカイブしますか？".into(),
-            detail: warnings.join("\n"),
-            thread_keys: keys.to_vec(),
-        });
-        Ok(())
+        }).collect()
     }
 
     fn archive_keys_now(&mut self, keys: &[ThreadKey]) -> Result<(), String> {

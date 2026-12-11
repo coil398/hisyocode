@@ -1151,6 +1151,7 @@ impl Phone {
                             Some((provider, mode))
                         }
                         Edit::LastPermission { .. } => unreachable!(),
+                        Edit::McpArchive => unreachable!(),
                     };
                     backend.save_thread_edits(&meta, &updated).map_err(str::to_owned)?;
                     if let Some((provider, mode)) = remembered {
@@ -3241,7 +3242,7 @@ mod tests {
             let request = json!({"scope":"full", "tool":"thread_launch", "arguments":{
                 "provider":"claude", "folder":folder.path(), "prompt":"hello", "permission_mode":"auto"
             }});
-            let result = crate::mcp::call_linked(&supervisor, home.path(), request, || true).unwrap();
+            let result = crate::mcp::call_linked(&supervisor, home.path(), request, || true, None).unwrap();
             ThreadId(result["thread_id"].as_str().unwrap().into())
         };
         assert_eq!(account(&mcp()), None);

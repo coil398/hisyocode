@@ -1195,7 +1195,7 @@ fn handle_http_rpc<I, B: Backend + 'static>(
     let response = if request.method == "mcp.call" {
         let output = match shared.supervisor.as_ref() {
             Some(supervisor) => crate::mcp::call_linked(supervisor, &hisyocode_core::sys::home_dir(), request.body,
-                || !stop.load(Ordering::Relaxed) && linked_id_active(&link_id)),
+                || !stop.load(Ordering::Relaxed) && linked_id_active(&link_id), shared.phone_sidebar.as_ref()),
             None => Err("スレッドに接続できません".into()),
         };
         match output {
