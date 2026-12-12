@@ -120,6 +120,7 @@ enum LaunchId {
 
 struct SessionRec {
     thread_id: ThreadId,
+    generation: u64,
     mcp_caller: String,
     provider: ProviderId,
     parent: Option<ThreadId>,
@@ -145,6 +146,7 @@ struct Inner {
     closed: bool,
     history_home: Option<std::path::PathBuf>,
     next_thread: u64,
+    next_generation: u64,
     next_sub: u64,
     sessions: Vec<SessionRec>,
     subscribers: Vec<(SubscriptionId, Arc<dyn Fn(&ThreadEvent) + Send + Sync>)>,
@@ -177,6 +179,7 @@ impl Supervisor {
                 closed: false,
                 history_home: None,
                 next_thread: 0,
+                next_generation: 1,
                 next_sub: 0,
                 sessions: Vec::new(),
                 subscribers: Vec::new(),
@@ -433,8 +436,11 @@ impl Supervisor {
             }
             let retired = guard.sessions.iter().position(|session| session.thread_id == id)
                 .map(|index| guard.sessions.remove(index));
+            let generation = guard.next_generation;
+            guard.next_generation += 1;
             guard.sessions.push(SessionRec {
                 thread_id: id.clone(),
+                generation,
                 mcp_caller,
                 provider: provider.clone(),
                 parent,
@@ -1119,6 +1125,10 @@ impl Supervisor {
 
     pub fn status(&self, thread_id: &ThreadId) -> Option<SessionStatus> {
         find(&self.lock().sessions, thread_id).map(|session| session.status)
+    }
+
+    pub fn session_generation(&self, thread_id: &ThreadId) -> Option<u64> {
+        find(&self.lock().sessions, thread_id).map(|session| session.generation)
     }
 
     pub(crate) fn subscribe_to_history(&self, base: std::path::PathBuf) {

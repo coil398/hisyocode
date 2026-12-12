@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::session::{CommandContext, ErrorClass, PlanStep, PlanStepStatus, ReasoningEffort, TokenUsage, TurnItem};
+use crate::sys::PidState;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -3226,6 +3227,8 @@ fn scan_db_cache() -> Option<&'static Mutex<ScanDbCache>> {
 pub(crate) fn open_scan_db(path: &Path) -> rusqlite::Result<ScanDb> {
     use rusqlite::{Connection, OpenFlags};
     if is_unc_scan_db(path) {
+        static CLEANED_STALE: OnceLock<()> = OnceLock::new();
+        CLEANED_STALE.get_or_init(|| clean_stale_scan_snapshots(&std::env::temp_dir(), crate::sys::pid_state));
         // UNC のロックを避け、チェックポイント前の WAL も手元で読む。
         let cache = scan_db_cache();
         let snapshot = match cache {
@@ -3363,7 +3366,7 @@ impl ScanDbCache {
     }
 }
 
-fn clean_stale_scan_snapshots(temp: &Path) {
+fn clean_stale_scan_snapshots(temp: &Path, mut pid_state: impl FnMut(u32) -> PidState) {
     let entries = match fs::read_dir(temp) {
         Ok(entries) => entries,
         Err(error) => {
@@ -3372,16 +3375,19 @@ fn clean_stale_scan_snapshots(temp: &Path) {
         }
     };
     let current = std::process::id();
+    let mut states = HashMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some((pid, serial)) = name.to_str().and_then(|name| name.strip_prefix("hisyocode-scan-"))
+        let Some(name) = name.to_str() else { continue };
+        let Some((pid, serial)) = name.strip_prefix("hisyocode-scan-")
             .and_then(|name| name.split_once('-'))
         else {
             continue;
         };
-        let Ok(pid) = pid.parse::<u32>() else { continue };
-        if pid != 0 && pid != current && !serial.is_empty()
-            && entry.file_type().is_ok_and(|kind| kind.is_dir()) && !crate::sys::pid_alive(pid)
+        let (Ok(pid), Ok(serial)) = (pid.parse::<u32>(), serial.parse::<u64>()) else { continue };
+        if pid != 0 && pid != current && name == format!("hisyocode-scan-{pid}-{serial}")
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && *states.entry(pid).or_insert_with(|| pid_state(pid)) == PidState::Dead
         {
             if let Err(error) = fs::remove_dir_all(entry.path()) {
                 crate::dlog::err("scan.db-snapshot.cleanup", &format!("pid={pid} {error}"));
@@ -3394,9 +3400,7 @@ fn copy_scan_db(path: &Path, mut before: ScanDbStamp) -> std::io::Result<(ScanDb
     use std::io::{Error, ErrorKind};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    static CLEANED_STALE: OnceLock<()> = OnceLock::new();
     let temp = std::env::temp_dir();
-    CLEANED_STALE.get_or_init(|| clean_stale_scan_snapshots(&temp));
     #[cfg(unix)]
     let builder = {
         use std::os::unix::fs::DirBuilderExt;
@@ -8791,17 +8795,63 @@ mod tests {
     fn stale_scan_cleanup_keeps_current_process_snapshots() {
         let temp = tempfile::tempdir().unwrap();
         let dead = i32::MAX as u32;
-        assert!(!crate::sys::pid_alive(dead));
         let stale = temp.path().join(format!("hisyocode-scan-{dead}-0"));
         let current = temp.path().join(format!("hisyocode-scan-{}-0", std::process::id()));
         fs::create_dir(&stale).unwrap();
         fs::write(stale.join("scan.db"), "snapshot").unwrap();
         fs::create_dir(&current).unwrap();
 
-        clean_stale_scan_snapshots(temp.path());
+        clean_stale_scan_snapshots(temp.path(), |pid| {
+            assert_eq!(pid, dead);
+            PidState::Dead
+        });
 
         assert!(!stale.exists());
         assert!(current.is_dir());
+    }
+
+    #[test]
+    fn stale_scan_cleanup_removes_only_canonical_snapshot_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let dead = u32::MAX;
+        let stale = temp.path().join(format!("hisyocode-scan-{dead}-0"));
+        let other = [
+            temp.path().join(format!("hisyocode-scan-{dead}-backup")),
+            temp.path().join(format!("hisyocode-scan-{dead}-00")),
+            temp.path().join("hisyocode-scan-01-0"),
+        ];
+        for path in std::iter::once(&stale).chain(&other) {
+            fs::create_dir(path).unwrap();
+        }
+
+        let mut queries = Vec::new();
+        clean_stale_scan_snapshots(temp.path(), |pid| {
+            queries.push(pid);
+            PidState::Dead
+        });
+
+        assert_eq!(queries, [dead]);
+        assert!(!stale.exists());
+        assert!(other.iter().all(|path| path.is_dir()));
+    }
+
+    #[test]
+    fn stale_scan_cleanup_keeps_unknown_snapshots_and_queries_each_pid_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let unknown = u32::MAX;
+        let snapshots: Vec<_> = (0..16).map(|serial| {
+            let path = temp.path().join(format!("hisyocode-scan-{unknown}-{serial}"));
+            fs::create_dir(&path).unwrap();
+            path
+        }).collect();
+        let mut queries = Vec::new();
+        clean_stale_scan_snapshots(temp.path(), |pid| {
+            queries.push(pid);
+            PidState::Unknown
+        });
+
+        assert_eq!(queries, [unknown]);
+        assert!(snapshots.iter().all(|path| path.is_dir()));
     }
 
     #[test]

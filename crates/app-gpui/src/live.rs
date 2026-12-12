@@ -231,6 +231,11 @@ impl AgentClient for LocalAgent {
     }
 
     fn wait_for_cache_compaction(&self, thread: &ThreadId, cursor: u64) -> Result<&'static str, String> {
+        const THREAD_ENDED: &str = "スレッドが終了しました";
+        let generation = self.supervisor.session_generation(thread);
+        if generation.is_none() {
+            return Err(THREAD_ENDED.into());
+        }
         let (tx, rx) = mpsc::channel();
         let observed = thread.clone();
         let subscription = self.supervisor.subscribe(Arc::new(move |event| {
@@ -244,7 +249,11 @@ impl AgentClient for LocalAgent {
         let result = (|| {
             let mut progress = CacheCompactionProgress::new(cursor);
             // Subscribe first to cover events arriving while the initial window is read.
-            let window = self.supervisor.events_for_replay(thread, cursor).map_err(|err| err.to_string())?;
+            let window = self.supervisor.events_for_replay(thread, cursor);
+            if self.supervisor.session_generation(thread) != generation {
+                return Err(THREAD_ENDED.into());
+            }
+            let window = window.map_err(|err| err.to_string())?;
             if window.truncated {
                 return Err(CACHE_COMPACTION_HISTORY_CHANGED.into());
             }
@@ -253,16 +262,21 @@ impl AgentClient for LocalAgent {
             {
                 return result;
             }
+            #[cfg(test)]
+            tests::cache_compaction_wait_ready();
             loop {
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(event) => {
+                        if self.supervisor.session_generation(thread) != generation {
+                            return Err(THREAD_ENDED.into());
+                        }
                         if let Some(result) = progress.observe(event) {
                             return result;
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if self.supervisor.status(thread).is_none() {
-                            return Err("スレッドが終了しました".into());
+                        if self.supervisor.session_generation(thread) != generation {
+                            return Err(THREAD_ENDED.into());
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1317,6 +1331,18 @@ pub(crate) mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    thread_local! {
+        static COMPACTION_WAIT_READY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    pub(super) fn cache_compaction_wait_ready() {
+        if let Some(ready) = COMPACTION_WAIT_READY.take() {
+            ready();
+        }
+    }
+
     pub(crate) fn script() -> FakeScript {
         let mut script = FakeScript::new("native-1");
         script.after_start = vec![
@@ -1489,8 +1515,48 @@ pub(crate) mod tests {
         resume.send(()).unwrap();
         assert_eq!(result.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout));
         supervisor.forget(&thread_id).unwrap();
-        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), Err("スレッドが終了しました".into()));
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), Err("スレッドが終了しました".into()));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn cache_compaction_wait_ends_when_thread_is_forgotten_and_resumed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (calls, _captured) = mpsc::channel();
+        let (compacting, started) = mpsc::channel();
+        let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls })]);
+        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor }));
+        panel.cwd = temp.path().display().to_string();
+        let thread_id = panel.start().unwrap();
+        let client = panel.client();
+        let supervisor = client.supervisor_handle().unwrap();
+        let (provider, params, _) = supervisor.start_meta(&thread_id).unwrap();
+        let generation = supervisor.session_generation(&thread_id).unwrap();
+        let target = thread_id.clone();
+        let (ready, waiting) = mpsc::channel();
+        let (resumed, resume_wait) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            COMPACTION_WAIT_READY.set(Some(Box::new(move || {
+                ready.send(()).unwrap();
+                resume_wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            })));
+            let cursor = client.compact_after_cache_expiry(&target, 0).unwrap().unwrap();
+            done.send(client.wait_for_cache_compaction(&target, cursor)).unwrap();
+        });
+
+        let CompactionStarted { resume, .. } = started.recv_timeout(Duration::from_secs(5)).unwrap();
+        resume.send(()).unwrap();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let seq = supervisor.events_since(&thread_id, 0).unwrap().events.last().unwrap().seq;
+        supervisor.forget(&thread_id).unwrap();
+        assert_eq!(supervisor.resume_owned(&provider, params, thread_id.clone(), seq).unwrap(), thread_id);
+        assert!(supervisor.session_generation(&thread_id).unwrap() > generation);
+        resumed.send(()).unwrap();
+        let outcome = result.recv_timeout(Duration::from_secs(5));
+        supervisor.forget(&thread_id).unwrap();
+        worker.join().unwrap();
+        assert_eq!(outcome.unwrap(), Err("スレッドが終了しました".into()));
     }
 
     #[test]

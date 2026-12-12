@@ -1622,6 +1622,79 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PidState {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+pub fn pid_state(pid: u32) -> PidState {
+    if pid == 0 {
+        return PidState::Dead;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return PidState::Dead;
+        };
+        if pid <= 0 {
+            return PidState::Dead;
+        }
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return PidState::Alive;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => PidState::Alive,
+            Some(libc::ESRCH) => PidState::Dead,
+            _ => PidState::Unknown,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let output = cmd("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output();
+        match output {
+            Ok(output) => parse_windows_tasklist_pid_state(pid, output.status.success(), &output.stdout),
+            Err(_) => PidState::Unknown,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        PidState::Unknown
+    }
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_tasklist_pid_state(pid: u32, status_success: bool, stdout: &[u8]) -> PidState {
+    if !status_success || stdout.is_empty() {
+        PidState::Unknown
+    } else if String::from_utf8_lossy(stdout).contains(&format!(",\"{pid}\"")) {
+        PidState::Alive
+    } else {
+        PidState::Dead
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tasklist_pid_state_distinguishes_failure_no_match_and_alive() {
+    let row = b"\"hisyocode.exe\",\"123\",\"Console\",\"1\",\"22,000 K\"\r\n";
+    assert_eq!(parse_windows_tasklist_pid_state(123, false, row), PidState::Unknown);
+    assert_eq!(parse_windows_tasklist_pid_state(123, true, b""), PidState::Unknown);
+    assert_eq!(parse_windows_tasklist_pid_state(123, true, b"INFO: No tasks match the specified criteria."), PidState::Dead);
+    assert_eq!(parse_windows_tasklist_pid_state(123, true, row), PidState::Alive);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn unix_pid_state_recognizes_current_process_and_invalid_pids() {
+    assert_eq!(pid_state(std::process::id()), PidState::Alive);
+    assert_eq!(pid_state(0), PidState::Dead);
+    assert_eq!(pid_state(u32::MAX), PidState::Dead);
+}
+
 /// pid が生きているか。送信プロセスの追跡スレッドがアプリ再起動で
 /// 死んだとき、結果を "fired" のまま放置しないために使う。
 pub fn pid_alive(pid: u32) -> bool {

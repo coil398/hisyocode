@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
+use hisyocode_core::announce::TurnNotice;
 use hisyocode_core::event_replay::{History, TurnStub};
 use hisyocode_core::{diff_comments, extra, project_meta, settings_layers, titles};
 use hisyocode_core::usage_history::ThreadBreakdown;
@@ -259,24 +260,37 @@ struct OwnedHistories {
 
 const OWNED_HISTORY_CACHE: usize = 48;
 
+type OwnedNotice = ((u64, u64), TurnNotice);
+
 impl OwnedHistories {
     fn take_replay(&mut self, id: String, stamp: HistoryStamp) -> PendingOwnedReplay {
-        let old = self.entries.get_mut(&id);
-        let previous = old.as_ref().and_then(|entry| entry.last_event);
-        let history = old.filter(|entry| !entry.detail_advanced).and_then(|entry| entry.history.take());
-        PendingOwnedReplay { id, stamp, previous, history }
+        let (previous, notified, pending_notices, history) = self.entries.get_mut(&id)
+            .map(|entry| (
+                entry.last_event,
+                entry.notified_event,
+                std::mem::take(&mut entry.pending_notices),
+                entry.history.take(),
+            ))
+            .unwrap_or_default();
+        PendingOwnedReplay { id, stamp, previous, notified, pending_notices, history }
     }
 
     fn merge_replay(
         &mut self, id: String, mut entry: OwnedEntry, deselect: bool,
     ) -> Option<OwnedEntry> {
+        if let Some(old) = self.entries.get_mut(&id) {
+            entry.used = entry.used.max(old.used);
+            if old.history.is_some() && old.last_event >= entry.last_event {
+                std::mem::swap(&mut entry.history, &mut old.history);
+                entry.last_event = old.last_event;
+                let notified = entry.notified_event;
+                entry.pending_notices = std::mem::take(&mut old.pending_notices);
+                entry.pending_notices.retain(|(marker, _)| notified.is_none_or(|prior| *marker > prior));
+            }
+        }
         if deselect {
             entry.history.as_mut().unwrap().deselect();
         }
-        if let Some(old) = self.entries.get(&id) {
-            entry.used = entry.used.max(old.used);
-        }
-        // Keep the history cursor aligned with last_event for the next notice scan.
         self.entries.insert(id, entry)
     }
 
@@ -298,8 +312,9 @@ impl OwnedHistories {
 
 struct OwnedEntry {
     last_event: Option<(u64, u64)>,
+    notified_event: Option<(u64, u64)>,
+    pending_notices: Vec<OwnedNotice>,
     history: Option<History>,
-    detail_advanced: bool,
     stamp: HistoryStamp,
     summary: Session,
     reconnectable: bool,
@@ -311,8 +326,17 @@ struct OwnedEntry {
 impl OwnedEntry {
     fn refresh_detail_history(&mut self, home: &Path, id: &str) -> Result<&mut History, String> {
         let history = self.history.get_or_insert_with(|| History::new(home, id));
-        // A detail read can advance past events the watcher has yet to observe.
-        self.detail_advanced |= history.refresh()?;
+        history.refresh_observing(|event| {
+            let marker = (event.at_ms, event.seq);
+            if self.last_event.is_none_or(|prior| marker > prior) {
+                self.last_event = Some(marker);
+                if self.notified_event.is_none_or(|prior| marker > prior) {
+                    if let Some(notice) = TurnNotice::from_event(&event.event) {
+                        self.pending_notices.push((marker, notice));
+                    }
+                }
+            }
+        })?;
         Ok(history)
     }
 }
@@ -372,12 +396,14 @@ struct PendingOwnedReplay {
     id: String,
     stamp: HistoryStamp,
     previous: Option<(u64, u64)>,
+    notified: Option<(u64, u64)>,
+    pending_notices: Vec<OwnedNotice>,
     history: Option<History>,
 }
 
 enum OwnedReplayResult {
     Loaded(OwnedEntry, Vec<crate::fill::TurnEvent>),
-    Failed(Option<History>),
+    Failed(Option<History>, Vec<OwnedNotice>),
 }
 
 impl PendingOwnedReplay {
@@ -385,36 +411,42 @@ impl PendingOwnedReplay {
         self, home: &Path, supervisor: Option<&hisyocode_core::agent::Supervisor>,
         notice_since: Option<u64>, started: Instant,
     ) -> (String, OwnedReplayResult) {
-        let Self { id, stamp, previous, history } = self;
+        let Self { id, stamp, previous, notified, mut pending_notices, history } = self;
         let had_history = history.is_some();
         let mut history = history.unwrap_or_else(|| History::new(home, &id));
         let mut last_event = previous;
-        let mut notices = Vec::new();
+        let should_notify = |marker: (u64, u64)| {
+            notice_since.is_some_and(|since| notified.map_or(marker.0 >= since, |prior| marker > prior))
+        };
         if let Err(error) = history.refresh_observing(|event| {
             let marker = (event.at_ms, event.seq);
             last_event = last_event.max(Some(marker));
-            if notice_since.is_some_and(|since| previous.map_or(event.at_ms >= since, |prior| marker > prior)) {
-                if let Some(notice) = hisyocode_core::announce::TurnNotice::from_event(&event.event) {
-                    notices.push((marker, notice));
+            if should_notify(marker) {
+                if let Some(notice) = TurnNotice::from_event(&event.event) {
+                    pending_notices.push((marker, notice));
                 }
             }
         }) {
             hisyocode_core::dlog::err("app.owned.read", &error);
-            return (id, OwnedReplayResult::Failed(had_history.then_some(history)));
+            return (id, OwnedReplayResult::Failed(had_history.then_some(history), pending_notices));
         }
 
         let (mut summary, reconnectable) = session_list::finish_owned_thread(home, &id, history.summary(supervisor));
         let key = ThreadKey::of(&summary);
-        let notices = notices.into_iter().map(|(marker, notice)| (key.clone(), marker, notice)).collect();
+        pending_notices.retain(|(marker, _)| should_notify(*marker));
+        pending_notices.sort_by_key(|(marker, _)| *marker);
+        pending_notices.dedup_by_key(|(marker, _)| *marker);
+        let notices = pending_notices.into_iter().map(|(marker, notice)| (key.clone(), marker, notice)).collect();
         if summary.turns.len() > 1 {
             summary.turns = summary.turns.pop().into_iter().collect();
         }
         (id, OwnedReplayResult::Loaded(OwnedEntry {
             last_event,
+            notified_event: last_event,
+            pending_notices: Vec::new(),
             activity: history.activity(),
             title_input: history.title_input().clone(),
             history: Some(history),
-            detail_advanced: false,
             stamp,
             summary,
             reconnectable,
@@ -493,16 +525,19 @@ impl OwnedWatcher {
                             notices.extend(thread_notices);
                             replaced.extend(cache.merge_replay(id, entry, deselect));
                         }
-                        OwnedReplayResult::Failed(Some(mut history)) => {
+                        OwnedReplayResult::Failed(history, mut pending_notices) => {
                             let Some(old) = cache.entries.get_mut(&id) else { continue };
                             if old.history.is_none() {
-                                if deselect {
-                                    history.deselect();
+                                if let Some(mut history) = history {
+                                    if deselect {
+                                        history.deselect();
+                                    }
+                                    old.history = Some(history);
                                 }
-                                old.history = Some(history);
                             }
+                            pending_notices.append(&mut old.pending_notices);
+                            old.pending_notices = pending_notices;
                         }
-                        OwnedReplayResult::Failed(None) => {}
                     }
                 }
                 cache.trim(OWNED_HISTORY_CACHE);
@@ -4894,6 +4929,99 @@ mod owned_watch_tests {
             ThreadKey::of(&latest.summary), (3, 3),
             TurnNotice::new(TurnNoticeKind::Completed, Some("turn".into())),
         )]);
+    }
+
+    #[test]
+    fn owned_watcher_reuses_detail_history_and_reports_buffered_completion_once() {
+        use hisyocode_core::agent::TurnOutcome;
+        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-watcher-detail-between-replays".into());
+        let append = |seq, event| event_replay::append(home.path(), &ThreadEvent {
+            thread_id: id.clone(), seq, at_ms: seq, event,
+        }).unwrap();
+        let stamp = || HistoryStamp::read(home.path(), &id.0, None);
+        let mut cache = OwnedHistories::default();
+        append(1, AgentEvent::TurnStarted { turn_id: "turn".into() });
+        let (_, OwnedReplayResult::Loaded(initial, notices)) = cache.take_replay(id.0.clone(), stamp())
+            .replay(home.path(), None, None, Instant::now())
+        else { panic!("expected first replay") };
+        assert!(notices.is_empty());
+        assert_eq!(initial.notified_event, Some((1, 1)));
+        cache.merge_replay(id.0.clone(), initial, false);
+
+        append(2, AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed });
+        let detail = cache.entries.get_mut(&id.0).unwrap().refresh_detail_history(home.path(), &id.0).unwrap();
+        detail.set_window(0..1).unwrap();
+        let mut work = cache.take_replay(id.0.clone(), stamp());
+        let history = work.history.as_mut().expect("watcher takes the detail history");
+        assert!(!history.refresh_observing(|_| panic!("detail already read this event")).unwrap());
+        let (session, stubs) = history.snapshot(None);
+        assert_eq!(session.turns[0].status, TurnStatus::Completed);
+        assert!(stubs.is_empty());
+
+        let (_, OwnedReplayResult::Loaded(entry, notices)) =
+            work.replay(home.path(), None, Some(1), Instant::now())
+        else { panic!("expected completion replay") };
+        assert_eq!(entry.notified_event, Some((2, 2)));
+        assert_eq!(notices, [(
+            ThreadKey::of(&entry.summary), (2, 2),
+            TurnNotice::new(TurnNoticeKind::Completed, Some("turn".into())),
+        )]);
+        cache.merge_replay(id.0.clone(), entry, false);
+
+        append(3, AgentEvent::Title { title: "updated".into() });
+        let (_, OwnedReplayResult::Loaded(_, notices)) = cache.take_replay(id.0.clone(), stamp())
+            .replay(home.path(), None, Some(1), Instant::now())
+        else { panic!("expected next replay") };
+        assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn owned_watcher_filters_notices_already_replayed_when_detail_is_ahead() {
+        use hisyocode_core::agent::TurnOutcome;
+        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-watcher-detail-notice-overlap".into());
+        let append = |seq, event| event_replay::append(home.path(), &ThreadEvent {
+            thread_id: id.clone(), seq, at_ms: seq, event,
+        }).unwrap();
+        let stamp = || HistoryStamp::read(home.path(), &id.0, None);
+        let replay = |work: PendingOwnedReplay| {
+            let (_, OwnedReplayResult::Loaded(entry, notices)) =
+                work.replay(home.path(), None, Some(1), Instant::now())
+            else { panic!("expected replayed history") };
+            (entry, notices)
+        };
+        let mut cache = OwnedHistories::default();
+        append(1, AgentEvent::Title { title: "thread".into() });
+        let (initial, _) = replay(cache.take_replay(id.0.clone(), stamp()));
+        cache.merge_replay(id.0.clone(), initial, false);
+
+        append(2, AgentEvent::TurnStarted { turn_id: "turn".into() });
+        let work = cache.take_replay(id.0.clone(), stamp());
+        let entry = cache.entries.get_mut(&id.0).unwrap();
+        entry.refresh_detail_history(home.path(), &id.0).unwrap();
+        let (worker, notices) = replay(work);
+        let key = ThreadKey::of(&worker.summary);
+        assert_eq!(notices, [(
+            key.clone(), (2, 2), TurnNotice::new(TurnNoticeKind::Started, Some("turn".into())),
+        )]);
+        append(3, AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed });
+        entry.refresh_detail_history(home.path(), &id.0).unwrap().set_window(0..1).unwrap();
+        assert_eq!(entry.pending_notices.iter().map(|(marker, _)| *marker).collect::<Vec<_>>(), [(2, 2), (3, 3)]);
+
+        cache.merge_replay(id.0.clone(), worker, false);
+        let merged = &cache.entries[&id.0];
+        assert_eq!(merged.last_event, Some((3, 3)));
+        assert_eq!(merged.notified_event, Some((2, 2)));
+        let next_stamp = stamp();
+        assert!(merged.stamp != next_stamp);
+        let completion = TurnNotice::new(TurnNoticeKind::Completed, Some("turn".into()));
+        assert_eq!(merged.pending_notices, [((3, 3), completion.clone())]);
+        let (entry, notices) = replay(cache.take_replay(id.0.clone(), next_stamp));
+        assert_eq!(entry.notified_event, Some((3, 3)));
+        assert_eq!(notices, [(key, (3, 3), completion)]);
     }
 
     #[test]
