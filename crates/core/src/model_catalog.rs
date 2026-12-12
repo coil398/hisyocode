@@ -153,11 +153,47 @@ impl ModelCatalog {
 
 struct Discovery {
     started: bool,
+    pending_force: bool,
     catalog: ModelCatalog,
+}
+
+impl Discovery {
+    fn request(&mut self, force: bool) -> Option<bool> {
+        if self.catalog.refreshing {
+            self.pending_force |= force;
+            return None;
+        }
+        if self.started && !force {
+            return None;
+        }
+        let first = !self.started;
+        self.started = true;
+        self.catalog.refreshing = true;
+        self.catalog.revision += 1;
+        Some(first)
+    }
+
+    fn run_refreshes(
+        state: &Mutex<Self>, mut first: bool, mut force: bool, mut refresh: impl FnMut(bool, bool),
+    ) {
+        loop {
+            refresh(first, force);
+            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+            // Hand off to the queued refresh without allowing another worker to start.
+            force = std::mem::take(&mut state.pending_force);
+            state.catalog.refreshing = force;
+            state.catalog.revision += 1;
+            if !force {
+                return;
+            }
+            first = false;
+        }
+    }
 }
 
 static DISCOVERY: Mutex<Discovery> = Mutex::new(Discovery {
     started: false,
+    pending_force: false,
     catalog: ModelCatalog {
         revision: 0,
         refreshing: false,
@@ -185,15 +221,10 @@ pub fn request_refresh(force: bool) {
     if !discovery_enabled() {
         return;
     }
-    let mut state = discovery();
-    if state.catalog.refreshing || (state.started && !force) {
-        return;
+    let first = discovery().request(force);
+    if let Some(first) = first {
+        thread::spawn(move || Discovery::run_refreshes(&DISCOVERY, first, force, refresh));
     }
-    let first = !state.started;
-    state.started = true;
-    state.catalog.refreshing = true;
-    state.catalog.revision += 1;
-    thread::spawn(move || refresh(first, force));
 }
 
 /// A caller with the current revision needs no replacement snapshot.
@@ -282,10 +313,6 @@ fn refresh(first: bool, force: bool) {
             dlog::err("models-cache-save", &error.kind().to_string());
         }
     }
-    let mut state = discovery();
-    state.catalog.refreshing = false;
-    state.catalog.revision += 1;
-    drop(state);
     dlog::kv("models-refresh", &[
         ("forced", &force.to_string()),
         ("probes", &probes.to_string()),
@@ -1023,6 +1050,42 @@ mod tests {
             assert_eq!(actual.state, if skip { ModelState::Ready } else { ModelState::Loading });
             assert_eq!(actual.models, entry.models);
         }
+    }
+
+    #[test]
+    fn manual_refresh_during_auto_refresh_requeries_fresh_providers() {
+        let location = Location::Native;
+        let now = 2 * AUTO_REFRESH_TTL_MS;
+        let fresh = ModelList {
+            provider: "Codex".into(),
+            location: location.clone(),
+            models: vec![Model { id: "cached-model".into(), ..Model::default() }],
+            state: ModelState::Ready,
+            failure: None,
+            fetched_at_ms: Some(now - 1),
+        };
+        let state = Mutex::new(Discovery {
+            started: false,
+            pending_force: false,
+            catalog: ModelCatalog { entries: vec![fresh], ..Default::default() },
+        });
+        let first = state.lock().unwrap().request(false).unwrap();
+        let mut passes = Vec::new();
+        Discovery::run_refreshes(&state, first, false, |first, force| {
+            let mut state = state.lock().unwrap();
+            assert!(state.catalog.refreshing);
+            if first {
+                assert_eq!(state.request(true), None);
+                assert_eq!(state.request(true), None);
+            }
+            let (jobs, _) = prepare_refresh(&mut state.catalog, Ok(vec![location.clone()]), &[], force, now);
+            let queries_codex = jobs.iter().any(|(_, target, _)| {
+                matches!(target, Target::Provider(ProviderLogin::Codex))
+            });
+            passes.push((first, force, queries_codex));
+        });
+        assert_eq!(passes, [(true, false, false), (false, true, true)]);
+        assert!(!state.lock().unwrap().catalog.refreshing);
     }
 
     #[test]

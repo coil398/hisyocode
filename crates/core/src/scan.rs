@@ -3363,10 +3363,40 @@ impl ScanDbCache {
     }
 }
 
+fn clean_stale_scan_snapshots(temp: &Path) {
+    let entries = match fs::read_dir(temp) {
+        Ok(entries) => entries,
+        Err(error) => {
+            crate::dlog::err("scan.db-snapshot.cleanup", &error.to_string());
+            return;
+        }
+    };
+    let current = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, serial)) = name.to_str().and_then(|name| name.strip_prefix("hisyocode-scan-"))
+            .and_then(|name| name.split_once('-'))
+        else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<u32>() else { continue };
+        if pid != 0 && pid != current && !serial.is_empty()
+            && entry.file_type().is_ok_and(|kind| kind.is_dir()) && !crate::sys::pid_alive(pid)
+        {
+            if let Err(error) = fs::remove_dir_all(entry.path()) {
+                crate::dlog::err("scan.db-snapshot.cleanup", &format!("pid={pid} {error}"));
+            }
+        }
+    }
+}
+
 fn copy_scan_db(path: &Path, mut before: ScanDbStamp) -> std::io::Result<(ScanDbStamp, ScanDbSnapshot)> {
     use std::io::{Error, ErrorKind};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    static CLEANED_STALE: OnceLock<()> = OnceLock::new();
+    let temp = std::env::temp_dir();
+    CLEANED_STALE.get_or_init(|| clean_stale_scan_snapshots(&temp));
     #[cfg(unix)]
     let builder = {
         use std::os::unix::fs::DirBuilderExt;
@@ -3378,7 +3408,7 @@ fn copy_scan_db(path: &Path, mut before: ScanDbStamp) -> std::io::Result<(ScanDb
     let builder = fs::DirBuilder::new();
     let dir = loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("hisyocode-scan-{}-{serial}", std::process::id()));
+        let dir = temp.join(format!("hisyocode-scan-{}-{serial}", std::process::id()));
         match builder.create(&dir) {
             Ok(()) => break dir,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -8756,6 +8786,23 @@ pub(crate) mod parsers {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn stale_scan_cleanup_keeps_current_process_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let dead = i32::MAX as u32;
+        assert!(!crate::sys::pid_alive(dead));
+        let stale = temp.path().join(format!("hisyocode-scan-{dead}-0"));
+        let current = temp.path().join(format!("hisyocode-scan-{}-0", std::process::id()));
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("scan.db"), "snapshot").unwrap();
+        fs::create_dir(&current).unwrap();
+
+        clean_stale_scan_snapshots(temp.path());
+
+        assert!(!stale.exists());
+        assert!(current.is_dir());
+    }
 
     #[test]
     fn claude_hit_your_limit_messages_are_usage_limits() {

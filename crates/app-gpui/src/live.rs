@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{SharedString, div, px};
@@ -254,9 +254,20 @@ impl AgentClient for LocalAgent {
                 return result;
             }
             loop {
-                let event = rx.recv().map_err(|_| "圧縮の結果を受け取れません".to_string())?;
-                if let Some(result) = progress.observe(event) {
-                    return result;
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(event) => {
+                        if let Some(result) = progress.observe(event) {
+                            return result;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if self.supervisor.status(thread).is_none() {
+                            return Err("スレッドが終了しました".into());
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("圧縮の結果を受け取れません".into());
+                    }
                 }
             }
         })();
@@ -1454,6 +1465,32 @@ pub(crate) mod tests {
         ]);
         assert_eq!(result, Ok(Some("圧縮できませんでした（圧縮が中断されました）".into())));
         assert_eq!(calls, ["続きの質問"]);
+    }
+
+    #[test]
+    fn cache_compaction_wait_ends_when_thread_is_forgotten() {
+        let temp = tempfile::tempdir().unwrap();
+        let (calls, _captured) = mpsc::channel();
+        let (compacting, started) = mpsc::channel();
+        let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls })]);
+        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor }));
+        panel.cwd = temp.path().display().to_string();
+        let thread_id = panel.start().unwrap();
+        let client = panel.client();
+        let supervisor = client.supervisor_handle().unwrap();
+        let target = thread_id.clone();
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let cursor = client.compact_after_cache_expiry(&target, 0).unwrap().unwrap();
+            done.send(client.wait_for_cache_compaction(&target, cursor)).unwrap();
+        });
+
+        let CompactionStarted { resume, .. } = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout));
+        supervisor.forget(&thread_id).unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), Err("スレッドが終了しました".into()));
+        worker.join().unwrap();
     }
 
     #[test]

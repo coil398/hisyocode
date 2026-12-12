@@ -706,24 +706,44 @@ pub fn wsl_login_path(distro: &str) -> Option<String> {
     #[cfg(windows)]
     {
         let paths = WslPaths::for_distro(distro).ok()?;
-        let Ok(mut path) = paths.non_interactive(distro) else {
-            return paths.interactive(distro).or_else(|_| paths.terminal(distro)).ok();
-        };
-        for extra in [paths.interactive.success(), paths.terminal.success()].into_iter().flatten() {
-            for dir in extra.split(':').filter(|dir| !dir.is_empty()) {
-                if !path.split(':').any(|entry| entry == dir) {
-                    path.push(':');
-                    path.push_str(dir);
+        collect_wsl_login_path(
+            paths.non_interactive(distro).ok(),
+            || paths.interactive(distro).ok(),
+            |probe_terminal| {
+                if probe_terminal {
+                    paths.terminal(distro).ok()
+                } else {
+                    paths.terminal.success()
                 }
-            }
-        }
-        Some(path)
+            },
+        )
     }
     #[cfg(not(windows))]
     {
         let _ = distro;
         None
     }
+}
+
+#[cfg(any(windows, test))]
+fn collect_wsl_login_path(
+    primary: Option<String>,
+    interactive: impl FnOnce() -> Option<String>,
+    terminal: impl FnOnce(bool) -> Option<String>,
+) -> Option<String> {
+    let interactive = interactive();
+    let terminal = terminal(interactive.is_none());
+    let mut paths = [primary, interactive, terminal].into_iter().flatten();
+    let mut path = paths.next()?;
+    for extra in paths {
+        for dir in extra.split(':').filter(|dir| !dir.is_empty()) {
+            if !path.split(':').any(|entry| entry == dir) {
+                path.push(':');
+                path.push_str(dir);
+            }
+        }
+    }
+    Some(path)
 }
 
 #[cfg(windows)]
@@ -740,6 +760,9 @@ struct WslPaths {
 struct WslProbe<T>(std::sync::Mutex<Option<(Instant, Result<T, LocationError>)>>);
 
 #[cfg(any(windows, test))]
+const WSL_PATH_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+#[cfg(any(windows, test))]
 impl<T> Default for WslProbe<T> {
     fn default() -> Self {
         Self(std::sync::Mutex::new(None))
@@ -750,14 +773,14 @@ impl<T> Default for WslProbe<T> {
 impl<T: Clone> WslProbe<T> {
     fn get(
         &self,
-        success_ttl: Duration,
+        success_ttl: Option<Duration>,
         failure_ttl: Duration,
         probe: impl FnOnce() -> Result<T, LocationError>,
     ) -> Result<T, LocationError> {
         let mut cached = self.0.lock().unwrap_or_else(|err| err.into_inner());
         if let Some((at, result)) = cached.as_ref() {
-            let ttl = if result.is_ok() { success_ttl } else { failure_ttl };
-            if at.elapsed() < ttl {
+            let ttl = if result.is_ok() { success_ttl } else { Some(failure_ttl) };
+            if ttl.is_none_or(|ttl| at.elapsed() < ttl) {
                 return result.clone();
             }
         }
@@ -768,17 +791,13 @@ impl<T: Clone> WslProbe<T> {
 
     #[cfg(windows)]
     fn success(&self) -> Option<T> {
-        let cached = self.0.try_lock().ok()?;
-        let (at, result) = cached.as_ref()?;
-        (at.elapsed() < WslPaths::PATH_TTL).then(|| result.as_ref().ok().cloned()).flatten()
+        let cached = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        cached.as_ref()?.1.as_ref().ok().cloned()
     }
 }
 
 #[cfg(windows)]
 impl WslPaths {
-    const PATH_TTL: Duration = Duration::from_secs(300);
-    const RETRY_AFTER: Duration = Duration::from_secs(30);
-
     fn for_distro(distro: &str) -> Result<Arc<Self>, LocationError> {
         validate_distro(distro)?;
         static CACHE: OnceLock<Mutex<HashMap<String, Arc<WslPaths>>>> = OnceLock::new();
@@ -788,15 +807,15 @@ impl WslPaths {
     }
 
     fn non_interactive(&self, distro: &str) -> Result<String, LocationError> {
-        self.non_interactive.get(Self::PATH_TTL, Self::RETRY_AFTER, || Self::probe(distro, "non_interactive"))
+        self.non_interactive.get(None, WSL_PATH_RETRY_AFTER, || Self::probe(distro, "non_interactive"))
     }
 
     fn interactive(&self, distro: &str) -> Result<String, LocationError> {
-        self.interactive.get(Self::PATH_TTL, Self::RETRY_AFTER, || Self::probe(distro, "interactive"))
+        self.interactive.get(None, WSL_PATH_RETRY_AFTER, || Self::probe(distro, "interactive"))
     }
 
     fn terminal(&self, distro: &str) -> Result<String, LocationError> {
-        self.terminal.get(Self::PATH_TTL, Self::RETRY_AFTER, || Self::probe(distro, "tty"))
+        self.terminal.get(None, WSL_PATH_RETRY_AFTER, || Self::probe(distro, "tty"))
     }
 
     fn probe(distro: &str, mode: &str) -> Result<String, LocationError> {
@@ -837,7 +856,7 @@ pub(crate) fn wsl_program_path(distro: &str, program: &str) -> Result<Option<Str
             }
             Ok::<_, LocationError>(parse_command_v(&capture_wsl(&spec.args)?))
         };
-        probe.get(Duration::from_secs(60), WslPaths::RETRY_AFTER, || {
+        probe.get(Some(Duration::from_secs(60)), WSL_PATH_RETRY_AFTER, || {
             resolve_wsl_program(
                 || paths.non_interactive(distro),
                 || paths.interactive(distro),
@@ -865,14 +884,18 @@ fn resolve_wsl_program(
             return Ok(Some(found));
         }
     }
-    match interactive() {
-        Ok(path) if primary.as_deref() == Some(&path) => Ok(None),
+    let interactive = interactive();
+    if let Ok(path) = interactive.as_deref() {
+        if primary.as_deref() != Some(path) {
+            if let Some(found) = check(path)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    match terminal() {
+        Ok(path) if primary.as_deref() == Some(&path) || interactive.as_deref().ok() == Some(&path) => Ok(None),
         Ok(path) => check(&path),
-        Err(error) => match terminal() {
-            Ok(path) if primary.as_deref() == Some(&path) => Ok(None),
-            Ok(path) => check(&path),
-            Err(_) => Err(error),
-        },
+        Err(_) => interactive.map(|_| None),
     }
 }
 
@@ -1115,7 +1138,7 @@ pub fn wsl_home(distro: &str) -> Result<String, LocationError> {
     validate_distro(distro)?;
     #[cfg(windows)]
     {
-        return WslPaths::for_distro(distro)?.home.get(Duration::from_secs(300), Duration::ZERO, || {
+        return WslPaths::for_distro(distro)?.home.get(Some(Duration::from_secs(300)), Duration::ZERO, || {
             let bytes = capture_wsl(&[
                 "-d".into(), distro.into(), "--exec".into(), "bash".into(), "-lc".into(),
                 r#"printf '\0hisyocode-home\0%s\0' "$HOME""#.into(),
@@ -1846,9 +1869,9 @@ mod tests {
         assert_eq!(
             resolve_wsl_program(
                 || Ok("/bin".into()), || Ok("/interactive/bin".into()), || panic!("terminal probe"),
-                |_| Ok(None),
+                |path| Ok(if path == "/interactive/bin" { found.clone() } else { None }),
             ),
-            Ok(None),
+            Ok(found.clone()),
         );
         assert_eq!(
             resolve_wsl_program(
@@ -1861,17 +1884,38 @@ mod tests {
 
     #[test]
     fn wsl_probe_shares_negative_lookups_and_retries_failures_after_cooldown() {
-        let ttl = Duration::from_secs(30);
+        let ttl = WSL_PATH_RETRY_AFTER;
         let probe = WslProbe::<Option<String>>::default();
-        assert_eq!(probe.get(ttl, ttl, || Err(LocationError::Timeout)), Err(LocationError::Timeout));
-        assert_eq!(probe.get(ttl, ttl, || panic!("repeated failure")), Err(LocationError::Timeout));
+        assert_eq!(probe.get(Some(ttl), ttl, || Err(LocationError::Timeout)), Err(LocationError::Timeout));
+        assert_eq!(probe.get(Some(ttl), ttl, || panic!("repeated failure")), Err(LocationError::Timeout));
         probe.0.lock().unwrap().as_mut().unwrap().0 -= ttl;
-        assert_eq!(probe.get(ttl, ttl, || Ok(None)), Ok(None));
-        assert_eq!(probe.get(ttl, ttl, || panic!("repeated miss")), Ok(None));
+        assert_eq!(probe.get(Some(ttl), ttl, || Ok(None)), Ok(None));
+        assert_eq!(probe.get(Some(ttl), ttl, || panic!("repeated miss")), Ok(None));
 
         let home = WslProbe::<String>::default();
-        assert_eq!(home.get(ttl, Duration::ZERO, || Err(LocationError::Timeout)), Err(LocationError::Timeout));
-        assert_eq!(home.get(ttl, Duration::ZERO, || Ok("/home/test".into())), Ok("/home/test".into()));
+        assert_eq!(home.get(Some(ttl), Duration::ZERO, || Err(LocationError::Timeout)), Err(LocationError::Timeout));
+        assert_eq!(home.get(Some(ttl), Duration::ZERO, || Ok("/home/test".into())), Ok("/home/test".into()));
+    }
+
+    #[test]
+    fn wsl_launch_path_includes_interactive_path_after_five_minutes() {
+        let interactive = WslProbe::default();
+        let collect = |probe: fn() -> Result<String, LocationError>| collect_wsl_login_path(
+            Some("/usr/bin:/bin".into()),
+            || interactive.get(None, WSL_PATH_RETRY_AFTER, probe).ok(),
+            |probe_terminal| {
+                assert!(!probe_terminal);
+                Some("/tty/bin:/bin".into())
+            },
+        );
+        let expected = Some("/usr/bin:/bin:/node/bin:/tty/bin");
+        assert_eq!(collect(|| Ok("/node/bin:/usr/bin".into())).as_deref(), expected);
+        interactive.0.lock().unwrap().as_mut().unwrap().0 -= Duration::from_secs(301);
+        assert_eq!(collect(|| panic!("repeated interactive probe")).as_deref(), expected);
+        assert_eq!(collect_wsl_login_path(Some("/usr/bin".into()), || None, |probe_terminal| {
+            assert!(probe_terminal);
+            Some("/tty/bin".into())
+        }).as_deref(), Some("/usr/bin:/tty/bin"));
     }
 
     #[cfg(target_os = "linux")]
@@ -1902,11 +1946,11 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
         let clean_path = format!("{}:/usr/bin:/bin", temp.path().display());
         let cargo_bin = temp.path().join(".cargo/bin");
         fs::create_dir_all(&cargo_bin).unwrap();
-        let run_probe = |path: &str| {
-            let spec = which_launch("Ubuntu", "interactive-agent", Some(path)).unwrap();
+        let run_probe = |program, path: &str| {
+            let spec = which_launch("Ubuntu", program, Some(path)).unwrap();
             crate::sys::cmd(&spec.args[3]).args(&spec.args[4..]).output().unwrap()
         };
-        assert!(!run_probe(&clean_path).status.success());
+        assert!(!run_probe("interactive-agent", &clean_path).status.success());
         let login_path = |mode| {
             let output = crate::sys::cmd("/bin/sh")
                 .args(["-c", LOGIN_PATH_SCRIPT, "hisyocode", mode])
@@ -1921,14 +1965,28 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
         };
         let path = login_path("non_interactive");
         assert!(path.split(':').any(|dir| Some(dir) == cargo_bin.to_str()));
-        assert!(!run_probe(&path).status.success());
-        let found = run_probe(&login_path("interactive"));
+        assert!(!run_probe("interactive-agent", &path).status.success());
+        let found = run_probe("interactive-agent", &login_path("interactive"));
         assert_eq!(parse_command_v(&found.stdout).as_deref(), executable.to_str());
 
         fs::write(&rc, "[ ! -t 0 ] || export PATH=\"$TEST_BIN:$PATH\"\n").unwrap();
-        assert!(!run_probe(&login_path("interactive")).status.success());
-        let found = run_probe(&login_path("tty"));
-        assert_eq!(parse_command_v(&found.stdout).as_deref(), executable.to_str());
+        let interactive = login_path("interactive");
+        assert!(!run_probe("interactive-agent", &interactive).status.success());
+        let terminal = WslProbe::default();
+        let tty_probes = std::cell::Cell::new(0);
+        let resolve = |program| resolve_wsl_program(
+            || Ok(path.clone()),
+            || Ok(interactive.clone()),
+            || terminal.get(None, WSL_PATH_RETRY_AFTER, || {
+                tty_probes.set(tty_probes.get() + 1);
+                Ok(login_path("tty"))
+            }),
+            |path| Ok(parse_command_v(&run_probe(program, path).stdout)),
+        ).unwrap();
+        assert_eq!(resolve("missing-one"), None);
+        assert_eq!(resolve("missing-two"), None);
+        assert_eq!(resolve("interactive-agent").as_deref(), executable.to_str());
+        assert_eq!(tty_probes.get(), 1);
     }
 
     #[test]

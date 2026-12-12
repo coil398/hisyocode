@@ -1,5 +1,6 @@
 //! Git commands and working-tree patches for the active project.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -1121,12 +1122,13 @@ fn native_diff(
         git(&repo, &args)?
     };
     let root = filesystem_root(&repo)?;
+    let limit = OnceCell::new();
     let patches = patches.iter().map(|request| {
         let version = native_version(&root.join(&request.path));
         if version == request.version {
             PatchUpdate::Unchanged
         } else if request.open {
-            PatchUpdate::Loaded(UntrackedPatch { version, result: native_patch(&repo, &request.path) })
+            PatchUpdate::Loaded(UntrackedPatch { version, result: native_patch(&repo, &request.path, &limit) })
         } else {
             PatchUpdate::Invalidated
         }
@@ -1158,7 +1160,7 @@ pub fn untracked_patch(repo: &ProjectDirectory, path: &Path) -> UntrackedPatch {
         };
     }
     let version = filesystem_root(repo).map_or_else(|_| String::new(), |root| native_version(&root.join(path)));
-    UntrackedPatch { version, result: native_patch(repo, path) }
+    UntrackedPatch { version, result: native_patch(repo, path, &OnceCell::new()) }
 }
 
 pub(crate) fn load_untracked_diffs<'a>(
@@ -1181,14 +1183,29 @@ pub(crate) fn load_untracked_diffs<'a>(
         };
     }
     let attrs = diff_attributes(repo, &paths);
+    let limit = OnceCell::new();
     paths.into_iter().enumerate().filter_map(|(index, path)| {
-        native_patch_with_attr(repo, &path, attrs.get(index).copied().flatten()).ok()
+        native_patch_with_attr(repo, &path, attrs.get(index).copied().flatten(), &limit).ok()
     }).collect()
 }
 
-fn native_patch(repo: &ProjectDirectory, path: &Path) -> Result<FileDiff, String> {
+fn native_patch(repo: &ProjectDirectory, path: &Path, limit: &OnceCell<u64>) -> Result<FileDiff, String> {
     let attrs = diff_attributes(repo, &[path]);
-    native_patch_with_attr(repo, path, attrs.first().copied().flatten())
+    native_patch_with_attr(repo, path, attrs.first().copied().flatten(), limit)
+}
+
+const FAST_UNTRACKED_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+fn untracked_read_limit(repo: &ProjectDirectory) -> u64 {
+    let Ok(config) = output(repo, &["config", "--type=int", "--get", "core.bigFileThreshold"]) else {
+        return 0;
+    };
+    let big_file_threshold = match config.status.code() {
+        Some(0) => String::from_utf8_lossy(&config.stdout).trim().parse().unwrap_or(0),
+        Some(1) if config.stderr.is_empty() => 512 * 1024 * 1024,
+        _ => 0,
+    };
+    big_file_threshold.min(FAST_UNTRACKED_MAX_BYTES)
 }
 
 // None leaves the patch to Git. Some indicates plain text, with or without binary detection.
@@ -1206,29 +1223,36 @@ fn diff_attributes(repo: &ProjectDirectory, paths: &[impl AsRef<Path>]) -> Vec<O
     }).collect()
 }
 
-fn native_patch_with_attr(repo: &ProjectDirectory, path: &Path, force_text: Option<bool>) -> Result<FileDiff, String> {
+fn native_patch_with_attr(
+    repo: &ProjectDirectory, path: &Path, force_text: Option<bool>, limit: &OnceCell<u64>,
+) -> Result<FileDiff, String> {
     let relative = Path::new(".").join(path);
     let full_path = repo.cwd.join(&relative);
     let meta = std::fs::symlink_metadata(&full_path).map_err(|error| error.to_string())?;
-    if let Some(force_text) = force_text.filter(|_| meta.is_file()) {
-        let mut file = std::fs::File::open(&full_path).map_err(|error| error.to_string())?;
-        let mut bytes = Vec::new();
-        if !force_text {
-            (&mut file).take(8_000).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-        }
-        if !bytes.contains(&0) {
-            file.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-            #[cfg(unix)]
-            let executable = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode() & 0o100 != 0
-            };
-            #[cfg(not(unix))]
-            let executable = false;
-            return Ok(text_untracked_patch(path, executable, &bytes));
+    if let Some(force_text) = force_text.filter(|_| meta.is_file() && meta.len() < FAST_UNTRACKED_MAX_BYTES) {
+        let limit = *limit.get_or_init(|| untracked_read_limit(repo));
+        if meta.len() < limit {
+            let mut file = std::fs::File::open(&full_path).map_err(|error| error.to_string())?.take(limit);
+            let mut bytes = Vec::new();
+            if !force_text {
+                (&mut file).take(8_000).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            }
+            if !bytes.contains(&0) {
+                file.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+                if (bytes.len() as u64) < limit {
+                    #[cfg(unix)]
+                    let executable = {
+                        use std::os::unix::fs::PermissionsExt;
+                        meta.permissions().mode() & 0o100 != 0
+                    };
+                    #[cfg(not(unix))]
+                    let executable = false;
+                    return Ok(text_untracked_patch(path, executable, &bytes));
+                }
+            }
         }
     }
-    // Preserve Git's output for symlinks, binaries, and custom diff drivers.
+    // Preserve Git's output for large files, symlinks, binaries, and custom diff drivers.
     let mut args = vec!["--no-optional-locks", "diff", "--no-index"];
     args.extend(PATCH_OPTIONS);
     args.extend(["--", "/dev/null"]);
@@ -1292,7 +1316,8 @@ pub(crate) fn wsl_flow_info(project: &ProjectDirectory) -> Result<(Vec<u8>, Path
 }
 
 fn batch_command(project: &ProjectDirectory, mode: &str) -> Result<Command, String> {
-    let mut args = vec!["-c", WSL_REFRESH, "hisyocode-git", mode];
+    let max_bytes = FAST_UNTRACKED_MAX_BYTES.to_string();
+    let mut args = vec!["-c", WSL_REFRESH, "hisyocode-git", mode, &max_bytes];
     args.extend(PATCH_OPTIONS);
     project_command(project, "bash", &args)
 }
@@ -1323,7 +1348,8 @@ fn batch_output(mut command: Command, requests: &[(&Path, &str, &str)]) -> Resul
 const WSL_REFRESH: &str = r#"
 set -e
 mode=$1
-shift
+max_bytes=$2
+shift 2
 options=("$@")
 requests=()
 while IFS= read -r -d '' field; do requests+=("$field"); done
@@ -1345,15 +1371,28 @@ frame() {
     cat -- "$data"
 }
 patch_version() { stat -c '%y %z %s %i %d' -- "$1" 2>/dev/null || :; }
+limit=
+patch_limit() {
+    local configured status=0
+    [[ -z $limit ]] || return 0
+    # Git's default of 512 MiB is above the fast path cap.
+    configured=$(g config --type=int --get core.bigFileThreshold 2>"$tmp/config-error") || status=$?
+    limit=$max_bytes
+    if (( status == 0 )) && [[ $configured =~ ^[0-9]+$ ]]; then
+        if (( configured < limit )); then limit=$configured; fi
+    elif (( status != 1 )) || [[ -s $tmp/config-error ]]; then
+        limit=0
+    fi
+}
 read_text_patch() {
-    local source sample result=1
+    local source sample result=1 sample_limit=$(( limit < 8000 ? limit : 8000 ))
     exec {source}<"$path" || return 1
     if [[ $1 == set ]]; then
-        cat <&"$source" >"$tmp/contents" && result=0
-    elif head -c 8000 <&"$source" >"$tmp/contents"; then
+        head -c "$limit" <&"$source" >"$tmp/contents" && result=0
+    elif head -c "$sample_limit" <&"$source" >"$tmp/contents"; then
         # With LC_ALL=C, a successful short read encountered NUL in Git's binary sample.
-        if ! IFS= read -r -d '' -n 8000 sample <"$tmp/contents" || (( ${#sample} == 8000 )); then
-            cat <&"$source" >>"$tmp/contents" && result=0
+        if ! IFS= read -r -d '' -n "$sample_limit" sample <"$tmp/contents" || (( ${#sample} == sample_limit )); then
+            head -c "$((limit - ${#sample}))" <&"$source" >>"$tmp/contents" && result=0
         fi
     fi
     exec {source}<&-
@@ -1363,10 +1402,11 @@ patch_data() {
     local attribute=$1 permissions size
     if [[ -f $path && ! -L $path ]] &&
         [[ $attribute == unspecified || $attribute == set ]] &&
-        permissions=$(stat -c %a -- "$path") &&
-        read_text_patch "$attribute"
+        read -r permissions size < <(stat -c '%a %s' -- "$path") &&
+        (( size < max_bytes )) && patch_limit && (( size < limit )) &&
+        read_text_patch "$attribute" &&
+        size=$(wc -c <"$tmp/contents") && (( size < limit ))
     then
-        size=$(wc -c <"$tmp/contents")
         printf 'text\n0 %s\n%s\n' "$((size + 2))" "$(( (8#$permissions & 0100) != 0 ))"
         cat -- "$tmp/contents"
         return
@@ -2037,7 +2077,7 @@ mod tests {
         assert_eq!((few_calls, many_calls), (5, 5));
 
         let (loaded, calls) = count_commands(|| untracked_patch(&repo, &first));
-        assert_eq!(calls, 1);
+        assert_eq!(calls, 2);
         assert_eq!(loaded.result.unwrap().added, 1);
         let mut request = PatchRequest { path: first.clone(), version: loaded.version, open: true };
         let (same, calls) = count_commands(|| refresh(&repo, true, std::slice::from_ref(&request)).unwrap().unwrap());
@@ -2053,7 +2093,7 @@ mod tests {
         request.open = true;
         let missing = PatchRequest { path: PathBuf::from("missing"), version: request.version.clone(), open: true };
         let (changed, calls) = count_commands(|| refresh(&repo, true, &[missing, request]).unwrap().unwrap());
-        assert_eq!(calls, many_calls + 2);
+        assert_eq!(calls, many_calls + 3);
         let diff = changed.diff.unwrap().unwrap();
         assert_eq!(diff.files.len(), 2_282);
         let [PatchUpdate::Loaded(failed), PatchUpdate::Loaded(updated)] = diff.patches.as_slice() else {
@@ -2079,13 +2119,35 @@ mod tests {
             parse_untracked(name.into(), &stdout(patch, true).unwrap())
         };
         let (patches, calls) = count_commands(|| load_untracked_diffs(&repo, names.map(str::as_bytes), &[]));
-        assert_eq!(calls, 1);
+        assert_eq!(calls, 2);
         assert_eq!(patches, names.map(original));
 
         std::fs::write(repo.cwd.join(".gitattributes"), "trailing.txt -diff\n").unwrap();
         let binary = untracked_patch(&repo, Path::new("trailing.txt")).result.unwrap();
         assert_eq!(binary, original("trailing.txt"));
         assert_eq!(binary.added, 0);
+    }
+
+    #[test]
+    fn untracked_text_respects_big_file_threshold() {
+        let (_dir, repo) = repo("project-git-big-file");
+        let path = Path::new("data.txt");
+        std::fs::write(repo.cwd.join(path), "hello\n").unwrap();
+        assert_eq!(untracked_patch(&repo, path).result.unwrap().added, 1);
+        git(&repo, &["config", "core.bigFileThreshold", "1"]).unwrap();
+
+        let mut args = vec!["diff", "--no-index"];
+        args.extend(PATCH_OPTIONS);
+        args.extend(["--", "/dev/null", "./data.txt"]);
+        let expected = stdout(output(&repo, &args).unwrap(), true).unwrap();
+        assert!(String::from_utf8_lossy(&expected).contains("Binary files"));
+        let expected = parse_untracked(path.to_owned(), &expected);
+        assert_eq!(untracked_patch(&repo, path).result.unwrap(), expected);
+        #[cfg(target_os = "linux")]
+        {
+            let data = run_batch(&repo, "patch", &[(path, "", "force")]).unwrap();
+            assert_eq!(read_patch(&mut data.as_slice(), path).unwrap().result.unwrap(), expected);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2125,11 +2187,11 @@ mod tests {
         assert!(diff.files[1].untracked && diff.files[1].hunks.is_empty());
         assert!(diff.watch.is_empty());
 
-        let data = batch("patch", &[(name.as_path(), "", "force")], 1);
+        let data = batch("patch", &[(name.as_path(), "", "force")], 2);
         let patch = read_patch(&mut data.as_slice(), &name).unwrap();
         assert_eq!(patch.result.unwrap().added, 1);
         assert!(!patch.version.is_empty());
-        let data = batch("patches", &[(name.as_path(), "", "force")], 1);
+        let data = batch("patches", &[(name.as_path(), "", "force")], 2);
         let bulk_patch = read_patch_data(&mut data.as_slice(), &name).unwrap().unwrap();
         assert_eq!(bulk_patch.added, 1);
         let flow = batch("flow", &[], 2);
@@ -2145,7 +2207,7 @@ mod tests {
             PatchRequest { path: name, version: patch.version, open: true },
         ];
         let input = requests.each_ref().map(|request| (request.path.as_path(), request.version.as_str(), "open"));
-        let diff = parse_refresh(&batch("diff", &input, 7), true, &requests).unwrap().unwrap().diff.unwrap().unwrap();
+        let diff = parse_refresh(&batch("diff", &input, 8), true, &requests).unwrap().unwrap().diff.unwrap().unwrap();
         assert_eq!(diff.files.len(), 2);
         let [PatchUpdate::Loaded(failed), PatchUpdate::Loaded(updated)] = diff.patches.as_slice() else {
             panic!("expected two independent patch results");

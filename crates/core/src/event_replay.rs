@@ -2004,7 +2004,15 @@ pub fn touch_meta(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> 
     // Keep the cache in step with the disk write and with explicit save_meta calls.
     let mut touched = TOUCHED_META.lock().unwrap_or_else(|err| err.into_inner());
     if !updates_meta && touched.get(&path).is_some_and(|saved| saved.as_ref() == hint) {
-        return Ok(());
+        let check_exists = matches!(
+            &event.event,
+            AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Error { .. } | AgentEvent::Exited { .. }
+        );
+        if !check_exists || path.exists() {
+            return Ok(());
+        }
+        touched.remove(&path);
     }
     let previous = load_meta(base, &event.thread_id.0);
     let mut meta = previous.clone().unwrap_or_else(|| ThreadMeta {
@@ -2321,6 +2329,33 @@ mod tests {
             persist(base.path(), &delta, Some(&hint)).unwrap();
         }
         assert_eq!(META_READS.get(), reads);
+    }
+
+    #[test]
+    fn turn_boundary_restores_removed_meta_without_delta_reads() {
+        let base = tempfile::tempdir().unwrap();
+        let hint = MetaHint { agent: "claude".into(), cwd: Some("/project".into()), ..Default::default() };
+        let start = ev(1, AgentEvent::TurnStarted { turn_id: "turn".into() });
+        touch_meta(base.path(), &start, Some(&hint)).unwrap();
+        let path = meta_path(base.path(), &start.thread_id.0).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let reads = META_READS.get();
+        let delta = ev(2, AgentEvent::Delta {
+            turn_id: "turn".into(), item_id: "text".into(),
+            stream: DeltaStream::Message, text: "hello".into(),
+        });
+        persist(base.path(), &delta, Some(&hint)).unwrap();
+        assert_eq!(META_READS.get(), reads);
+        assert!(!path.exists());
+
+        let complete = ev(3, AgentEvent::TurnCompleted {
+            turn_id: "turn".into(), outcome: TurnOutcome::Completed,
+        });
+        persist(base.path(), &complete, Some(&hint)).unwrap();
+        let meta = load_meta(base.path(), &complete.thread_id.0).unwrap();
+        assert_eq!(meta.agent, hint.agent);
+        assert_eq!(meta.cwd, hint.cwd);
     }
 
     #[test]

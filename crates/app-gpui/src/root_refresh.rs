@@ -260,6 +260,26 @@ struct OwnedHistories {
 const OWNED_HISTORY_CACHE: usize = 48;
 
 impl OwnedHistories {
+    fn take_replay(&mut self, id: String, stamp: HistoryStamp) -> PendingOwnedReplay {
+        let old = self.entries.get_mut(&id);
+        let previous = old.as_ref().and_then(|entry| entry.last_event);
+        let history = old.filter(|entry| !entry.detail_advanced).and_then(|entry| entry.history.take());
+        PendingOwnedReplay { id, stamp, previous, history }
+    }
+
+    fn merge_replay(
+        &mut self, id: String, mut entry: OwnedEntry, deselect: bool,
+    ) -> Option<OwnedEntry> {
+        if deselect {
+            entry.history.as_mut().unwrap().deselect();
+        }
+        if let Some(old) = self.entries.get(&id) {
+            entry.used = entry.used.max(old.used);
+        }
+        // Keep the history cursor aligned with last_event for the next notice scan.
+        self.entries.insert(id, entry)
+    }
+
     fn trim(&mut self, limit: usize) -> usize {
         let mut retained: Vec<_> = self.entries.iter_mut()
             .filter(|(id, entry)| entry.history.is_some() && self.selected.as_ref() != Some(*id))
@@ -279,12 +299,22 @@ impl OwnedHistories {
 struct OwnedEntry {
     last_event: Option<(u64, u64)>,
     history: Option<History>,
+    detail_advanced: bool,
     stamp: HistoryStamp,
     summary: Session,
     reconnectable: bool,
     activity: Option<hisyocode_core::notify::Activity>,
     title_input: hisyocode_core::titles::Input,
     used: Instant,
+}
+
+impl OwnedEntry {
+    fn refresh_detail_history(&mut self, home: &Path, id: &str) -> Result<&mut History, String> {
+        let history = self.history.get_or_insert_with(|| History::new(home, id));
+        // A detail read can advance past events the watcher has yet to observe.
+        self.detail_advanced |= history.refresh()?;
+        Ok(history)
+    }
 }
 
 struct TitleJob {
@@ -384,6 +414,7 @@ impl PendingOwnedReplay {
             activity: history.activity(),
             title_input: history.title_input().clone(),
             history: Some(history),
+            detail_advanced: false,
             stamp,
             summary,
             reconnectable,
@@ -405,21 +436,15 @@ impl OwnedWatcher {
             let started = Instant::now();
             let ids = hisyocode_core::event_replay::list_thread_ids(&home);
             let stamps: Vec<_> = ids.iter().map(|id| HistoryStamp::read(&home, id, supervisor.as_ref())).collect();
-            let (pending, deleted, selected) = {
+            let (pending, deleted) = {
                 let mut cache = watched.lock().unwrap();
                 let before = cache.entries.len();
                 cache.entries.retain(|id, _| ids.binary_search(id).is_ok());
                 let deleted = before - cache.entries.len();
-                let pending: Vec<_> = ids.into_iter().zip(stamps).filter_map(|(id, stamp)| {
-                    let old = cache.entries.get_mut(&id);
-                    if old.as_ref().is_some_and(|entry| entry.stamp == stamp) {
-                        return None;
-                    }
-                    let previous = old.as_ref().and_then(|entry| entry.last_event);
-                    let history = old.and_then(|entry| entry.history.take());
-                    Some(PendingOwnedReplay { id, stamp, previous, history })
+                let pending: Vec<_> = ids.into_iter().zip(stamps).filter(|(id, stamp)| {
+                    cache.entries.get(id).is_none_or(|entry| &entry.stamp != stamp)
                 }).collect();
-                (pending, deleted, cache.selected.clone())
+                (pending, deleted)
             };
             let first_pass = std::mem::take(&mut first);
             if pending.is_empty() && !first_pass && deleted == 0 {
@@ -429,51 +454,47 @@ impl OwnedWatcher {
             let pending_count = pending.len();
             let notice_since = (!first_pass).then_some(started_at);
             let replay = |work: PendingOwnedReplay| work.replay(&home, supervisor.as_ref(), notice_since, started);
-            let results: Vec<_> = if pending_count < 4 {
-                pending.into_iter().map(replay).collect()
-            } else {
-                let worker_count = std::thread::available_parallelism().map_or(4, |n| n.get())
-                    .clamp(2, 6).min(pending_count);
-                let work: Vec<_> = pending.into_iter().map(|item| Mutex::new(Some(item))).collect();
-                let next = AtomicUsize::new(0);
-                std::thread::scope(|scope| {
-                    let workers: Vec<_> = (0..worker_count).map(|_| scope.spawn(|| {
-                        let mut results = Vec::new();
-                        while let Some(slot) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let item = slot.lock().unwrap().take().unwrap();
-                            results.push(replay(item));
-                        }
-                        results
-                    })).collect();
-                    workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
-                })
-            };
-
-            let mut cache = watched.lock().unwrap();
-            let mut replaced = Vec::new();
             let mut replayed = 0;
             let mut notices = Vec::new();
-            for (id, result) in results {
-                let deselect = selected.as_ref() == Some(&id) && cache.selected.as_ref() != Some(&id);
-                let old = cache.entries.get_mut(&id);
-                match result {
-                    OwnedReplayResult::Loaded(mut entry, thread_notices) => {
-                        replayed += 1;
-                        notices.extend(thread_notices);
-                        if deselect {
-                            entry.history.as_mut().unwrap().deselect();
-                        }
-                        if let Some(old) = old {
-                            // The detail loader may have rebuilt and selected a history during replay.
-                            if old.history.is_some() {
-                                std::mem::swap(&mut entry.history, &mut old.history);
+            let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 6);
+            let mut pending = pending.into_iter();
+            while pending.len() != 0 {
+                let (work, selected) = {
+                    let mut cache = watched.lock().unwrap();
+                    let work: Vec<_> = pending.by_ref().take(OWNED_HISTORY_CACHE)
+                        .map(|(id, stamp)| cache.take_replay(id, stamp)).collect();
+                    (work, cache.selected.clone())
+                };
+                let results: Vec<_> = if work.len() < 4 {
+                    work.into_iter().map(replay).collect()
+                } else {
+                    let worker_count = parallelism.min(work.len());
+                    let work: Vec<_> = work.into_iter().map(|item| Mutex::new(Some(item))).collect();
+                    let next = AtomicUsize::new(0);
+                    std::thread::scope(|scope| {
+                        let workers: Vec<_> = (0..worker_count).map(|_| scope.spawn(|| {
+                            let mut results = Vec::new();
+                            while let Some(slot) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                let item = slot.lock().unwrap().take().unwrap();
+                                results.push(replay(item));
                             }
-                            entry.used = entry.used.max(old.used);
+                            results
+                        })).collect();
+                        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
+                    })
+                };
+                let mut replaced = Vec::new();
+                let mut cache = watched.lock().unwrap();
+                for (id, result) in results {
+                    let deselect = selected.as_ref() == Some(&id) && cache.selected.as_ref() != Some(&id);
+                    match result {
+                        OwnedReplayResult::Loaded(entry, thread_notices) => {
+                            replayed += 1;
+                            notices.extend(thread_notices);
+                            replaced.extend(cache.merge_replay(id, entry, deselect));
                         }
-                        replaced.extend(cache.entries.insert(id, entry));
-                    }
-                    OwnedReplayResult::Failed(history) => {
-                        if let (Some(old), Some(mut history)) = (old, history) {
+                        OwnedReplayResult::Failed(Some(mut history)) => {
+                            let Some(old) = cache.entries.get_mut(&id) else { continue };
                             if old.history.is_none() {
                                 if deselect {
                                     history.deselect();
@@ -481,13 +502,17 @@ impl OwnedWatcher {
                                 old.history = Some(history);
                             }
                         }
+                        OwnedReplayResult::Failed(None) => {}
                     }
                 }
+                cache.trim(OWNED_HISTORY_CACHE);
+                drop(cache);
+                drop(replaced);
             }
-            cache.trim(OWNED_HISTORY_CACHE);
             if !first_pass && replayed == 0 && deleted == 0 {
                 return true;
             }
+            let cache = watched.lock().unwrap();
             let mut list = SessionList::new(Vec::with_capacity(cache.entries.len()));
             for entry in cache.entries.values() {
                 if entry.reconnectable {
@@ -504,7 +529,6 @@ impl OwnedWatcher {
                 list.push(entry.summary.clone());
             }
             drop(cache);
-            drop(replaced);
             hisyocode_core::dlog::kv("app.owned.load", &[
                 ("n", &list.sessions.len().to_string()),
                 ("pending", &pending_count.to_string()),
@@ -1054,10 +1078,9 @@ impl RootView {
                         }
                         let entry = cache.entries.get_mut(&thread)?;
                         entry.used = Instant::now();
-                        let history = entry.history.get_or_insert_with(|| History::new(&home, &thread));
                         // Windows runs this task inside a WinRT callback that cannot unwind.
                         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            history.refresh()?;
+                            let history = entry.refresh_detail_history(&home, &thread)?;
                             history.set_window(window)?;
                             let query = hisyocode_core::search::Query::parse(&find_query);
                             let archived_hits = history.search_archived(query).unwrap_or_else(|error| {
@@ -1078,6 +1101,7 @@ impl RootView {
                                 return None;
                             }
                         };
+                        let history = entry.history.as_mut().unwrap();
                         let (session, _) = session_list::finish_owned_thread(&home, &thread, session);
                         let usage = (!is_agy && session.parent.is_none())
                             .then(|| history.thread_usage());
@@ -4821,6 +4845,55 @@ mod owned_watch_tests {
         assert_eq!(rows(&deleted), expected_rows);
         assert!(deleted.turn_notices.is_empty());
         assert!(!watcher.histories.lock().unwrap().entries.contains_key(&ids[3].0));
+    }
+
+    #[test]
+    fn owned_watcher_reports_completion_read_by_detail_during_replay() {
+        use hisyocode_core::agent::TurnOutcome;
+        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-watcher-detail-race".into());
+        let append = |seq, event| event_replay::append(home.path(), &ThreadEvent {
+            thread_id: id.clone(), seq, at_ms: seq, event,
+        }).unwrap();
+        let stamp = || HistoryStamp::read(home.path(), &id.0, None);
+        let replay = |work: PendingOwnedReplay| {
+            let (_, OwnedReplayResult::Loaded(entry, notices)) =
+                work.replay(home.path(), None, Some(1), Instant::now())
+            else { panic!("expected replayed history") };
+            (entry, notices)
+        };
+        let cache = Mutex::new(OwnedHistories::default());
+        append(1, AgentEvent::Title { title: "thread".into() });
+        {
+            let mut cache = cache.lock().unwrap();
+            let (initial, _) = replay(cache.take_replay(id.0.clone(), stamp()));
+            cache.merge_replay(id.0.clone(), initial, false);
+        }
+        append(2, AgentEvent::TurnStarted { turn_id: "turn".into() });
+        let work = cache.lock().unwrap().take_replay(id.0.clone(), stamp());
+        let (entry, notices) = replay(work);
+        assert_eq!(entry.last_event, Some((2, 2)));
+        assert_eq!(notices.len(), 1);
+
+        append(3, AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed });
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut cache = cache.lock().unwrap();
+                let detail = cache.entries.get_mut(&id.0).unwrap().refresh_detail_history(home.path(), &id.0).unwrap();
+                assert_eq!(detail.summary(None).turns.last().unwrap().status, TurnStatus::Completed);
+            }).join().unwrap();
+        });
+        let mut cache = cache.lock().unwrap();
+        cache.merge_replay(id.0.clone(), entry, false);
+        let next_stamp = stamp();
+        assert!(cache.entries[&id.0].stamp != next_stamp);
+        let (latest, notices) = replay(cache.take_replay(id.0.clone(), next_stamp));
+        assert_eq!(latest.last_event, Some((3, 3)));
+        assert_eq!(notices, [(
+            ThreadKey::of(&latest.summary), (3, 3),
+            TurnNotice::new(TurnNoticeKind::Completed, Some("turn".into())),
+        )]);
     }
 
     #[test]
