@@ -392,8 +392,7 @@ pub fn button_shell(
             base.cursor_pointer()
                 .tab_index(0)
                 .focus_visible(move |style| style.border_color(rgb(theme.ring)))
-                .hover(move |style| style.bg(hover_bg).border_color(hover_border)
-                    .text_color(rgb(hover_text)).font_weight(FontWeight::MEDIUM).text_size(TEXT_SM))
+                .hover(move |style| style.bg(hover_bg).border_color(hover_border).text_color(rgb(hover_text)))
                 .active(move |style| style.bg(pressed)),
         )
     } else {
@@ -538,7 +537,8 @@ pub fn thread_info_float_surface(theme: Theme) -> Div {
         .border_color(rgb(theme.line_strong))
         .bg(gpui::rgba((theme.card << 8) | 0xD9))
         .text_color(rgb(theme.fg[0]))
-        .occlude())
+        .occlude()
+    )
 }
 
 /// ボタンと同じ大きさのアンカーに、メニューを独立してレイアウトする。
@@ -775,7 +775,7 @@ pub(crate) fn menu_row_shell(
     id: impl Into<ElementId>, enabled: bool, theme: Theme,
 ) -> Stateful<Div> {
     button_shell(id, ButtonVariant::Ghost, false, enabled, theme)
-        .w_full().px(theme::SP_2).justify_start().gap(theme::SP_2)
+        .w_full().flex_shrink_0().px(theme::SP_2).justify_start().gap(theme::SP_2)
 }
 
 pub fn favorite_icon(selected: bool, size: Pixels, color: u32) -> Svg {

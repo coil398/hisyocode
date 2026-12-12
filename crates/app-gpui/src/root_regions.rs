@@ -113,6 +113,7 @@ pub(super) struct WindowRegions {
     pub(super) transcript: AnyView,
     pub(super) sidebar: Entity<WindowRegion>,
     pub(super) right_panel: Entity<WindowRegion>,
+    pub(super) terminal: Entity<WindowRegion>,
 }
 
 pub(super) struct WindowRegion {
@@ -125,6 +126,7 @@ enum RegionKind {
     Transcript,
     Sidebar,
     RightPanel,
+    Terminal,
 }
 
 impl WindowRegions {
@@ -142,6 +144,7 @@ impl WindowRegions {
                 .cached(div().flex_1().w_full().min_w_0().min_h_0().style().clone()),
             sidebar: region(RegionKind::Sidebar),
             right_panel: region(RegionKind::RightPanel),
+            terminal: region(RegionKind::Terminal),
         }
     }
 }
@@ -185,6 +188,10 @@ impl Render for WindowRegion {
                         cx,
                     )
                     .into_any_element()
+                }
+                RegionKind::Terminal => {
+                    let _span = ui_diagnostics::span("render.terminal");
+                    root.render_project_terminal(window, cx)
                 }
                 RegionKind::RightPanel => {
                     let _span = ui_diagnostics::span("render.right_panel");
@@ -240,6 +247,7 @@ impl RootView {
                 App::notify(cx, views.right_panel.entity_id());
             }
             right_panel_was_open = right_panel_open;
+            App::notify(cx, views.terminal.entity_id());
         })
         .detach();
     }
@@ -320,9 +328,12 @@ impl RootView {
         field: Option<InputField>,
         cx: &Context<Self>,
     ) -> gpui::EntityId {
-        if matches!(field, Some(InputField::Composer | InputField::Model)) && self.focus == Focus::Composer {
-            if let Some(views) = &self.window_regions {
-                return views.composer.entity_id();
+        if let Some(views) = &self.window_regions {
+            match (field, self.focus) {
+                (Some(InputField::Composer | InputField::Model), Focus::Composer) => return views.composer.entity_id(),
+                (Some(InputField::Terminal), Focus::Terminal)
+                | (Some(InputField::TerminalSearch), Focus::TerminalSearch) => return views.terminal.entity_id(),
+                _ => {}
             }
         }
         cx.entity_id()
@@ -331,6 +342,19 @@ impl RootView {
     pub(super) fn notify_text_input(&self, field: Option<InputField>, cx: &mut Context<Self>) {
         let view = self.input_view_id(field, cx);
         App::notify(cx, view);
+    }
+
+    pub(super) fn notify_sidebar_view(&self, cx: &mut Context<Self>) {
+        if let Some(views) = &self.window_regions {
+            App::notify(cx, views.sidebar.entity_id());
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn notify_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.request_sidebar_index(cx);
+        self.notify_sidebar_view(cx);
     }
 
     pub(super) fn notify_composer(&self, cx: &mut Context<Self>) {
@@ -345,9 +369,9 @@ impl RootView {
         }
     }
 
-    pub(super) fn notify_sidebar(&self, cx: &mut Context<Self>) {
+    pub(super) fn notify_terminal(&self, cx: &mut Context<Self>) {
         if let Some(views) = &self.window_regions {
-            App::notify(cx, views.sidebar.entity_id());
+            App::notify(cx, views.terminal.entity_id());
         } else {
             cx.notify();
         }

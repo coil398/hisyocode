@@ -2,11 +2,12 @@
 mod transport;
 mod view;
 
+use crate::agent::SlashCommand;
 use crate::dlog;
 use crate::reconnect::Backoff;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use transport::{Connection, Error, Frame, Rpc};
+use view::SlashOutput;
 
 pub use view::{filter_rows, sidebar_rows, sidebar_rows_slice, source_counts, Detail, DetailDisplay, Prompt, SessionRow};
 
@@ -103,6 +105,8 @@ pub struct Capabilities {
     list_cursor: bool,
     client_kind: bool,
     create_request_id: bool,
+    commands_catalog: bool,
+    slash_exec: bool,
 }
 
 impl Capabilities {
@@ -122,6 +126,8 @@ impl Capabilities {
             list_cursor: has("session-list-cursor-v1"),
             client_kind: has("client-identity-v1"),
             create_request_id: contains(&creation["parameters"], "request_id"),
+            commands_catalog: true,
+            slash_exec: true,
         }
     }
 
@@ -137,6 +143,8 @@ impl Capabilities {
             "session.transcript" => self.transcript = false,
             "session.active_list" => self.active_list = false,
             "session.events.since" => self.replay = false,
+            "commands.catalog" => self.commands_catalog = false,
+            "slash.exec" => self.slash_exec = false,
             _ => {}
         }
     }
@@ -191,6 +199,8 @@ pub enum Update<T = DetailDisplay> {
     TurnStarted { id: String, at: u64, seq: u64 },
     Detail(Box<T>),
     Created { id: String, generation: u64 },
+    Commands { selection: Option<(String, u64)>, commands: Vec<SlashCommand> },
+    Prefill { session: String, original: String, text: String },
     Accepted { session: String, text: String, voice: Option<u64> },
     SubmitFailed { voice: Option<u64>, reason: String },
     Error(String),
@@ -288,6 +298,7 @@ fn run<T>(
     let began = Instant::now();
     let mut retry = Retry::default();
     let mut selected = None;
+    let mut slash_outputs = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
         while !stop.load(Ordering::Relaxed) && !retry.remaining(began.elapsed()).is_zero() {
             match actions.recv_timeout(
@@ -323,6 +334,7 @@ fn run<T>(
         let error = match Connection::open(&config, stop) {
             Ok(mut connection) => {
                 let mut peer = Peer::new(&mut connection.rpc, stop, &updates, prepare_detail);
+                peer.slash_outputs = std::mem::take(&mut slash_outputs);
                 let result = peer.initialize().and_then(|()| {
                     connected_at = Some(began.elapsed());
                     let _ = updates.send(Update::Status(Status::Connected(connection.version)));
@@ -342,6 +354,7 @@ fn run<T>(
                     }
                     peer.run(&actions, &mut selected)
                 });
+                slash_outputs = peer.slash_outputs;
                 match result {
                     Ok(()) => break,
                     Err(error) => error,
@@ -366,6 +379,19 @@ fn run<T>(
     }
 }
 
+enum PendingSubmission {
+    Prompt { session: String, original_text: String, display_text: String, replace_display: bool, voice: Option<u64> },
+    SlashExec(SlashSubmission),
+    CommandDispatch(SlashSubmission),
+}
+
+struct SlashSubmission {
+    session: String,
+    original_text: String,
+    command: String,
+    redirects: u8,
+}
+
 struct Peer<'a, T> {
     rpc: &'a mut Rpc,
     stop: &'a AtomicBool,
@@ -373,12 +399,14 @@ struct Peer<'a, T> {
     prepare_detail: fn(DetailDisplay) -> T,
     caps: Capabilities,
     rows: HashMap<String, SessionRow>,
-    submissions: HashMap<u64, (String, String, Option<u64>)>,
+    submissions: HashMap<u64, PendingSubmission>,
+    slash_outputs: HashMap<String, Vec<SlashOutput>>,
     detail: Option<Detail>,
     selection_generation: u64,
     ready: bool,
     profile: String,
     refresh_list: bool,
+    refresh_commands: bool,
     detail_dirty: bool,
     last_detail: Instant,
     activity_seq: u64,
@@ -399,11 +427,13 @@ impl<'a, T> Peer<'a, T> {
             caps: Capabilities::default(),
             rows: HashMap::new(),
             submissions: HashMap::new(),
+            slash_outputs: HashMap::new(),
             detail: None,
             selection_generation: 0,
             ready: false,
             profile: String::new(),
             refresh_list: false,
+            refresh_commands: false,
             detail_dirty: false,
             last_detail: Instant::now(),
             activity_seq: 0,
@@ -437,7 +467,8 @@ impl<'a, T> Peer<'a, T> {
             }
         }
         self.update(Update::Capabilities(self.caps.clone()));
-        self.refresh_sessions(true)
+        self.refresh_sessions(true)?;
+        self.load_commands(None)
     }
 
     fn run(
@@ -455,6 +486,9 @@ impl<'a, T> Peer<'a, T> {
             while let Ok(action) = actions.try_recv() {
                 let result = self.action(action, selected);
                 self.report(result)?;
+            }
+            if std::mem::take(&mut self.refresh_commands) {
+                self.load_commands(selected.as_ref())?;
             }
             let now = Instant::now();
             if std::mem::take(&mut self.refresh_list) || now >= next_live {
@@ -553,7 +587,10 @@ impl<'a, T> Peer<'a, T> {
     fn publish_detail(&mut self) {
         self.detail_dirty = false;
         self.last_detail = Instant::now();
-        if let Some(detail) = &self.detail {
+        if let Some(detail) = &mut self.detail {
+            if let Some(outputs) = self.slash_outputs.get(&detail.id) {
+                detail.sync_slash_outputs(outputs);
+            }
             let detail = detail.display(self.selection_generation);
             self.update(Update::Detail(Box::new((self.prepare_detail)(detail))));
         }
@@ -643,6 +680,44 @@ impl<'a, T> Peer<'a, T> {
         Ok(())
     }
 
+    fn load_commands(&mut self, selection: Option<&(String, u64)>) -> Result<(), Error> {
+        if !self.caps.commands_catalog {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let session = selection.map(|(id, _)| id.as_str());
+        let params = session.map_or_else(|| json!({}), |id| json!({"session_id":id}));
+        let commands = match self.call("commands.catalog", params) {
+            Ok(catalog) => {
+                let mut seen = HashSet::new();
+                let commands: Vec<_> = values(&catalog["pairs"]).filter_map(|pair| {
+                    let key = pair[0].as_str()?;
+                    let name = key.strip_prefix('/')?;
+                    if name.is_empty() || matches!(catalog["commands"][key]["desktop"].as_str(),
+                        Some("terminal" | "composer-voice" | "settings" | "messaging"))
+                        || !seen.insert(name.to_lowercase())
+                    {
+                        return None;
+                    }
+                    Some(SlashCommand {
+                        name: name.into(),
+                        description: pair[1].as_str().unwrap_or_default().into(),
+                    })
+                }).collect();
+                dlog::kv("hermes_commands_loaded", &[
+                    ("session", session.unwrap_or_default()),
+                    ("count", &commands.len().to_string()),
+                    ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+                ]);
+                commands
+            }
+            Err(Error::Rpc(_)) => Vec::new(), // The refusal is logged by call().
+            Err(error) => return Err(error),
+        };
+        self.update(Update::Commands { selection: selection.cloned(), commands });
+        Ok(())
+    }
+
     fn action(&mut self, action: Action, selected: &mut Option<(String, u64)>) -> Result<(), Error> {
         match action {
             Action::Open { id, generation } => {
@@ -660,6 +735,7 @@ impl<'a, T> Peer<'a, T> {
                 if self.caps.submit || self.caps.interrupt || self.caps.replay {
                     self.attach(&id)?;
                 }
+                self.load_commands(selected.as_ref())?;
             }
             Action::Close => {
                 *selected = None;
@@ -675,6 +751,7 @@ impl<'a, T> Peer<'a, T> {
                 if self.detail.is_some() && self.caps.transcript {
                     self.history(false)?;
                 }
+                self.load_commands(selected.as_ref())?;
             }
             Action::Create { generation } if self.caps.create => {
                 let mut params =
@@ -690,23 +767,32 @@ impl<'a, T> Peer<'a, T> {
                 detail.snapshot(&reply);
                 self.detail = Some(detail);
                 self.selection_generation = generation;
-                self.update(Update::Created { id, generation });
+                self.update(Update::Created { id: id.clone(), generation });
                 self.publish_detail();
                 if self.caps.transcript {
                     self.history(false)?;
                 }
                 self.refresh_list = true;
+                self.load_commands(selected.as_ref())?;
             }
             Action::Submit { session, text, voice } => {
-                let result = if self.caps.submit && self.is_open(&session) {
-                    self.attach(&session).and_then(|()| self.rpc.send("prompt.submit", json!({
-                        "session_id":session, "submission_id":uuid::Uuid::new_v4().to_string(), "text":text,
-                    })))
-                } else {
-                    Err(Error::Rpc(-32601))
-                };
+                let result = (|| {
+                    if !self.caps.submit || !self.is_open(&session) {
+                        return Err(Error::Rpc(-32601));
+                    }
+                    self.attach(&session)?;
+                    if let Some(command) = text.trim().strip_prefix('/').filter(|command| {
+                        let (name, _) = slash_parts(command);
+                        voice.is_none() && self.caps.slash_exec && !name.is_empty() && !name.contains('/')
+                    }) {
+                        let command = command.to_owned();
+                        self.send_slash(SlashSubmission { session, original_text: text, command, redirects: 0 })
+                    } else {
+                        self.send_prompt(session, text.clone(), text.clone(), text, voice)
+                    }
+                })();
                 match result {
-                    Ok(id) => { self.submissions.insert(id, (session, text, voice)); }
+                    Ok(()) => {}
                     Err(error @ Error::Rpc(_)) => self.update(Update::SubmitFailed { voice, reason: error.label().into() }),
                     Err(error) => return Err(error),
                 }
@@ -872,6 +958,85 @@ impl<'a, T> Peer<'a, T> {
         });
     }
 
+    fn send_prompt(&mut self, session: String, original_text: String, display_text: String, text: String, voice: Option<u64>) -> Result<(), Error> {
+        let replace_display = display_text != text;
+        let id = self.rpc.send("prompt.submit", json!({
+            "session_id":session, "submission_id":uuid::Uuid::new_v4().to_string(), "text":text,
+        }))?;
+        self.submissions.insert(id, PendingSubmission::Prompt { session, original_text, display_text, replace_display, voice });
+        Ok(())
+    }
+
+    fn send_slash(&mut self, slash: SlashSubmission) -> Result<(), Error> {
+        let id = self.rpc.send("slash.exec", json!({"session_id":slash.session,"command":slash.command}))?;
+        self.submissions.insert(id, PendingSubmission::SlashExec(slash));
+        Ok(())
+    }
+
+    fn handle_slash_result(&mut self, mut slash: SlashSubmission, result: Value) -> Result<(), Error> {
+        let notice = string(&result["notice"]).map(|text| view::strip_ansi(&text));
+        let message = string(&result["message"]);
+        let kind = result["type"].as_str().unwrap_or_default();
+        if result["confirm_required"] != true && kind == "alias" && slash.redirects < 2 {
+            if let Some(target) = result["target"].as_str().map(|text| text.trim_start_matches('/')).filter(|text| !text.is_empty()) {
+                let (_, arg) = slash_parts(&slash.command);
+                slash.command = if arg.is_empty() { target.to_owned() } else { format!("{target} {arg}") };
+                slash.redirects += 1;
+                return self.send_slash(slash);
+            }
+        }
+
+        let SlashSubmission { session, original_text, .. } = slash;
+        if result["confirm_required"] != true {
+            match kind {
+                "skill" | "send" | "prefill" => {
+                    if let Some(notice) = notice.filter(|text| !text.trim().is_empty()) {
+                        self.record_slash_output(&session, None, notice);
+                    }
+                    if let Some(message) = message.filter(|text| !text.trim().is_empty()) {
+                        if kind == "prefill" {
+                            self.update(Update::Prefill { session, original: original_text, text: message });
+                            return Ok(());
+                        }
+                        let display = string(&result["display"]).unwrap_or_else(|| original_text.clone());
+                        return self.send_prompt(session, original_text, display, message, None);
+                    }
+                    self.update(Update::SubmitFailed {
+                        voice: None,
+                        reason: "Hermes のコマンドから入力文を受け取れませんでした".into(),
+                    });
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        let body = string(&result["output"]).or_else(|| string(&result["confirm_message"])).or(notice);
+        let output = string(&result["warning"]).into_iter().chain(body)
+            .map(|text| view::strip_ansi(&text))
+            .filter(|text| !text.trim().is_empty()).collect::<Vec<_>>().join("\n");
+        let output = if output.is_empty() { "(出力なし)".into() } else { output };
+        self.record_slash_output(&session, Some(original_text.clone()), output);
+        self.refresh_list = true;
+        self.update(Update::Accepted { session, text: original_text, voice: None });
+        Ok(())
+    }
+
+    fn record_slash_output(&mut self, session: &str, user: Option<String>, output: String) {
+        self.slash_outputs.entry(session.to_owned()).or_default().push(SlashOutput { user, text: output });
+        if self.is_open(session) {
+            self.publish_detail();
+        }
+    }
+
+    fn submission_error(&self, method: &str, code: i64, message: Option<String>) {
+        dlog::kv("hermes_rpc_refused", &[("method", method), ("code", &code.to_string())]);
+        self.update(Update::SubmitFailed {
+            voice: None,
+            reason: message.unwrap_or_else(|| Error::Rpc(code).label().into()),
+        });
+    }
+
     fn frame(&mut self, frame: Frame) -> Result<(), Error> {
         match frame {
             Frame::Event(event) => {
@@ -888,6 +1053,9 @@ impl<'a, T> Peer<'a, T> {
                         && profile != self.rpc.profile_name()
                 }) {
                     return Ok(());
+                }
+                if kind == "skills.changed" {
+                    self.refresh_commands = true;
                 }
                 let payload = &event["payload"];
                 let id = event["session_id"]
@@ -953,17 +1121,17 @@ impl<'a, T> Peer<'a, T> {
                 self.rpc.response(&id, None)?;
             }
             Frame::Reply { id, result, message } => {
-                let Some((session, text, voice)) = self.submissions.remove(&id) else { return Ok(()) };
-                match result {
-                    Ok(receipt) => {
+                let Some(submission) = self.submissions.remove(&id) else { return Ok(()) };
+                match (submission, result) {
+                    (PendingSubmission::Prompt { session, original_text, display_text, replace_display, voice }, Ok(receipt)) => {
                         if let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == session) {
-                            detail.admitted(&receipt, &text);
+                            detail.admitted(&receipt, &display_text, replace_display);
                             self.publish_detail();
                         }
                         self.refresh_list = true;
-                        self.update(Update::Accepted { session, text, voice });
+                        self.update(Update::Accepted { session, text: original_text, voice });
                     }
-                    Err(code) => {
+                    (PendingSubmission::Prompt { voice, .. }, Err(code)) => {
                         if code == -32601 {
                             self.caps.disable("prompt.submit");
                             self.update(Update::Capabilities(self.caps.clone()));
@@ -974,11 +1142,38 @@ impl<'a, T> Peer<'a, T> {
                             reason: message.unwrap_or_else(|| Error::Rpc(code).label().into()),
                         });
                     }
+                    (PendingSubmission::SlashExec(slash), Err(-32601)) => {
+                        dlog::kv("hermes_slash_fallback", &[("session", &slash.session), ("code", "-32601")]);
+                        self.caps.disable("slash.exec");
+                        self.update(Update::Capabilities(self.caps.clone()));
+                        let text = slash.original_text;
+                        self.send_prompt(slash.session, text.clone(), text.clone(), text, None)?;
+                    }
+                    (PendingSubmission::SlashExec(slash), Err(4018)) => {
+                        let (name, arg) = slash_parts(&slash.command);
+                        let id = self.rpc.send("command.dispatch", json!({
+                            "session_id":slash.session, "name":name.to_lowercase(), "arg":arg,
+                        }))?;
+                        self.submissions.insert(id, PendingSubmission::CommandDispatch(slash));
+                    }
+                    (PendingSubmission::SlashExec(slash) | PendingSubmission::CommandDispatch(slash), Ok(result)) => {
+                        self.handle_slash_result(slash, result)?;
+                    }
+                    (PendingSubmission::SlashExec(_), Err(code)) => {
+                        self.submission_error("slash.exec", code, message);
+                    }
+                    (PendingSubmission::CommandDispatch(_), Err(code)) => {
+                        self.submission_error("command.dispatch", code, message);
+                    }
                 }
             }
         }
         Ok(())
     }
+}
+
+fn slash_parts(command: &str) -> (&str, &str) {
+    command.split_once(char::is_whitespace).map_or((command, ""), |(name, arg)| (name, arg.trim()))
 }
 
 fn client_identity(kind: bool) -> Value {

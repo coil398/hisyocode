@@ -1719,12 +1719,14 @@ fn message_footer(
         });
     div().flex().w_full().min_w(px(0.)).items_center().justify_end().gap_2()
         .when(has_actions, |row| row.h(crate::theme::CONTROL_SM_H))
-        .when_some(meta, |row, meta| row.child(div().id(SharedString::from(format!("message-meta-{turn}-{item_index}")))
-            .flex_shrink_0().whitespace_nowrap()
-            .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2]))
-            .debug_selector(|| "transcript-message-meta".into())
-            .when_some(meta.detail, |label, detail| label.tooltip(crate::theme::tooltip(detail)))
-            .child(meta.label)))
+        .when_some(meta, |row, meta| row.child(div().flex_shrink_0().invisible()
+            .group_hover(group.clone(), |style| style.visible())
+            .child(div().id(SharedString::from(format!("message-meta-{turn}-{item_index}")))
+                .whitespace_nowrap()
+                .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2]))
+                .debug_selector(|| "transcript-message-meta".into())
+                .when_some(meta.detail, |label, detail| label.tooltip(crate::theme::tooltip(detail)))
+                .child(meta.label))))
         .when(interrupted, |row| row.child(div().text_size(crate::theme::TEXT_MICRO)
             .text_color(rgb(theme.fg[2])).child("中断")
             .debug_selector(|| "transcript-message-interrupted".into())))
@@ -2831,5 +2833,36 @@ mod tool_filter_tests {
             assert_eq!(cx.debug_bounds("user-message-bubble").is_some(), expected);
             drop(view);
         }
+    }
+
+    #[gpui::test]
+    fn message_meta_is_visible_only_while_hovering_a_message(cx: &mut gpui::TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, _| {
+            let mut session = crate::root::test_session("message-meta-hover", "会話", TurnStatus::Completed);
+            let turn = &mut session.turns[0];
+            turn.started_at = Some(1_000);
+            turn.completed_at = Some(2_000);
+            turn.items = vec![
+                TurnItem::UserMessage { text: "質問".into() },
+                TurnItem::AssistantMessage { text: "回答".into() },
+            ];
+            let mut root = crate::root::RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(720.)));
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-message-meta").is_none());
+
+        let user = cx.debug_bounds("user-message-bubble").unwrap();
+        cx.simulate_mouse_move(user.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-message-meta").is_some());
+
+        let assistant = cx.debug_bounds("assistant-message").unwrap();
+        cx.simulate_mouse_move(assistant.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-message-meta").is_some());
     }
 }

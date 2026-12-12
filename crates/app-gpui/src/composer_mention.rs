@@ -88,7 +88,7 @@ impl RootView {
     }
 
     pub(super) fn hash_mention_query(&self) -> Option<(Range<usize>, &str)> {
-        if !self.slash_keys_active() || self.is_composing() {
+        if !self.slash_keys_active() || self.is_composing() || self.displaying_hermes() {
             return None;
         }
         let caret = self.composer_caret();

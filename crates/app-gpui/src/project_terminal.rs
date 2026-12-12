@@ -1,12 +1,13 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, outline, point, px, rgb, size, Animation, AnimationExt, App, Bounds, ClickEvent, Context, CursorStyle,
+    canvas, div, fill, outline, point, px, rgb, size, Animation, AnimationExt, Bounds, ClickEvent, Context, CursorStyle,
     FontFeatures, FontStyle, FontWeight, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
     Point, ScrollWheelEvent, StrikethroughStyle, TextRun, UnderlineStyle, Window,
 };
@@ -151,6 +152,7 @@ pub(super) struct ProjectTerminals {
     closing: BTreeSet<usize>,
     pub(super) search: Option<TermSearch>,
     menu: Option<TerminalMenu>,
+    cell_size: Cell<Option<CellMetrics>>,
 }
 
 /// 出力の検索バー。開いているタブの出力を探す。
@@ -214,11 +216,26 @@ struct Split {
     second: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TerminalUpdate {
+    None,
+    TerminalOnly,
+    Root,
+}
+
+impl From<bool> for TerminalUpdate {
+    fn from(changed: bool) -> Self {
+        if changed { Self::Root } else { Self::None }
+    }
+}
+
 struct Tab {
     id: usize,
     title: String,
     worker: Handle,
     grid: Grid,
+    frame_pending: bool,
+    paint_cache: PaintCache,
     starting: Option<TabStart>,
     colors: Option<(u32, u32)>,
     selecting: bool,
@@ -244,6 +261,8 @@ impl Panel {
             title,
             worker,
             grid: Grid::default(),
+            frame_pending: false,
+            paint_cache: PaintCache::default(),
             starting,
             colors: None,
             selecting: false,
@@ -1040,24 +1059,27 @@ impl RootView {
 
     pub fn apply_terminal_updates(&mut self, cx: &mut Context<Self>) -> bool {
         let _span = crate::ui_diagnostics::span("terminal.apply");
-        let changed = self.drain_terminal_updates(|text| {
+        let update = self.drain_terminal_updates(|text| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         });
         if !self.desktop_services || self.unread.focused || !self.visible_tab_ids().is_empty() {
             self.request_terminal_frames();
         }
-        changed
-    }
-
-    fn drain_terminal_updates(&mut self, mut copy: impl FnMut(String)) -> bool {
-        let mut changed = false;
-        while let Ok(message) = self.terminal_workers.events.try_recv() {
-            changed |= self.apply_terminal_update(message, &mut copy);
+        if update == TerminalUpdate::TerminalOnly {
+            self.notify_terminal(cx);
         }
-        changed
+        update == TerminalUpdate::Root
     }
 
-    fn request_terminal_frames(&mut self) {
+    fn drain_terminal_updates(&mut self, mut copy: impl FnMut(String)) -> TerminalUpdate {
+        let mut update = TerminalUpdate::None;
+        while let Ok(message) = self.terminal_workers.events.try_recv() {
+            update = update.max(self.apply_terminal_update(message, &mut copy));
+        }
+        update
+    }
+
+    pub(super) fn request_terminal_frames(&mut self) {
         if !self.settings.open && !self.usage_page.open {
             for id in self.visible_tab_ids() {
                 if let Some(tab) = self.terminal_tab_mut(id) {
@@ -1084,24 +1106,25 @@ impl RootView {
         }
     }
 
-    fn apply_terminal_update(&mut self, message: Message, copy: impl FnOnce(String)) -> bool {
+    fn apply_terminal_update(&mut self, message: Message, copy: impl FnOnce(String)) -> TerminalUpdate {
         match message.target {
             Target::Panel(key, id) => {
                 if let Event::Closed(result) = message.event {
                     if self.project_terminals.closing.remove(&id) {
                         if let Err(error) = result {
                             self.last_error = Some(error);
-                            return true;
+                            return TerminalUpdate::Root;
                         }
                     }
-                    return false;
+                    return TerminalUpdate::None;
                 }
-                let visible = self.visible_tab_ids().contains(&id);
+                let visible = !self.settings.open && !self.usage_page.open && self.visible_tab_ids().contains(&id);
+                let event_driven = self.terminal_workers.event_driven;
                 let Some(panel) = self.project_terminals.panel_mut(key.as_deref()) else {
-                    return false;
+                    return TerminalUpdate::None;
                 };
                 let Some(index) = panel.tabs.iter().position(|tab| tab.id == id) else {
-                    return false;
+                    return TerminalUpdate::None;
                 };
                 let tab = &mut panel.tabs[index];
                 match message.event {
@@ -1130,32 +1153,38 @@ impl RootView {
                         self.last_error = Some(error);
                     }
                     Event::Frame(frame) => {
-                        tab.worker.drew();
+                        tab.frame_pending = visible && event_driven && matches!(frame, Frame::Grid(_));
+                        if !tab.frame_pending {
+                            tab.worker.drew();
+                        }
                         if let Frame::Grid(patch) = frame {
                             tab.grid.apply(patch);
-                            return visible;
+                            if visible {
+                                return TerminalUpdate::TerminalOnly;
+                            }
                         }
-                        return false;
+                        return TerminalUpdate::None;
                     }
                     Event::Error(error) => self.last_error = Some(error),
                     Event::Selection(Some(text)) if visible => {
                         copy(text);
-                        return false;
+                        return TerminalUpdate::None;
                     }
-                    Event::Excerpt(result) if visible => return self.finish_terminal_excerpt(result),
+                    Event::Excerpt(result) if visible => return self.finish_terminal_excerpt(result).into(),
                     Event::Search { status, invalid } => {
                         let Some(search) = self.project_terminals.search.as_mut().filter(|search| search.tab_id == id) else {
-                            return false;
+                            return TerminalUpdate::None;
                         };
                         search.status = status;
                         search.invalid = invalid;
+                        return TerminalUpdate::TerminalOnly;
                     }
                     Event::Link(link) if visible => {
                         self.open_terminal_link(link);
                     }
-                    _ => return false,
+                    _ => return TerminalUpdate::None,
                 }
-                true
+                TerminalUpdate::Root
             }
             Target::Login(id) => {
                 let visible = self.active_login_terminal_ref().is_some_and(|terminal| terminal.id == id);
@@ -1203,26 +1232,26 @@ impl RootView {
                         terminal.worker.drew();
                         if let Frame::Login(patch) = frame {
                             patch.apply(&mut terminal.lines);
-                            return true;
+                            return TerminalUpdate::Root;
                         }
-                        return false;
+                        return TerminalUpdate::None;
                     }
                     Event::Frame(frame) => {
                         // Keep the diff base in sync when a request completes after switching away.
                         let Some(terminal) = self.login_terminals.values_mut().find(|terminal| terminal.id == id) else {
-                            return false;
+                            return TerminalUpdate::None;
                         };
                         terminal.worker.drew();
                         if let Frame::Login(patch) = frame {
                             patch.apply(&mut terminal.lines);
                         }
-                        return false;
+                        return TerminalUpdate::None;
                     }
                     Event::Error(error) if visible => self.last_error = Some(error),
-                    Event::Excerpt(result) if visible => return self.finish_terminal_excerpt(result),
-                    _ => return account_finished,
+                    Event::Excerpt(result) if visible => return self.finish_terminal_excerpt(result).into(),
+                    _ => return account_finished.into(),
                 }
-                true
+                TerminalUpdate::Root
             }
         }
     }
@@ -1248,6 +1277,7 @@ impl RootView {
             return;
         };
         let key = project.map(|project| project.key());
+        let cell = cached_cell_size(&self.project_terminals.cell_size, window);
         let Some(panel) = self.project_terminals.panel_mut(key.as_deref()) else {
             return;
         };
@@ -1273,7 +1303,6 @@ impl RootView {
         let layout = (size(width, height), rem);
         for tab in panel.tabs.iter_mut().filter(|tab| ids.contains(&tab.id)) {
             let new_size = (width > px(0.) && tab.size != Some(layout)).then(|| {
-                let cell = cell_size(window);
                 let cols = (width / cell.width).floor().clamp(2., 32767.) as u16;
                 let rows = (height / cell.height).floor().clamp(1., 32767.) as u16;
                 tab.size = Some(layout);
@@ -1444,11 +1473,12 @@ impl RootView {
                                                         .panel_mut(key.as_deref())
                                                     {
                                                         if panel.tabs.iter().any(|item| item.id == tab_id) {
+                                                            let focus_changed = this.focus != Focus::Terminal;
                                                             panel.select(tab_id);
                                                             this.project_terminals.menu = None;
                                                             this.focus = Focus::Terminal;
                                                             this.ensure_focus(cx).focus(window);
-                                                            cx.notify();
+                                                            if focus_changed { cx.notify(); } else { this.notify_terminal(cx); }
                                                         }
                                                     }
                                                 },
@@ -1573,7 +1603,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::current();
-        let cell = cell_size(window);
+        let cell = cached_cell_size(&self.project_terminals.cell_size, window);
         let cursor_col = tab.grid.style.map_or(0, |style| style.cursor.col);
         let cursor_row = tab.grid.style.map_or(0, |style| style.cursor.row.max(0));
         let tab_id = tab.id;
@@ -1614,8 +1644,10 @@ impl RootView {
             }))
             .on_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 if this.terminal_tab_mut(tab_id).is_some() {
+                    let focus_changed = this.focus != Focus::Terminal;
+                    let pane_changed = this.visible_project_terminal().is_some_and(|(_, tab)| tab.id != tab_id);
                     this.focus_terminal_pane(tab_id);
-                    this.project_terminals.menu = None;
+                    let menu_closed = this.project_terminals.menu.take().is_some();
                     let Some(tab) = this.terminal_tab_mut(tab_id) else { return };
                     let (row, col, right) = mouse_cell(event.position, mouse_down_bounds.get(), cell);
                     if event.button == MouseButton::Left && event.modifiers.secondary() && !reporting {
@@ -1630,7 +1662,11 @@ impl RootView {
                     }
                     this.focus = Focus::Terminal;
                     this.ensure_focus(cx).focus(window);
-                    cx.notify();
+                    if focus_changed {
+                        cx.notify();
+                    } else if pane_changed || menu_closed {
+                        this.notify_terminal(cx);
+                    }
                 }
             }))
             .when(reporting, |grid| grid.capture_any_mouse_up(cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
@@ -1686,9 +1722,16 @@ impl RootView {
                     move |bounds, _, _| prepaint_bounds.set(bounds)
                 },
                 move |bounds, (), window, cx| {
-                    entity.update(cx, |root, cx| {
-                        if let Some(tab) = root.visible_tab(tab_id) {
-                            paint_grid(&tab.grid, theme, focused, bounds, cell, window, cx);
+                    entity.update(cx, |root, _| {
+                        let pace_by_paint = !root.desktop_services || root.unread.focused;
+                        if let Some(tab) = root.terminal_tab_mut(tab_id) {
+                            paint_grid(&tab.grid, &mut tab.paint_cache, theme, focused, bounds, cell, window);
+                            if std::mem::take(&mut tab.frame_pending) {
+                                tab.worker.drew();
+                            }
+                            if pace_by_paint {
+                                tab.worker.draw();
+                            }
                         }
                     });
                 },
@@ -1795,10 +1838,6 @@ impl RootView {
             .into_any_element()
     }
 
-    fn visible_tab(&self, id: usize) -> Option<&Tab> {
-        let (panel, _) = self.visible_project_terminal()?;
-        panel.visible_ids().contains(&id).then(|| panel.tabs.iter().find(|tab| tab.id == id)).flatten()
-    }
 }
 
 impl RootView {
@@ -1842,7 +1881,7 @@ impl RootView {
                     menu.actions = actions;
                     menu.default = menu.default.take().or(fallback);
                     menu.loading = false;
-                    cx.notify();
+                    root.notify_terminal(cx);
                 }
             });
         }).detach();
@@ -1894,7 +1933,7 @@ impl RootView {
             .relative()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.toggle_terminal_menu(cx);
-                cx.notify();
+                this.notify_terminal(cx);
             }));
         let Some(menu) = self.project_terminals.menu.as_ref().filter(|_| open) else {
             return button.into_any_element();
@@ -2085,28 +2124,28 @@ impl RootView {
         let case_button = ui::compact_button("terminal-search-case", "Aa", ButtonVariant::Ghost, search.options.case_sensitive, true, theme)
             .font_family(crate::theme::font_mono())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                let focus_changed = this.focus != Focus::TerminalSearch;
                 this.toggle_terminal_search_option(false);
                 this.focus = Focus::TerminalSearch;
                 this.ensure_focus(cx).focus(window);
-                cx.notify();
+                if focus_changed { cx.notify(); } else { this.notify_terminal(cx); }
             }));
         let regex_button = ui::compact_button("terminal-search-regex", ".*", ButtonVariant::Ghost, search.options.regex, true, theme)
             .font_family(crate::theme::font_mono())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                let focus_changed = this.focus != Focus::TerminalSearch;
                 this.toggle_terminal_search_option(true);
                 this.focus = Focus::TerminalSearch;
                 this.ensure_focus(cx).focus(window);
-                cx.notify();
+                if focus_changed { cx.notify(); } else { this.notify_terminal(cx); }
             }));
         let previous = ui::icon_button("terminal-search-prev", Icon::ArrowUp, "前の一致", ButtonVariant::Ghost, false, true, theme)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
                 this.step_terminal_search(false);
-                cx.notify();
             }));
         let next = ui::icon_button("terminal-search-next", Icon::ArrowDown, "次の一致", ButtonVariant::Ghost, false, true, theme)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
                 this.step_terminal_search(true);
-                cx.notify();
             }));
         ui::popover_surface(theme)
             .id("terminal-search")
@@ -2129,9 +2168,11 @@ impl RootView {
                         &self.text_input, InputField::TerminalSearch, &search.query, "検索", cx,
                     ).flex_1().min_w_0())
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                        this.focus = Focus::TerminalSearch;
-                        this.ensure_focus(cx).focus(window);
-                        cx.notify();
+                        if this.focus != Focus::TerminalSearch {
+                            this.focus = Focus::TerminalSearch;
+                            this.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        }
                     })),
             )
             .children(status.map(|(text, color)| {
@@ -2290,13 +2331,22 @@ fn mouse_cell(position: Point<Pixels>, bounds: Bounds<Pixels>, cell: gpui::Size<
     (y as usize, x as usize, x.fract() >= 0.5)
 }
 
-fn cell_size(window: &Window) -> gpui::Size<Pixels> {
+type CellMetrics = ((Pixels, Pixels), gpui::Size<Pixels>);
+
+fn cached_cell_size(cache: &Cell<Option<CellMetrics>>, window: &Window) -> gpui::Size<Pixels> {
+    let rem = window.rem_size();
+    let font_size = TEXT_XS.to_pixels(rem);
+    let key = (font_size, rem);
+    if let Some((_, cell)) = cache.get().filter(|(cached_key, _)| *cached_key == key) {
+        return cell;
+    }
     let text = window.text_system();
     let font = text.resolve_font(&gpui::font(terminal_font()));
-    let rem = window.rem_size();
-    let width = text.advance(font, TEXT_XS.to_pixels(rem), 'M')
+    let width = text.advance(font, font_size, 'M')
         .map_or_else(|_| text_units(7.2).to_pixels(rem), |size| size.width.max(px(1.)));
-    size(width, ROW_HEIGHT.to_pixels(rem))
+    let cell = size(width, ROW_HEIGHT.to_pixels(rem));
+    cache.set(Some((key, cell)));
+    cell
 }
 
 
@@ -2317,140 +2367,353 @@ struct TextStyle {
 }
 
 struct TextSpan {
-    origin: Point<Pixels>,
-    end_col: usize,
+    start: usize,
+    end: usize,
     style: TextStyle,
     ascii: bool,
     text: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct PaintParams {
+    accent: u32,
+    on_accent: u32,
+    background: u32,
+    font_size: Pixels,
+    cell: gpui::Size<Pixels>,
+}
+
+#[derive(Default)]
+struct PaintCache {
+    params: Option<PaintParams>,
+    rows: Vec<(Arc<[terminal_worker::Cell]>, RowPaint)>,
+    block_row: Option<(Arc<[terminal_worker::Cell]>, usize, RowPaint)>,
+    characters: HashMap<(char, bool, bool, u32), Arc<ShapedText>>,
+    #[cfg(test)]
+    row_builds: usize,
+}
+
+#[derive(Default)]
+struct RowPaint {
+    backgrounds: Vec<(usize, usize, gpui::Rgba)>,
+    text: Vec<PaintText>,
+    underlines: Vec<Decoration<UnderlineStyle>>,
+    strikes: Vec<Decoration<StrikethroughStyle>>,
+}
+
+struct PaintText {
+    x: Pixels,
+    baseline: Pixels,
+    color: gpui::Hsla,
+    shaped: Arc<ShapedText>,
+}
+
+struct ShapedText {
+    layout: Arc<gpui::LineLayout>,
+    glyph_sizes: Vec<gpui::Size<Pixels>>,
+}
+
+struct Decoration<T> {
+    origin: Point<Pixels>,
+    end: Pixels,
+    style: T,
+}
+
+fn push_decoration<T: PartialEq>(runs: &mut Vec<Decoration<T>>, origin: Point<Pixels>, end: Pixels, style: T) {
+    if let Some(last) = runs.last_mut().filter(|last| {
+        last.style == style && last.origin.y == origin.y && (last.end - origin.x).abs() < px(0.001)
+    }) {
+        last.end = end;
+    } else {
+        runs.push(Decoration { origin, end, style });
+    }
+}
+
+struct TerminalShaper<'a> {
+    text_system: &'a gpui::WindowTextSystem,
+    params: PaintParams,
+    characters: &'a mut HashMap<(char, bool, bool, u32), Arc<ShapedText>>,
+}
+
+impl TerminalShaper<'_> {
+    fn shape(&mut self, span: &TextSpan) -> Arc<ShapedText> {
+        let mut chars = span.text.chars();
+        let first = chars.next().unwrap();
+        let bold = span.style.flags.contains(TerminalFlags::BOLD);
+        let italic = span.style.flags.contains(TerminalFlags::ITALIC);
+        let key = (!span.ascii && chars.next().is_none())
+            .then_some((first, bold, italic, f32::from(self.params.font_size).to_bits()));
+        if let Some(shaped) = key.and_then(|key| self.characters.get(&key)) {
+            return shaped.clone();
+        }
+        let mut font = gpui::font(terminal_font());
+        font.features = FontFeatures::disable_ligatures();
+        if bold {
+            font.weight = FontWeight::BOLD;
+        }
+        if italic {
+            font.style = FontStyle::Italic;
+        }
+        let run = TextRun {
+            len: span.text.len(),
+            font,
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let layout = self.text_system.layout_line(
+            &span.text, self.params.font_size, &[run], span.ascii.then_some(self.params.cell.width),
+        );
+        let glyph_sizes = layout.runs.iter().map(|run| {
+            self.text_system.bounding_box(run.font_id, layout.font_size).size
+        }).collect();
+        let shaped = Arc::new(ShapedText { layout, glyph_sizes });
+        if let Some(key) = key {
+            if self.characters.len() == 4096 {
+                self.characters.clear();
+            }
+            self.characters.insert(key, shaped.clone());
+        }
+        shaped
+    }
+
+    fn row(&mut self, cells: &[terminal_worker::Cell], block_col: Option<usize>) -> RowPaint {
+        let mut row = RowPaint::default();
+        let mut spans: Vec<TextSpan> = Vec::new();
+        for (col, cell) in cells.iter().enumerate() {
+            let flags = if cell.mark == Mark::Link { cell.flags | TerminalFlags::UNDERLINE } else { cell.flags };
+            let (mut fg, bg) = if cell.selected {
+                (self.params.on_accent, self.params.accent)
+            } else {
+                (cell.fg, cell.bg)
+            };
+            let background = match cell.mark {
+                Mark::Found if !cell.selected => Some(Theme::mix(self.params.accent, bg, 32)),
+                Mark::Current if !cell.selected => {
+                    fg = self.params.on_accent;
+                    Some(rgb(self.params.accent))
+                }
+                _ => (bg != self.params.background).then(|| rgb(bg)),
+            };
+            if let Some(color) = background {
+                if let Some(last) = row.backgrounds.last_mut().filter(|last| last.1 == col && last.2 == color) {
+                    last.1 += 1;
+                } else {
+                    row.backgrounds.push((col, col + 1, color));
+                }
+            }
+            let decorations = TerminalFlags::ALL_UNDERLINES | TerminalFlags::STRIKEOUT;
+            if flags.intersects(TerminalFlags::WIDE_CHAR_SPACER | TerminalFlags::LEADING_WIDE_CHAR_SPACER | TerminalFlags::HIDDEN)
+                || (cell.text == ' ' && cell.marks.is_none() && !flags.intersects(decorations))
+            {
+                continue;
+            }
+            let style = TextStyle {
+                color: if block_col == Some(col) { bg } else { fg },
+                flags: flags & (TerminalFlags::BOLD_ITALIC | TerminalFlags::DIM | decorations),
+            };
+            let ascii = cell.text.is_ascii() && cell.marks.is_none();
+            if let Some(last) = spans.last_mut().filter(|last| ascii && last.ascii && last.end == col && last.style == style) {
+                last.text.push(cell.text);
+                last.end += 1;
+            } else {
+                let mut text = String::from(cell.text);
+                if let Some(marks) = &cell.marks {
+                    text.extend(marks.iter());
+                }
+                spans.push(TextSpan { start: col, end: col + 1, style, ascii, text });
+            }
+        }
+        for span in spans {
+            let shaped = self.shape(&span);
+            let layout = &shaped.layout;
+            let x = self.params.cell.width * span.start as f32;
+            let baseline = (self.params.cell.height - layout.ascent - layout.descent) / 2. + layout.ascent;
+            let flags = span.style.flags;
+            let mut color: gpui::Hsla = rgb(span.style.color).into();
+            if flags.contains(TerminalFlags::DIM) {
+                color.a = 0.66;
+            }
+            if flags.intersects(TerminalFlags::ALL_UNDERLINES | TerminalFlags::STRIKEOUT) {
+                // Match the origins and the zero-width fallback in GPUI's paint_line.
+                if let Some(first) = layout.runs.first().and_then(|run| run.glyphs.first()) {
+                    let left = x + first.position.x;
+                    let right = left + layout.width;
+                    let left = if left == right {
+                        left - shaped.glyph_sizes.last().unwrap().width / 2.
+                    } else {
+                        left
+                    };
+                    if flags.intersects(TerminalFlags::ALL_UNDERLINES) {
+                        push_decoration(&mut row.underlines, point(left, baseline + layout.descent * 0.618), right,
+                            UnderlineStyle { color: Some(color), thickness: px(1.), wavy: flags.contains(TerminalFlags::UNDERCURL) });
+                    }
+                    if flags.contains(TerminalFlags::STRIKEOUT) {
+                        push_decoration(&mut row.strikes, point(left, (layout.ascent * 0.5 + baseline) * 0.5), right,
+                            StrikethroughStyle { color: Some(color), thickness: px(1.) });
+                    }
+                }
+            }
+            row.text.push(PaintText { x, baseline, color, shaped });
+        }
+        row
+    }
+}
+
+impl PaintCache {
+    fn prepare(&mut self, grid: &Grid, params: PaintParams, block: Option<(usize, usize)>, window: &Window) {
+        if self.params != Some(params) {
+            self.rows.clear();
+            self.block_row = None;
+            self.params = Some(params);
+        }
+        self.rows.truncate(grid.rows.len());
+        let mut shaper = TerminalShaper { text_system: window.text_system(), params, characters: &mut self.characters };
+        for (index, cells) in grid.rows.iter().enumerate() {
+            if let Some((source, row)) = self.rows.get_mut(index) {
+                if !Arc::ptr_eq(source, cells) {
+                    #[cfg(test)]
+                    { self.row_builds += 1; }
+                    *row = shaper.row(cells, None);
+                    *source = cells.clone();
+                }
+            } else {
+                #[cfg(test)]
+                { self.row_builds += 1; }
+                self.rows.push((cells.clone(), shaper.row(cells, None)));
+            }
+        }
+        if let Some((row, col)) = block {
+            let cells = &grid.rows[row];
+            if self.block_row.as_ref().is_none_or(|(source, old_col, _)| !Arc::ptr_eq(source, cells) || *old_col != col) {
+                self.block_row = Some((cells.clone(), col, shaper.row(cells, Some(col))));
+            }
+        }
+    }
+}
+
 fn paint_grid(
     grid: &Grid,
+    cache: &mut PaintCache,
     theme: Theme,
     focused: bool,
     bounds: Bounds<Pixels>,
     cell_size: gpui::Size<Pixels>,
     window: &mut Window,
-    cx: &mut App,
-) {
+) -> GridPaintStats {
     use TerminalCursorShape::*;
-
+    let Some(style) = grid.style else { return GridPaintStats::default() };
     let width = cell_size.width;
     let row_height = cell_size.height;
-    let font_size = TEXT_XS.to_pixels(window.rem_size());
-    let Some(grid_style) = grid.style else { return };
-    let cursor = grid_style.cursor;
-    let cursor_color = rgb(grid_style.cursor_color);
-    let default_bg = grid_style.background;
-    if default_bg != theme.log {
-        window.paint_quad(fill(bounds, rgb(default_bg)));
+    let cursor = style.cursor;
+    let cursor_cell = (cursor.shape != Hidden).then(|| usize::try_from(cursor.row).ok())
+        .flatten().and_then(|row| Some((row, grid.rows.get(row)?.get(cursor.col)?)));
+    let block = cursor_cell.filter(|_| cursor.shape == Block && focused).map(|(row, _)| (row, cursor.col));
+    cache.prepare(grid, PaintParams {
+        accent: theme.accent,
+        on_accent: theme.on_accent,
+        background: style.background,
+        font_size: TEXT_XS.to_pixels(window.rem_size()),
+        cell: cell_size,
+    }, block, window);
+
+    let mut stats = GridPaintStats::default();
+    if style.background != theme.log {
+        window.paint_quad(fill(bounds, rgb(style.background)));
+        stats.quad();
     }
-    let mut spans: Vec<TextSpan> = Vec::new();
-    let mut cursor_outline = None;
-    let mut cursor_fill = None;
-    let cells = grid.rows.iter().enumerate().flat_map(|(row, cells)| {
-        cells.iter().enumerate().map(move |(col, cell)| (row, col, cell))
+    if cache.rows.iter().any(|(_, row)| !row.backgrounds.is_empty()) {
+        stats.layer();
+        window.paint_layer(bounds, |window| {
+            for (index, (_, row)) in cache.rows.iter().enumerate() {
+                let y = row_height * index as f32;
+                for &(start, end, color) in &row.backgrounds {
+                    let origin = bounds.origin + point(width * start as f32, y);
+                    window.paint_quad(fill(Bounds::new(origin, size(width * (end - start) as f32, row_height)), color));
+                    stats.quad();
+                }
+            }
+        });
+    }
+
+    let cursor_bounds = cursor_cell.map(|(row, cell)| {
+        let origin = bounds.origin + point(width * cursor.col as f32, row_height * row as f32);
+        let width = if cell.flags.contains(TerminalFlags::WIDE_CHAR) { width * 2. } else { width };
+        Bounds::new(origin, size(width, row_height))
     });
-    for (row, col, cell) in cells {
-        let origin = bounds.origin + point(width * col as f32, row_height * row as f32);
-        let cell_bounds = Bounds::new(origin, cell_size);
-        let flags = if cell.mark == Mark::Link { cell.flags | TerminalFlags::UNDERLINE } else { cell.flags };
-        let (mut fg, bg) = if cell.selected { (theme.on_accent, theme.accent) } else { (cell.fg, cell.bg) };
-
-        if bg != default_bg {
-            window.paint_quad(fill(cell_bounds, rgb(bg)));
-        }
-        match cell.mark {
-            Mark::Found if !cell.selected => window.paint_quad(fill(cell_bounds, Theme::mix(theme.accent, bg, 32))),
-            Mark::Current if !cell.selected => {
-                fg = theme.on_accent;
-                window.paint_quad(fill(cell_bounds, rgb(theme.accent)));
-            }
-            _ => {}
-        }
-        let wide = flags.contains(TerminalFlags::WIDE_CHAR);
-        if row as i32 == cursor.row && col == cursor.col && cursor.shape != Hidden {
-            let cursor_width = if wide { width * 2. } else { width };
-            let cursor_bounds = Bounds::new(origin, size(cursor_width, row_height));
+    let cursor_color = rgb(style.cursor_color);
+    let mask = window.content_mask().bounds;
+    stats.layer();
+    window.paint_layer(bounds, |window| {
+        if let Some(mut cursor_bounds) = cursor_bounds.filter(|_| focused) {
             match cursor.shape {
-                Block if focused => {
-                    cursor_fill = Some(cursor_bounds);
-                    fg = bg;
+                Beam => cursor_bounds.size.width = px(2.),
+                Underline => {
+                    cursor_bounds.origin.y += row_height - px(2.);
+                    cursor_bounds.size.height = px(2.);
                 }
-                Beam if focused => {
-                    cursor_fill = Some(Bounds::new(origin, size(px(2.), row_height)));
+                _ => {}
+            }
+            window.paint_quad(fill(cursor_bounds, cursor_color));
+            stats.quad();
+        }
+        for (index, (_, row)) in cache.rows.iter().enumerate() {
+            let row = if block.is_some_and(|(row, _)| index == row) {
+                &cache.block_row.as_ref().unwrap().2
+            } else {
+                row
+            };
+            let origin = bounds.origin + point(px(0.), row_height * index as f32);
+            for run in &row.underlines {
+                window.paint_underline(origin + run.origin, run.end - run.origin.x, &run.style);
+            }
+            for run in &row.strikes {
+                window.paint_strikethrough(origin + run.origin, run.end - run.origin.x, &run.style);
+            }
+            for text in &row.text {
+                let layout = &text.shaped.layout;
+                for (run, &glyph_size) in layout.runs.iter().zip(&text.shaped.glyph_sizes) {
+                    for glyph in &run.glyphs {
+                        let base = origin + point(text.x + glyph.position.x, px(0.));
+                        if !Bounds::new(base, glyph_size).intersects(&mask) {
+                            continue;
+                        }
+                        let glyph_origin = base + point(px(0.), text.baseline);
+                        let _ = if glyph.is_emoji {
+                            window.paint_emoji(glyph_origin, run.font_id, glyph.id, layout.font_size)
+                        } else {
+                            window.paint_glyph(glyph_origin, run.font_id, glyph.id, layout.font_size, text.color)
+                        };
+                    }
                 }
-                Underline if focused => {
-                    let bottom = origin + point(px(0.), row_height - px(2.));
-                    cursor_fill = Some(Bounds::new(bottom, size(cursor_width, px(2.))));
-                }
-                _ => cursor_outline = Some(cursor_bounds),
             }
         }
-        let decorations = TerminalFlags::ALL_UNDERLINES | TerminalFlags::STRIKEOUT;
-        if flags.intersects(TerminalFlags::WIDE_CHAR_SPACER | TerminalFlags::LEADING_WIDE_CHAR_SPACER | TerminalFlags::HIDDEN)
-            || (cell.text == ' ' && cell.marks.is_none() && !flags.intersects(decorations))
-        {
-            continue;
-        }
-        let style = TextStyle {
-            color: fg,
-            flags: flags & (TerminalFlags::BOLD_ITALIC | TerminalFlags::DIM | decorations),
-        };
-        let ascii = cell.text.is_ascii() && cell.marks.is_none();
-        if let Some(last) = spans.last_mut().filter(|last| {
-            ascii && last.ascii && last.end_col == col && last.origin.y == origin.y && last.style == style
-        }) {
-            last.text.push(cell.text);
-            last.end_col += 1;
-        } else {
-            let mut text = String::from(cell.text);
-            if let Some(marks) = &cell.marks {
-                text.extend(marks.iter());
-            }
-            spans.push(TextSpan { origin, end_col: col + 1, style, ascii, text });
-        }
+    });
+    if let Some(cursor_bounds) = cursor_bounds.filter(|_| !focused) {
+        window.paint_quad(outline(cursor_bounds, cursor_color, gpui::BorderStyle::Solid));
+        stats.quad();
+    }
+    stats
+}
+
+#[derive(Default)]
+struct GridPaintStats {
+    #[cfg(test)]
+    layers: usize,
+    #[cfg(test)]
+    quads: usize,
+}
+
+impl GridPaintStats {
+    fn layer(&mut self) {
+        #[cfg(test)]
+        { self.layers += 1; }
     }
 
-    if let Some(bounds) = cursor_fill {
-        window.paint_quad(fill(bounds, cursor_color));
-    }
-    let mut font = gpui::font(terminal_font());
-    font.features = FontFeatures::disable_ligatures();
-    let text_system = window.text_system().clone();
-    for span in spans {
-        let flags = span.style.flags;
-        let mut font = font.clone();
-        if flags.contains(TerminalFlags::BOLD) {
-            font.weight = FontWeight::BOLD;
-        }
-        if flags.contains(TerminalFlags::ITALIC) {
-            font.style = FontStyle::Italic;
-        }
-        let mut color: gpui::Hsla = rgb(span.style.color).into();
-        if flags.contains(TerminalFlags::DIM) {
-            color.a = 0.66;
-        }
-        let run = TextRun {
-            len: span.text.len(),
-            font,
-            color,
-            background_color: None,
-            underline: flags.intersects(TerminalFlags::ALL_UNDERLINES).then_some(UnderlineStyle {
-                color: None,
-                thickness: px(1.),
-                wavy: flags.contains(TerminalFlags::UNDERCURL),
-            }),
-            strikethrough: flags.contains(TerminalFlags::STRIKEOUT).then_some(StrikethroughStyle {
-                color: None,
-                thickness: px(1.),
-            }),
-        };
-        let line = text_system.shape_line(span.text.into(), font_size, &[run], span.ascii.then_some(width));
-        let _ = line.paint(span.origin, row_height, window, cx);
-    }
-    if let Some(bounds) = cursor_outline {
-        window.paint_quad(outline(bounds, cursor_color, gpui::BorderStyle::Solid));
+    fn quad(&mut self) {
+        #[cfg(test)]
+        { self.quads += 1; }
     }
 }
 
@@ -2738,6 +3001,225 @@ mod tests {
         });
         view.update(cx, |root, _| {
             root.wait_for_terminal_test(|_| written.lock().unwrap().as_slice() == "a\x0b\x1b[D日本語".as_bytes());
+        });
+    }
+
+    #[gpui::test]
+    fn project_terminal_frames_and_input_keep_background_regions_cached(cx: &mut gpui::TestAppContext) {
+        use crate::root::test_session;
+        use crate::ui_diagnostics::{draw_for_bounds, measure_frame};
+        use hisyocode_core::session::{TurnItem, TurnStatus};
+        use std::time::Duration;
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut session = test_session("terminal-cache", "端末の計測", TurnStatus::Running);
+        session.cwd = Some(folder.path().to_owned());
+        session.turns[0].items.extend((0..300).map(|i| TurnItem::AssistantMessage {
+            text: format!("## 作業 {i}\n\n会話の本文です。"),
+        }));
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (layer, cx) = cx.add_window_view(|_, cx| {
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.show_panel_tab(super::super::right_panel::PanelTab::Diff);
+            let key = root.project_target().unwrap().key();
+            let panel = root.project_terminals.projects.entry(key.clone()).or_default();
+            push_test_tab(&mut root.terminal_workers, panel, &key, "sh",
+                InputSpy(written.clone(), b"READY".to_vec()));
+            root.focus = Focus::Terminal;
+            let root = cx.new(|cx| {
+                super::super::start_terminal_wakeup(&mut root, cx);
+                root
+            });
+            super::super::TurnSpinnerWindow::new(root, cx)
+        });
+        let view = layer.read_with(cx, |layer, _| layer.root.clone());
+        cx.simulate_resize(size(px(1600.), px(1000.)));
+        cx.update(draw_for_bounds);
+        assert!(cx.debug_bounds("right-panel").is_some());
+        assert!(cx.debug_bounds("sidebar-resize").is_some());
+        let rows = view.read_with(cx, |root, _| root.detail_list.item_count());
+        assert!(rows >= 250, "transcript rows: {rows}");
+
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, app| window.draw(app).clear());
+        let wait_for_patch = |cx: &mut gpui::VisualTestContext, ready: &dyn Fn(&Tab) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if view.read_with(cx, |root, _| ready(root.visible_project_terminal().unwrap().1)) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "terminal wakeup timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_for_patch(cx, &|tab| tab.grid.rows.first().is_some_and(|row| row[0].text == 'R'));
+        draw(cx);
+        // GPUI refreshes the window once when changing from pointer to keyboard navigation.
+        cx.simulate_keystrokes("a");
+        draw(cx);
+
+        for (fullscreen, background) in [(false, 0x223344), (true, 0x334455)] {
+            if fullscreen {
+                view.update(cx, |root, cx| {
+                    root.toggle_fullscreen_terminal(true).unwrap();
+                    cx.notify();
+                });
+                draw(cx);
+            }
+            let spans = measure_frame(|| {
+                view.update(cx, |root, _| {
+                    root.visible_project_terminal().unwrap().1.worker.send(Command::Layout {
+                        colors: (0xeeeeee, background),
+                        size: None,
+                    });
+                });
+                wait_for_patch(cx, &|tab| tab.grid.style.is_some_and(|style| style.background == background));
+                draw(cx);
+            });
+            assert!(spans.iter().any(|&(name, _)| name == "render.terminal"));
+            let input = measure_frame(|| {
+                cx.simulate_keystrokes("a ctrl-k tab");
+                draw(cx);
+            });
+            for (phase, sample) in [("patch", spans), ("input", input)] {
+                for (name, _) in &sample {
+                    assert!(!name.starts_with("render.transcript") && !name.starts_with("render.sidebar")
+                        && *name != "render.right_panel", "fullscreen={fullscreen} {phase}: {sample:?}");
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while written.lock().unwrap().as_slice() != b"aa\x0b\ta\x0b\t" {
+            assert!(Instant::now() < deadline, "terminal keys did not reach the worker");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        eprintln!("terminal region cache rows={rows} drawer_background_renders=0 fullscreen_sidebar_renders=0");
+    }
+
+    #[cfg(target_os = "linux")]
+    const BENCH_COLUMNS: usize = 120;
+    #[cfg(target_os = "linux")]
+    const BENCH_ROWS: usize = 40;
+
+    #[cfg(target_os = "linux")]
+    fn benchmark_row(phase: usize) -> Arc<[terminal_worker::Cell]> {
+        (0..BENCH_COLUMNS).map(|col| {
+            let group = col / 12;
+            let text = match col % 12 {
+                0 => ['日', '本', '語'][phase % 3],
+                1 => ' ',
+                2..=7 => ['─', '│', '╭', '╮', '╰', '╯'][col % 12 - 2],
+                8 => 'e',
+                9 => '→',
+                _ => 'A',
+            };
+            let flags = match col % 12 {
+                0 => TerminalFlags::WIDE_CHAR,
+                1 => TerminalFlags::WIDE_CHAR_SPACER,
+                _ => TerminalFlags::empty(),
+            } | if group % 2 == 0 { TerminalFlags::BOLD | TerminalFlags::UNDERCURL } else {
+                TerminalFlags::ITALIC | TerminalFlags::DIM | TerminalFlags::STRIKEOUT
+            };
+            terminal_worker::Cell {
+                text,
+                marks: (col % 12 == 8).then(|| vec!['\u{301}'].into_boxed_slice()),
+                fg: if group % 2 == 0 { 0xffd700 } else { 0x7cdfff },
+                bg: if group % 2 == 0 { 0x172946 } else { 0x50353a },
+                flags,
+                selected: group == 2,
+                mark: match group { 3 => Mark::Found, 4 => Mark::Current, 5 => Mark::Link, _ => Mark::None },
+            }
+        }).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    struct GridBenchmark {
+        grid: Grid,
+        cache: PaintCache,
+        stats: GridPaintStats,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Render for GridBenchmark {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            canvas(|_, _, _| (), move |bounds, (), window, cx| {
+                entity.update(cx, |bench, _| {
+                    bench.stats = paint_grid(&bench.grid, &mut bench.cache, Theme::current(), true,
+                        bounds, size(px(8.), px(18.)), window);
+                });
+            }).size_full()
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires an X11 display and the native GPUI text system"]
+    fn project_terminal_grid_native_benchmark() {
+        use super::terminal_worker::{Cursor, GridStyle};
+
+        gpui::Application::new().run(|cx| {
+            let handle = cx.open_window(gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(768.))))),
+                ..Default::default()
+            }, |_, cx| cx.new(|_| GridBenchmark {
+                grid: Grid {
+                    rows: (0..BENCH_ROWS).map(benchmark_row).collect(),
+                    style: Some(GridStyle {
+                        mouse: TerminalMode::empty(),
+                        cursor: Cursor { row: 0, col: 2, shape: TerminalCursorShape::Block },
+                        cursor_color: 0xffffff,
+                        background: 0x151515,
+                    }),
+                },
+                cache: PaintCache::default(),
+                stats: GridPaintStats::default(),
+            })).unwrap();
+            let draw = |cx: &mut gpui::App| gpui::AnyWindowHandle::from(handle)
+                .update(cx, |_, window, app| window.draw(app).clear()).unwrap();
+            draw(cx);
+            for (kind, expected_rows) in [("one-row", 1), ("cursor-only", 0), ("scroll", BENCH_ROWS)] {
+                let mut samples = Vec::new();
+                for step in 0..31 {
+                    let (before, expected_chars) = handle.update(cx, |bench, _, cx| {
+                        match kind {
+                            "one-row" => bench.grid.rows[1] = benchmark_row(step),
+                            "cursor-only" => bench.grid.style.as_mut().unwrap().cursor.col = 2 + step % 5,
+                            "scroll" => {
+                                bench.grid.rows = (step + 1..=step + BENCH_ROWS).map(benchmark_row).collect();
+                            }
+                            _ => unreachable!(),
+                        }
+                        cx.notify();
+                        (bench.cache.row_builds, bench.cache.characters.len())
+                    }).unwrap();
+                    let start = Instant::now();
+                    draw(cx);
+                    samples.push(start.elapsed());
+                    handle.update(cx, |bench, _, _| {
+                        assert_eq!(bench.cache.row_builds - before, expected_rows);
+                        assert_eq!(bench.cache.characters.len(), expected_chars);
+                        assert_eq!(bench.stats.layers, 2);
+                        assert!(bench.stats.quads <= BENCH_ROWS * (BENCH_COLUMNS / 12) + 2);
+                    }).unwrap();
+                }
+                samples.sort();
+                handle.update(cx, |bench, _, _| {
+                    assert!(bench.cache.characters.values().any(|text| {
+                        text.layout.runs.iter().any(|run| !run.glyphs.is_empty())
+                    }));
+                    let old_layers: usize = bench.cache.rows.iter().map(|(_, row)| row.text.len()).sum();
+                    eprintln!("terminal grid {kind} n={} p50={:.3}ms p95={:.3}ms row_hits={}/{} characters={} layers={} previous_layers={} quads={} previous_background_quads>={}",
+                        samples.len(), samples[15].as_secs_f64() * 1_000., samples[29].as_secs_f64() * 1_000.,
+                        BENCH_ROWS - expected_rows, BENCH_ROWS, bench.cache.characters.len(), bench.stats.layers,
+                        old_layers, bench.stats.quads, BENCH_COLUMNS * BENCH_ROWS);
+                    assert!(old_layers > 3_000);
+                }).unwrap();
+            }
+            cx.spawn(async |cx| {
+                cx.update(|cx| cx.quit()).unwrap();
+            }).detach();
         });
     }
 
@@ -3404,7 +3886,7 @@ esac
         loop {
             let message = root.terminal_workers.events.recv_timeout(Duration::from_secs(5)).unwrap();
             let old_failure = message.target == Target::Login(old) && matches!(message.event, Event::StartFailed(_));
-            assert!(!root.apply_terminal_update(message, |_| panic!("stale clipboard")));
+            assert_eq!(root.apply_terminal_update(message, |_| panic!("stale clipboard")), TerminalUpdate::None);
             if old_failure {
                 break;
             }
@@ -3429,11 +3911,11 @@ esac
 
         panel.remove(0).worker.close();
         push_test_tab(&mut root.terminal_workers, panel, &key, "new", MemoryShell::default());
-        assert!(!root.apply_terminal_update(Message {
+        assert_eq!(root.apply_terminal_update(Message {
             target: frame.target.clone(),
             event: Event::Selection(Some("stale".into())),
-        }, |_| panic!("stale clipboard")));
-        assert!(!root.apply_terminal_update(frame, drop));
+        }, |_| panic!("stale clipboard")), TerminalUpdate::None);
+        assert_eq!(root.apply_terminal_update(frame, drop), TerminalUpdate::None);
         let (_, tab) = root.visible_project_terminal().unwrap();
         assert_eq!(tab.title, "new");
         assert!(tab.grid.rows.is_empty());
@@ -3458,7 +3940,7 @@ esac
         panel.push(failed, worker, String::new(), Some(starting));
         root.focus = Focus::Terminal;
         let message = root.terminal_workers.events.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(root.apply_terminal_update(message, drop));
+        assert_ne!(root.apply_terminal_update(message, drop), TerminalUpdate::None);
         assert_eq!(root.last_error.as_deref(), Some("cannot start shell"));
         assert_eq!(root.visible_project_terminal().unwrap().1.title, "first");
         assert_ne!(root.focus, Focus::Terminal);

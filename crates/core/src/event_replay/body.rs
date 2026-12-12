@@ -136,7 +136,7 @@ fn apply_change(
             let text = item_parts(kind, text)
                 .nth(*part)
                 .ok_or_else(unexpected_record)?;
-            let text = strip_reasoning_prefix(turn, text, prefix.as_deref());
+            let text = strip_stream_prefix(turn, text, prefix.as_deref());
             apply_item_content(
                 turn,
                 *slot,

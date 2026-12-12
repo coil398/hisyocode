@@ -9,7 +9,7 @@ use crate::session_list::TranscriptPlan;
 use crate::ui::{icon_button, provider_logo, ButtonVariant, Icon, ProviderAsset};
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, SharedString};
-use hisyocode_core::agent::{ApprovalKind, ApprovalRequest};
+use hisyocode_core::agent::{ApprovalKind, ApprovalRequest, SlashCommand};
 use hisyocode_core::hermes::{
     self, Action, Capabilities, Client, Config, DetailDisplay, SessionRow, Status, Update,
 };
@@ -100,6 +100,7 @@ pub(crate) struct HermesPanel {
     client: Option<Client<HermesTranscript>>,
     status: Option<Status>,
     caps: Capabilities,
+    commands: Vec<SlashCommand>,
     rows: Vec<SessionRow>,
     has_listing: bool,
     unread_badges: std::cell::Cell<Option<(u64, (u64, u64))>>,
@@ -132,11 +133,14 @@ struct HermesTranscript {
     plan: TranscriptPlan,
 }
 
+pub(super) fn active_turn(session: &Session) -> Option<&hisyocode_core::session::Turn> {
+    session.turns.iter().rev().find(|turn| turn.status.is_active())
+}
+
 impl HermesTranscript {
     fn prepare(detail: DetailDisplay) -> Self {
         let session = &detail.session;
-        let progress = session.turns.last().filter(|turn| turn.status.is_active())
-            .map(TurnProgress::from_turn);
+        let progress = active_turn(session).map(TurnProgress::from_turn);
         let plan = TranscriptPlan::prepare(session, None);
         Self { detail, progress, plan }
     }
@@ -187,6 +191,7 @@ impl HermesPanel {
     fn clear_detail(&mut self) {
         self.transcript_revision += 1;
         self.detail = None;
+        self.commands.clear();
         self.progress = None;
         self.transcript_plan = None;
         self.loading_transcript = false;
@@ -335,6 +340,10 @@ impl HermesPanel {
                 self.approval().map(|request| &request.kind),
                 Some(ApprovalKind::UserInput { .. })
             )
+    }
+
+    pub(super) fn slash_commands(&self) -> &[SlashCommand] {
+        &self.commands
     }
 }
 
@@ -524,6 +533,8 @@ impl RootView {
             self.refresh.live_select = None;
             self.dismiss_selection_notices();
             self.hermes.clear_detail();
+        } else if self.hermes.selection_generation != generation {
+            self.hermes.commands.clear();
         }
         self.cancel_queue_edit();
         self.leave_plugin();
@@ -587,6 +598,24 @@ impl RootView {
                     self.hermes.status = Some(status);
                 }
                 Update::Capabilities(caps) => self.hermes.caps = caps,
+                Update::Commands { selection, commands } => {
+                    let matches_selection = match selection {
+                        Some((id, generation)) => self.hermes.selected.as_ref() == Some(&id)
+                            && self.hermes.selection_generation == generation,
+                        None => self.hermes.selected.is_none(),
+                    };
+                    if matches_selection {
+                        self.hermes.commands = commands;
+                    }
+                }
+                Update::Prefill { session, original, text } => {
+                    self.hermes.sending = false;
+                    if self.hermes.selected.as_ref() == Some(&session)
+                        && self.composer.prompt_text() == original
+                    {
+                        self.composer.set_draft(text);
+                    }
+                }
                 Update::Sessions(rows) => {
                     use hisyocode_core::notify::{Activity, Kind};
                     let previous: std::collections::HashMap<_, _> = self.hermes.rows.iter()
@@ -715,6 +744,18 @@ impl RootView {
     }
 
     pub(super) fn send_hermes(&mut self, voice: Option<u64>) -> Result<(), String> {
+        let text = self.composer.prompt_text();
+        let trimmed = text.trim();
+        if voice.is_none() && self.hermes.caps.create && (trimmed.eq_ignore_ascii_case("/new") || trimmed.eq_ignore_ascii_case("/reset")) {
+            self.create_hermes()?;
+            self.composer.set_draft("");
+            return Ok(());
+        }
+        if voice.is_none() && self.hermes.can_interrupt() && trimmed.eq_ignore_ascii_case("/stop") {
+            self.interrupt_hermes()?;
+            self.composer.set_draft("");
+            return Ok(());
+        }
         let session = self
             .hermes
             .selected
@@ -726,8 +767,7 @@ impl RootView {
         if !self.composer.attachments.is_empty() {
             return Err("Hermes にはテキスト以外を送れません".into());
         }
-        let text = self.composer.prompt_text();
-        if text.trim().is_empty() {
+        if trimmed.is_empty() {
             return Err("空".into());
         }
         self.hermes.action(Action::Submit { session, text, voice })?;
@@ -1229,9 +1269,11 @@ impl RootView {
         };
         let transcript = self.hermes.transcript().filter(|session| session.id.0 == id);
         let activity = transcript
-            .and_then(crate::session_list::session_activity)
+            .and_then(active_turn)
+            .and_then(|turn| hisyocode_core::tool_view::current_activity(turn, 0..turn.items.len()))
             .map(|activity| activity.text)
             .or_else(|| row.tool_activity.clone());
+        let active_started_at = transcript.and_then(active_turn).and_then(|turn| turn.started_at);
         let subtitle = activity.unwrap_or_else(|| {
             if show_model {
                 if let Some(model) = row.model.as_deref().filter(|m| !m.is_empty()) {
@@ -1260,7 +1302,7 @@ impl RootView {
             .flex_col()
             .gap_1()
             .min_w_0()
-            .ml(crate::theme::SP_3)
+            .when(!show_model, |row| row.ml(crate::theme::SP_3))
             .px(crate::theme::SP_2)
             .py_1()
             .rounded(crate::theme::R_SM)
@@ -1284,8 +1326,7 @@ impl RootView {
                     .child(crate::theme::dot(theme.status_bar(tone.tone())))
                     .children(logo(self))
                     .child(crate::theme::single_line(subtitle))
-                    .children(transcript.filter(|_| row.running)
-                        .and_then(crate::session_list::active_turn_start)
+                    .children(active_started_at.filter(|_| row.running)
                         .map(|at| self.elapsed_label(at, super::live_duration::Format::Clock))),
             )
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
@@ -1327,14 +1368,17 @@ impl RootView {
             )
             .child(
                 div()
+                    .flex_shrink()
+                    .min_w_0()
+                    .max_w(px(280.))
                     .text_color(rgb(theme.fg[1]))
                     .text_size(crate::theme::TEXT_XS)
-                    .child(match (&self.hermes.status, row) {
+                    .child(crate::theme::single_line(match (&self.hermes.status, row) {
                         (Some(Status::Connected(_)), Some(row)) => {
                             format!("Hermes · {} · {}", row.source_label(), row.status_label())
                         }
                         _ => self.hermes.label(),
-                    }),
+                    })),
             )
             .when(self.hermes.caps.create && self.hermes.create_selection.is_none(), |bar| {
                 bar.child(dispatch_icon_button(
@@ -1414,12 +1458,15 @@ impl RootView {
                     .child(
                         div()
                             .flex()
+                            .flex_1()
                             .items_center()
                             .gap_1()
                             .min_w_0()
                             .children(logo(self))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("接続"),
                             )
@@ -1440,6 +1487,7 @@ impl RootView {
                             false,
                             theme,
                         )
+                        .flex_shrink_0()
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.last_error = root.dispatch("hermes.toggle").err();
                             cx.notify();
@@ -1885,27 +1933,46 @@ impl RootView {
             self.hermes.approval().map(|request| &request.kind),
             Some(ApprovalKind::UserInput { .. })
         );
-        div()
-            .flex()
-            .w_full()
-            .justify_end()
+        let has_text = !self.composer.prompt_text().trim().is_empty();
+        let running = self.progress_turn().is_some() || self.hermes.selected.as_deref()
+            .and_then(|id| self.hermes.row(id)).is_some_and(|row| row.running || row.waiting);
+        let pending = self.hermes.sending;
+        let ready = if answering { has_text && !self.hermes.approval_answer_pending }
+            else { self.hermes.caps.submit && has_text && !pending };
+        let interrupt = !answering && !ready && !pending && self.hermes.can_interrupt() && running;
+        let (glyph, tooltip, command) = if pending {
+            (Icon::LoaderCircle, "送信中", "composer.send")
+        } else if interrupt {
+            (Icon::Square, "止める", "thread.interrupt")
+        } else {
+            (Icon::ArrowUp, "送信", "composer.send")
+        };
+        let enabled = ready || interrupt;
+        let variant = if ready { ButtonVariant::Primary } else { ButtonVariant::Ghost };
+        let color = if ready { theme.on_accent } else if interrupt { theme.fg[0] } else { theme.fg[2] };
+        let send = crate::ui::button_shell("hermes-send", variant, false, enabled, theme)
+            .size(crate::theme::CONTROL_SM_H + crate::theme::text_units(f32::from(crate::theme::SP_HALF)))
+            .flex_shrink_0().px_0().rounded(crate::theme::R_FULL)
+            .when(!enabled, |button| button.bg(rgb(theme.bg[2])).opacity(1.))
+            .tooltip(crate::theme::command_tooltip(tooltip.into(), command))
+            .child(div().flex()
+                .debug_selector(|| if interrupt { "hermes-send-stop" } else if ready { "hermes-send-ready" }
+                    else { "hermes-send-idle" }.into())
+                .child(crate::ui::surface_motion((if pending { "hermes-sending" } else if interrupt { "hermes-stop" }
+                    else { "hermes-send" }, usize::from(ready)), crate::ui::icon(glyph, crate::theme::SP_4, color),
+                    crate::theme::MOTION_FAST, px(0.))))
+            .debug_selector(|| "hermes-send".into())
+            .when(pending, |button| button.debug_selector(|| "hermes-send-pending".into()))
+            .when(enabled, |button| button.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                root.focus_composer();
+                let _ = root.dispatch(command);
+                root.ensure_focus(cx).focus(window);
+                cx.notify();
+            })));
+        div().id("hermes-composer-bar").flex().items_center().justify_end().gap(crate::theme::SP_1)
+            .h(crate::theme::CONTROL_H).px(crate::theme::SP_2).w_full().min_w_0()
             .when(!self.composer_secret(), |bar| bar.child(self.window_capture_button(cx)))
-            .when(
-                !answering && self.hermes.caps.submit && !self.hermes.sending,
-                |bar| {
-                    bar.child(icon_button("hermes-send", Icon::ArrowUp, "送信",
-                        ButtonVariant::Primary, false, true, theme)
-                        .debug_selector(|| "hermes-send".into())
-                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
-                            let _ = root.dispatch("composer.send");
-                            root.ensure_focus(cx).focus(window);
-                            cx.notify();
-                        })))
-                },
-            )
-            .when(self.hermes.sending, |bar| {
-                bar.child(div().text_color(rgb(theme.fg[1])).child("送信中…"))
-            })
+            .child(send)
             .into_any_element()
     }
 
@@ -2002,6 +2069,126 @@ mod tests {
             activity,
             tool_activity: None,
         }
+    }
+
+    fn hermes_composer() -> RootView {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.focus = Focus::List;
+        root.hermes.status = Some(Status::Connected("test".into()));
+        root.hermes.caps.submit = true;
+        root.hermes.caps.interrupt = true;
+        root.hermes.selected = Some("active".into());
+        root.hermes.rows = vec![hermes_row("active", "Hermes", "gui", 1)];
+        root
+    }
+
+    #[gpui::test]
+    fn hermes_slash_popup_uses_gateway_commands_and_accepts_tab_and_enter(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = hermes_composer();
+            root.focus_composer();
+            root.hermes.commands = [
+                SlashCommand { name: "model".into(), description: "モデル".into() },
+                SlashCommand { name: "review-skill".into(), description: "レビュー".into() },
+            ].into();
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_input("/");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        for selector in ["slash-completions-popup", "slash-command-/model", "slash-command-/review-skill"] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+        assert!(cx.debug_bounds("slash-command-/hooks").is_none());
+        assert!(cx.debug_bounds("slash-item-2").is_none());
+
+        cx.simulate_keystrokes("tab");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "/model "));
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("");
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_input("/rev");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("slash-command-/review-skill").is_some());
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "/review-skill "));
+    }
+
+    #[gpui::test]
+    fn hermes_question_answer_does_not_show_slash_commands(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = hermes_composer();
+            root.focus_composer();
+            root.hermes.commands = [SlashCommand { name: "model".into(), description: "モデル".into() }].into();
+            root.hermes.status = Some(Status::Connected("test".into()));
+            let generation = root.hermes.next_generation();
+            root.hermes.selection_generation = generation;
+            let prompt = hermes::Prompt::read("clarify", &serde_json::json!({
+                "prompt_id":"question","question":"どの形式ですか？"
+            }), None).unwrap();
+            assert!(root.hermes.apply_detail(HermesTranscript::prepare(DetailDisplay {
+                generation,
+                session: hisyocode_core::event_replay::session_from_events("active", None, &[]),
+                has_older: false,
+                prompt_count: 1,
+                prompt: Some((&prompt).into()),
+            })));
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_input("/");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(view.read_with(cx, |root, _| root.composer_answers_question()));
+        assert!(cx.debug_bounds("slash-completions-popup").is_none());
+    }
+
+    #[gpui::test]
+    fn hermes_send_is_inset_and_tracks_idle_running_and_pending(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| hermes_composer());
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let composer = cx.debug_bounds("composer").unwrap();
+        let send = cx.debug_bounds("hermes-send").unwrap();
+        assert!(composer.right() - send.right() >= px(6.), "{composer:?} {send:?}");
+        assert!(cx.debug_bounds("hermes-send-idle").is_some());
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert_ne!(root.focus, Focus::Composer));
+
+        view.update(cx, |root, cx| {
+            root.hermes.rows[0].running = true;
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("hermes-send-stop").is_some());
+        let send = cx.debug_bounds("hermes-send").unwrap();
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert_eq!(root.focus, Focus::Composer));
+
+        view.update(cx, |root, cx| {
+            root.focus = Focus::List;
+            root.composer.set_draft("入力");
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("hermes-send-ready").is_some());
+        let send = cx.debug_bounds("hermes-send").unwrap();
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert_eq!(root.focus, Focus::Composer));
+
+        view.update(cx, |root, cx| {
+            root.focus = Focus::List;
+            root.hermes.sending = true;
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let send = cx.debug_bounds("hermes-send-pending").unwrap();
+        assert!(composer.right() - send.right() >= px(6.));
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert_ne!(root.focus, Focus::Composer));
     }
 
     #[gpui::test]
@@ -2182,6 +2369,67 @@ mod tests {
         panel.selected = None;
         panel.clear_detail();
         assert!(!panel.apply_detail(detail("a", panel.selection_generation)));
+    }
+
+    #[gpui::test]
+    fn hermes_commands_follow_the_current_selection_and_generation(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|_| RootView::new());
+        view.update(cx, |root, cx| {
+            let catalog = |selection, name| Update::Commands {
+                selection,
+                commands: vec![SlashCommand { name: String::from(name), description: String::new() }],
+            };
+            let scoped = |id: &str, generation, name| catalog(Some((id.to_owned(), generation)), name);
+            root.apply_hermes_updates(vec![catalog(None, "global")], cx);
+            assert_eq!(root.hermes.commands[0].name, "global");
+
+            root.select_hermes("a".into(), Some(1)).unwrap();
+            root.apply_hermes_updates(vec![scoped("a", 1, "help")], cx);
+            assert_eq!(root.hermes.commands[0].name, "help");
+            root.select_hermes("b".into(), Some(2)).unwrap();
+            assert!(root.hermes.commands.is_empty());
+            root.apply_hermes_updates(vec![scoped("a", 1, "old"), catalog(None, "global")], cx);
+            assert!(root.hermes.commands.is_empty());
+
+            root.select_hermes("a".into(), Some(3)).unwrap();
+            root.apply_hermes_updates(vec![scoped("a", 3, "current"), scoped("a", 1, "old")], cx);
+            assert_eq!(root.hermes.commands[0].name, "current");
+            root.apply_hermes_updates(vec![Update::Commands {
+                selection: Some(("a".into(), 3)), commands: Vec::new(),
+            }], cx);
+            assert!(root.hermes.commands.is_empty());
+        });
+    }
+
+    #[test]
+    fn hermes_progress_survives_a_completed_slash_turn() {
+        use hisyocode_core::session::{CommandContext, TurnItem, TurnStatus};
+        let mut root = hermes_composer();
+        let mut session = super::super::test_session("hermes-active", "Hermes", TurnStatus::Running);
+        session.turns[0].started_at = Some(1_700_000_000_000);
+        session.turns[0].items = vec![TurnItem::Command {
+            command: "cargo check".into(),
+            context: CommandContext { started_at: Some(1_700_000_000_001), cwd: None },
+            exit_code: None,
+            output: None,
+            end: Default::default(),
+        }];
+        let mut slash_turn = session.turns[0].clone();
+        slash_turn.index += 1;
+        slash_turn.status = TurnStatus::Completed;
+        slash_turn.started_at = Some(1_700_000_000_002);
+        slash_turn.items = vec![TurnItem::UserMessage { text: "/model".into() }];
+        session.turns.push(slash_turn);
+
+        root.hermes.selected = Some(session.id.0.clone());
+        let generation = root.hermes.next_generation();
+        root.hermes.selection_generation = generation;
+        assert!(root.hermes.apply_detail(HermesTranscript::prepare(DetailDisplay {
+            generation, session, has_older: false, prompt_count: 0, prompt: None,
+        })));
+
+        assert!(root.hermes.progress().is_some());
+        assert!(root.progress_turn().is_some());
     }
 
     #[gpui::test]

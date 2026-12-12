@@ -751,6 +751,17 @@ impl RootView {
         self.close_conversation_split();
     }
 
+    pub(super) fn open_conversations_changed(&self, previous: &SessionList, changed: &BTreeSet<ThreadKey>) -> bool {
+        self.conversations.split_key.iter()
+            .chain(self.conversations.detached.iter().map(|(key, _)| key))
+            .any(|key| {
+                [key, self.active_switch_key(key)].into_iter().any(|key| {
+                    changed.contains(key)
+                        || (previous.index_of(key).is_some() && self.list.index_of(key).is_none())
+                })
+            })
+    }
+
     fn drop_missing_conversations(&mut self, cx: &mut Context<Self>) {
         if self
             .conversations
@@ -3168,6 +3179,39 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[gpui::test]
+    fn owned_update_refreshes_a_split_while_the_main_selection_stays_the_same(cx: &mut TestAppContext) {
+        let main = session("main", "Main", TurnStatus::Completed);
+        let mut secondary = session("secondary", "Secondary", TurnStatus::Completed);
+        let main_key = ThreadKey::of(&main);
+        let secondary_key = ThreadKey::of(&secondary);
+        let root = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![main.clone(), secondary.clone()]);
+            root.list.select(0);
+            root.refresh.revision = 1;
+            root.show_panel_tab(PanelTab::Diff);
+            root
+        });
+        let pane = root.update(cx, |root, cx| {
+            root.init_window_regions(cx);
+            root.change_conversation("conversation.split", Some(secondary_key.clone()), cx).unwrap();
+            root.conversations.split.clone().unwrap()
+        });
+        pane.read_with(cx, |pane, _| assert_eq!(pane.transcript_session(), Some(&secondary)));
+
+        secondary.turns[0].items.push(TurnItem::AssistantMessage { text: "new reply".into() });
+        root.update(cx, |root, cx| {
+            root.apply_owned_list(
+                SessionList::new(vec![main, secondary.clone()]),
+                BTreeSet::from([secondary_key]),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |root, _| assert_eq!(root.selected_key(), Some(main_key)));
+        pane.read_with(cx, |pane, _| assert_eq!(pane.transcript_session(), Some(&secondary)));
     }
 
     #[gpui::test]

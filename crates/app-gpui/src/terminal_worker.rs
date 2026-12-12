@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use gpui::SharedString;
@@ -14,6 +15,11 @@ use hisyocode_core::terminal::{
 use super::project_terminal::CitationDestination;
 
 const PROJECT_TICK: Duration = Duration::from_millis(40);
+const ACTIVE_PROJECT_TICK: Duration = Duration::from_millis(12);
+const INPUT_POLL_DELAY: Duration = Duration::from_millis(2);
+const PROJECT_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+const SAVE_QUIET: Duration = Duration::from_secs(2);
+const SAVE_MAX_DELAY: Duration = Duration::from_secs(10);
 const LOGIN_TICK: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,10 +81,50 @@ pub(super) enum Command {
     Close,
 }
 
+#[derive(Default)]
+pub(super) struct Wakeup(Mutex<WakeupState>);
+
+#[derive(Default)]
+struct WakeupState {
+    posted: bool,
+    closed: bool,
+    waiter: Option<Waker>,
+}
+
+impl Wakeup {
+    fn signal(&self, closed: bool) {
+        let waiter = {
+            let mut state = self.0.lock().unwrap();
+            state.posted = true;
+            state.closed |= closed;
+            state.waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    }
+
+    pub async fn wait(&self) -> bool {
+        std::future::poll_fn(|cx| {
+            let mut state = self.0.lock().unwrap();
+            if state.closed {
+                Poll::Ready(false)
+            } else if std::mem::take(&mut state.posted) {
+                Poll::Ready(true)
+            } else {
+                state.waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }).await
+    }
+}
+
 pub(super) struct Workers {
     sender: Sender<Message>,
     pub events: Receiver<Message>,
     next_id: usize,
+    wakeup: Arc<Wakeup>,
+    pub event_driven: bool,
     saves: Arc<Mutex<()>>,
 }
 
@@ -89,12 +135,25 @@ impl Default for Workers {
             sender,
             events,
             next_id: 0,
+            wakeup: Arc::default(),
+            event_driven: false,
             saves: Arc::default(),
         }
     }
 }
 
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.wakeup.signal(true);
+    }
+}
+
 impl Workers {
+    pub fn enable_wakeup(&mut self) -> Arc<Wakeup> {
+        self.event_driven = true;
+        self.wakeup.clone()
+    }
+
     pub fn id(&mut self) -> usize {
         let id = self.next_id;
         self.next_id += 1;
@@ -114,6 +173,7 @@ impl Workers {
             target,
             canceled: canceled.clone(),
             saves: self.saves.clone(),
+            wakeup: self.wakeup.clone(),
         };
         std::thread::Builder::new()
             .name("hisyocode-terminal".into())
@@ -167,14 +227,17 @@ struct Worker {
     target: Target,
     canceled: Arc<AtomicBool>,
     saves: Arc<Mutex<()>>,
+    wakeup: Arc<Wakeup>,
 }
 
 impl Worker {
     fn post(&self, event: Event) {
-        let _ = self.output.send(Message {
+        if self.output.send(Message {
             target: self.target.clone(),
             event,
-        });
+        }).is_ok() {
+            self.wakeup.signal(false);
+        }
     }
 
     fn post_search(&self, backend: &Backend, posted: &mut Option<(Option<(usize, usize)>, bool)>, invalid: bool) {
@@ -220,14 +283,17 @@ impl Worker {
             Backend::Project(_) => PROJECT_TICK,
             Backend::Login(_) => LOGIN_TICK,
         };
+        let project = matches!(backend, Backend::Project(_));
         let mut next_poll = Some(Instant::now() + interval);
+        let mut next_frame = Instant::now();
+        let mut active_ticks = 0u8;
         let mut view = View::default();
         let mut drawing = false;
         let mut home: Option<PathBuf> = None;
         let mut project_save: Option<(PathBuf, String)> = None;
         let mut save_dirty = true;
-        let mut project_dirty = false;
-        let mut project_save_at = None;
+        let mut save_output: Option<(Instant, Instant)> = None;
+        let saving_project = Arc::new(AtomicBool::new(false));
         let mut project_interacted = false;
         let mut login_read_error = None;
         let mut search = false;
@@ -240,13 +306,18 @@ impl Worker {
                 let _ = self.input.send(Command::Poll);
                 next_poll = None;
             }
-            if drawing {
+            if drawing && Instant::now() >= next_frame {
                 if let Some(frame) = view.draw(&backend) {
                     drawing = false;
+                    if project {
+                        next_frame = Instant::now() + PROJECT_FRAME_INTERVAL;
+                    }
                     self.post(Event::Frame(frame));
                 }
             }
-            let received = match next_poll {
+            let frame_due = (drawing && view.dirty).then_some(next_frame);
+            let deadline = next_poll.into_iter().chain(frame_due).min();
+            let received = match deadline {
                 Some(deadline) => {
                     commands.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 }
@@ -268,11 +339,14 @@ impl Worker {
                         Ok(changed) => {
                             view.dirty |= changed;
                             save_dirty |= changed;
-                            if changed && project_save.is_some() && project_interacted && matches!(backend, Backend::Project(_)) {
-                                project_dirty = true;
-                                if project_save_at.is_none() {
-                                    project_save_at = Some(Instant::now() + Duration::from_secs(2));
+                            if project && changed {
+                                active_ticks = 3;
+                                if project_save.is_some() && project_interacted {
+                                    let now = Instant::now();
+                                    save_output.get_or_insert((now, now)).1 = now;
                                 }
+                            } else {
+                                active_ticks = active_ticks.saturating_sub(1);
                             }
                             login_read_error = None;
                         }
@@ -304,25 +378,40 @@ impl Worker {
                             }
                         }
                     }
-                    if project_dirty && project_save_at.is_some_and(|at| Instant::now() >= at) {
-                        if let (Some((home, key)), Backend::Project(terminal)) = (&project_save, &backend) {
-                            if !terminal.is_alt_screen() {
-                                let text = terminal.text();
-                                let _save = self.saves.lock().unwrap_or_else(|error| error.into_inner());
-                                match hisyocode_core::terminal::save_project_scrollback(home, key, &text) {
-                                    Ok(()) => project_dirty = false,
-                                    Err(error) => {
-                                        dlog::err("terminal.worker.project_save", &error);
-                                        project_dirty = false;
+                    if let (Some((home, key)), Some((first, latest)), Backend::Project(terminal)) =
+                        (&project_save, save_output, &backend)
+                    {
+                        if terminal.is_alt_screen() {
+                            if !backend.running() {
+                                save_output = None;
+                            }
+                        } else if (latest.elapsed() >= SAVE_QUIET || first.elapsed() >= SAVE_MAX_DELAY)
+                            && !saving_project.swap(true, Ordering::AcqRel)
+                        {
+                            let text = terminal.tail_text(600);
+                            let (home, key) = (home.clone(), key.clone());
+                            let (saves, canceled, saving) = (self.saves.clone(), self.canceled.clone(), saving_project.clone());
+                            let spawned = std::thread::Builder::new()
+                                .name("hisyocode-terminal-save".into())
+                                .spawn(move || {
+                                    let _span = dlog::slow("terminal.worker.project_save");
+                                    let _save = saves.lock().unwrap_or_else(|error| error.into_inner());
+                                    if !canceled.load(Ordering::Acquire) {
+                                        if let Err(error) = hisyocode_core::terminal::save_project_scrollback(&home, &key, &text) {
+                                            dlog::err("terminal.worker.project_save", &error);
+                                        }
                                     }
+                                    saving.store(false, Ordering::Release);
+                                });
+                            match spawned {
+                                Ok(_) => save_output = None,
+                                Err(error) => {
+                                    dlog::err("terminal.worker.project_save", &error.to_string());
+                                    saving_project.store(false, Ordering::Release);
+                                    save_output = None;
                                 }
-                                project_save_at = None;
                             }
                         }
-                    }
-                    if !backend.running() && matches!(&backend, Backend::Project(terminal) if terminal.is_alt_screen()) {
-                        project_dirty = false;
-                        project_save_at = None;
                     }
                     if search {
                         self.post_search(&backend, &mut posted_search, search_invalid);
@@ -334,6 +423,10 @@ impl Worker {
                                 while matches!(backend.poll(), Ok(true)) {
                                     view.dirty = true;
                                     save_dirty = true;
+                                    if project && project_save.is_some() && project_interacted {
+                                        let now = Instant::now();
+                                        save_output.get_or_insert((now, now)).1 = now;
+                                    }
                                 }
                                 if let Backend::Project(terminal) = &mut backend {
                                     terminal.announce_exit(code);
@@ -352,8 +445,9 @@ impl Worker {
                             _ => {}
                         }
                     }
-                    next_poll = (backend.running() || home.is_some() && save_dirty || project_dirty)
-                        .then(|| Instant::now() + interval);
+                    let tick = if active_ticks > 0 { ACTIVE_PROJECT_TICK } else { interval };
+                    next_poll = (backend.running() || home.is_some() && save_dirty || save_output.is_some())
+                        .then(|| Instant::now() + tick);
                 }
                 Command::Draw => drawing = true,
                 Command::Copy => {
@@ -420,12 +514,18 @@ impl Worker {
                 Command::PersistProject { home, key } => { project_save = Some((home, key)); }
                 command => {
                     let _span = dlog::slow("terminal.worker.input");
-                    if matches!(command, Command::Key(_) | Command::Write(_) | Command::Paste(_)) && project_save.is_some() {
-                        project_interacted = true;
+                    let writes = project && matches!(command, Command::Key(_) | Command::Write(_) | Command::Paste(_));
+                    let resets_view = matches!(&backend, Backend::Project(terminal) if writes && terminal.input_resets_view());
+                    match backend.input(command) {
+                        Ok(()) => view.dirty |= project && (!writes || resets_view),
+                        Err(error) => self.post(Event::Error(error)),
                     }
-                    view.dirty |= matches!(backend, Backend::Project(_));
-                    if let Err(error) = backend.input(command) {
-                        self.post(Event::Error(error));
+                    if writes {
+                        project_interacted |= project_save.is_some();
+                        if backend.running() {
+                            let soon = Instant::now() + INPUT_POLL_DELAY;
+                            next_poll = Some(next_poll.map_or(soon, |deadline| deadline.min(soon)));
+                        }
                     }
                 }
             }

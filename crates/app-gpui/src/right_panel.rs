@@ -1715,7 +1715,7 @@ impl RootView {
             let usage = child.tokens.map(|tokens| format!("{} tokens", hisyocode_core::usage::format_usage_tokens(tokens)));
             let usage = usage.as_deref().into_iter().chain(child.cost.as_deref()).collect::<Vec<_>>().join(" · ");
             if !usage.is_empty() {
-                row = row.child(single_line(usage).text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])));
+                row = row.child(single_line(usage).w_full().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])));
             }
             let child = child.clone();
             rows = rows.child(row.debug_selector(move || format!("shell-child-{index}"))
@@ -1824,6 +1824,7 @@ impl RootView {
             let mut list = div()
                 .id("agy-worker-runs")
                 .debug_selector(|| "agy-worker-runs".into())
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -1837,6 +1838,7 @@ impl RootView {
                     .id(gpui::SharedString::from(format!("agy-worker-run-{id}")))
                     .debug_selector(move || format!("agy-worker-run-{id}"))
                     .w_full()
+                    .flex_shrink_0()
                     .min_w_0()
                     .flex()
                     .flex_col()
@@ -1915,6 +1917,7 @@ fn worker_summary_card(
         .id("agy-worker-summary")
         .debug_selector(|| "agy-worker-summary".into())
         .w_full()
+        .flex_shrink_0()
         .min_w_0()
         .flex()
         .flex_col()
@@ -1960,6 +1963,7 @@ fn worker_steps_card(steps: &[agy::WorkStep], theme: Theme) -> gpui::Stateful<gp
         .id("agy-worker-steps")
         .debug_selector(|| "agy-worker-steps".into())
         .w_full()
+        .flex_shrink_0()
         .min_w_0()
         .flex()
         .flex_col()
@@ -2011,6 +2015,7 @@ fn worker_models_card(models: &[agy::ModelStats], theme: Theme) -> gpui::Statefu
         .id("agy-worker-models")
         .debug_selector(|| "agy-worker-models".into())
         .w_full()
+        .flex_shrink_0()
         .min_w_0()
         .flex()
         .flex_col()
@@ -2094,6 +2099,7 @@ fn worker_handoff_card(
         .id(id)
         .debug_selector(move || id.into())
         .w_full()
+        .flex_shrink_0()
         .min_w_0()
         .flex()
         .flex_col()
@@ -2309,7 +2315,7 @@ fn panel_message(text: &'static str, theme: Theme) -> gpui::Div {
 }
 
 fn panel_heading(text: &'static str, theme: Theme) -> gpui::Div {
-    ui::section_heading(text, theme).pt(theme::SP_2).pb(theme::SP_1)
+    ui::section_heading(text, theme).flex_shrink_0().pt(theme::SP_2).pb(theme::SP_1)
 }
 
 fn browser_link(
@@ -2327,7 +2333,7 @@ fn browser_link(
     let item = LinkItem::web(url.clone(), url.clone());
     let row = div().id(id)
         .debug_selector(move || selector.clone())
-        .w_full().h(theme::CONTROL_H).flex().items_center().gap(theme::SP_1)
+        .w_full().h(theme::CONTROL_H).flex_shrink_0().flex().items_center().gap(theme::SP_1)
         .child(
             single_line(label)
                 .flex_1()
@@ -2418,6 +2424,7 @@ fn subagent_row(
         )
         .when_some(activity, |row, activity| row.child(
             single_line(activity.to_owned())
+                .w_full()
                 .text_size(crate::theme::TEXT_XS)
                 .text_color(rgb(theme.fg[1])),
         ))
@@ -2491,6 +2498,33 @@ mod tests {
             assert_eq!(row.target.as_deref(), Some("fixture-mcp --stdio"));
         });
         assert!(cx.debug_bounds("mcp-server").is_some());
+    }
+
+    #[gpui::test]
+    fn mcp_tab_renders_cli_servers_with_the_shared_server_row(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut session = session("opencode", "OpenCode", TurnStatus::Completed);
+            session.agent = AgentKind::OpenCode;
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Mcp);
+            root.set_cli_mcp_for_test(vec![hisyocode_core::provider_status::CliMcpServer {
+                name: "fixture-cli-server".into(),
+                transport: Some("stdio".into()),
+                target: Some("fixture-mcp --stdio".into()),
+                source: Some("project".into()),
+                connection: Some(hisyocode_core::agent::McpConnection::Connected),
+                status: None,
+                error: None,
+            }]);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("mcp-server").is_some());
+        assert!(cx.debug_bounds("mcp-status").is_some());
     }
 
     #[gpui::test]
@@ -2793,6 +2827,54 @@ mod tests {
                 matches!(item, TurnItem::AssistantMessage { text } if text == "Child reply")
             }));
         });
+    }
+
+    #[gpui::test]
+    fn subagent_rows_keep_their_height_when_the_list_exceeds_the_viewport(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut parent = session("parent", "Parent", TurnStatus::Completed);
+            parent.agent = AgentKind::Codex;
+            parent.turns[0].items.push(TurnItem::ProviderSubagent(hisyocode_core::subagents::Report {
+                id: "provider-child-0".into(),
+                title: Some("Subagent with a visible title".into()),
+                status: hisyocode_core::subagents::Status::Completed,
+                summary: "A preview line that keeps the row multi-line.".into(),
+                started_at: Some(1_000),
+                updated_at: 121_000,
+            }));
+            let mut root = RootView::with_sessions(vec![parent]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Subagents);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(420.)));
+        let min_row_height = cx.update(|window, _| theme::CONTROL_H.to_pixels(window.rem_size()) * 1.5);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw(cx);
+        let one_row_height = cx.debug_bounds("provider-child-0").unwrap().size.height;
+        assert!(one_row_height > min_row_height, "one row height: {one_row_height:?}");
+
+        view.update(cx, |root, cx| {
+            let items = &mut root.list.sessions[0].turns[0].items;
+            for index in 1..20 {
+                items.push(TurnItem::ProviderSubagent(hisyocode_core::subagents::Report {
+                    id: format!("provider-child-{index}"),
+                    title: Some(format!("Subagent {index} with a visible title")),
+                    status: hisyocode_core::subagents::Status::Completed,
+                    summary: "A preview line that keeps the row multi-line.".into(),
+                    started_at: Some(1_000),
+                    updated_at: 121_000,
+                }));
+            }
+            cx.notify();
+        });
+        draw(cx);
+        let first_row_height = cx.debug_bounds("provider-child-0").unwrap().size.height;
+        let last_row_height = cx.debug_bounds("provider-child-19").unwrap().size.height;
+        assert!(first_row_height > min_row_height, "first row height: {first_row_height:?}");
+        assert!(last_row_height > min_row_height, "last row height: {last_row_height:?}");
+        assert_eq!(first_row_height, one_row_height, "first row after adding 19 rows");
+        assert_eq!(last_row_height, one_row_height, "last row after adding 19 rows");
     }
 
     #[gpui::test]

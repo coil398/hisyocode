@@ -53,8 +53,8 @@ pub(crate) struct SideSession {
     key: Option<ThreadKey>,
     meta: Option<hisyocode_core::event_replay::ThreadMeta>,
     session: Option<Session>,
+    last_seq: u64,
     sent: Vec<(usize, String)>,
-    events: usize,
     starting: bool,
     pending_permission: Option<PermissionMode>,
     error: Option<String>,
@@ -88,8 +88,8 @@ impl SideSession {
         self.key = None;
         self.meta = None;
         self.session = None;
+        self.last_seq = 0;
         self.sent.clear();
-        self.events = 0;
         self.starting = false;
         self.pending_permission = None;
         self.error = None;
@@ -232,7 +232,7 @@ impl RootView {
                 .or_else(|| self.side_default_provider());
         }
         if self.side.thread.is_some() {
-            self.side.events = usize::MAX;
+            self.side.last_seq = 0;
             self.drive_side_session();
             self.side.scroll.scroll_to_bottom();
         }
@@ -280,6 +280,7 @@ impl RootView {
 
     pub(crate) fn close_side_session(&mut self) {
         self.side.open = false;
+        self.side.last_seq = 0;
         self.side.menu = None;
         if self.focus == Focus::Side {
             self.focus_composer();
@@ -457,6 +458,7 @@ impl RootView {
         let key = self.side.key().ok_or("まだ始まっていません")?;
         self.refresh_provisional_owned();
         self.side.open = false;
+        self.side.last_seq = 0;
         self.mark_side_thread(key.clone(), false);
         self.select_key(&key);
         self.focus_composer();
@@ -791,15 +793,25 @@ impl RootView {
         }
     }
 
-    /// サイドのスレッドのイベントを読み直す。増えたときだけ true。
+    /// 新着イベントが届いたときにサイドの会話を組み直す。
     pub(crate) fn drive_side_session(&mut self) -> bool {
-        let (Some(thread), Some(meta)) = (self.side.thread.clone(), self.side.meta.clone()) else { return false };
-        let Ok(window) = self.live.events_since(&thread, 0) else { return false };
-        if window.events.len() == self.side.events && self.side.session.is_some() {
+        if !self.side.open {
             return false;
         }
-        self.side.events = window.events.len();
-        let mut session = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &window.events);
+        let (Some(thread), Some(meta)) = (self.side.thread.as_ref(), self.side.meta.as_ref()) else { return false };
+        let since = self.side.last_seq;
+        let Ok(window) = self.live.events_since(thread, since) else { return false };
+        if window.events.is_empty() && self.side.session.is_some() {
+            return false;
+        }
+        let window = if since == 0 {
+            window
+        } else {
+            let Ok(full) = self.live.events_since(thread, 0) else { return false };
+            full
+        };
+        self.side.last_seq = window.events.last().map_or(0, |event| event.seq);
+        let mut session = hisyocode_core::event_replay::session_from_events(&thread.0, Some(meta), &window.events);
         session.id.0 = thread.0.clone();
         let user_messages = session.turns.iter().flat_map(|turn| &turn.items)
             .filter(|item| matches!(item, TurnItem::UserMessage { .. })).count();
@@ -1384,6 +1396,68 @@ mod tests {
         assert!(supervisor.start_meta(thread).unwrap().1.side_session);
         let saved = hisyocode_core::event_replay::load_meta(home.path(), &thread.0).unwrap();
         assert!(saved.side_session);
+    }
+
+    #[test]
+    fn side_session_updates_when_the_event_ring_stays_full() {
+        use hisyocode_core::agent::{AgentEvent, EVENT_RING, FakeRule, FakeScript, ItemKind, ItemPhase};
+
+        let mut script = FakeScript::new("side-native");
+        let mut bulk: Vec<_> = (0..EVENT_RING).map(|_| AgentEvent::Warning { message: "bulk".into() }).collect();
+        bulk.push(AgentEvent::Warning { message: "bulk finished".into() });
+        script.rules.push(FakeRule { text: "bulk".into(), events: bulk });
+        script.rules.push(FakeRule {
+            text: "tail".into(),
+            events: vec![
+                AgentEvent::Item {
+                    turn_id: "tail".into(), item_id: "reply".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::AgentMessage, text: "new reply".into(), exit_code: None, outcome: None,
+                },
+                AgentEvent::Warning { message: "tail finished".into() },
+            ],
+        });
+        let mut root = RootView::new();
+        root.live = LivePanel::fake(script);
+        root.live.refresh();
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let subscription = supervisor.subscribe(std::sync::Arc::new(move |event| {
+            if let AgentEvent::Warning { message } = &event.event {
+                if message.ends_with("finished") {
+                    let _ = sent.send(message.clone());
+                }
+            }
+        }));
+
+        root.open_side_session();
+        root.side.draft = "bulk".into();
+        root.send_side_session().unwrap();
+        let thread = root.side.thread.clone().unwrap();
+        let timeout = std::time::Duration::from_secs(3);
+        assert_eq!(received.recv_timeout(timeout).unwrap(), "bulk finished");
+        root.drive_side_session();
+        assert_eq!(supervisor.events_since(&thread, 0).unwrap().events.len(), EVENT_RING);
+        let previous = root.side.last_seq;
+        assert!(previous > 0);
+        assert!(!root.drive_side_session());
+
+        supervisor.send(&thread, "tail").unwrap();
+        assert_eq!(received.recv_timeout(timeout).unwrap(), "tail finished");
+        assert_eq!(supervisor.events_since(&thread, 0).unwrap().events.len(), EVENT_RING);
+        assert!(root.drive_side_session());
+        assert!(root.side.last_seq > previous);
+        assert!(root.side.session.as_ref().unwrap().turns.iter().flat_map(|turn| &turn.items)
+            .any(|item| matches!(item, TurnItem::AssistantMessage { text } if text == "new reply")));
+        assert!(!root.drive_side_session());
+
+        root.close_side_session();
+        assert_eq!(root.side.last_seq, 0);
+        assert!(!root.drive_side_session());
+        root.open_side_session();
+        assert!(root.drive_side_session());
+        assert!(!root.drive_side_session());
+        supervisor.unsubscribe(subscription);
+        supervisor.stop(&thread).unwrap();
     }
 
     #[test]

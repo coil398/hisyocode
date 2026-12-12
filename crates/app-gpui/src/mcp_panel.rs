@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{div, prelude::*, rgb, AnyElement, ClickEvent, Context};
+use gpui::{div, prelude::*, rgb, AnyElement, ClickEvent, Context, Div};
 use hisyocode_core::{
     agent::{location::Location, McpConnection, McpServerStatus, ThreadId},
     mcp_selection::{self, Provider, SessionServer, Source, State},
@@ -10,7 +10,7 @@ use hisyocode_core::{
 
 use super::{panel_scroll, PanelTab, RemoteThread, RootView};
 use crate::{
-    theme::{self, font_mono, single_line, Theme, TEXT_SM, TEXT_XS},
+    theme::{self, single_line, Theme, TEXT_SM, TEXT_XS},
     ui,
 };
 
@@ -28,7 +28,7 @@ enum McpSource {
         provider: String,
         location: Location,
         cwd: Option<PathBuf>,
-        selection: String,
+        selection: Option<String>,
     },
 }
 
@@ -38,7 +38,7 @@ pub(super) struct McpPanel {
     generation: u64,
     rows: Option<Result<Vec<SessionServer>, String>>,
     runtime: Vec<McpServerStatus>,
-    cli: Option<Result<String, String>>,
+    cli: Option<Result<Vec<hisyocode_core::provider_status::CliMcpServer>, String>>,
     reconnecting: Option<String>,
     error: Option<&'static str>,
 }
@@ -48,6 +48,7 @@ impl McpPanel {
     pub(super) fn rows(&self) -> &[SessionServer] {
         self.rows.as_ref().and_then(|rows| rows.as_ref().ok()).map_or(&[], Vec::as_slice)
     }
+
 }
 
 fn state_label(state: State) -> Option<&'static str> {
@@ -70,7 +71,52 @@ fn connection_label(state: McpConnection) -> &'static str {
     }
 }
 
+fn connection_dot(connection: McpConnection, theme: Theme) -> u32 {
+    match connection {
+        McpConnection::Pending => theme.info,
+        McpConnection::Connected => theme.success,
+        McpConnection::Failed => theme.danger,
+        McpConnection::NeedsAuth => theme.warn,
+        McpConnection::Disabled => theme.idle,
+    }
+}
+
+fn render_mcp_row(
+    index: usize,
+    name: String,
+    detail: Option<String>,
+    dot: Option<u32>,
+    label: String,
+    error: Option<String>,
+    controls: Option<Div>,
+    theme: Theme,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(("mcp-server", index)).debug_selector(|| "mcp-server".into())
+        .when_some(detail, |row, detail| row.tooltip(theme::tooltip(detail)))
+        .flex().items_center().justify_between().flex_shrink_0().gap(theme::SP_2).py_1()
+        .child(div().flex().flex_col().flex_1().min_w_0()
+            .child(single_line(name).text_size(TEXT_SM).text_color(rgb(theme.fg[0])))
+            .when(!label.is_empty(), |row| {
+                row.child(div().id(("mcp-status", index)).debug_selector(|| "mcp-status".into())
+                    .flex().items_center().gap(theme::SP_1)
+                    .text_size(TEXT_XS).text_color(rgb(theme.fg[1]))
+                    .when_some(dot, |status, color| status.child(div().flex_shrink_0()
+                        .size(theme::SP_1_5).rounded(theme::R_FULL).bg(rgb(color))))
+                    .child(label)
+                    .when_some(error, |label, error| label.tooltip(theme::tooltip(error))))
+            }))
+        .when_some(controls, |row, controls| row.child(controls))
+}
+
 impl RootView {
+    #[cfg(test)]
+    pub(super) fn set_cli_mcp_for_test(&mut self, servers: Vec<hisyocode_core::provider_status::CliMcpServer>) {
+        self.right_panel.mcp.source = self.mcp_source();
+        self.right_panel.mcp.generation = self.right_panel.mcp.generation.wrapping_add(1);
+        self.right_panel.mcp.cli = Some(Ok(servers));
+    }
+
     fn mcp_source(&self) -> Option<McpSource> {
         if self.panel_tab() != Some(PanelTab::Mcp) || self.displaying_hermes() {
             return None;
@@ -89,7 +135,7 @@ impl RootView {
                 return Some(McpSource::Local { provider, location, cwd, selection: Some(id.clone()), live });
             }
             if matches!(kind, "opencode" | "devin" | "cursor" | "agy" | "antigravity" | "grok") {
-                return Some(McpSource::Cli { provider: kind.into(), location, cwd, selection: id.clone() });
+                return Some(McpSource::Cli { provider: kind.into(), location, cwd, selection: Some(id.clone()) });
             }
             return None;
         }
@@ -98,10 +144,20 @@ impl RootView {
         }
         let cwd = self.current_workspace().map(|workspace| workspace.folder.as_str())
             .unwrap_or_else(|| self.new_thread.cwd.trim());
+        let provider_id = self.composer_provider()?;
+        let provider_name = provider_id.as_str();
+        let location = self.composer_location();
+        let cwd = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
+        let Some(provider) = Provider::for_id(provider_name) else {
+            if matches!(provider_name, "opencode" | "devin" | "cursor" | "agy" | "antigravity" | "grok") {
+                return Some(McpSource::Cli { provider: provider_name.into(), location, cwd, selection: None });
+            }
+            return None;
+        };
         Some(McpSource::Local {
-            provider: Provider::for_id(self.composer_provider()?.as_str())?,
-            location: self.composer_location(),
-            cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)),
+            provider,
+            location,
+            cwd,
             selection: None,
             live: None,
         })
@@ -198,9 +254,23 @@ impl RootView {
         let Some(source) = &state.source else { return empty("このセッションの MCP は読めません") };
         if let Some(cli) = &state.cli {
             return match cli {
-                Ok(output) => panel_scroll("session-mcp-cli")
-                    .child(div().font_family(font_mono()).text_size(TEXT_XS).child(output.clone()))
-                    .into_any_element(),
+                Ok(servers) if servers.is_empty() => ui::empty_message(None, theme).into_any_element(),
+                Ok(servers) => panel_scroll("session-mcp").gap(theme::SP_1)
+                    .children(servers.iter().enumerate().map(|(index, server)| {
+                        let detail = [server.source.as_deref(), server.transport.as_deref(), server.target.as_deref()]
+                            .into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                        let connection = server.connection;
+                        render_mcp_row(
+                            index,
+                            server.name.clone(),
+                            (!detail.is_empty()).then_some(detail),
+                            connection.map(|connection| connection_dot(connection, theme)),
+                            server.status.clone().or_else(|| connection.map(|connection| connection_label(connection).to_owned())).unwrap_or_default(),
+                            server.error.clone(),
+                            None,
+                            theme,
+                        )
+                    })).into_any_element(),
                 Err(error) => empty(error),
             };
         }
@@ -271,23 +341,18 @@ impl RootView {
             let connection = runtime.and_then(|live| live.connection);
             let label = [state_label(row_state), connection.map(connection_label)]
                 .into_iter().flatten().collect::<Vec<_>>().join(" · ");
-            let dot = connection.map(|connection| match connection {
-                McpConnection::Pending => theme.info,
-                McpConnection::Connected => theme.success,
-                McpConnection::Failed => theme.danger,
-                McpConnection::NeedsAuth => theme.warn,
-                McpConnection::Disabled => theme.idle,
-            });
-            let mut controls = div().flex().flex_none().items_center().gap(theme::SP_1);
+            let dot = connection.map(|connection| connection_dot(connection, theme));
+            let mut controls: Option<Div> = None;
             if matches!(connection, Some(McpConnection::Failed | McpConnection::NeedsAuth)) {
                 let name = name.to_owned();
                 let reconnecting = state.reconnecting.as_ref() == Some(&name);
                 let button = ui::compact_button(("mcp-reconnect", index),
                     if reconnecting { "再接続中" } else { "再接続" },
                     ui::ButtonVariant::Secondary, false, state.reconnecting.is_none(), theme);
-                controls = controls.child(button.when(state.reconnecting.is_none(), |button| {
+                let button = button.when(state.reconnecting.is_none(), |button| {
                     button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| root.reconnect_session_mcp(name.clone(), cx)))
-                }));
+                });
+                controls = Some(controls.unwrap_or_else(|| div().flex().flex_none().items_center().gap(theme::SP_1)).child(button));
             }
             if let Some((provider, server)) = toggle.filter(|(_, server)| server.source != Source::ClaudeAi || prefs.claude_ai) {
                 let server = server.clone();
@@ -301,7 +366,7 @@ impl RootView {
                     cx.notify();
                     root.notify_right_panel(cx);
                 }));
-                controls = controls.child(toggle);
+                controls = Some(controls.unwrap_or_else(|| div().flex().flex_none().items_center().gap(theme::SP_1)).child(toggle));
             }
             let detail = server.map(|server| {
                 let source = match server.source {
@@ -313,21 +378,8 @@ impl RootView {
                 };
                 [Some(source), transport, target].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             });
-            body = body.child(div().id(("mcp-server", index)).debug_selector(|| "mcp-server".into())
-                .when_some(detail, |row, detail| row.tooltip(theme::tooltip(detail)))
-                .flex().items_center().justify_between().flex_shrink_0().gap(theme::SP_2).py_1()
-                .child(div().flex().flex_col().flex_1().min_w_0()
-                    .child(single_line(name.to_owned()).text_size(TEXT_SM).text_color(rgb(theme.fg[0])))
-                    .when(!label.is_empty(), |row| {
-                        let detail = runtime.and_then(|live| live.error.clone());
-                        row.child(div().id(("mcp-status", index)).flex().items_center().gap(theme::SP_1)
-                            .text_size(TEXT_XS).text_color(rgb(theme.fg[1]))
-                            .when_some(dot, |status, color| status.child(div().flex_shrink_0()
-                                .size(theme::SP_1_5).rounded(theme::R_FULL).bg(rgb(color))))
-                            .child(label)
-                            .when_some(detail, |label, detail| label.tooltip(theme::tooltip(detail))))
-                    }))
-                .child(controls));
+            body = body.child(render_mcp_row(index, name.to_owned(), detail, dot, label,
+                runtime.and_then(|live| live.error.clone()), controls, theme));
         }
         body.into_any_element()
     }

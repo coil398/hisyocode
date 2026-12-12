@@ -2525,19 +2525,19 @@ impl Interactivity {
         cx: &mut App,
     ) -> Style {
         let mut style = Style::default();
-        style.refine(&self.base_style);
+        refine_style(&mut style, &self.base_style);
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             if let Some(in_focus_style) = self.in_focus_style.as_ref()
                 && focus_handle.within_focused(window, cx)
             {
-                style.refine(in_focus_style);
+                refine_style(&mut style, in_focus_style);
             }
 
             if let Some(focus_style) = self.focus_style.as_ref()
                 && focus_handle.is_focused(window)
             {
-                style.refine(focus_style);
+                refine_style(&mut style, focus_style);
             }
         }
 
@@ -2547,13 +2547,13 @@ impl Interactivity {
                     && let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx)
                     && group_hitbox_id.is_hovered(window)
                 {
-                    style.refine(&group_hover.style);
+                    refine_style(&mut style, &group_hover.style);
                 }
 
                 if let Some(hover_style) = self.hover_style.as_ref()
                     && hitbox.is_hovered(window)
                 {
-                    style.refine(hover_style);
+                    refine_style(&mut style, hover_style);
                 }
             }
 
@@ -2570,14 +2570,14 @@ impl Interactivity {
                             && *state_type == drag.value.as_ref().type_id()
                             && group_hitbox_id.is_hovered(window)
                         {
-                            style.refine(&group_drag_style.style);
+                            refine_style(&mut style, &group_drag_style.style);
                         }
                     }
 
                     for (state_type, build_drag_over_style) in &self.drag_over_styles {
                         if *state_type == drag.value.as_ref().type_id() && hitbox.is_hovered(window)
                         {
-                            style.refine(&build_drag_over_style(drag.value.as_ref(), window, cx));
+                            refine_style(&mut style, &build_drag_over_style(drag.value.as_ref(), window, cx));
                         }
                     }
                 }
@@ -2595,13 +2595,13 @@ impl Interactivity {
             if clicked_state.group
                 && let Some(group) = self.group_active_style.as_ref()
             {
-                style.refine(&group.style)
+                refine_style(&mut style, &group.style)
             }
 
             if let Some(active_style) = self.active_style.as_ref()
                 && clicked_state.element
             {
-                style.refine(active_style)
+                refine_style(&mut style, active_style)
             }
         }
 
@@ -2609,10 +2609,73 @@ impl Interactivity {
             && window.keyboard_input()
             && self.tracked_focus_handle.as_ref().is_some_and(|handle| handle.is_focused(window))
         {
-            style.refine(focus_style);
+            refine_style(&mut style, focus_style);
         }
 
         style
+    }
+}
+
+fn refine_style(style: &mut crate::Style, refinement: &StyleRefinement) {
+    let mut text = style.text.clone();
+    style.refine(refinement);
+    let Some(refinement) = &refinement.text else {
+        return;
+    };
+    macro_rules! merge_text_field {
+        ($field:ident) => {
+            if refinement.$field.is_some() {
+                text.$field = refinement.$field.clone();
+            }
+        };
+    }
+    merge_text_field!(color);
+    merge_text_field!(font_family);
+    merge_text_field!(font_features);
+    merge_text_field!(font_fallbacks);
+    merge_text_field!(font_size);
+    merge_text_field!(line_height);
+    merge_text_field!(font_weight);
+    merge_text_field!(font_style);
+    merge_text_field!(background_color);
+    merge_text_field!(underline);
+    merge_text_field!(strikethrough);
+    merge_text_field!(white_space);
+    merge_text_field!(text_overflow);
+    merge_text_field!(text_align);
+    merge_text_field!(line_clamp);
+    style.text = text;
+}
+
+#[cfg(test)]
+mod style_refinement_tests {
+    use super::*;
+
+    #[test]
+    fn style_refinement_merges_text_fields() {
+        let mut style = crate::Style::default();
+        style.text.font_size = Some(crate::px(12.).into());
+        style.text.font_weight = Some(crate::FontWeight::MEDIUM);
+        let color = crate::red();
+        let color_only = StyleRefinement {
+            text: Some(crate::TextStyleRefinement { color: Some(color), ..Default::default() }),
+            ..Default::default()
+        };
+
+        refine_style(&mut style, &color_only);
+
+        assert_eq!(style.text.font_size, Some(crate::px(12.).into()));
+        assert_eq!(style.text.font_weight, Some(crate::FontWeight::MEDIUM));
+        assert_eq!(style.text.color, Some(color));
+
+        let size_override = StyleRefinement {
+            text: Some(crate::TextStyleRefinement { font_size: Some(crate::px(14.).into()), ..Default::default() }),
+            ..Default::default()
+        };
+        refine_style(&mut style, &size_override);
+        assert_eq!(style.text.font_size, Some(crate::px(14.).into()));
+        assert_eq!(style.text.font_weight, Some(crate::FontWeight::MEDIUM));
+        assert_eq!(style.text.color, Some(color));
     }
 }
 

@@ -24,6 +24,13 @@ fn rpc(socket: &mut WebSocket<TcpStream>, method: &str, result: Value) -> Value 
     request["params"].clone()
 }
 
+fn reject(socket: &mut WebSocket<TcpStream>, method: &str, code: i64) -> Value {
+    let request = read(socket);
+    assert_eq!(request["method"], method);
+    wire(socket, json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":code}}));
+    request["params"].clone()
+}
+
 fn event(socket: &mut WebSocket<TcpStream>, event: &str, payload: Value) {
     wire(
         socket,
@@ -120,6 +127,7 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
                 "sessions":[{"id":"active","status":"waiting","source":"telegram"}],
             }),
         );
+        assert_eq!(reject(&mut socket, "commands.catalog", -32601), json!({"profile":"study"}));
 
         assert_eq!(
             rpc(
@@ -270,6 +278,7 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
     let mut peer = Peer::new(&mut wire, &stop, &sender, std::convert::identity);
     peer.initialize().unwrap();
     assert!(peer.caps.transcript && peer.caps.create && peer.caps.submit && peer.caps.interrupt);
+    assert!(!peer.caps.commands_catalog);
     let rows = receiver
         .try_iter()
         .find_map(|update| match update {
@@ -493,12 +502,25 @@ fn refresh_action_reloads_sessions_and_open_transcript() {
         );
         rpc(&mut socket, "session.list", json!({"sessions":[{"session_id":"s1","source":"gui"}],"next_cursor":null}));
         rpc(&mut socket, "session.list", json!({"sessions":[]}));
+        let catalog = json!({
+            "pairs":[["/help","ヘルプ"],["/terminal",""],["/model","モデル"],["/voice",""],["/about",""],
+                ["/config",""],["/model-alias",""],["/MODEL","重複"],["/my-skill","スキル"],["/send",""]],
+            "commands":{"/terminal":{"desktop":"terminal"},"/voice":{"desktop":"composer-voice"},
+                "/config":{"desktop":"settings"},"/send":{"desktop":"messaging"},
+                "/help":{"desktop":null},"/model":{"desktop":"hidden"},"/model-alias":{"desktop":"advanced"}},
+        });
+        assert_eq!(rpc(&mut socket, "commands.catalog", catalog.clone()), json!({}));
         rpc(&mut socket, "session.transcript", json!({"rows":[{"role":"user","text":"hi"}],"next_cursor":null}));
+        assert_eq!(rpc(&mut socket, "commands.catalog", catalog), json!({"session_id":"s1"}));
 
         // Action::Refresh: stored + live + transcript
         rpc(&mut socket, "session.list", json!({"sessions":[{"session_id":"s1","source":"gui"},{"session_id":"s2","source":"telegram"}],"next_cursor":null}));
         rpc(&mut socket, "session.list", json!({"sessions":[]}));
         rpc(&mut socket, "session.transcript", json!({"rows":[{"role":"user","text":"hi"},{"role":"assistant","text":"updated"}],"next_cursor":null}));
+        assert_eq!(reject(&mut socket, "commands.catalog", 4000), json!({"session_id":"s1"}));
+        event(&mut socket, "skills.changed", json!({}));
+        assert_eq!(rpc(&mut socket, "commands.catalog", json!({"pairs":[["/fresh-skill","新しいスキル"]]})),
+            json!({"session_id":"s1"}));
     });
 
     let mut wire = Rpc::connect(
@@ -514,18 +536,216 @@ fn refresh_action_reloads_sessions_and_open_transcript() {
     peer.initialize().unwrap();
     let mut selected = None;
     peer.action(Action::Open { id: "s1".into(), generation: 1 }, &mut selected).unwrap();
-    let _ = receiver.try_iter().count();
+    let catalogs: Vec<_> = receiver.try_iter().filter_map(|update| match update {
+        Update::Commands { selection, commands } => {
+            Some((selection, commands.into_iter().map(|command| command.name).collect::<Vec<_>>()))
+        }
+        _ => None,
+    }).collect();
+    let expected = ["help", "model", "about", "model-alias", "my-skill"].map(String::from).to_vec();
+    assert_eq!(catalogs, [(None, expected.clone()), (Some(("s1".into(), 1)), expected)]);
 
     peer.action(Action::Refresh, &mut selected).unwrap();
     let mut saw_rows = false;
     let mut saw_detail = false;
+    let mut cleared_commands = false;
     for update in receiver.try_iter() {
         match update {
             Update::Sessions(rows) if rows.len() == 2 => saw_rows = true,
             Update::Detail(detail) if detail.session.turns[0].items.len() == 2 => saw_detail = true,
+            Update::Commands { selection: Some((id, 1)), commands }
+                if id == "s1" && commands.is_empty() => cleared_commands = true,
             _ => {}
         }
     }
-    assert!(saw_rows && saw_detail);
+    assert!(saw_rows && saw_detail && cleared_commands);
+    assert!(peer.caps.commands_catalog);
+    let (_actions, incoming) = mpsc::channel();
+    // The mock closes the socket after the skills.changed refresh.
+    assert!(matches!(peer.run(&incoming, &mut selected), Err(Error::Connection(_))));
+    assert!(receiver.try_iter().any(|update| matches!(update,
+        Update::Commands { selection: Some((id, 1)), commands }
+            if id == "s1" && commands.len() == 1 && commands[0].name == "fresh-skill"
+    )));
+    gateway.join().unwrap();
+}
+
+#[test]
+fn slash_reply_waits_for_its_session_and_catalog_errors_clear_the_new_selection() {
+    use crate::session::TurnItem;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gateway = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut socket = tungstenite::accept_hdr(stream, |_: &Request, mut response: Response| {
+            response.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, "hermes-gateway-v1".parse().unwrap());
+            Ok(response)
+        }).unwrap();
+        let history = json!({"rows":[{"row_id":1,"role":"user","text":"existing message"}]});
+        let a = json!("a");
+        let b = json!("b");
+        assert_eq!(rpc(&mut socket, "session.transcript", history.clone())["session_id"], a);
+        assert_eq!(rpc(&mut socket, "session.resume", json!({"subscription_id":"sub-a"}))["session_id"], a);
+        assert_eq!(rpc(&mut socket, "commands.catalog", json!({"pairs":[["/help","Help"]]}))["session_id"], a);
+        let slash = read(&mut socket);
+        assert_eq!(slash["method"], "slash.exec");
+        assert_eq!(slash["params"]["session_id"], a);
+        assert_eq!(rpc(&mut socket, "session.detach", json!({}))["subscription_id"], "sub-a");
+        assert_eq!(rpc(&mut socket, "session.transcript", json!({"rows":[]}))["session_id"], b);
+        assert_eq!(rpc(&mut socket, "session.resume", json!({"subscription_id":"sub-b"}))["session_id"], b);
+        let catalog = read(&mut socket);
+        assert_eq!(catalog["method"], "commands.catalog");
+        assert_eq!(catalog["params"]["session_id"], b);
+        wire(&mut socket, json!({"jsonrpc":"2.0","id":slash["id"],"result":{"output":"Local help"}}));
+        wire(&mut socket, json!({"jsonrpc":"2.0","id":catalog["id"],"error":{"code":4000}}));
+        assert_eq!(rpc(&mut socket, "session.detach", json!({}))["subscription_id"], "sub-b");
+        assert_eq!(rpc(&mut socket, "session.transcript", history.clone())["session_id"], a);
+        assert_eq!(rpc(&mut socket, "session.resume", json!({}))["session_id"], a);
+        assert_eq!(rpc(&mut socket, "commands.catalog", json!({"pairs":[]}))["session_id"], a);
+        assert_eq!(rpc(&mut socket, "session.transcript", history)["session_id"], a);
+    });
+
+    let mut rpc = Rpc::connect(TcpStream::connect(addr).unwrap(), addr.port(), "fake", String::new()).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let mut peer = Peer::new(&mut rpc, &stop, &sender, std::convert::identity);
+    peer.caps = Capabilities::read(&json!({"capabilities":["session-transcript-v1", "durable-admission-v1"]}));
+    let mut selected = None;
+    let open = |id: &str, generation| Action::Open { id: id.to_owned(), generation };
+    peer.action(open("a", 1), &mut selected).unwrap();
+    peer.action(Action::Submit { session: "a".into(), text: "/help".into(), voice: None }, &mut selected).unwrap();
+    peer.action(open("b", 2), &mut selected).unwrap();
+    assert!(peer.detail.as_ref().unwrap().session(None).turns.is_empty());
+    let updates: Vec<_> = receiver.try_iter().collect();
+    assert!(updates.iter().any(|update| matches!(update, Update::Accepted { session, text, .. }
+        if session == "a" && text == "/help")));
+    assert!(updates.iter().any(|update| matches!(update, Update::Commands { selection: Some((id, 2)), commands }
+        if id == "b" && commands.is_empty())));
+
+    peer.action(open("a", 3), &mut selected).unwrap();
+    let displayed = peer.detail.as_ref().unwrap().session(None);
+    assert!(matches!(displayed.turns.as_slice(), [existing, local]
+        if matches!(existing.items.as_slice(), [TurnItem::UserMessage { text }] if text == "existing message")
+            && matches!(local.items.as_slice(), [TurnItem::UserMessage { text }, TurnItem::AssistantMessage { text: output }]
+                if text == "/help" && output == "Local help")));
+    peer.history(false).unwrap();
+    assert_eq!(peer.detail.as_ref().unwrap().session(None).turns, displayed.turns);
+    gateway.join().unwrap();
+}
+
+#[test]
+fn slash_submissions_follow_gateway_replies_and_keep_the_original_draft() {
+    use crate::session::{TurnItem, TurnStatus};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gateway = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut socket = tungstenite::accept_hdr(stream, |_: &Request, mut response: Response| {
+            response.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, "hermes-gateway-v1".parse().unwrap());
+            Ok(response)
+        }).unwrap();
+        assert_eq!(rpc(&mut socket, "session.resume", json!({"execution_generation":1}))["session_id"], "active");
+
+        assert_eq!(rpc(&mut socket, "slash.exec", json!({"type":"skill"}))["command"], "empty");
+        assert_eq!(
+            rpc(&mut socket, "slash.exec", json!({
+                "warning":"\x1b[33m警告\x1b[0m",
+                "output":"\x1b]0;title\x07\x1b]8;;https://example.test\x1b\\出力\x1b]8;;\x1b\\",
+            }))["command"], "help"
+        );
+        assert_eq!(rpc(&mut socket, "session.transcript", json!({
+            "rows":[{"row_id":1,"role":"user","text":"first"},{"row_id":2,"role":"assistant","text":"second"}],
+        }))["session_id"], "active");
+        assert_eq!(rpc(&mut socket, "slash.exec", json!({
+            "type":"exec","confirm_required":true,"confirm_message":"確認が必要です",
+        }))["command"], "danger");
+
+        assert_eq!(reject(&mut socket, "slash.exec", 4018)["command"], "MySkill  one two");
+        assert_eq!(rpc(&mut socket, "command.dispatch", json!({"type":"alias","target":"/bundle"})),
+            json!({"session_id":"active","profile":"study","name":"myskill","arg":"one two"}));
+        assert_eq!(reject(&mut socket, "slash.exec", 4018)["command"], "bundle one two");
+        assert_eq!(rpc(&mut socket, "command.dispatch", json!({
+            "type":"skill","message":"Expanded prompt","display":"/bundle one two","notice":"\x1b[32m準備\x1b[0m",
+        }))["name"], "bundle");
+        let prompt = read(&mut socket);
+        assert_eq!(prompt["method"], "prompt.submit");
+        assert_eq!(prompt["params"]["text"], "Expanded prompt");
+        event(&mut socket, "message.start", json!({"text":"Expanded prompt"}));
+        wire(&mut socket, json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"status":"started"}}));
+
+        assert_eq!(reject(&mut socket, "slash.exec", 4018)["command"], "draft");
+        assert_eq!(rpc(&mut socket, "command.dispatch", json!({
+            "type":"prefill","message":"Edit me","notice":"下書き",
+        }))["name"], "draft");
+        assert_eq!(rpc(&mut socket, "prompt.submit", json!({"status":"queued"}))["text"], "/usr/local");
+        assert_eq!(reject(&mut socket, "slash.exec", -32601)["command"], "legacy");
+        assert_eq!(rpc(&mut socket, "prompt.submit", json!({"status":"queued"}))["text"], " /legacy ");
+        assert_eq!(rpc(&mut socket, "prompt.submit", json!({"status":"queued"}))["text"], "/next");
+    });
+
+    let mut rpc = Rpc::connect(TcpStream::connect(addr).unwrap(), addr.port(), "fake", "study".into()).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let mut peer = Peer::new(&mut rpc, &stop, &sender, std::convert::identity);
+    peer.caps = Capabilities::read(&json!({"capabilities":["durable-admission-v1"]}));
+    let session = "active".to_string();
+    let mut selected = Some((session.clone(), 1));
+    peer.detail = Some(Detail::new(session.clone()));
+    peer.detail.as_mut().unwrap().history(
+        &json!({"rows":[{"row_id":1,"role":"user","text":"first"}]}), false);
+    let submit = |peer: &mut Peer<'_, DetailDisplay>, selected: &mut _, text: &str, replies| {
+        peer.action(Action::Submit { session: session.clone(), text: text.into(), voice: None }, selected).unwrap();
+        assert_eq!(peer.submissions.len(), 1);
+        for _ in 0..replies {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let reply = loop {
+                if let Some(reply) = peer.receive(deadline).unwrap() {
+                    break reply;
+                }
+            };
+            peer.frame(reply).unwrap();
+        }
+        assert!(peer.submissions.is_empty());
+    };
+
+    submit(&mut peer, &mut selected, "/empty", 1);
+    submit(&mut peer, &mut selected, " /help ", 1);
+    peer.history(false).unwrap();
+    let displayed = peer.detail.as_ref().unwrap().session(None);
+    assert_eq!(displayed.turns[1].status, TurnStatus::Completed);
+    assert!(matches!(displayed.turns[1].items.as_slice(),
+        [TurnItem::UserMessage { text }, TurnItem::AssistantMessage { text: output }]
+            if text == " /help " && output == "警告\n出力"));
+    assert!(matches!(&displayed.turns[2].items[0], TurnItem::AssistantMessage { text } if text == "second"));
+
+    submit(&mut peer, &mut selected, "/danger", 1);
+    submit(&mut peer, &mut selected, "/MySkill  one two ", 5);
+    submit(&mut peer, &mut selected, "/draft", 2);
+    submit(&mut peer, &mut selected, "/usr/local", 1);
+    submit(&mut peer, &mut selected, " /legacy ", 2);
+    assert!(!peer.caps.slash_exec);
+    assert!(peer.caps.submit);
+    submit(&mut peer, &mut selected, "/next", 1);
+
+    let displayed = peer.detail.as_ref().unwrap().session(None);
+    let items: Vec<_> = displayed.turns.iter().flat_map(|turn| &turn.items).collect();
+    for output in ["確認が必要です", "準備", "下書き"] {
+        assert!(items.iter().any(|item| matches!(item, TurnItem::AssistantMessage { text } if text == output)));
+    }
+    assert!(items.iter().any(|item| matches!(item, TurnItem::UserMessage { text } if text == "/bundle one two")));
+    let updates: Vec<_> = receiver.try_iter().collect();
+    assert!(updates.iter().any(|update| matches!(update, Update::SubmitFailed { voice: None, reason }
+        if reason == "Hermes のコマンドから入力文を受け取れませんでした")));
+    assert!(!updates.iter().any(|update| matches!(update, Update::Accepted { text, .. } if text == "/empty")));
+    assert!(updates.iter().any(|update| matches!(update, Update::Prefill { session, original, text }
+        if session == "active" && original == "/draft" && text == "Edit me")));
+    assert_eq!(updates.iter().filter_map(|update| match update {
+        Update::Accepted { session, text, .. } if session == "active" => Some(text.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>(), [" /help ", "/danger", "/MySkill  one two ", "/usr/local", " /legacy ", "/next"]);
     gateway.join().unwrap();
 }

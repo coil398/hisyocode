@@ -116,7 +116,8 @@ impl RootView {
         if working == self.ops.saved_working {
             return;
         }
-        match hisyocode_core::resume_work::save(&home, &working) {
+        let saved = working.clone();
+        match self.save_state_file("ops.working_threads", move || hisyocode_core::resume_work::save(&home, &saved)) {
             Ok(()) => self.ops.saved_working = working,
             Err(error) => hisyocode_core::dlog::err("app.resume-work", &error),
         }

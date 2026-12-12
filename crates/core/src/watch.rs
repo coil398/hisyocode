@@ -1,6 +1,7 @@
 use crate::scan::{self, Agent, ClaudeStatuses, ScanRoot, ScanSnapshot};
+use notify::event::{CreateKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
@@ -98,49 +99,107 @@ impl OwnedEventWatcher {
 }
 
 /// Throttle batches of writes to the app's event store without polling provider roots.
-pub fn start_owned(
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OwnedChanges {
+    pub ids: BTreeSet<String>,
+    pub full: bool,
+}
+
+/// Publish a full refresh first, then batch changes to owned thread logs and metadata.
+pub fn start_owned_changes(
     home: PathBuf,
-    mut publish: impl FnMut() -> bool + Send + 'static,
+    mut publish: impl FnMut(OwnedChanges) -> bool + Send + 'static,
 ) -> std::io::Result<OwnedEventWatcher> {
     let root = crate::events::events_dir(&home);
     std::fs::create_dir_all(&root)?;
+    // Match the absolute paths reported by notify, including aliases resolved by FSEvents.
+    let watched_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let event_root = watched_root.clone();
     let (wake, rx) = mpsc::sync_channel(1);
     let events = wake.clone();
+    let pending = Arc::new(Mutex::new(OwnedChanges::default()));
+    let event_pending = pending.clone();
     let stopped = Arc::new(AtomicBool::new(false));
     let worker_stopped = stopped.clone();
-    let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-        Ok(event) if event.need_rescan() || !matches!(event.kind, EventKind::Access(_))
-            && event.paths.iter().any(|path| {
-                path.extension().is_some_and(|ext| ext == "jsonl")
-                    || path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".meta.json"))
-            }) =>
-        {
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+        let mut pending = event_pending.lock().unwrap();
+        let was_empty = !pending.full && pending.ids.is_empty();
+        collect_owned_changes(&event_root, result, &mut pending);
+        if was_empty && (pending.full || !pending.ids.is_empty()) {
             let _ = events.try_send(());
         }
-        Err(error) => crate::dlog::err("watch.owned.event", &error.to_string()),
-        _ => {}
     }).map_err(std::io::Error::other)?;
-    watcher.watch(&root, RecursiveMode::Recursive).map_err(std::io::Error::other)?;
+    watcher.watch(&watched_root, RecursiveMode::Recursive).map_err(std::io::Error::other)?;
     std::thread::Builder::new().name("hisyocode-watch-owned".into()).spawn(move || {
         let _watcher = watcher;
-        while !worker_stopped.load(Ordering::Acquire) && publish() {
-            if rx.recv().is_err() {
-                break;
+        if !publish(OwnedChanges { full: true, ..OwnedChanges::default() }) {
+            return;
+        }
+        while !worker_stopped.load(Ordering::Acquire) {
+            if rx.recv().is_err() || worker_stopped.load(Ordering::Acquire) {
+                return;
             }
-            let deadline = Instant::now() + Duration::from_millis(100);
-            while Instant::now() < deadline {
-                if worker_stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(()) => {}
-                    Err(RecvTimeoutError::Timeout) => break,
-                    _ => return,
-                }
+            // A nonempty batch already has a wakeup. Only stopping can wake us again here.
+            if rx.recv_timeout(Duration::from_millis(100)) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            let changes = std::mem::take(&mut *pending.lock().unwrap());
+            if worker_stopped.load(Ordering::Acquire) || !publish(changes) {
+                return;
             }
         }
     })?;
     Ok(OwnedEventWatcher { wake, stopped, root })
+}
+
+fn collect_owned_changes(root: &Path, result: notify::Result<Event>, pending: &mut OwnedChanges) {
+    let event = match result {
+        Ok(event) => event,
+        Err(error) => {
+            crate::dlog::err("watch.owned.event", &error.to_string());
+            pending.full = true;
+            return;
+        }
+    };
+    pending.full |= event.need_rescan();
+    if matches!(event.kind, EventKind::Access(_)) {
+        return;
+    }
+    if event.paths.is_empty()
+        || matches!(event.kind, EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder))
+    {
+        pending.full = true;
+        return;
+    }
+    for path in &event.paths {
+        if let Some(id) = owned_thread_id_from_path(root, path) {
+            pending.ids.insert(id);
+        } else if matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_))
+            && !is_owned_event_temp_file(root, path)
+        {
+            pending.full = true;
+        }
+    }
+}
+
+fn is_owned_event_temp_file(root: &Path, path: &Path) -> bool {
+    // events::save_atomic writes .events.<pid>.<counter>.tmp next to the destination.
+    path.strip_prefix(root).ok()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".events.")?.strip_suffix(".tmp"))
+        .and_then(|numbers| numbers.split_once('.'))
+        .is_some_and(|(pid, counter)| {
+            [pid, counter].into_iter().all(|field| {
+                !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+}
+
+fn owned_thread_id_from_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?.to_string_lossy();
+    let id = relative.strip_suffix(".jsonl").or_else(|| relative.strip_suffix(".meta.json"))?;
+    (!id.is_empty()).then(|| id.replace('\\', "/"))
 }
 
 pub fn start(
@@ -841,12 +900,103 @@ mod tests {
     }
 
     #[test]
+    fn owned_thread_ids_use_relative_log_and_metadata_paths() {
+        let root = Path::new("events");
+        for (path, id) in [
+            ("foo.jsonl", "foo"),
+            ("foo.meta.json", "foo"),
+            ("sub/dir/bar.jsonl", "sub/dir/bar"),
+            ("sub/dir/bar.meta.json", "sub/dir/bar"),
+            (r"sub\dir\bar.jsonl", "sub/dir/bar"),
+        ] {
+            assert_eq!(owned_thread_id_from_path(root, &root.join(path)).as_deref(), Some(id));
+        }
+        for path in [root.join("foo.tmp"), root.join("foo.json"), PathBuf::from("outside/foo.jsonl")] {
+            assert_eq!(owned_thread_id_from_path(root, &path), None);
+        }
+    }
+
+    #[test]
+    fn owned_changes_accumulate_ids_and_keep_full_refresh_requests() {
+        use notify::event::{AccessKind, Flag, ModifyKind};
+
+        let root = Path::new("events");
+        let mut pending = OwnedChanges::default();
+        for event in [
+            Event::new(EventKind::Access(AccessKind::Read)).add_path(root.join("ignored.jsonl")),
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("ignored.tmp")),
+        ] {
+            collect_owned_changes(root, Ok(event), &mut pending);
+        }
+        assert_eq!(pending, OwnedChanges::default());
+
+        for result in [
+            Err(notify::Error::generic("watch failed")),
+            Ok(Event::new(EventKind::Access(AccessKind::Any)).set_flag(Flag::Rescan)),
+            Ok(Event::new(EventKind::Modify(ModifyKind::Any))),
+            Ok(Event::new(EventKind::Create(CreateKind::Folder)).add_path(root.join("dir.jsonl"))),
+            Ok(Event::new(EventKind::Remove(RemoveKind::Any)).add_path(root.join("sub/dir"))),
+        ] {
+            collect_owned_changes(root, result, &mut pending);
+            let event = Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(root.join("foo.jsonl"))
+                .add_path(root.join("foo.meta.json"))
+                .add_path(root.join("sub/bar.jsonl"));
+            collect_owned_changes(root, Ok(event), &mut pending);
+            assert_eq!(std::mem::take(&mut pending), OwnedChanges {
+                full: true, ids: BTreeSet::from(["foo".into(), "sub/bar".into()]),
+            });
+        }
+    }
+
+    #[test]
+    fn owned_metadata_save_ignores_atomic_temp_file_events() {
+        use notify::event::{ModifyKind, RenameMode};
+
+        let root = Path::new("events");
+        let mut pending = OwnedChanges::default();
+        let temp = root.join("sub/.events.42.7.tmp");
+        for event in [
+            Event::new(EventKind::Create(CreateKind::File)).add_path(temp.clone()),
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(temp),
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(root.join("sub/thread.meta.json")),
+        ] {
+            collect_owned_changes(root, Ok(event), &mut pending);
+        }
+        assert_eq!(pending, OwnedChanges { full: false, ids: BTreeSet::from(["sub/thread".into()]) });
+    }
+
+    #[test]
+    fn owned_event_watcher_publishes_only_the_appended_thread_id() {
+        use std::io::Write;
+
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
+        let home = TestHome::new();
+        let root = crate::events::events_dir(&home.0);
+        let log = root.join("sub/dir/changed.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(root.join("other.jsonl"), "{}\n").unwrap();
+        std::fs::write(&log, "{}\n").unwrap();
+
+        let (published, updates) = mpsc::channel();
+        let _watcher = start_owned_changes(home.0.clone(), move |changes| published.send(changes).is_ok()).unwrap();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(updates.recv_timeout(timeout).unwrap(), OwnedChanges { full: true, ids: BTreeSet::new() });
+
+        std::fs::OpenOptions::new().append(true).open(log).unwrap().write_all(b"{}\n").unwrap();
+        assert_eq!(updates.recv_timeout(timeout).unwrap(), OwnedChanges {
+            full: false, ids: BTreeSet::from(["sub/dir/changed".into()]),
+        });
+    }
+
+    #[test]
     fn owned_event_watcher_publishes_metadata_changes() {
         let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let base = home.0.clone();
         let (published, updates) = mpsc::channel();
-        let watcher = start_owned(home.0.clone(), move || {
+        let watcher = start_owned_changes(home.0.clone(), move |_| {
             let title = crate::event_replay::load_meta(&base, "owned-meta-thread")
                 .and_then(|meta| meta.title);
             published.send(title).is_ok()

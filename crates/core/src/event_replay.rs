@@ -219,15 +219,36 @@ pub fn replay_with_supervisor(
 ) -> Result<Session, String> {
     let _timer = crate::dlog::slow("events.replay");
     let events = events::load(base, thread_id).map_err(|e| e.to_string())?;
+    Ok(replay_loaded(base, thread_id, supervisor, &events))
+}
+
+/// A handoff can start as soon as the supervisor marks a turn idle, before its log append.
+pub fn replay_with_live_tail(
+    base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
+) -> Result<Session, String> {
+    let _timer = crate::dlog::slow("events.replay");
+    let mut events = events::load(base, thread_id).map_err(|e| e.to_string())?;
+    let last_seq = events.last().map_or(0, |event| event.seq);
+    if let Some(window) = supervisor.and_then(|supervisor| {
+        supervisor.events_since(&crate::agent::ThreadId(thread_id.into()), last_seq).ok()
+    }) {
+        events.extend(window.events);
+    }
+    Ok(replay_loaded(base, thread_id, supervisor, &events))
+}
+
+fn replay_loaded(
+    base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, events: &[ThreadEvent],
+) -> Session {
     let meta = load_meta(base, thread_id);
-    let mut session = session_from_events(thread_id, meta.as_ref(), &events);
+    let mut session = session_from_events(thread_id, meta.as_ref(), events);
     let legacy_end = session.turns.iter().position(has_user_message).unwrap_or(session.turns.len());
     let process_started_seq = events.iter().rfind(|event| matches!(event.event, AgentEvent::Started { .. }))
         .map(|event| event.seq);
     finish_replay(base, thread_id, supervisor, &mut session, process_started_seq, legacy_end, |_| true);
     apply_native_title(base, thread_id, &mut session);
     apply_native_effort(base, thread_id, meta.as_ref(), &mut session);
-    Ok(session)
+    session
 }
 
 fn apply_native_effort(base: &Path, thread_id: &str, meta: Option<&ThreadMeta>, session: &mut Session) {
@@ -249,6 +270,14 @@ fn apply_native_title(base: &Path, thread_id: &str, session: &mut Session) {
             session.title_from_provider = true;
         }
     }
+}
+
+pub fn finish_summary(
+    base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
+    session: &mut Session, process_started_seq: Option<u64>,
+) {
+    finish_replay(base, thread_id, supervisor, session, process_started_seq, 0, |_| false);
+    apply_native_title(base, thread_id, session);
 }
 
 fn finish_replay(
@@ -574,7 +603,7 @@ struct ReplayState {
     hook_runs: BTreeMap<String, std::collections::VecDeque<PendingHook>>,
     hook_preamble: Option<(String, usize)>,
     cache_compacting: bool,
-    reasoning_prefixes: BTreeMap<(usize, usize), Vec<usize>>,
+    stream_prefixes: BTreeMap<(usize, usize), Vec<usize>>,
     last_started: Option<String>,
     process_started_seq: Option<u64>,
     revert_index: BTreeMap<String, usize>,
@@ -629,7 +658,7 @@ impl ReplayState {
             hook_runs: BTreeMap::new(),
             hook_preamble: None,
             cache_compacting: false,
-            reasoning_prefixes: BTreeMap::new(),
+            stream_prefixes: BTreeMap::new(),
             last_started: None,
             process_started_seq: None,
             revert_index: BTreeMap::new(),
@@ -772,7 +801,7 @@ impl ReplayState {
             _ => None,
         };
         let Self {
-            session, native, pending, approval_items, turn_index, items, reasoning_prefixes,
+            session, native, pending, approval_items, turn_index, items, stream_prefixes,
             last_started, process_started_seq, revert_index, legacy_claude_turn, subagent_items, pending_details,
             pending_attachments, fatal_status, native_from_event, native_seed_used,
             title_from_event, prompt_title, model_from_event, hook_runs, hook_preamble, cache_compacting, ..
@@ -805,7 +834,7 @@ impl ReplayState {
                 close_open_turns(turns, None);
                 turn_index.clear();
                 items.retain(|id, _| is_claude && claude_provider_item(id));
-                reasoning_prefixes.clear();
+                stream_prefixes.clear();
                 *last_started = None;
                 *legacy_claude_turn = None;
                 if !native_session_id.is_empty() {
@@ -910,7 +939,7 @@ impl ReplayState {
                         runs.retain(|run| run.turn < pos);
                         !runs.is_empty()
                     });
-                    reasoning_prefixes.retain(|(index, _), _| *index < pos);
+                    stream_prefixes.retain(|(index, _), _| *index < pos);
                     pending.clear();
                     pending_attachments.clear();
                     approval_items.clear();
@@ -1025,12 +1054,18 @@ impl ReplayState {
                         &indexed
                     };
                     let turn = &mut turns[pos];
+                    if items.get(key).is_some_and(|(item_turn, slot)| {
+                        *item_turn == pos
+                            && turn.items.get(*slot).is_some_and(|entry| conflicts_with_text_kind(kind, entry))
+                    }) {
+                        items.remove(key);
+                    }
                     let previous = items.get(key).filter(|(turn, _)| *turn == pos);
                     let prefix = previous
-                        .filter(|_| matches!(kind, ItemKind::Reasoning))
-                        .and_then(|slot| reasoning_prefixes.get(slot))
+                        .filter(|_| matches!(kind, ItemKind::Reasoning | ItemKind::AgentMessage | ItemKind::UserMessage))
+                        .and_then(|slot| stream_prefixes.get(slot))
                         .map(Vec::as_slice);
-                    let text = strip_reasoning_prefix(turn, text, prefix);
+                    let text = strip_stream_prefix(turn, text, prefix);
                     let slot = item_slot(turn, items, key, pos);
                     apply_item_content(turn, slot, kind, text, (*phase, *exit_code, *outcome), (index, ev.at_ms));
                     record_work_item_id(turn, slot, ev.seq, part);
@@ -1114,9 +1149,6 @@ impl ReplayState {
                 if !duplicate {
                     if *tool {
                         items.insert(key, (pos, turn.items.len()));
-                    } else {
-                        // The next delta with the same provider ID starts a new text item after the image.
-                        items.remove(item_id);
                     }
                     push_event_item(turn, ev, TurnItem::OutputImages { images: images.clone(), tool: *tool });
                     record(pos, Change::Push);
@@ -1191,14 +1223,13 @@ impl ReplayState {
                         && !(*stream == DeltaStream::CommandOutput && crate::tool_view::is_tool(&turn.items[slot.1]))
                     {
                         items.remove(key);
-                    } else if *stream == DeltaStream::Reasoning && turn.items[slot.1 + 1..].iter().any(|entry| {
-                        crate::tool_view::is_tool(entry)
-                            || matches!(entry, TurnItem::AssistantMessage { .. } | TurnItem::UserMessage { .. })
-                    }) {
-                        let mut prefix = reasoning_prefixes.remove(&slot).unwrap_or_default();
+                    } else if matches!(stream, DeltaStream::Message | DeltaStream::Reasoning | DeltaStream::UserMessage)
+                        && turn.items[slot.1 + 1..].iter().any(|entry| separates_stream(*stream, entry))
+                    {
+                        let mut prefix = stream_prefixes.remove(&slot).unwrap_or_default();
                         prefix.push(slot.1);
                         let next = (pos, turn.items.len());
-                        reasoning_prefixes.insert(next, prefix);
+                        stream_prefixes.insert(next, prefix);
                         items.remove(key);
                     }
                 }
@@ -1453,11 +1484,39 @@ fn item_parts<'a>(kind: &ItemKind, text: &'a str) -> impl Iterator<Item = &'a st
     std::iter::once(first).chain(remaining.lines())
 }
 
-fn strip_reasoning_prefix<'a>(turn: &Turn, mut text: &'a str, prefix: Option<&[usize]>) -> &'a str {
-    // A final snapshot can repeat text already displayed before a tool.
+fn conflicts_with_text_kind(kind: &ItemKind, entry: &TurnItem) -> bool {
+    matches!(
+        (kind, entry),
+        (ItemKind::AgentMessage, TurnItem::Reasoning { .. } | TurnItem::UserMessage { .. })
+            | (ItemKind::Reasoning, TurnItem::AssistantMessage { .. } | TurnItem::UserMessage { .. })
+            | (ItemKind::UserMessage, TurnItem::AssistantMessage { .. } | TurnItem::Reasoning { .. })
+    )
+}
+
+fn separates_stream(stream: DeltaStream, entry: &TurnItem) -> bool {
+    crate::tool_view::is_tool(entry)
+        || match entry {
+            TurnItem::UserMessage { .. } => stream != DeltaStream::UserMessage,
+            TurnItem::AssistantMessage { .. } => stream != DeltaStream::Message,
+            TurnItem::Reasoning { .. } => stream != DeltaStream::Reasoning,
+            TurnItem::Notice { .. }
+            | TurnItem::Error { .. }
+            | TurnItem::Attachment { .. }
+            | TurnItem::OutputImages { .. } => true,
+            _ => false,
+        }
+}
+
+fn strip_stream_prefix<'a>(turn: &Turn, mut text: &'a str, prefix: Option<&[usize]>) -> &'a str {
+    // A final snapshot can repeat text already displayed before a tool or intervening message.
     for &part in prefix.unwrap_or_default() {
-        if let TurnItem::Reasoning { text: previous } = &turn.items[part] {
-            text = text.strip_prefix(previous.as_str()).unwrap_or("");
+        match &turn.items[part] {
+            TurnItem::Reasoning { text: previous }
+            | TurnItem::AssistantMessage { text: previous }
+            | TurnItem::UserMessage { text: previous } => {
+                text = text.strip_prefix(previous.as_str()).unwrap_or("");
+            }
+            _ => {}
         }
     }
     text
@@ -2587,6 +2646,343 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_and_message_deltas_with_same_item_id_replay_as_separate_items() {
+        let delta = |stream, text: &str| AgentEvent::Delta {
+            turn_id: "t".into(), item_id: "step-35".into(), stream, text: text.into(),
+        };
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, delta(DeltaStream::Reasoning, "考えて")),
+            ev(3, delta(DeltaStream::Reasoning, "います。")),
+            ev(4, delta(DeltaStream::Message, "回答の")),
+            ev(5, delta(DeltaStream::Message, "本文です。")),
+        ];
+        let replayed = session_from_events("h-1", None, &events);
+        assert!(matches!(replayed.turns[0].items.as_slice(), [
+            TurnItem::Reasoning { text: reasoning },
+            TurnItem::AssistantMessage { text: message },
+        ] if reasoning == "考えています。" && message == "回答の本文です。"));
+
+        let base = tmp();
+        for event in &events {
+            append(&base, event).unwrap();
+        }
+        let mut history = History::new(&base, "h-1");
+        history.refresh().unwrap();
+        history.set_window(0..1).unwrap();
+        let (snapshot, _) = history.snapshot(None);
+        assert_eq!(snapshot.turns[0].items, replayed.turns[0].items);
+    }
+
+    #[test]
+    fn final_message_item_with_same_id_does_not_overwrite_reasoning() {
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, AgentEvent::Delta {
+                turn_id: "t".into(), item_id: "step-35".into(),
+                stream: DeltaStream::Reasoning, text: "考えた内容".into(),
+            }),
+            ev(3, AgentEvent::Item {
+                turn_id: "t".into(), item_id: "step-35".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage, text: "回答本文".into(), exit_code: None, outcome: None,
+            }),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        assert!(matches!(session.turns[0].items.as_slice(), [
+            TurnItem::Reasoning { text: reasoning },
+            TurnItem::AssistantMessage { text: message },
+        ] if reasoning == "考えた内容" && message == "回答本文"));
+    }
+
+    #[test]
+    fn reasoning_before_tool_does_not_prefix_message_after_tool() {
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, AgentEvent::Delta {
+                turn_id: "t".into(), item_id: "step-35".into(),
+                stream: DeltaStream::Reasoning, text: "思考テキスト".into(),
+            }),
+            ev(3, AgentEvent::Item {
+                turn_id: "t".into(), item_id: "tool-1".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::Command, text: "cargo check".into(), exit_code: None, outcome: None,
+            }),
+            ev(4, AgentEvent::Delta {
+                turn_id: "t".into(), item_id: "step-35".into(),
+                stream: DeltaStream::Message, text: "回答本文".into(),
+            }),
+            ev(5, AgentEvent::Item {
+                turn_id: "t".into(), item_id: "step-35".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage, text: "回答本文".into(), exit_code: None, outcome: None,
+            }),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        assert!(matches!(session.turns[0].items.as_slice(), [
+            TurnItem::Reasoning { text: reasoning },
+            TurnItem::Command { .. },
+            TurnItem::AssistantMessage { text: message },
+        ] if reasoning == "思考テキスト" && message == "回答本文"));
+    }
+
+    #[test]
+    fn command_output_delta_keeps_file_change_slot_and_completes_history_update() {
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, AgentEvent::Item {
+                turn_id: "t".into(), item_id: "f1".into(), phase: ItemPhase::Started,
+                kind: ItemKind::FileChange, text: "a.rs".into(), exit_code: None, outcome: None,
+            }),
+            ev(3, AgentEvent::Delta {
+                turn_id: "t".into(), item_id: "f1".into(),
+                stream: DeltaStream::CommandOutput, text: "diff output".into(),
+            }),
+            ev(4, AgentEvent::Item {
+                turn_id: "t".into(), item_id: "f1".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::FileChange, text: "a.rs".into(), exit_code: None, outcome: None,
+            }),
+        ];
+        let base = tmp();
+        for event in &events {
+            append(&base, event).unwrap();
+        }
+
+        let replayed = replay(&base, "h-1").unwrap();
+        let turn = &replayed.turns[0];
+        assert!(matches!(turn.items.as_slice(), [TurnItem::FileChange { .. }]));
+        assert!(turn.tool_updates.get(&0).is_some_and(|update| update.finished));
+
+        let mut history = History::new(&base, "h-1");
+        history.refresh().unwrap();
+        history.set_window(0..1).unwrap();
+        let (snapshot, _) = history.snapshot(None);
+        assert_eq!(snapshot.turns[0].items, turn.items);
+        assert_eq!(snapshot.turns[0].tool_updates, turn.tool_updates);
+    }
+
+    #[test]
+    fn reasoning_prefix_does_not_leak_into_message_split_after_tool() {
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, AgentEvent::Delta {
+                turn_id: "t".into(), item_id: "step-35".into(),
+                stream: DeltaStream::Reasoning, text: "思考テキスト".into(),
+            }),
+            ev(3, AgentEvent::Delta {
+                turn_id: "t".into(), item_id: "step-35".into(),
+                stream: DeltaStream::Message, text: "回答の前半".into(),
+            }),
+            ev(4, AgentEvent::Item {
+                turn_id: "t".into(), item_id: "tool-1".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::Command, text: "cargo check".into(), exit_code: None, outcome: None,
+            }),
+            ev(5, AgentEvent::Delta {
+                turn_id: "t".into(), item_id: "step-35".into(),
+                stream: DeltaStream::Message, text: "回答の後半".into(),
+            }),
+            ev(6, AgentEvent::Item {
+                turn_id: "t".into(), item_id: "step-35".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage, text: "回答の前半回答の後半".into(),
+                exit_code: None, outcome: None,
+            }),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        assert!(matches!(session.turns[0].items.as_slice(), [
+            TurnItem::Reasoning { text: reasoning },
+            TurnItem::AssistantMessage { text: first },
+            TurnItem::Command { .. },
+            TurnItem::AssistantMessage { text: second },
+        ] if reasoning == "思考テキスト" && first == "回答の前半" && second == "回答の後半"));
+    }
+
+    #[test]
+    fn assistant_message_stays_in_order_across_tools_and_steered_user_messages() {
+        let native = "ses-agy";
+        let delta = |text: &str| AgentEvent::Delta {
+            turn_id: native.into(),
+            item_id: "message".into(),
+            stream: DeltaStream::Message,
+            text: text.into(),
+        };
+        let item = |turn_id: &str, id: &str, kind, phase, text: &str| AgentEvent::Item {
+            turn_id: turn_id.into(),
+            item_id: id.into(),
+            phase,
+            kind,
+            text: text.into(),
+            exit_code: None,
+            outcome: None,
+        };
+        let events = [
+            ev(1, AgentEvent::Started { native_session_id: native.into(), model: "gemini".into() }),
+            ev(2, AgentEvent::TurnStarted { turn_id: "turn-1".into() }),
+            ev(3, item("turn-1", "prompt-1", ItemKind::UserMessage, ItemPhase::Completed, "最初の指示")),
+            ev(4, delta("途中報告")),
+            ev(5, item(native, "call-1", ItemKind::Command, ItemPhase::Started, "cargo test")),
+            ev(6, item(native, "call-1", ItemKind::Command, ItemPhase::Completed, "cargo test")),
+            ev(7, delta("調査完了")),
+            ev(8, item("turn-1", "prompt-2", ItemKind::UserMessage, ItemPhase::Completed, "割り込み質問")),
+            ev(9, item(native, "call-2", ItemKind::FileRead, ItemPhase::Completed, "hooks.json")),
+            ev(10, delta("結論")),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        assert_eq!(session.turns.len(), 1);
+        assert!(matches!(session.turns[0].items.as_slice(), [
+            TurnItem::UserMessage { text: u1 },
+            TurnItem::AssistantMessage { text: a1 },
+            TurnItem::Command { .. },
+            TurnItem::AssistantMessage { text: a2 },
+            TurnItem::UserMessage { text: u2 },
+            TurnItem::OtherTool { .. },
+            TurnItem::AssistantMessage { text: a3 },
+        ] if u1 == "最初の指示" && a1 == "途中報告" && a2 == "調査完了" && u2 == "割り込み質問" && a3 == "結論"));
+
+        let base = tmp();
+        for event in &events {
+            append(&base, event).unwrap();
+        }
+        let mut history = History::new(&base, "h-1");
+        history.refresh().unwrap();
+        history.set_window(0..1).unwrap();
+        let (replayed, _) = history.snapshot(None);
+        assert_eq!(replayed.turns[0].items, session.turns[0].items);
+    }
+
+    #[test]
+    fn assistant_message_final_item_strips_split_prefix_and_keeps_uninterrupted_chunks() {
+        let delta = |text: &str| AgentEvent::Delta {
+            turn_id: "t".into(),
+            item_id: "msg".into(),
+            stream: DeltaStream::Message,
+            text: text.into(),
+        };
+        let item = |id: &str, kind, phase, text: &str| AgentEvent::Item {
+            turn_id: "t".into(),
+            item_id: id.into(),
+            phase,
+            kind,
+            text: text.into(),
+            exit_code: None,
+            outcome: None,
+        };
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, item("bg", ItemKind::Command, ItemPhase::Started, "cargo check")),
+            ev(3, delta("前")),
+            ev(4, item("bg", ItemKind::Command, ItemPhase::Completed, "cargo check")),
+            ev(5, item("hook-1", ItemKind::Hook {
+                event: "PreToolUse".into(),
+                label: "check".into(),
+                status: crate::agent::HookStatus::Succeeded,
+                source: None,
+                duration_ms: None,
+            }, ItemPhase::Completed, "")),
+            ev(6, item("plan", ItemKind::Plan, ItemPhase::Updated, "- [in_progress] 確認")),
+            ev(7, AgentEvent::Subagent {
+                id: "child-1".into(),
+                title: Some("worker".into()),
+                status: crate::subagents::Status::Running,
+                summary: String::new(),
+                started: true,
+            }),
+            ev(8, delta("半")),
+            ev(9, item("cmd", ItemKind::Command, ItemPhase::Completed, "git status")),
+            ev(10, delta("後半")),
+            ev(11, item("msg", ItemKind::AgentMessage, ItemPhase::Completed, "前半後半")),
+            ev(12, AgentEvent::TurnCompleted { turn_id: "t".into(), outcome: TurnOutcome::Completed }),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        assert!(matches!(session.turns[0].items.as_slice(), [
+            TurnItem::Command { command: bg, .. },
+            TurnItem::AssistantMessage { text: first },
+            TurnItem::Hook(_),
+            TurnItem::Plan { .. },
+            TurnItem::ProviderSubagent(_),
+            TurnItem::Command { command: cmd, .. },
+            TurnItem::AssistantMessage { text: second },
+        ] if bg == "cargo check" && first == "前半" && cmd == "git status" && second == "後半"));
+
+        let base = tmp();
+        for event in &events {
+            append(&base, event).unwrap();
+        }
+        let mut history = History::new(&base, "h-1");
+        history.refresh().unwrap();
+        assert!(history.snapshot(None).1.contains_key(&0), "completed turn should be evicted before restore");
+        history.set_window(0..1).unwrap();
+        let (restored, stubs) = history.snapshot(None);
+        assert!(stubs.is_empty());
+        assert_eq!(restored.turns[0].items, session.turns[0].items);
+    }
+
+    #[test]
+    fn output_image_splits_message_deltas_without_losing_stream_prefixes() {
+        let image = || crate::conversation_image::ConversationImage {
+            label: "shot.png".into(),
+            source: crate::conversation_image::ImageSource::Base64("iVBORw0KGgo=".into()),
+        };
+        let delta = |text: &str| AgentEvent::Delta {
+            turn_id: "t".into(),
+            item_id: "msg".into(),
+            stream: DeltaStream::Message,
+            text: text.into(),
+        };
+        let output_image = || AgentEvent::OutputImages {
+            turn_id: "t".into(),
+            item_id: "msg".into(),
+            images: vec![image()],
+            tool: false,
+        };
+        let final_item = |text: &str| AgentEvent::Item {
+            turn_id: "t".into(),
+            item_id: "msg".into(),
+            phase: ItemPhase::Completed,
+            kind: ItemKind::AgentMessage,
+            text: text.into(),
+            exit_code: None,
+            outcome: None,
+        };
+
+        let split_events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, delta("前半")),
+            ev(3, output_image()),
+            ev(4, delta("後半")),
+            ev(5, final_item("前半後半")),
+            ev(6, AgentEvent::TurnCompleted { turn_id: "t".into(), outcome: TurnOutcome::Completed }),
+        ];
+        let split = session_from_events("h-1", None, &split_events);
+        assert!(matches!(split.turns[0].items.as_slice(), [
+            TurnItem::AssistantMessage { text: first },
+            TurnItem::OutputImages { tool: false, .. },
+            TurnItem::AssistantMessage { text: second },
+        ] if first == "前半" && second == "後半"));
+
+        let base = tmp();
+        for event in &split_events {
+            append(&base, event).unwrap();
+        }
+        let mut history = History::new(&base, "h-1");
+        history.refresh().unwrap();
+        assert!(history.snapshot(None).1.contains_key(&0));
+        history.set_window(0..1).unwrap();
+        assert_eq!(
+            history.snapshot(None).0.turns[0].items,
+            replay(&base, "h-1").unwrap().turns[0].items
+        );
+
+        let trailing_image_events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, delta("前半")),
+            ev(3, output_image()),
+            ev(4, final_item("前半")),
+        ];
+        let trailing = session_from_events("h-2", None, &trailing_image_events);
+        assert!(matches!(trailing.turns[0].items.as_slice(), [
+            TurnItem::AssistantMessage { text: first },
+            TurnItem::OutputImages { tool: false, .. },
+        ] if first == "前半"));
+    }
+
+    #[test]
     fn real_agy_log_replays_progress_and_preserves_reasoning_after_completion() {
         let base = tempfile::tempdir().unwrap();
         let id = "h-22f4cab700000001";
@@ -2611,6 +3007,16 @@ mod tests {
             _ => None,
         }).collect::<String>();
         assert_eq!(reasoning.concat(), expected);
+        let messages = turn.items.iter().filter_map(|item| match item {
+            TurnItem::AssistantMessage { text } => Some(text.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(messages.len() > 1);
+        let expected_messages = records[..last_running].iter().filter_map(|record| match &record.event {
+            AgentEvent::Delta { stream: DeltaStream::Message, text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect::<String>();
+        assert_eq!(messages.concat(), expected_messages);
         assert_eq!(crate::tool_view::activity_counts(turn), (73, 106));
         assert_eq!(crate::tool_view::current_activity(turn, 0..turn.items.len()).unwrap().text, "oauth.rs を編集中");
 

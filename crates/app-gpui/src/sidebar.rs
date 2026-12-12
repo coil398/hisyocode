@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use hisyocode_core::pending::{PendingOp, PendingQueue};
 use hisyocode_core::session::Session;
@@ -75,8 +75,22 @@ impl DiskStamp {
 }
 
 #[derive(Debug)]
+enum SidebarRequest {
+    Save(MetadataUpdate, Vec<PendingOp>, u64),
+    CheckDisk(Option<DiskStamp>),
+}
+
+#[derive(Debug)]
+struct DiskResult {
+    checked: bool,
+    stamp: Option<DiskStamp>,
+    disk: Option<MetaStore>,
+}
+
+#[derive(Debug)]
 pub(crate) struct SidebarWriter {
-    sender: Option<mpsc::Sender<(MetadataUpdate, Vec<PendingOp>, u64)>>,
+    sender: Option<mpsc::Sender<SidebarRequest>>,
+    results: Mutex<mpsc::Receiver<DiskResult>>,
     /// Updates the worker has finished; compared with `Sidebar::sent`.
     done: Arc<AtomicU64>,
     auto_results: std::sync::Mutex<mpsc::Receiver<AutoPlacementResult>>,
@@ -113,6 +127,7 @@ pub struct Sidebar {
     writer: Option<Arc<SidebarWriter>>,
     sent: u64,
     disk_stamp: Option<DiskStamp>,
+    disk_check_pending: bool,
     pub auto_settle_enabled: bool,
     pub auto_archive: AutoArchivePolicy,
     pub collapsed: bool,
@@ -148,6 +163,7 @@ impl Default for Sidebar {
             writer: None,
             sent: 0,
             disk_stamp: None,
+            disk_check_pending: false,
             auto_settle_enabled: true,
             auto_archive: archive_off(),
             collapsed: false,
@@ -206,6 +222,7 @@ impl Sidebar {
             writer: None,
             sent: 0,
             disk_stamp,
+            disk_check_pending: false,
             auto_settle_enabled: true,
             auto_archive: archive_off(),
             collapsed: false,
@@ -214,48 +231,76 @@ impl Sidebar {
     }
 
     pub(crate) fn start_background_saves(&mut self) {
-        let (sender, snapshots) = mpsc::channel();
+        let (sender, requests) = mpsc::channel();
+        let (results, received) = mpsc::channel();
         let base = self.base();
         let mut pending = std::mem::take(&mut self.pending);
         let writable = !self.store_unreadable;
         let done = Arc::new(AtomicU64::new(self.sent));
         let finished = done.clone();
         let (auto_reply, auto_results) = mpsc::channel();
+        self.disk_check_pending = false;
         let worker = std::thread::spawn(move || {
-            while let Ok((update, ops, now)) = snapshots.recv() {
-                let _span = hisyocode_core::dlog::slow("sidebar.metadata.save");
-                let saved = match update {
-                    MetadataUpdate::AutoPlacement { candidates, archive, closed_pr } => {
-                        let result = MetaStore::save_auto_placement(&base, &candidates, archive, closed_pr, now);
-                        let archived = match result {
-                            Ok(applied) if archive => applied,
-                            Ok(_) => Vec::new(),
-                            Err(error) => {
-                                hisyocode_core::dlog::err("sidebar.auto_placement", error);
-                                Vec::new()
+            while let Ok(request) = requests.recv() {
+                match request {
+                    SidebarRequest::Save(update, ops, now) => {
+                    let _span = hisyocode_core::dlog::slow("sidebar.metadata.save");
+                    let saved = match update {
+                        MetadataUpdate::AutoPlacement { candidates, archive, closed_pr } => {
+                            let result = MetaStore::save_auto_placement(&base, &candidates, archive, closed_pr, now);
+                            let archived = match result {
+                                Ok(applied) if archive => applied,
+                                Ok(_) => Vec::new(),
+                                Err(error) => {
+                                    hisyocode_core::dlog::err("sidebar.auto_placement", error);
+                                    Vec::new()
+                                }
+                            };
+                            let _ = auto_reply.send(AutoPlacementResult {
+                                keys: candidates.into_iter().map(|candidate| candidate.key).collect(), archived,
+                            });
+                            finished.fetch_add(1, Ordering::Release);
+                            continue;
+                        }
+                        MetadataUpdate::ConfirmArchive { key, reply } => {
+                            reply.complete(archive_persisted(&base, &key));
+                            finished.fetch_add(1, Ordering::Release);
+                            continue;
+                        }
+                        MetadataUpdate::Snapshot(snapshot) => writable && snapshot.save_merged_without_pins(&base).is_ok(),
+                        MetadataUpdate::Changes { edits, undo } => writable && MetaStore::save_edits(&base, &edits, undo).is_ok(),
+                        MetadataUpdate::PinChange { key, change } => writable && MetaStore::update_pin(&base, key, change, now).is_ok(),
+                    };
+                    if saved {
+                        let stamp = DiskStamp::read(&base);
+                        let disk = MetaStore::load(&base).ok();
+                        let _ = results.send(DiskResult { checked: false, stamp, disk });
+                    }
+                    Self::save_pending(&base, saved, &mut pending, ops, now);
+                    finished.fetch_add(1, Ordering::Release);
+                    }
+                    SidebarRequest::CheckDisk(seen) => {
+                        let _span = hisyocode_core::dlog::slow("sidebar.metadata.check");
+                        let disk_stamp = DiskStamp::read(&base);
+                        let disk = if disk_stamp.is_some() && disk_stamp != seen {
+                            match MetaStore::load(&base) {
+                                Ok(disk) => Some(disk),
+                                Err(error) => {
+                                    hisyocode_core::dlog::err("sidebar.metadata.check", error);
+                                    None
+                                }
                             }
+                        } else {
+                            None
                         };
-                        let _ = auto_reply.send(AutoPlacementResult {
-                            keys: candidates.into_iter().map(|candidate| candidate.key).collect(), archived,
-                        });
-                        finished.fetch_add(1, Ordering::Release);
-                        continue;
+                        let _ = results.send(DiskResult { checked: true, stamp: disk_stamp, disk });
                     }
-                    MetadataUpdate::ConfirmArchive { key, reply } => {
-                        reply.complete(archive_persisted(&base, &key));
-                        finished.fetch_add(1, Ordering::Release);
-                        continue;
-                    }
-                    MetadataUpdate::Snapshot(snapshot) => writable && snapshot.save_merged_without_pins(&base).is_ok(),
-                    MetadataUpdate::Changes { edits, undo } => writable && MetaStore::save_edits(&base, &edits, undo).is_ok(),
-                    MetadataUpdate::PinChange { key, change } => writable && MetaStore::update_pin(&base, key, change, now).is_ok(),
-                };
-                Self::save_pending(&base, saved, &mut pending, ops, now);
-                finished.fetch_add(1, Ordering::Release);
+                }
             }
         });
         self.writer = Some(Arc::new(SidebarWriter {
             sender: Some(sender),
+            results: Mutex::new(received),
             done,
             auto_results: auto_results.into(),
             worker: Some(worker),
@@ -301,7 +346,7 @@ impl Sidebar {
             if !candidates.is_empty() {
                 let keys: Vec<_> = candidates.iter().map(|candidate| candidate.key.clone()).collect();
                 let update = MetadataUpdate::AutoPlacement { candidates, archive, closed_pr };
-                if sender.send((update, Vec::new(), self.now_ms)).is_ok() {
+                if sender.send(SidebarRequest::Save(update, Vec::new(), self.now_ms)).is_ok() {
                     self.auto_pending.extend(keys);
                     self.sent += 1;
                 } else {
@@ -405,7 +450,7 @@ impl Sidebar {
             let ops = vec![op];
             if let Some(sender) = self.writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
                 let update = MetadataUpdate::PinChange { key: key.clone(), change };
-                if sender.send((update, ops, self.now_ms)).is_ok() {
+                if sender.send(SidebarRequest::Save(update, ops, self.now_ms)).is_ok() {
                     self.sent += 1;
                 } else {
                     hisyocode_core::dlog::err("sidebar.metadata.save", "writer disconnected");
@@ -780,7 +825,7 @@ impl Sidebar {
         reply: hisyocode_server::phone_sidebar::EditReply,
     ) {
         let sent = self.writer.as_ref().and_then(|writer| writer.sender.as_ref()).is_some_and(|sender| {
-            sender.send((MetadataUpdate::ConfirmArchive { key: key.clone(), reply: reply.clone() }, Vec::new(), self.now_ms)).is_ok()
+            sender.send(SidebarRequest::Save(MetadataUpdate::ConfirmArchive { key: key.clone(), reply: reply.clone() }, Vec::new(), self.now_ms)).is_ok()
         });
         if sent {
             self.sent += 1;
@@ -806,7 +851,7 @@ impl Sidebar {
                 Some((edits, undo)) => MetadataUpdate::Changes { edits, undo },
                 None => MetadataUpdate::Snapshot(self.store.clone()),
             };
-            if sender.send((update, ops, self.now_ms)).is_err() {
+            if sender.send(SidebarRequest::Save(update, ops, self.now_ms)).is_err() {
                 hisyocode_core::dlog::err("sidebar.metadata.save", "writer disconnected");
             } else {
                 self.sent += 1;
@@ -827,19 +872,35 @@ impl Sidebar {
         if !self.persist || self.store_unreadable {
             return false;
         }
-        if self.writer.as_ref().is_some_and(|writer| writer.done.load(Ordering::Acquire) != self.sent) {
+        let Some(writer) = self.writer.as_ref() else {
+            let base = self.base();
+            let stamp = DiskStamp::read(&base);
+            if stamp.is_none() || stamp == self.disk_stamp {
+                return false;
+            }
+            self.disk_stamp = stamp;
+            return MetaStore::load(&base).is_ok_and(|disk| self.store.absorb_disk(disk));
+        };
+        if writer.done.load(Ordering::Acquire) != self.sent {
             return false;
         }
-        let base = self.base.as_deref().unwrap();
-        let stamp = DiskStamp::read(base);
-        if stamp.is_none() || stamp == self.disk_stamp {
-            return false;
+        let mut disk = None;
+        let results = writer.results.lock().unwrap();
+        while let Ok(result) = results.try_recv() {
+            self.disk_stamp = result.stamp;
+            if result.checked {
+                self.disk_check_pending = false;
+            }
+            if result.disk.is_some() {
+                disk = result.disk;
+            }
         }
-        self.disk_stamp = stamp;
-        match MetaStore::load(base) {
-            Ok(disk) => self.store.absorb_disk(disk),
-            Err(_) => false,
+        drop(results);
+        if !self.disk_check_pending {
+            self.disk_check_pending = writer.sender.as_ref()
+                .is_some_and(|sender| sender.send(SidebarRequest::CheckDisk(self.disk_stamp)).is_ok());
         }
+        disk.is_some_and(|disk| self.store.absorb_disk(disk))
     }
 
     fn save_pending(base: &Path, saved: bool, pending: &mut PendingQueue, ops: Vec<PendingOp>, now: u64) {
@@ -1172,6 +1233,60 @@ mod tests {
         assert_eq!(stored.threads, sidebar.store.threads);
         assert!(stored.threads[&first].pin.is_some());
         assert!(!stored.threads.contains_key(&second));
+    }
+
+    #[test]
+    fn disk_check_skips_own_save_and_absorbs_external_changes() {
+        fn wait_for(mut done: impl FnMut() -> bool, message: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{message}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        fn save_external(base: &Path, key: ThreadKey, stamp: std::time::SystemTime) {
+            let mut disk = MetaStore::load(base).unwrap();
+            disk.pin(key, 20);
+            disk.save(base).unwrap();
+            std::fs::File::options().write(true).open(threads::threads_path(base)).unwrap()
+                .set_modified(stamp).unwrap();
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path();
+        let sessions = [session("local", "local", TurnStatus::Completed)];
+        let local_key = ThreadKey::of(&sessions[0]);
+        let mut sidebar = Sidebar::load_from(base.to_owned());
+        sidebar.now_ms = 10;
+        sidebar.start_background_saves();
+        sidebar.pin(&sessions, &local_key).unwrap();
+
+        let writer = sidebar.writer.as_ref().unwrap().clone();
+        let timeout = std::time::Duration::from_secs(3);
+        wait_for(|| writer.done.load(Ordering::Acquire) == sidebar.sent, "local save did not finish");
+        assert!(!sidebar.absorb_disk());
+        assert!(sidebar.disk_stamp.is_some());
+        assert!(sidebar.disk_check_pending);
+
+        let own_check = writer.results.lock().unwrap().recv_timeout(timeout).unwrap();
+        assert!(own_check.checked);
+        assert_eq!(own_check.stamp, sidebar.disk_stamp);
+        assert!(own_check.disk.is_none(), "the worker reloaded its own save");
+        sidebar.disk_check_pending = false;
+
+        let external_key = ThreadKey("codex/external".into());
+        let external_stamp = own_check.stamp.unwrap().modified + std::time::Duration::from_secs(2);
+        save_external(base, external_key.clone(), external_stamp);
+        wait_for(|| sidebar.absorb_disk(), "external change was not absorbed");
+        assert!(sidebar.store.threads[&external_key].pin.is_some());
+
+        let interleaved_key = ThreadKey("codex/interleaved".into());
+        save_external(base, interleaved_key.clone(), external_stamp + std::time::Duration::from_secs(2));
+        sidebar.undo().unwrap();
+        wait_for(|| sidebar.absorb_disk(), "external change preceding the undo was not absorbed");
+        assert!(sidebar.store.threads[&interleaved_key].pin.is_some());
+        assert!(!sidebar.store.threads.contains_key(&local_key));
     }
 
     #[test]

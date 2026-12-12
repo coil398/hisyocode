@@ -298,6 +298,11 @@ impl ProjectTerminal {
         Ok(())
     }
 
+    /// Whether a successful write will clear the visible selection or return to the live output.
+    pub fn input_resets_view(&self) -> bool {
+        self.running() && (self.term.grid().display_offset() != 0 || self.term.selection.is_some())
+    }
+
     pub fn paste(&mut self, text: &str) -> Result<(), String> {
         if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
             let text = text.replace(['\x1b', '\x03'], "");
@@ -331,6 +336,34 @@ impl ProjectTerminal {
         self.term.bounds_to_string(
             Point::new(self.term.topmost_line(), Column(0)),
             Point::new(self.term.bottommost_line(), self.term.last_column()),
+        )
+    }
+
+    /// Extract up to the last `max_lines` logical lines, including the live screen.
+    pub fn tail_text(&self, max_lines: usize) -> String {
+        if max_lines == 0 {
+            return String::new();
+        }
+        let topmost = self.term.topmost_line().0;
+        let bottom = self.term.bottommost_line().0;
+        let last_col = self.term.last_column();
+        let mut logical_lines = 0;
+        let mut top = topmost;
+        for line in (topmost..=bottom).rev() {
+            let starts_logical_line = line == topmost
+                || !self.term.grid()[Line(line - 1)][last_col].flags.contains(TerminalFlags::WRAPLINE);
+            if starts_logical_line {
+                logical_lines += 1;
+                if logical_lines == max_lines {
+                    top = line;
+                    break;
+                }
+                top = line;
+            }
+        }
+        self.term.bounds_to_string(
+            Point::new(Line(top), Column(0)),
+            Point::new(Line(bottom), last_col),
         )
     }
 
@@ -579,6 +612,38 @@ fn scrollback_path(home: &Path, project_key: &str) -> (std::path::PathBuf, std::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_text_matches_full_scrollback_suffix() {
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell::default()));
+        let text = (0..1_200).map(|line| format!("行 {line:04}")).collect::<Vec<_>>().join("\r\n");
+        terminal.parser.advance(&mut terminal.term, text.as_bytes());
+        let full = terminal.text();
+        let lines = full.split_inclusive('\n').collect::<Vec<_>>();
+        assert!(lines.len() >= 1_000);
+        let tail = terminal.tail_text(500);
+        assert_eq!(tail.lines().count(), 500);
+        assert!(tail.starts_with("行 0700\n") && tail.ends_with("行 1199"));
+        assert!(full.ends_with(&tail));
+        assert!(terminal.tail_text(usize::MAX) == full);
+        assert!(terminal.tail_text(0).is_empty());
+    }
+
+    #[test]
+    fn tail_text_counts_wrapped_rows_as_logical_lines() {
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell::default()));
+        terminal.resize(20, 24, 8, 16).unwrap();
+        let text = (0..600)
+            .map(|line| format!("{line:04}-{}", "x".repeat(45)))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        terminal.parser.advance(&mut terminal.term, text.as_bytes());
+        let full = terminal.text();
+        let tail = terminal.tail_text(500);
+        assert!(full.ends_with(&tail));
+        assert_eq!(tail.lines().count(), 500);
+        assert!(tail.starts_with("0100-"));
+    }
 
     #[test]
     fn project_scrollback_roundtrip_preserves_existing_on_empty_and_trims_limits() {

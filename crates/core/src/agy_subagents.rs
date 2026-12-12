@@ -163,7 +163,7 @@ pub struct Reader {
     brain: PathBuf,
     parent_id: Uuid,
     transcripts: BTreeMap<Uuid, CachedTranscript>,
-    usage_only: bool,
+    usage_transcripts: BTreeMap<Uuid, CachedUsage>,
     worker: Option<CachedWorker>,
 }
 
@@ -172,6 +172,57 @@ struct CachedTranscript {
     modified: SystemTime,
     size: u64,
     transcript: Arc<Transcript>,
+}
+
+#[derive(Default)]
+struct CachedUsage {
+    identity: (u64, u64),
+    modified: Option<SystemTime>,
+    size: u64,
+    pending: Vec<u8>,
+    anchor: Vec<u8>,
+    usage: Vec<UsageStep>,
+}
+
+impl CachedUsage {
+    fn anchor_matches(&self, file: &mut File) -> io::Result<bool> {
+        if self.anchor.is_empty() || self.size < self.anchor.len() as u64 {
+            return Ok(false);
+        }
+        let mut bytes = [0; 128];
+        let bytes = &mut bytes[..self.anchor.len()];
+        file.seek(SeekFrom::Start(self.size - bytes.len() as u64))?;
+        file.read_exact(bytes)?;
+        Ok(bytes == self.anchor)
+    }
+
+    fn read(&mut self, file: &mut File, size: u64) -> io::Result<()> {
+        file.seek(SeekFrom::Start(self.size))?;
+        let mut reader = BufReader::new(file.take(size - self.size));
+        loop {
+            let len = reader.read_until(b'\n', &mut self.pending)?;
+            if len == 0 {
+                break;
+            }
+            let tail = &self.pending[self.pending.len() - len.min(128)..];
+            let discard = (self.anchor.len() + tail.len()).saturating_sub(128);
+            self.anchor.drain(..discard);
+            self.anchor.extend_from_slice(tail);
+            if self.pending.last() != Some(&b'\n') {
+                break;
+            }
+            self.usage.extend(parse_usage(&self.pending));
+            self.pending.clear();
+        }
+        if reader.get_ref().limit() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "usage transcript shrank while reading",
+            ));
+        }
+        self.size = size;
+        Ok(())
+    }
 }
 
 struct CachedWorker {
@@ -245,7 +296,7 @@ impl Reader {
             brain: home.join(".gemini/antigravity-cli/brain"),
             parent_id,
             transcripts: BTreeMap::new(),
-            usage_only: false,
+            usage_transcripts: BTreeMap::new(),
             worker: None,
         })
     }
@@ -333,9 +384,7 @@ impl Reader {
     }
 
     pub(crate) fn open_usage(home: &Path, location: &Location, parent_id: &str) -> Result<Self, String> {
-        let mut reader = Self::open(home, location, parent_id)?;
-        reader.usage_only = true;
-        Ok(reader)
+        Self::open(home, location, parent_id)
     }
 
     pub fn read(&mut self) -> io::Result<Vec<Child>> {
@@ -398,8 +447,12 @@ impl Reader {
             if !visited.insert(id) {
                 continue;
             }
-            match self.read_cached(id, &mut cached) {
-                Ok(transcript) => transcript.usage.iter().for_each(&mut record),
+            match self.read_usage_cached(id) {
+                Ok(Some(entry)) => {
+                    entry.usage.iter().for_each(&mut record);
+                    cached.insert(id, entry);
+                }
+                Ok(None) => {}
                 Err(error) => crate::dlog::err("agy.usage.transcript", &format!("conversation={id} {error}")),
             }
             match self.descriptors(id) {
@@ -415,7 +468,47 @@ impl Reader {
                 Err(error) => crate::dlog::err("agy.usage.subagents", &format!("conversation={id} {error}")),
             }
         }
-        self.transcripts = cached;
+        self.usage_transcripts = cached;
+    }
+
+    fn read_usage_cached(&mut self, id: Uuid) -> io::Result<Option<CachedUsage>> {
+        let path = self.brain.join(id.to_string()).join(".system_generated/logs/transcript.jsonl");
+        let started = Instant::now();
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let size = meta.len();
+        let modified = meta.modified().ok();
+        let identity = file_identity(&file, &meta)?;
+        let previous = self.usage_transcripts.remove(&id);
+        if previous.as_ref().is_some_and(|entry| {
+            entry.identity == identity && entry.size == size && entry.modified == modified
+        }) {
+            return Ok(previous);
+        }
+
+        let mut entry = match previous {
+            Some(entry) if entry.identity == identity && size > entry.size && entry.anchor_matches(&mut file)? => entry,
+            _ => CachedUsage { identity, ..CachedUsage::default() },
+        };
+        let start = entry.size;
+        entry.read(&mut file, size)?;
+        entry.modified = modified;
+        crate::dlog::kv("agy.usage.read", &[
+            ("conversation", &id.to_string()),
+            ("bytes", &size.to_string()),
+            ("read_from", &start.to_string()),
+            ("bytes_read", &(size - start).to_string()),
+            ("steps", &entry.usage.len().to_string()),
+            ("ms", &started.elapsed().as_millis().to_string()),
+        ]);
+        Ok(Some(entry))
     }
 
     fn descriptors(&self, id: Uuid) -> io::Result<(Vec<(Uuid, Descriptor)>, usize)> {
@@ -474,16 +567,7 @@ impl Reader {
             cache.insert(id, previous.clone());
             return Ok(previous.transcript.clone());
         }
-        let started = Instant::now();
-        let transcript = Arc::new(read_transcript(File::open(path)?, self.usage_only)?);
-        if self.usage_only {
-            crate::dlog::kv("agy.usage.read", &[
-                ("conversation", &id.to_string()),
-                ("bytes", &size.to_string()),
-                ("steps", &transcript.usage.len().to_string()),
-                ("ms", &started.elapsed().as_millis().to_string()),
-            ]);
-        }
+        let transcript = Arc::new(read_transcript(File::open(path)?, false)?);
         if let Some(modified) = modified {
             cache.insert(
                 id,
@@ -542,7 +626,7 @@ pub(super) fn read_shell_session(agent: &crate::scan::Agent, session: &mut crate
     let Ok(id) = Uuid::parse_str(&agent.session_id) else { return };
     let path = root.join("brain").join(id.to_string()).join(".system_generated/logs/transcript.jsonl");
     let Ok(file) = File::open(path) else { return };
-    let Ok(transcript) = read_transcript_impl(file, false, true) else { return };
+    let Ok(transcript) = read_transcript(file, true) else { return };
     session.model.model = transcript.model;
     session.updated_at = session.updated_at.max(transcript.updated_at);
     if let Some(turn) = session.turns.last_mut() {
@@ -560,11 +644,7 @@ pub(super) fn read_shell_session(agent: &crate::scan::Agent, session: &mut crate
     }
 }
 
-fn read_transcript(file: File, usage_only: bool) -> io::Result<Transcript> {
-    read_transcript_impl(file, usage_only, false)
-}
-
-fn read_transcript_impl(file: File, usage_only: bool, shell_session: bool) -> io::Result<Transcript> {
+fn read_transcript(file: File, shell_session: bool) -> io::Result<Transcript> {
     let mut out = Transcript::default();
     let mut saw_system = false;
     let mut saw_planner = false;
@@ -572,13 +652,6 @@ fn read_transcript_impl(file: File, usage_only: bool, shell_session: bool) -> io
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? != 0 {
         // agy が追記中の行は次の読み込みで拾う。
-        if usage_only {
-            if let Some(usage) = parse_usage(&line) {
-                out.usage.push(usage);
-            }
-            line.clear();
-            continue;
-        }
         if shell_session {
             out.usage.extend(parse_usage(&line));
         }
@@ -1081,6 +1154,81 @@ mod tests {
         let log = reader.brain.join(PARENT).join(".system_generated/logs/transcript.jsonl");
         fs::create_dir_all(log.parent().unwrap()).unwrap();
         (home, reader, log)
+    }
+
+    fn usage_row(tokens: u64) -> String {
+        format!("{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-01-01T00:00:00Z\",\"model\":\"test\",\"input_tokens\":{tokens}}}\n")
+    }
+
+    fn usage_inputs(reader: &mut Reader) -> Vec<u64> {
+        let mut inputs = Vec::new();
+        reader.read_usage(|step| inputs.push(step.tokens.input));
+        inputs
+    }
+
+    #[test]
+    fn usage_append_retains_the_previous_steps() {
+        let (_home, mut reader, log) = worker_fixture();
+        fs::write(&log, usage_row(10)).unwrap();
+        assert_eq!(usage_inputs(&mut reader), [10]);
+        reader.usage_transcripts.get_mut(&reader.parent_id).unwrap().usage.reserve(128);
+
+        let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(usage_row(20).as_bytes()).unwrap();
+        assert_eq!(usage_inputs(&mut reader), [10, 20]);
+        assert!(reader.usage_transcripts[&reader.parent_id].usage.capacity() >= 129);
+        assert_eq!(usage_inputs(&mut reader), [10, 20]);
+    }
+
+    #[test]
+    fn usage_waits_for_a_partial_line_to_finish() {
+        let (_home, mut reader, log) = worker_fixture();
+        let row = usage_row(20);
+        let (first, rest) = row.split_at(row.len() / 2);
+        fs::write(&log, usage_row(10) + first).unwrap();
+        assert_eq!(usage_inputs(&mut reader), [10]);
+
+        let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(rest.trim_end().as_bytes()).unwrap();
+        assert_eq!(usage_inputs(&mut reader), [10]);
+        file.write_all(b"\n").unwrap();
+        assert_eq!(usage_inputs(&mut reader), [10, 20]);
+        assert_eq!(usage_inputs(&mut reader), [10, 20]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_reloads_replacement_with_same_size_and_mtime() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_home, mut reader, log) = worker_fixture();
+        fs::write(&log, usage_row(10)).unwrap();
+        let original = log.metadata().unwrap();
+        assert_eq!(usage_inputs(&mut reader), [10]);
+
+        let mut replacement = tempfile::NamedTempFile::new_in(log.parent().unwrap()).unwrap();
+        replacement.write_all(usage_row(20).as_bytes()).unwrap();
+        replacement.as_file().set_modified(original.modified().unwrap()).unwrap();
+        replacement.persist(&log).unwrap();
+        let replaced = log.metadata().unwrap();
+        assert_ne!(replaced.ino(), original.ino());
+        assert_eq!(replaced.len(), original.len());
+        assert_eq!(replaced.modified().unwrap(), original.modified().unwrap());
+        assert_eq!(usage_inputs(&mut reader), [20]);
+    }
+
+    #[test]
+    fn usage_rebuilds_after_truncate_or_same_size_rewrite() {
+        let (_home, mut reader, log) = worker_fixture();
+        fs::write(&log, usage_row(10) + &usage_row(20)).unwrap();
+        assert_eq!(usage_inputs(&mut reader), [10, 20]);
+        fs::write(&log, usage_row(30)).unwrap();
+        assert_eq!(usage_inputs(&mut reader), [30]);
+
+        fs::write(&log, usage_row(40)).unwrap();
+        File::options().write(true).open(&log).unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(usage_inputs(&mut reader), [40]);
     }
 
     #[cfg(unix)]

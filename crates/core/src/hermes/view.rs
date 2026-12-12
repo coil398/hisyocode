@@ -219,7 +219,7 @@ impl Prompt {
             .or_else(|| wire_id.map(|id| string(id).unwrap_or_else(|| id.to_string())))
     }
 
-    fn read(kind: &str, payload: &Value, wire_id: Option<Value>) -> Option<Self> {
+    pub fn read(kind: &str, payload: &Value, wire_id: Option<Value>) -> Option<Self> {
         let clarify = match kind {
             "clarify" => true,
             "approval" => false,
@@ -288,6 +288,63 @@ struct LiveTurn {
 }
 
 #[derive(Clone, Debug)]
+struct SlashEntry {
+    after_rows: Option<usize>,
+    output: SlashOutput,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SlashOutput {
+    pub(super) user: Option<String>,
+    pub(super) text: String,
+}
+
+impl SlashEntry {
+    fn append_turn(&self, turns: &mut Vec<Turn>) {
+        let mut local = turn(turns.len() as u32, TurnStatus::Completed);
+        if let Some(text) = &self.output.user {
+            local.items.push(TurnItem::UserMessage { text: text.clone() });
+        }
+        local.items.push(TurnItem::AssistantMessage { text: self.output.text.clone() });
+        turns.push(local);
+    }
+}
+
+pub(super) fn strip_ansi(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            output.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some('(' | ')' | '*' | '+') => { let _ = chars.next(); }
+            Some(_) | None => {}
+        }
+    }
+    output
+}
+
+#[derive(Clone, Debug)]
 pub struct Detail {
     pub id: String,
     pub older: Option<String>,
@@ -297,6 +354,7 @@ pub struct Detail {
     pub(super) generation: Option<u64>,
     pub(super) refresh_history: bool,
     rows: Vec<HistoryRow>,
+    slash_entries: Vec<SlashEntry>,
     live: Option<LiveTurn>,
     admissions: HashMap<String, String>,
     last_event: Option<(String, u64)>,
@@ -382,6 +440,7 @@ impl Detail {
             generation: None,
             refresh_history: false,
             rows: Vec::new(),
+            slash_entries: Vec::new(),
             live: None,
             admissions: HashMap::new(),
             last_event: None,
@@ -390,21 +449,34 @@ impl Detail {
 
     pub fn session(&self, row: Option<&SessionRow>) -> Session {
         let mut turns = Vec::new();
-        for row in &self.rows {
-            if turns.is_empty() || matches!(row.item, TurnItem::UserMessage { .. }) {
+        let mut entries = self.slash_entries.iter().filter(|entry| entry.after_rows.is_some()).peekable();
+        let mut history_turn = None;
+        for (index, row) in self.rows.iter().enumerate() {
+            while entries.peek().is_some_and(|entry| entry.after_rows.unwrap() <= index) {
+                entries.next().unwrap().append_turn(&mut turns);
+                history_turn = None;
+            }
+            if history_turn.is_none() || matches!(row.item, TurnItem::UserMessage { .. }) {
+                history_turn = Some(turns.len());
                 turns.push(turn(turns.len() as u32, TurnStatus::Completed));
             }
-            if let Some(turn) = turns.last_mut() {
+            if let Some(turn) = history_turn.and_then(|index| turns.get_mut(index)) {
                 if let Some(text) = &row.reasoning {
                     turn.items.push(TurnItem::Reasoning { text: text.clone() });
                 }
                 turn.items.push(row.item.clone());
             }
         }
+        for entry in entries {
+            entry.append_turn(&mut turns);
+        }
         if let Some(live) = &self.live {
             let mut turn = live.turn.clone();
             turn.index = turns.len() as u32;
             turns.push(turn);
+        }
+        for entry in self.slash_entries.iter().filter(|entry| entry.after_rows.is_none()) {
+            entry.append_turn(&mut turns);
         }
         Session {
             id: SessionId(self.id.clone()),
@@ -447,6 +519,9 @@ impl Detail {
         let mut page: Vec<_> = values(&reply["rows"]).filter_map(history_row).collect();
         let reset = reply["reset"] == true;
         if older && !reset {
+            for entry in &mut self.slash_entries {
+                if let Some(after) = &mut entry.after_rows { *after += page.len(); }
+            }
             page.append(&mut self.rows);
             self.rows = page;
             self.older = string(&reply["next_cursor"]);
@@ -465,6 +540,9 @@ impl Detail {
             self.rows.truncate(overlap);
             self.rows.append(&mut page);
         } else {
+            for entry in &mut self.slash_entries {
+                if let Some(after) = &mut entry.after_rows { *after = (*after).min(page.len()); }
+            }
             self.rows = page;
             self.older = string(&reply["next_cursor"]);
         }
@@ -480,9 +558,21 @@ impl Detail {
                 });
                 if persisted || (changed && final_reply.is_none()) {
                     self.live = None;
+                    for entry in &mut self.slash_entries {
+                        if entry.after_rows.is_none() { entry.after_rows = Some(self.rows.len()); }
+                    }
                 }
             }
         }
+    }
+
+    pub(super) fn sync_slash_outputs(&mut self, outputs: &[SlashOutput]) {
+        let after_rows = self.live.is_none().then_some(self.rows.len());
+        // The client only appends to this list, so identical replies still represent distinct commands.
+        let unseen = &outputs[self.slash_entries.len()..];
+        self.slash_entries.extend(unseen.iter().map(|output| {
+            SlashEntry { after_rows, output: output.clone() }
+        }));
     }
 
     pub(super) fn snapshot(&mut self, reply: &Value) {
@@ -543,7 +633,7 @@ impl Detail {
         }
     }
 
-    pub(super) fn admitted(&mut self, receipt: &Value, text: &str) {
+    pub(super) fn admitted(&mut self, receipt: &Value, text: &str, replace_display: bool) {
         if receipt["status"] == "started" {
             self.update_generation(receipt);
             // A start/complete notification can precede the admission reply.
@@ -554,7 +644,7 @@ impl Detail {
                 .is_none_or(|live| live.admission_id.as_deref() == id)
             {
                 self.live().admission_id = id.map(str::to_owned);
-                self.user_text(text);
+                self.admitted_user_text(text, replace_display);
             }
         } else if receipt["status"] == "queued" {
             if let Some(id) = string(&receipt["admission_id"]) {
@@ -564,12 +654,24 @@ impl Detail {
                     .and_then(|live| live.admission_id.as_ref())
                     == Some(&id)
                 {
-                    self.user_text(text);
+                    self.admitted_user_text(text, replace_display);
                 } else {
                     self.admissions.insert(id, text.into());
                 }
             }
         }
+    }
+
+    fn admitted_user_text(&mut self, text: &str, replace_display: bool) {
+        if replace_display {
+            if let Some(TurnItem::UserMessage { text: current }) = self.live().turn.items.iter_mut()
+                .find(|item| matches!(item, TurnItem::UserMessage { .. }))
+            {
+                *current = text.into();
+                return;
+            }
+        }
+        self.user_text(text);
     }
 
     pub(super) fn event_frame(&mut self, event: &Value) -> bool {
@@ -986,6 +1088,38 @@ mod tests {
         assert_eq!(persisted.turns.len(), 1);
         assert_eq!(persisted.turns[0].status, TurnStatus::Completed);
         assert!(matches!(&persisted.turns[0].items[3], TurnItem::Reasoning { text } if text == "次の操作を考える。"));
+    }
+
+    #[test]
+    fn slash_output_stays_after_live_turn_when_history_persists_it() {
+        let mut detail = Detail::new("session".into());
+        detail.event("message.start", &json!({"text":"作業中"}));
+        detail.event("message.delta", &json!({"text":"返答"}));
+        detail.sync_slash_outputs(&[SlashOutput { user: Some("/help".into()), text: "ヘルプ".into() }]);
+        let live = detail.session(None);
+        assert!(matches!(live.turns.as_slice(), [turn, slash]
+            if turn.status == TurnStatus::Running
+                && matches!(slash.items.as_slice(), [TurnItem::UserMessage { text }, TurnItem::AssistantMessage { text: output }]
+                    if text == "/help" && output == "ヘルプ")));
+
+        detail.event("message.complete", &json!({"text":"返答","status":"completed"}));
+        detail.history(&json!({"rows":[
+            {"row_id":1,"role":"user","text":"作業中"},
+            {"row_id":2,"role":"assistant","text":"返答"},
+        ]}), false);
+        assert!(detail.live.is_none());
+        let persisted = detail.session(None);
+        assert!(matches!(persisted.turns.as_slice(), [turn, slash]
+            if turn.status == TurnStatus::Completed
+                && matches!(turn.items.as_slice(), [TurnItem::UserMessage { text }, TurnItem::AssistantMessage { text: output }]
+                    if text == "作業中" && output == "返答")
+                && matches!(slash.items.as_slice(), [TurnItem::UserMessage { text }, TurnItem::AssistantMessage { text: output }]
+                    if text == "/help" && output == "ヘルプ")));
+    }
+
+    #[test]
+    fn strip_ansi_removes_charset_designation_and_sgr_sequences() {
+        assert_eq!(strip_ansi("\x1b(Bhello\x1b[31mworld\x1b[0m"), "helloworld");
     }
 
     #[test]

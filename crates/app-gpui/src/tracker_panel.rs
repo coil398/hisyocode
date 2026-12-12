@@ -329,7 +329,7 @@ impl RootView {
     }
 
     fn render_tracker_list(&self, issues: &[TrackerIssue], theme: Theme, cx: &mut Context<Self>) -> Div {
-        div().w_full().max_w(gpui::px(960.)).flex().flex_col().when(!issues.is_empty(), |list| {
+        div().w_full().max_w(gpui::px(960.)).flex_shrink_0().flex().flex_col().when(!issues.is_empty(), |list| {
             list.child(
                 div()
                     .w_full()
@@ -422,6 +422,7 @@ impl RootView {
         div()
             .w_full()
             .max_w(theme::CHAT_W)
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(theme::SP_4)

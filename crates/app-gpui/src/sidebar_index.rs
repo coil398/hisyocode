@@ -872,10 +872,21 @@ impl RootView {
                     .as_ref()
                     .is_some_and(|latest| Arc::ptr_eq(latest, &request))
                 {
+                    let sidebar_only = !root.settings.open && root.sidebar_layout_cache.as_ref()
+                        .is_some_and(|previous| {
+                            let displayed = root.displayed_key();
+                            previous.unread(&root.unread).total == index.unread(&root.unread).total
+                                && displayed.as_ref().map(|key| previous.statuses.get(key))
+                                    == displayed.as_ref().map(|key| index.statuses.get(key))
+                        });
                     root.publish_phone_sidebar(&index);
                     root.sidebar_layout_cache = Some(Rc::new(index));
                     root.sidebar_task = None;
-                    cx.notify();
+                    if sidebar_only {
+                        root.notify_sidebar_view(cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
             });
         }));

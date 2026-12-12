@@ -110,6 +110,10 @@ impl History {
         }
     }
 
+    pub fn is_loaded(&self) -> bool {
+        self.version.is_some()
+    }
+
     /// Read complete JSONL records since the previous cursor. A writer can have
     /// written the JSON but not its terminating newline when the watcher fires.
     pub fn refresh(&mut self) -> Result<bool, String> {
@@ -504,6 +508,13 @@ impl History {
     }
 
     pub fn summary(&self, supervisor: Option<&crate::agent::Supervisor>) -> Session {
+        let (mut session, process_started_seq) = self.summary_raw();
+        finish_summary(&self.base, &self.id, supervisor, &mut session, process_started_seq);
+        session
+    }
+
+    /// Project the replay state without reading provider files or probing the runtime.
+    pub fn summary_raw(&self) -> (Session, Option<u64>) {
         let mut session = self.replay.header();
         let turns = &self.replay.session.turns;
         // OpenCode's separate usage database maps timestamps onto the original turn boundaries.
@@ -599,9 +610,7 @@ impl History {
                 checkpoint: None,
             });
         }
-        finish_replay(&self.base, &self.id, supervisor, &mut session, self.replay.process_started_seq, 0, |_| false);
-        apply_native_title(&self.base, &self.id, &mut session);
-        session
+        (session, self.replay.process_started_seq)
     }
 
     pub fn thread_usage(&self) -> crate::usage_history::ThreadUsage {

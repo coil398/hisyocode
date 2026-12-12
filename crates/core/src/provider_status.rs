@@ -346,7 +346,18 @@ pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<C
     run_in(location, program, args, None)
 }
 
-pub fn mcp_list(location: &Location, provider: &str, cwd: Option<&std::path::Path>) -> Result<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliMcpServer {
+    pub name: String,
+    pub transport: Option<String>,
+    pub target: Option<String>,
+    pub source: Option<String>,
+    pub connection: Option<crate::agent::McpConnection>,
+    pub status: Option<String>,
+    pub error: Option<String>,
+}
+
+pub fn mcp_list(location: &Location, provider: &str, cwd: Option<&std::path::Path>) -> Result<Vec<CliMcpServer>, String> {
     let program = match provider {
         "opencode" | "devin" | "agy" | "grok" => provider,
         "antigravity" => "agy",
@@ -363,8 +374,8 @@ pub fn mcp_list(location: &Location, provider: &str, cwd: Option<&std::path::Pat
                 return Err("このセッションの MCP は読めません".into());
             }
         }
-        run_in(location, program, &["mcp", "list"], cwd)
-            .filter(|output| output.success).map(|output| output.output).ok_or_else(error)
+        run_in_captured(location, program, &["mcp", "list"], cwd)
+            .filter(|output| output.success).map(|output| parse_mcp_list(&output.stdout)).ok_or_else(error)
     })();
     crate::dlog::kv("provider.mcp.list", &[
         ("provider", provider),
@@ -376,6 +387,16 @@ pub fn mcp_list(location: &Location, provider: &str, cwd: Option<&std::path::Pat
 fn run_in(
     location: &Location, program: &str, args: &[&str], cwd: Option<&std::path::Path>,
 ) -> Option<CommandOutput> {
+    let captured = run_in_captured(location, program, args, cwd)?;
+    Some(CommandOutput {
+        success: captured.success,
+        output: captured.stdout + &captured.stderr,
+    })
+}
+
+fn run_in_captured(
+    location: &Location, program: &str, args: &[&str], cwd: Option<&std::path::Path>,
+) -> Option<CapturedOutput> {
     let command = match location {
         Location::Native => {
             #[cfg(windows)]
@@ -422,11 +443,259 @@ fn run_in(
             cmd
         }
     };
-    let captured = capture(command)?;
-    Some(CommandOutput {
-        success: captured.success,
-        output: captured.stdout + &captured.stderr,
-    })
+    capture(command)
+}
+
+pub fn parse_mcp_list(raw: &str) -> Vec<CliMcpServer> {
+    use crate::agent::McpConnection;
+
+    let cleaned = strip_ansi(raw).replace('\r', "");
+    let lines: Vec<String> = cleaned.lines().map(str::trim).filter(|line| {
+        !line.is_empty()
+            && !line.chars().all(|ch| matches!(ch, '-' | '=' | '─' | '━'))
+            && !line.to_ascii_lowercase().starts_with("wsl:")
+    }).map(str::to_owned).collect();
+    if lines.is_empty() || lines.iter().all(|line| is_empty_mcp_message(line)) {
+        return Vec::new();
+    }
+
+    let header = split_columns(&lines[0]);
+    if header.len() >= 2 && header[0].eq_ignore_ascii_case("NAME") {
+        let columns: Vec<_> = header.iter().map(|column| column.to_ascii_lowercase()).collect();
+        let mut servers = Vec::new();
+        for line in &lines[1..] {
+            let fields = split_table_row(line, columns.len());
+            if fields.is_empty() || fields[0].is_empty() { continue; }
+            let mut server = cli_server(fields[0].to_owned());
+            for (column, value) in columns[1..].iter().zip(&fields[1..]) {
+                match column.as_str() {
+                    "type" | "transport" => server.transport = nonempty(value),
+                    "status" | "state" => set_cli_status(&mut server, value),
+                    "command/url" | "command" | "url" | "target" | "endpoint" => server.target = nonempty(value),
+                    "source" | "scope" => server.source = nonempty(value),
+                    _ => {}
+                }
+            }
+            servers.push(server);
+        }
+        if !servers.is_empty() { return servers; }
+    }
+
+    let mut servers: Vec<CliMcpServer> = Vec::new();
+    let mut in_bullet_block = false;
+    for line in &lines {
+        if is_empty_mcp_message(line) || line.to_ascii_lowercase().starts_with("total:") { continue; }
+        let symbol = line.chars().next().unwrap_or_default();
+        if symbol == '•' {
+            let rest = line[symbol.len_utf8()..].trim_start();
+            let (name, status) = split_bullet_status(rest);
+            if name.is_empty() { in_bullet_block = false; continue; }
+            let mut server = cli_server(name.to_owned());
+            if !status.is_empty() { set_cli_status(&mut server, status); }
+            servers.push(server);
+            in_bullet_block = true;
+            continue;
+        }
+        if matches!(symbol, '✓' | '✔' | '✗' | '✖' | '×' | '⚠' | '○' | '●' | '◐' | '◌') {
+            let rest = line[symbol.len_utf8()..].trim_start();
+            let (name, status) = split_status_row(rest);
+            if name.is_empty() { continue; }
+            let mut server = cli_server(name.to_owned());
+            set_cli_status(&mut server, status);
+            if server.connection.is_none() || status.trim().is_empty() {
+                server.connection = match symbol {
+                    '✓' | '✔' => Some(McpConnection::Connected),
+                    '✗' | '✖' | '×' => Some(McpConnection::Failed),
+                    '⚠' => Some(McpConnection::NeedsAuth),
+                    _ => server.connection,
+                };
+            }
+            servers.push(server);
+            in_bullet_block = false;
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let value = value.trim();
+            let meta_key = key.trim().to_ascii_lowercase();
+            if in_bullet_block {
+              if let Some(server) = servers.last_mut() {
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "source" | "scope" => { server.source = nonempty(value); continue; }
+                    "type" | "transport" => { server.transport = nonempty(value); continue; }
+                    "command" | "url" | "endpoint" | "target" => { server.target = nonempty(value); continue; }
+                    "status" => { set_cli_status(server, value); continue; }
+                    _ => {}
+                }
+              }
+            }
+            let name = key.trim();
+            let key_is_meta = matches!(meta_key.as_str(), "source" | "scope" | "type" | "transport" | "command" | "url" | "endpoint" | "target" | "status");
+            let (connection, _, _) = parse_cli_mcp_status(value);
+            let status_like = connection.is_some() || matches!(value.to_ascii_lowercase().as_str(), "enabled" | "active" | "on");
+            if !in_bullet_block && !value.is_empty()
+                && !matches!(meta_key.as_str(), "wsl" | "error" | "warning" | "total")
+                && !value.starts_with("//")
+                && !(servers.is_empty() && key_is_meta && !status_like)
+                && (!name.is_empty() && (!name.chars().any(char::is_whitespace) || status_like))
+            {
+                let mut server = cli_server(name.to_owned());
+                set_cli_status(&mut server, value);
+                servers.push(server);
+                in_bullet_block = false;
+                continue;
+            }
+            if !in_bullet_block && value.is_empty() { in_bullet_block = false; }
+        }
+    }
+    if !servers.is_empty() { return servers; }
+    lines.into_iter()
+        .filter(|line| !is_empty_mcp_message(line) && !line.chars().any(char::is_whitespace))
+        .map(cli_server)
+        .collect()
+}
+
+fn split_bullet_status(raw: &str) -> (&str, &str) {
+    if let Some(open) = raw.find(" (") {
+        if raw.ends_with(')') { return (raw[..open].trim(), raw[open + 2..raw.len() - 1].trim()); }
+    }
+    for (index, ch) in raw.char_indices() {
+        if ch == ' ' {
+            let rest = raw[index..].trim_start();
+            if raw[index..].len() - rest.len() >= 2 { return (raw[..index].trim(), rest); }
+        }
+    }
+    (raw.trim(), "")
+}
+
+fn cli_server(name: String) -> CliMcpServer {
+    CliMcpServer { name, transport: None, target: None, source: None, connection: None, status: None, error: None }
+}
+
+fn nonempty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn set_cli_status(server: &mut CliMcpServer, raw: &str) {
+    let (connection, status, error) = parse_cli_mcp_status(raw);
+    server.connection = connection;
+    server.status = status;
+    server.error = error;
+}
+
+fn is_empty_mcp_message(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.starts_with("no mcp servers") || lower.starts_with("0 mcp servers")
+}
+
+fn split_columns(line: &str) -> Vec<&str> {
+    split_table_row(line, usize::MAX)
+}
+
+fn split_table_row(line: &str, count: usize) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut chars = line.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if ch != ' ' && ch != '\t' { continue; }
+        let gap_start = index;
+        let mut gap_end = index + ch.len_utf8();
+        let mut has_tab = ch == '\t';
+        while let Some(&(next_index, next)) = chars.peek() {
+            if next != ' ' && next != '\t' { break; }
+            chars.next();
+            gap_end = next_index + next.len_utf8();
+            has_tab |= next == '\t';
+        }
+        if (has_tab || gap_end - gap_start >= 2) && fields.len() + 1 < count {
+            let value = line[start..gap_start].trim();
+            if !value.is_empty() { fields.push(value); }
+            start = gap_end;
+        }
+    }
+    let last = line[start..].trim();
+    if !last.is_empty() { fields.push(last); }
+    if fields.len() < count {
+        let tokens: Vec<_> = line.split_whitespace().collect();
+        if tokens.len() >= count {
+            let mut token_count = 0;
+            let mut token_start = None;
+            let mut end = None;
+            for (index, ch) in line.char_indices() {
+                if ch.is_whitespace() {
+                    if token_start.take().is_some() {
+                        token_count += 1;
+                        if token_count == count - 1 {
+                            end = Some(index);
+                            break;
+                        }
+                    }
+                } else if token_start.is_none() {
+                    token_start = Some(index);
+                }
+            }
+            if let Some(end) = end {
+                let mut result_fields: Vec<_> = line[..end].split_whitespace().collect();
+                result_fields.push(line[end..].trim());
+                return result_fields;
+            }
+        }
+    }
+    fields
+}
+
+fn split_status_row(raw: &str) -> (&str, &str) {
+    for (index, ch) in raw.char_indices() {
+        if ch == '\t' { return (raw[..index].trim(), raw[index..].trim()); }
+        if ch == ' ' {
+            let rest = raw[index..].trim_start();
+            let gap = raw[index..].len() - rest.len();
+            if gap >= 2 { return (raw[..index].trim(), rest); }
+        }
+    }
+    raw.split_once(char::is_whitespace).map_or((raw.trim(), ""), |(name, status)| (name.trim(), status.trim()))
+}
+
+fn parse_cli_mcp_status(raw: &str) -> (Option<crate::agent::McpConnection>, Option<String>, Option<String>) {
+    use crate::agent::McpConnection;
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "enabled" | "active" | "on" => (None, None, None),
+        "connected" | "ready" | "running" | "ok" => (Some(McpConnection::Connected), None, None),
+        "connecting" | "pending" | "starting" | "loading" => (Some(McpConnection::Pending), None, None),
+        "disabled" | "off" | "inactive" => (Some(McpConnection::Disabled), None, None),
+        "needs authentication" | "needs auth" | "needs_auth" | "auth required" | "unauthorized"
+        | "requires_authentication" | "requires authentication" | "requires auth" => (Some(McpConnection::NeedsAuth), None, None),
+        "failed" | "error" | "disconnected" => (Some(McpConnection::Failed), None, None),
+        _ if lower.contains("disabled") => (Some(McpConnection::Disabled), Some(trimmed.into()), None),
+        _ if lower.contains("blocked") => (Some(McpConnection::Disabled), Some("ブロック".into()), nonempty(trimmed)),
+        _ if lower.contains("needs approval") => (Some(McpConnection::NeedsAuth), Some("承認が必要".into()), nonempty(trimmed)),
+        _ if lower.starts_with("failed:") || lower.starts_with("error:") => {
+            (Some(McpConnection::Failed), None, nonempty(trimmed.split_once(':').map_or("", |(_, detail)| detail)))
+        }
+        _ if trimmed.is_empty() => (None, None, None),
+        _ => (None, Some(trimmed.into()), None),
+    }
+}
+
+fn strip_ansi(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' { output.push(ch); continue; }
+        match chars.next() {
+            Some('[') => { for next in chars.by_ref() { if ('@'..='~').contains(&next) { break; } } }
+            Some(']') => {
+                while let Some(next) = chars.next() {
+                    if next == '\x07' { break; }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') { chars.next(); break; }
+                }
+            }
+            Some(_) | None => {}
+        }
+    }
+    output
 }
 
 struct CapturedOutput {
@@ -626,5 +895,87 @@ mod tests {
             parse_auth(ProviderLogin::Claude, "unexpected output", true),
             AuthState::Unknown
         );
+    }
+
+    #[test]
+    fn parses_cli_mcp_tables_and_status_rows() {
+        use super::parse_mcp_list;
+        use crate::agent::McpConnection;
+
+        let agy = parse_mcp_list("NAME       TYPE   STATUS    COMMAND/URL\ncontext7   stdio  enabled   npx -y @upstash/context7-mcp\nhisyocode  http   disabled  http://127.0.0.1:17475/mcp\nnotion     stdio  enabled   npx -y mcp-remote https://mcp.notion.com/mcp\n");
+        assert_eq!(agy.len(), 3);
+        assert_eq!(agy[0].name, "context7");
+        assert_eq!(agy[0].transport.as_deref(), Some("stdio"));
+        assert_eq!(agy[0].target.as_deref(), Some("npx -y @upstash/context7-mcp"));
+        assert_eq!(agy[0].connection, None);
+        assert_eq!(agy[1].connection, Some(McpConnection::Disabled));
+        assert_eq!(agy[2].target.as_deref(), Some("npx -y mcp-remote https://mcp.notion.com/mcp"));
+
+        let opencode = parse_mcp_list("✓ context7           connected\n✗ FigmaDeveloperMCP  failed: Connection closed: MCP server process exited with code 1: API key required\n⚠ hisyocode          needs authentication\n○ disabled-server    disabled\n");
+        assert_eq!(opencode.len(), 4);
+        assert_eq!(opencode[0].connection, Some(McpConnection::Connected));
+        assert_eq!(opencode[1].connection, Some(McpConnection::Failed));
+        assert_eq!(opencode[1].error.as_deref(), Some("Connection closed: MCP server process exited with code 1: API key required"));
+        assert_eq!(opencode[2].connection, Some(McpConnection::NeedsAuth));
+        assert_eq!(opencode[3].connection, Some(McpConnection::Disabled));
+
+        let cursor = parse_mcp_list("file-system: ready\nsource: ready\nmy server: ready\nmy-custom-db: not loaded (needs approval)\n");
+        assert_eq!(cursor.len(), 4);
+        assert_eq!(cursor[0].connection, Some(McpConnection::Connected));
+        assert_eq!(cursor[1].name, "source");
+        assert_eq!(cursor[1].connection, Some(McpConnection::Connected));
+        assert_eq!(cursor[2].name, "my server");
+        assert_eq!(cursor[2].connection, Some(McpConnection::Connected));
+        assert_eq!(cursor[3].status.as_deref(), Some("承認が必要"));
+        assert_eq!(cursor[3].error.as_deref(), Some("not loaded (needs approval)"));
+
+        let devin = parse_mcp_list("Configured MCP servers\n\n  • FigmaDeveloperMCP\n    Command: <redacted>\n    Source: ~/dotfiles/.config/opencode/opencode.json\n\n  • FigmaMCP\n    URL: <redacted>\n    Source: ~/dotfiles/.config/opencode/opencode.json\n\n  • context7\n    Command: npx -y @upstash/context7-mcp\n    Source: ~/dotfiles/.config/devin/mcp_config.json\n\n  • hisyocode\n    URL: http://127.0.0.1:17475/mcp\n    Source: ~/dotfiles/.config/devin/mcp_config.json\n\n  • notion\n    Command: npx -y mcp-remote https://mcp.notion.com/mcp\n    Source: ~/dotfiles/.config/devin/mcp_config.json\n\n  • paused (disabled by user)\n");
+        assert_eq!(devin.len(), 6);
+        assert_eq!(devin.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(), ["FigmaDeveloperMCP", "FigmaMCP", "context7", "hisyocode", "notion", "paused"]);
+        assert_eq!(devin[0].target.as_deref(), Some("<redacted>"));
+        assert_eq!(devin[0].source.as_deref(), Some("~/dotfiles/.config/opencode/opencode.json"));
+        assert_eq!(devin[1].target.as_deref(), Some("<redacted>"));
+        assert_eq!(devin[2].target.as_deref(), Some("npx -y @upstash/context7-mcp"));
+        assert_eq!(devin[3].target.as_deref(), Some("http://127.0.0.1:17475/mcp"));
+        assert_eq!(devin[3].source.as_deref(), Some("~/dotfiles/.config/devin/mcp_config.json"));
+        assert_eq!(devin[4].target.as_deref(), Some("npx -y mcp-remote https://mcp.notion.com/mcp"));
+        assert_eq!(devin[5].connection, Some(McpConnection::Disabled));
+        assert!(devin.iter().all(|server| server.name != "Command"));
+    }
+
+    #[test]
+    fn table_row_fallback_preserves_the_final_spaced_column() {
+        assert_eq!(
+            super::split_table_row("foo   bar baz qux quux", 4),
+            vec!["foo", "bar", "baz", "qux quux"],
+        );
+    }
+
+    #[test]
+    fn strips_terminal_noise_and_recognizes_empty_cli_mcp_output() {
+        use super::parse_mcp_list;
+        assert_eq!(parse_mcp_list("\x1b[31mNAME       TYPE   STATUS   COMMAND/URL\x1b[0m\r\nwsl: Processing /etc/fstab with mount -a failed.\r\ncontext7   stdio  enabled  npx -y @upstash/context7-mcp\x1b]0;title\x07\r\n").len(), 1);
+        assert!(parse_mcp_list("No MCP servers configured.\n").is_empty());
+        assert!(parse_mcp_list("No MCP servers configured\n").is_empty());
+        assert!(parse_mcp_list("No MCP servers\n").is_empty());
+        assert!(parse_mcp_list("0 MCP servers\n").is_empty());
+        assert!(parse_mcp_list("No MCP servers configured (expected in .cursor/mcp.json or ~/.cursor/mcp.json)\n").is_empty());
+        assert!(parse_mcp_list("No MCP servers configured. Use 'devin mcp add' to add servers.\n").is_empty());
+    }
+
+    #[test]
+    fn parses_cursor_auth_and_opencode_unknown_symbol_status() {
+        use super::parse_mcp_list;
+        use crate::agent::McpConnection;
+
+        let cursor = parse_mcp_list("oauth-server: requires_authentication\n");
+        assert_eq!(cursor.len(), 1);
+        assert_eq!(cursor[0].connection, Some(McpConnection::NeedsAuth));
+
+        let opencode = parse_mcp_list("○ custom-server  needs_client_registration\n○ disabled-server  disabled\n");
+        assert_eq!(opencode.len(), 2);
+        assert_eq!(opencode[0].connection, None);
+        assert_eq!(opencode[0].status.as_deref(), Some("needs_client_registration"));
+        assert_eq!(opencode[1].connection, Some(McpConnection::Disabled));
     }
 }
