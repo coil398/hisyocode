@@ -92,6 +92,18 @@ ALL_OPTIONS = [
     {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
 ]
 ONCE_ONLY_OPTIONS = [ALL_OPTIONS[0], ALL_OPTIONS[2]]
+AGY_AUTO_REVIEW_META = {
+    "antigravity": {
+        "autoReview": {
+            "decision": "escalated",
+            "mode": "auto",
+            "trigger": {
+                "type": "unsandboxed_command",
+                "detail": "Command runs outside the terminal sandbox",
+            },
+        }
+    }
+}
 # Prompt text -> permission request shape. Prompts not listed keep the default `ls` request.
 PERMISSION_VARIANTS = {
     "request mcp permission": {
@@ -119,6 +131,42 @@ PERMISSION_VARIANTS = {
         "title": "run alpha", "raw_input": {"command": "alpha"}, "options": ONCE_ONLY_OPTIONS,
         "session_id": "sess-child",
     },
+    "request agy script a": {
+        "title": "Run command", "name": "run_command",
+        "raw_input": {
+            "CommandLine": "python3 /tmp/codex-run.py --prompt-file /tmp/unit-a.md --run-id 1",
+            "Cwd": "/repo",
+        },
+        "options": ONCE_ONLY_OPTIONS,
+        "meta": AGY_AUTO_REVIEW_META,
+    },
+    "request agy script b": {
+        "title": "Run command", "name": "run_command",
+        "raw_input": {
+            "CommandLine": "python3 /tmp/codex-run.py --prompt-file /tmp/unit-b.md --run-id 2",
+            "Cwd": "/repo",
+        },
+        "options": ONCE_ONLY_OPTIONS,
+        "meta": AGY_AUTO_REVIEW_META,
+    },
+    "request agy script other": {
+        "title": "Run command", "name": "run_command",
+        "raw_input": {
+            "CommandLine": "python3 /tmp/other.py --prompt-file /tmp/unit-b.md",
+            "Cwd": "/repo",
+        },
+        "options": ONCE_ONLY_OPTIONS,
+        "meta": AGY_AUTO_REVIEW_META,
+    },
+    "request agy script chained": {
+        "title": "Run command", "name": "run_command",
+        "raw_input": {
+            "CommandLine": "python3 /tmp/codex-run.py --prompt-file /tmp/unit-b.md && rm -rf /tmp/x",
+            "Cwd": "/repo",
+        },
+        "options": ONCE_ONLY_OPTIONS,
+        "meta": AGY_AUTO_REVIEW_META,
+    },
 }
 
 model = "default-model"
@@ -138,7 +186,9 @@ while True:
         if version != 1:
             err(msg, -32602, "unsupported protocol version")
             continue
-        session_capabilities = {"close": {}, "list": {}, "resume": {}}
+        session_capabilities = {"close": {}, "list": {}}
+        if os.environ.get("ACP_NO_RESUME") != "1":
+            session_capabilities["resume"] = {}
         if os.environ.get("ACP_ADDITIONAL_DIRECTORIES") == "1":
             session_capabilities["additionalDirectories"] = {}
         ok(msg, {
@@ -170,6 +220,9 @@ while True:
         ok(msg, opened)
     elif method == "session/resume":
         session_id = params.get("sessionId") or "sess-1"
+        if session_id == "sess-load-only":
+            err(msg, -32601, "use session/load in this mock")
+            continue
         cwd = params.get("cwd")
         if not cwd or not str(cwd).startswith("/"):
             err(msg, -32602, "cwd must be an absolute path")
@@ -285,6 +338,46 @@ while True:
             ok({"id": prompt_active}, {"stopReason": "cancelled" if cancelled else "end_turn"})
             prompt_active = None
             continue
+        if (text or "").endswith("request agy script batch"):
+            batch = [
+                ("perm-s1", "python3 /tmp/codex-run.py --prompt-file /tmp/unit-a.md --run-id 1"),
+                ("perm-s2", "python3 /tmp/codex-run.py --prompt-file /tmp/unit-b.md --run-id 2"),
+                ("perm-s3", "python3 /tmp/other.py --prompt-file /tmp/unit-b.md"),
+            ]
+            for perm_id, command in batch:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": perm_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-" + perm_id,
+                            "name": "run_command",
+                            "title": "Run command",
+                            "kind": "execute",
+                            "rawInput": {"CommandLine": command, "Cwd": "/repo"},
+                        },
+                        "options": ONCE_ONLY_OPTIONS,
+                        "_meta": AGY_AUTO_REVIEW_META,
+                    },
+                })
+            waiting = len(batch)
+            cancelled = False
+            while waiting:
+                reply = read()
+                if reply is None:
+                    raise SystemExit(0)
+                record(reply)
+                if reply.get("method") == "session/cancel":
+                    cancelled = True
+                    break
+                if reply.get("method"):
+                    continue
+                waiting -= 1
+            ok({"id": prompt_active}, {"stopReason": "cancelled" if cancelled else "end_turn"})
+            prompt_active = None
+            continue
         # Planning wraps the prompt, so match variants by suffix too.
         variant = PERMISSION_VARIANTS.get(text) or next(
             (value for key, value in PERMISSION_VARIANTS.items() if (text or "").endswith(key)), None,
@@ -309,15 +402,18 @@ while True:
             "status": "pending",
             **({"rawInput": raw_input} if raw_input is not None else {}),
         })
+        perm_params = {
+            "sessionId": request_sid,
+            "toolCall": tool_call,
+            "options": variant["options"] if variant else ALL_OPTIONS,
+        }
+        if variant and "meta" in variant:
+            perm_params["_meta"] = variant["meta"]
         send({
             "jsonrpc": "2.0",
             "id": "perm-1",
             "method": "session/request_permission",
-            "params": {
-                "sessionId": request_sid,
-                "toolCall": tool_call,
-                "options": variant["options"] if variant else ALL_OPTIONS,
-            },
+            "params": perm_params,
         })
         # wait for permission response or cancel
         steering = []

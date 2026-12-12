@@ -726,6 +726,10 @@ fn can_close(caps: &Value) -> bool {
     caps.pointer("/sessionCapabilities/close").is_some_and(|value| !value.is_null())
 }
 
+fn can_resume(caps: &Value) -> bool {
+    caps.pointer("/sessionCapabilities/resume").is_some_and(|value| !value.is_null())
+}
+
 fn session_open_params(cwd: &str) -> Value {
     json!({ "cwd": cwd, "mcpServers": [] })
 }
@@ -782,6 +786,14 @@ fn handshake(
         }
     }
     let opened = match resume {
+        Some((_, method)) if method != "session/load" && can_resume(&caps) => {
+            match rpc.request(method, body.clone(), SESSION_TIMEOUT) {
+                Err(RpcError::Remote { code: -32601, .. }) if caps["loadSession"] == true => {
+                    load_session(rpc, state, body)
+                }
+                result => result,
+            }
+        }
         Some((_, method)) if caps["loadSession"] == true => {
             match load_session(rpc, state, body.clone()) {
                 Err(RpcError::Remote { code: -32601, .. }) if method != "session/load" => {
@@ -1732,7 +1744,7 @@ fn handle_permission(
         status: RunStatus::WaitingApproval,
     });
     let _ = events.send(AgentEvent::Approval {
-        request: approval_from_tool(approval_id, session_id, &tool),
+        request: approval_from_permission(approval_id, session_id, &params, &tool),
     });
 }
 
@@ -1823,7 +1835,11 @@ fn session_allow_key(tool: &Value, is_mcp_tool: bool) -> Option<String> {
     }
     if kind == "execute" {
         let command = tool_command_text(tool)?;
-        return Some(format!("exec:{}\0{command}", tool_command_cwd(tool)));
+        let cwd = tool_command_cwd(tool);
+        if let Some(prefix) = command_session_prefix(command) {
+            return Some(format!("exec-prefix:{cwd}\0{prefix}"));
+        }
+        return Some(format!("exec:{cwd}\0{command}"));
     }
     if matches!(kind, "edit" | "delete" | "move") {
         let mut paths = location_paths(tool.get("locations")).unwrap_or_default();
@@ -1832,6 +1848,292 @@ fn session_allow_key(tool: &Value, is_mcp_tool: bool) -> Option<String> {
         return Some(format!("{kind}:{}", paths.join("\0")));
     }
     None
+}
+
+fn is_shell_meta(ch: char) -> bool {
+    matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '`' | '$' | '#')
+}
+
+/// 単一の単純コマンドのみをトークン化する。シェル制御構文・置換・展開の可能性がある場合は `None`。
+fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
+    if command.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0')) {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut quote = Quote::None;
+    let mut chars = command.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Quote::None => {
+                if ch.is_whitespace() {
+                    if has_token {
+                        tokens.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                } else if ch == '\'' {
+                    quote = Quote::Single;
+                    has_token = true;
+                } else if ch == '"' {
+                    quote = Quote::Double;
+                    has_token = true;
+                } else if ch == '\\' {
+                    let next = chars.next()?;
+                    if is_shell_meta(next) {
+                        return None;
+                    }
+                    current.push(next);
+                    has_token = true;
+                } else if is_shell_meta(ch) {
+                    return None;
+                } else {
+                    current.push(ch);
+                    has_token = true;
+                }
+            }
+            Quote::Single => {
+                if ch == '\'' {
+                    quote = Quote::None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Quote::Double => {
+                if ch == '"' {
+                    quote = Quote::None;
+                } else if ch == '$' || ch == '`' {
+                    return None;
+                } else if ch == '\\' {
+                    let next = chars.next()?;
+                    match next {
+                        '"' | '\\' => current.push(next),
+                        '$' | '`' => return None,
+                        _ => {
+                            current.push('\\');
+                            current.push(next);
+                        }
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+        }
+    }
+    if quote != Quote::None {
+        return None;
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() || tokens[0].contains('=') {
+        return None;
+    }
+    Some(tokens)
+}
+
+fn command_basename(program: &str) -> Option<String> {
+    let base = program.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    (!base.is_empty()).then(|| base.to_owned())
+}
+
+fn is_script_interpreter(prog: &str) -> bool {
+    matches!(
+        prog,
+        "python" | "python3" | "node" | "deno" | "bun" | "ruby" | "perl" | "php" | "sh" | "bash" | "zsh"
+    ) || prog
+        .strip_prefix("python3.")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+fn is_safe_script_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('-') {
+        return false;
+    }
+    if path.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    if path.contains('/') || path.contains('\\') {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    [
+        ".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".rb", ".pl", ".php", ".sh",
+        ".bash", ".zsh",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn is_safe_subcommand(arg: &str) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with('-')
+        && arg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+}
+
+fn is_dangerous_git_arg(arg: &str) -> bool {
+    if matches!(
+        arg,
+        "-f" | "--force"
+            | "--force-with-lease"
+            | "--force-if-includes"
+            | "--hard"
+            | "-D"
+            | "--delete"
+            | "--mirror"
+            | "--prune"
+            | "--exec"
+            | "-x"
+            | "-c"
+            | "--config"
+            | "--upload-pack"
+            | "--receive-pack"
+    ) {
+        return true;
+    }
+    if [
+        "--exec=",
+        "--upload-pack=",
+        "--receive-pack=",
+        "--config=",
+        "--force-with-lease=",
+        "--force-if-includes=",
+    ]
+    .iter()
+    .any(|prefix| arg.starts_with(prefix))
+    {
+        return true;
+    }
+    if arg.starts_with('+') {
+        return true;
+    }
+    arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg.len() > 1
+        && arg[1..].chars().any(|c| matches!(c, 'f' | 'D' | 'x' | 'c'))
+}
+
+/// セッション許可を引数変化に耐えるプレフィックス単位へ安全に一般化する。
+fn command_session_prefix(command: &str) -> Option<String> {
+    let argv = tokenize_simple_command(command)?;
+    let prog = command_basename(&argv[0])?;
+
+    if is_script_interpreter(&prog) && argv.len() >= 2 && is_safe_script_path(&argv[1]) {
+        return Some(format!("{}\0{}", argv[0], argv[1]));
+    }
+
+    match prog.as_str() {
+        "git" => {
+            let mut sub_idx = 1;
+            while sub_idx < argv.len() && argv[sub_idx] == "-C" {
+                let dir = argv.get(sub_idx + 1)?;
+                if dir.is_empty() || dir.starts_with('-') {
+                    return None;
+                }
+                sub_idx += 2;
+            }
+            let sub = argv.get(sub_idx)?.as_str();
+            if sub.starts_with('-') {
+                return None;
+            }
+            if !matches!(
+                sub,
+                "status"
+                    | "diff"
+                    | "log"
+                    | "show"
+                    | "branch"
+                    | "fetch"
+                    | "pull"
+                    | "push"
+                    | "add"
+                    | "commit"
+                    | "switch"
+                    | "checkout"
+                    | "merge"
+                    | "rebase"
+                    | "stash"
+                    | "worktree"
+                    | "ls-remote"
+                    | "rev-parse"
+                    | "ls-files"
+                    | "tag"
+                    | "cherry-pick"
+                    | "remote"
+                    | "submodule"
+            ) {
+                return None;
+            }
+            if argv[sub_idx + 1..].iter().any(|arg| is_dangerous_git_arg(arg)) {
+                return None;
+            }
+            Some(format!("git\0{sub}"))
+        }
+        "cargo" => {
+            let sub = argv.get(1)?.as_str();
+            matches!(
+                sub,
+                "check"
+                    | "test"
+                    | "build"
+                    | "clippy"
+                    | "fmt"
+                    | "doc"
+                    | "bench"
+                    | "tree"
+                    | "metadata"
+                    | "fetch"
+                    | "nextest"
+            )
+            .then(|| format!("cargo\0{sub}"))
+        }
+        "go" => {
+            let sub = argv.get(1)?.as_str();
+            matches!(sub, "test" | "build" | "vet" | "fmt" | "list" | "doc" | "env" | "version")
+                .then(|| format!("go\0{sub}"))
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let sub = argv.get(1)?.as_str();
+            if matches!(
+                sub,
+                "test"
+                    | "build"
+                    | "lint"
+                    | "check"
+                    | "typecheck"
+                    | "format"
+                    | "install"
+                    | "ci"
+                    | "audit"
+                    | "list"
+                    | "ls"
+            ) {
+                return Some(format!("{prog}\0{sub}"));
+            }
+            if sub == "run" {
+                let script = argv.get(2)?;
+                if is_safe_subcommand(script) {
+                    return Some(format!("{prog}\0run\0{script}"));
+                }
+            }
+            None
+        }
+        "gh" => {
+            let group = argv.get(1)?.as_str();
+            let action = argv.get(2)?.as_str();
+            (matches!(group, "pr" | "issue" | "run" | "workflow")
+                && matches!(action, "view" | "list" | "status" | "diff" | "checks" | "watch"))
+            .then(|| format!("gh\0{group}\0{action}"))
+        }
+        _ => None,
+    }
 }
 
 fn auto_approve(
@@ -1873,7 +2175,57 @@ fn auto_approve(
     Some(decision)
 }
 
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn format_auto_review_reason(review: &Value) -> Option<String> {
+    if let Some(detail) = non_empty_str(review.pointer("/trigger/detail")) {
+        return Some(detail.to_owned());
+    }
+    if let Some(kind) = non_empty_str(review.pointer("/trigger/type")) {
+        return Some(kind.to_owned());
+    }
+    let decision = non_empty_str(review.get("decision"))?;
+    let lower = decision.to_ascii_lowercase();
+    if matches!(lower.as_str(), "auto_approved" | "auto-approved" | "approved" | "allow" | "allowed") {
+        return None;
+    }
+    if lower == "escalated" {
+        return Some("自動判定で確認が必要になりました".into());
+    }
+    Some(format!("自動判定: {decision}"))
+}
+
+fn approval_reason(params: &Value, tool: &Value) -> Option<String> {
+    let review_reason = [
+        params.pointer("/_meta/antigravity/autoReview"),
+        tool.pointer("/_meta/antigravity/autoReview"),
+        params.pointer("/_meta/autoReview"),
+        tool.pointer("/_meta/autoReview"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(format_auto_review_reason);
+    let raw = review_reason.or_else(|| {
+        [
+            params.get("reason"),
+            tool.get("reason"),
+            params.get("description"),
+        ]
+        .into_iter()
+        .find_map(non_empty_str)
+        .map(str::to_owned)
+    })?;
+    Some(bound(&raw, DETAIL_MAX_BYTES))
+}
+
+#[cfg(test)]
 fn approval_from_tool(id: String, turn_id: String, tool: &Value) -> ApprovalRequest {
+    approval_from_permission(id, turn_id, &Value::Null, tool)
+}
+
+fn approval_from_permission(id: String, turn_id: String, params: &Value, tool: &Value) -> ApprovalRequest {
     let item_id = tool
         .get("toolCallId")
         .and_then(Value::as_str)
@@ -1915,6 +2267,7 @@ fn approval_from_tool(id: String, turn_id: String, tool: &Value) -> ApprovalRequ
     } else {
         Some(bound(title, DETAIL_MAX_BYTES))
     };
+    let reason = approval_reason(params, tool);
     let diff = tool.get("content").and_then(super::approval_diff::from_acp_content);
     ApprovalRequest {
         id,
@@ -1922,7 +2275,7 @@ fn approval_from_tool(id: String, turn_id: String, tool: &Value) -> ApprovalRequ
         item_id,
         kind,
         detail,
-        reason: None,
+        reason,
         diff,
     }
 }
@@ -2727,6 +3080,151 @@ while True:
         assert_eq!(session_allow_key(&json!({"title": "thing"}), false), None);
     }
 
+    fn exec_key(command: &str, cwd: &str) -> String {
+        let tool = json!({
+            "name": "run_command",
+            "kind": "execute",
+            "rawInput": { "CommandLine": command, "Cwd": cwd }
+        });
+        session_allow_key(&tool, false).unwrap()
+    }
+
+    #[test]
+    fn session_allow_keys_generalize_safe_scripts_and_subcommands_only() {
+        let a = exec_key("python3 /home/u/.agents/skills/codex/scripts/codex-run.py --prompt-file /tmp/a.md --run-id 1", "/repo");
+        let b = exec_key("python3 /home/u/.agents/skills/codex/scripts/codex-run.py --prompt-file /tmp/b.md --run-id 2", "/repo");
+        assert_eq!(a, b);
+        assert!(a.starts_with("exec-prefix:/repo\0python3\0/home/u/.agents/skills/codex/scripts/codex-run.py"));
+        assert_ne!(a, exec_key("python3 /home/u/.agents/skills/codex/scripts/codex-run.py --prompt-file /tmp/a.md", "/other"));
+        assert_ne!(a, exec_key("python3 /home/u/.agents/skills/codex/scripts/other.py --prompt-file /tmp/a.md", "/repo"));
+
+        let tilde = exec_key("python3 ~/.agents/skills/delegation/scripts/quota-status.py check", "/repo");
+        assert!(tilde.starts_with("exec-prefix:/repo\0python3\0~/.agents/skills/delegation/scripts/quota-status.py"));
+
+        assert_eq!(
+            exec_key("node /tmp/a.mjs --step 1", "/repo"),
+            exec_key("node /tmp/a.mjs --step 2", "/repo"),
+        );
+        assert_eq!(
+            exec_key("bash /tmp/a.sh one", "/repo"),
+            exec_key("bash /tmp/a.sh two", "/repo"),
+        );
+
+        for exact in [
+            "python3 -c 'print(1)'",
+            "python3 -m http.server 8000",
+            "python3 ../outside.py --flag",
+            "bash -c 'echo hi'",
+            "python3 /tmp/a.py && rm -rf /tmp/x",
+            "python3 /tmp/a.py || true",
+            "python3 /tmp/a.py; id",
+            "python3 /tmp/a.py | cat",
+            "python3 /tmp/a.py > /tmp/out",
+            "python3 /tmp/a.py < /tmp/in",
+            "python3 /tmp/a.py $(id)",
+            "python3 /tmp/a.py `id`",
+            "python3 /tmp/a.py $HOME",
+            "python3 /tmp/a.py \"$HOME\"",
+            "python3 /tmp/a.py\nrm -rf /tmp/x",
+            "python3 /tmp/a.py 'unclosed",
+            "ENV=1 python3 /tmp/a.py",
+            "python3 /tmp/a.py # comment",
+        ] {
+            let key = exec_key(exact, "/repo");
+            assert_eq!(key, format!("exec:/repo\0{exact}"), "must stay exact: {exact}");
+        }
+
+        let push1 = exec_key("git -C /tmp/wt1 push origin HEAD:main", "/repo");
+        let push2 = exec_key("git -C /tmp/wt2 push origin HEAD:refs/heads/main", "/repo");
+        assert_eq!(push1, push2);
+        assert_eq!(push1, "exec-prefix:/repo\0git\0push");
+        for exact_git in [
+            "git push --force",
+            "git push -f",
+            "git push -fu origin main",
+            "git push origin +main",
+            "git -c core.sshCommand=evil push",
+            "git reset --hard HEAD",
+            "git branch -D feat",
+        ] {
+            assert_eq!(exec_key(exact_git, "/repo"), format!("exec:/repo\0{exact_git}"), "must stay exact: {exact_git}");
+        }
+
+        assert_eq!(exec_key("cargo test -p hisyocode-core", "/repo"), "exec-prefix:/repo\0cargo\0test");
+        assert_eq!(exec_key("go test ./...", "/repo"), "exec-prefix:/repo\0go\0test");
+        assert_eq!(exec_key("npm run lint", "/repo"), "exec-prefix:/repo\0npm\0run\0lint");
+        assert_ne!(exec_key("npm run lint", "/repo"), exec_key("npm run build", "/repo"));
+        assert_eq!(exec_key("gh pr view 123", "/repo"), "exec-prefix:/repo\0gh\0pr\0view");
+        assert_eq!(exec_key("gh pr merge 123", "/repo"), "exec:/repo\0gh pr merge 123");
+        assert_eq!(exec_key("ls", "/a"), "exec:/a\0ls");
+        assert_eq!(exec_key("rm -rf /tmp/x", "/tmp"), "exec:/tmp\0rm -rf /tmp/x");
+    }
+
+    #[test]
+    fn approval_from_permission_extracts_auto_review_and_fallback_reasons() {
+        let with_detail = approval_from_permission(
+            "1".into(),
+            "s".into(),
+            &json!({
+                "_meta": {
+                    "antigravity": {
+                        "autoReview": {
+                            "decision": "escalated",
+                            "mode": "auto",
+                            "trigger": { "type": "unsandboxed_command", "detail": "Command runs outside the terminal sandbox" }
+                        }
+                    }
+                }
+            }),
+            &json!({ "kind": "execute", "title": "Run command" }),
+        );
+        assert_eq!(with_detail.reason.as_deref(), Some("Command runs outside the terminal sandbox"));
+
+        let tool_trigger_type = approval_from_permission(
+            "1".into(),
+            "s".into(),
+            &json!({}),
+            &json!({
+                "kind": "execute",
+                "title": "Run command",
+                "_meta": { "antigravity": { "autoReview": { "decision": "escalated", "trigger": { "type": "outside_workspace" } } } }
+            }),
+        );
+        assert_eq!(tool_trigger_type.reason.as_deref(), Some("outside_workspace"));
+
+        let escalated_only = approval_from_permission(
+            "1".into(),
+            "s".into(),
+            &json!({ "_meta": { "antigravity": { "autoReview": { "decision": "escalated" } } } }),
+            &json!({ "kind": "execute", "title": "Run command" }),
+        );
+        assert_eq!(escalated_only.reason.as_deref(), Some("自動判定で確認が必要になりました"));
+
+        let auto_approved = approval_from_permission(
+            "1".into(),
+            "s".into(),
+            &json!({ "_meta": { "antigravity": { "autoReview": { "decision": "auto_approved" } } } }),
+            &json!({ "kind": "execute", "title": "Run command" }),
+        );
+        assert_eq!(auto_approved.reason, None);
+
+        let fallback_reason = approval_from_permission(
+            "1".into(),
+            "s".into(),
+            &json!({ "reason": "Needs network access" }),
+            &json!({ "kind": "execute", "title": "Run command" }),
+        );
+        assert_eq!(fallback_reason.reason.as_deref(), Some("Needs network access"));
+
+        let empty_reason = approval_from_permission(
+            "1".into(),
+            "s".into(),
+            &json!({ "reason": "   " }),
+            &json!({ "kind": "execute", "title": "Run command" }),
+        );
+        assert_eq!(empty_reason.reason, None);
+    }
+
     #[test]
     fn mcp_tool_approval_is_not_shown_as_a_command() {
         let request = approval_from_tool("1".into(), "s".into(), &json!({
@@ -2956,6 +3454,73 @@ while True:
 
     #[cfg(unix)]
     #[test]
+    fn agy_session_approval_generalizes_script_args_and_shows_auto_review_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock_as(
+            agy_profile(),
+            PermissionMode::Auto,
+            "request agy script a",
+            &log,
+        );
+        let first = expect_card(&rx);
+        assert_eq!(first.reason.as_deref(), Some("Command runs outside the terminal sandbox"));
+        live.respond(&first.id, ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+
+        // Different args to the same script in the same session are auto-approved.
+        live.send("request agy script b").unwrap();
+        expect_turn_without_card(&rx);
+
+        // Different script still requires approval.
+        live.send("request agy script other").unwrap();
+        let other = expect_card(&rx);
+        live.respond(&other.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+
+        // Shell-chained command falls back to exact match and asks again.
+        live.send("request agy script chained").unwrap();
+        let chained = expect_card(&rx);
+        live.respond(&chained.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+
+        // Planning mode still re-confirms remembered scripts.
+        live.send_prompt_with_options(
+            &[PromptPart::Text("request agy script a".into())],
+            &super::super::TurnOptions { plan_mode: Some(true), ..Default::default() },
+        ).unwrap();
+        let planning = expect_card(&rx);
+        live.respond(&planning.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_session_approval_resolves_pending_requests_with_same_script_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock_as(
+            agy_profile(),
+            PermissionMode::Auto,
+            "request agy script batch",
+            &log,
+        );
+        let ids: Vec<String> = (0..3).map(|_| expect_card(&rx).id).collect();
+        assert_eq!(ids, ["perm-s1", "perm-s2", "perm-s3"]);
+        live.respond("perm-s1", ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::ApprovalResolved {
+            approval_id, decision: Some(ApprovalDecision::Accept),
+        } if approval_id == "perm-s2"));
+        let remaining: Vec<String> = lock(&live.connection().state).pending.keys().cloned().collect();
+        assert_eq!(remaining, ["perm-s3"]);
+        live.respond("perm-s3", ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn acp_plan_prompts_apply_native_or_supervised_mode_and_restore_work() {
         for style in [Some("config"), Some("legacy"), None] {
             let dir = tempfile::tempdir().unwrap();
@@ -3030,13 +3595,15 @@ while True:
     #[test]
     fn acp_passes_workspace_folders_only_when_advertised() {
         use super::super::opencode;
-        for (profile, advertises, resume, expected_methods) in [
-            (opencode::profile(), true, None, &["session/new"][..]),
-            (opencode::profile(), true, Some("sess-load"), &["session/load"][..]),
-            (opencode::profile(), true, Some("sess-resume-only"), &["session/load", "session/resume"][..]),
-            (opencode::profile(), false, None, &["session/new"][..]),
-            (AcpAdapter::devin().profile, true, None, &["session/new"][..]),
-            (AcpAdapter::devin().profile, true, Some("sess-load"), &["session/load"][..]),
+        for (profile, advertises, no_resume, resume, expected_methods) in [
+            (opencode::profile(), true, false, None, &["session/new"][..]),
+            (opencode::profile(), true, false, Some("sess-resume"), &["session/resume"][..]),
+            (opencode::profile(), true, false, Some("sess-load-only"), &["session/resume", "session/load"][..]),
+            (opencode::profile(), true, true, Some("sess-load"), &["session/load"][..]),
+            (opencode::profile(), true, true, Some("sess-resume-only"), &["session/load", "session/resume"][..]),
+            (opencode::profile(), false, false, None, &["session/new"][..]),
+            (AcpAdapter::devin().profile, true, false, None, &["session/new"][..]),
+            (AcpAdapter::devin().profile, true, false, Some("sess-load"), &["session/load"][..]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("wire.jsonl");
@@ -3047,6 +3614,9 @@ while True:
             params.resume_native_id = resume.map(str::to_owned);
             let mut launch = launch_mock(false, Some(&log));
             launch.env.push(("ACP_ADDITIONAL_DIRECTORIES".into(), u8::from(advertises).to_string()));
+            if no_resume {
+                launch.env.push(("ACP_NO_RESUME".into(), "1".into()));
+            }
             let (tx, _rx) = mpsc::channel();
             let live = start_live_for_test(launch, params, cwd.into(), profile, tx).unwrap();
             live.stop().unwrap();
@@ -3067,10 +3637,12 @@ while True:
     #[cfg(unix)]
     #[test]
     fn acp_new_load_resume_and_turn_apply_model_before_effort() {
-        for (resume, expected_open_methods) in [
-            (None, &["session/new"][..]),
-            (Some("sess-load"), &["session/load"][..]),
-            (Some("sess-resume-only"), &["session/load", "session/resume"][..]),
+        for (resume, no_resume, expected_open_methods) in [
+            (None, false, &["session/new"][..]),
+            (Some("sess-resume"), false, &["session/resume"][..]),
+            (Some("sess-load-only"), false, &["session/resume", "session/load"][..]),
+            (Some("sess-load"), true, &["session/load"][..]),
+            (Some("sess-resume-only"), true, &["session/load", "session/resume"][..]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("rpc.jsonl");
@@ -3080,8 +3652,12 @@ while True:
             params.resume_native_id = resume.map(str::to_owned);
             params.model = Some("reasoning-model".into());
             params.effort = Some("budget=600".into());
+            let mut launch = launch_mock(false, Some(&log));
+            if no_resume {
+                launch.env.push(("ACP_NO_RESUME".into(), "1".into()));
+            }
             let live = start_live_for_test(
-                launch_mock(false, Some(&log)), params, cwd.into(), test_profile(false), tx,
+                launch, params, cwd.into(), test_profile(false), tx,
             ).unwrap();
             assert_eq!(rx.recv().unwrap(), AgentEvent::Started {
                 native_session_id: resume.unwrap_or("sess-1").into(),
@@ -3127,8 +3703,10 @@ while True:
         let (tx, rx) = mpsc::channel();
         let mut params = sample_start("/tmp/example");
         params.resume_native_id = Some("sess-resume".into());
+        let mut launch = launch_mock(true, Some(&log));
+        launch.env.push(("ACP_NO_RESUME".into(), "1".into()));
         let live = start_live_for_test(
-            launch_mock(true, Some(&log)),
+            launch,
             params,
             "/tmp/example".into(),
             test_profile(false),
