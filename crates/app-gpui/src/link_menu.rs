@@ -630,7 +630,6 @@ mod tests {
         choose(cx, "text-menu-copy");
         assert_clipboard(cx, "first line\nsecond line");
 
-        choose(cx, "thread-info-chip");
         if let Some(pill) = cx.debug_bounds("thread-info-pill") {
             cx.simulate_click(pill.center(), gpui::Modifiers::default());
             draw(cx);
@@ -652,7 +651,7 @@ mod tests {
         choose(cx, "text-menu-copy");
         assert_clipboard(cx, cwd.to_str().unwrap());
         view.read_with(cx, |root, _| {
-            assert!(root.thread_info_chip_open);
+            assert!(root.fill.prefs.thread_info.expanded);
             assert!(root.composer.draft.is_empty());
         });
 

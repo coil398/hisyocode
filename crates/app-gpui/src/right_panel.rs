@@ -814,7 +814,7 @@ impl RootView {
 
     fn thread_context_breakdown_visible(&self) -> bool {
         self.thread_info_open || self.context_gauge_hovered
-            || (self.thread_info_card_wide || self.thread_info_chip_open)
+            || !self.thread_info_card_collapsed()
                 && self.show_thread_info_card(false)
                 && !self.fill.prefs.thread_info.hidden.contains(&super::ThreadInfoItem::Model)
     }

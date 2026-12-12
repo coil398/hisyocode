@@ -538,7 +538,7 @@ pub fn thread_info_float_surface(theme: Theme) -> Div {
         .border_color(rgb(theme.line_strong))
         .bg(gpui::rgba((theme.card << 8) | 0xD9))
         .text_color(rgb(theme.fg[0]))
-    )
+        .occlude())
 }
 
 /// ボタンと同じ大きさのアンカーに、メニューを独立してレイアウトする。
