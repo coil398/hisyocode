@@ -802,6 +802,8 @@ Serve が設定済みなら、アプリの起動後に Tailscale がつながっ
 
 `hisyocode_thread_archive` に `hisyocode_thread_list` または `hisyocode_thread_read` と同じ `thread_id` を渡す。デスクトップの一覧と保存状態に反映され、紐づく worktree はデスクトップの設定に従って片づく。作業中や未コミットの変更があるなど、確認が必要と返されたときはデスクトップで対象を確認してアーカイブする。`hisyocode_thread_unarchive` で一覧に戻す。アーカイブしていないスレッドに使うとエラーになる。
 
+`hisyocode_thread_list` はアーカイブしたスレッドを含めない。`include_archived` を `true` にすると含める。一覧と読み取りは `pinned`、`archived`、サイドバーと同じタイトルを返す。
+
 ### AI と会話しながら設定する
 
 「読み取り」でも `hisyocode_settings_list` で設定画面のカテゴリと項目を確認できる。`category` や `id` で絞り、フォルダーの設定には `hisyocode_workspace_list` の `workspace` ID を渡す。出力には現在値と選択肢、変更できるかどうかが出る。デスクトップで取得できたプロバイダー情報、使用量、独自テーマも確認できる。

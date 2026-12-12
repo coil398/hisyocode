@@ -272,6 +272,24 @@ fn apply_native_title(base: &Path, thread_id: &str, session: &mut Session) {
     }
 }
 
+/// サイドバーと同じ順で表示タイトルを決める。手動、プロバイダー、自動生成、最初の依頼の順。
+pub fn presented_title(
+    base: &Path,
+    thread_id: &str,
+    session: &mut Session,
+    meta: Option<&crate::threads::ThreadMeta>,
+) -> Option<String> {
+    if session.id.0 == thread_id {
+        if let Some(native_id) = native_session_id(base, thread_id) {
+            session.id = SessionId(native_id);
+        }
+    }
+    apply_native_title(base, thread_id, session);
+    crate::titles::preferred(session, meta)
+        .filter(|title| !title.trim().is_empty())
+        .map(str::to_owned)
+}
+
 pub fn finish_summary(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
     session: &mut Session, process_started_seq: Option<u64>,

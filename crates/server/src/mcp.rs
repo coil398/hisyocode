@@ -63,12 +63,12 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thread_list",
-        description: "ワークスペース、状態、件数を指定して所有スレッドを一覧する。",
+        description: "ワークスペース、状態、件数を指定して所有スレッドを一覧する。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned と archived を返す。",
         scope: Scope::Read,
     },
     Tool {
         name: "thread_read",
-        description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。",
+        description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。pinned と archived も返す。",
         scope: Scope::Read,
     },
     Tool {
@@ -243,7 +243,8 @@ fn schema(name: &str) -> Value {
                 "workspace": {"type":"integer","minimum":1},
                 "remote": {"type":"string","description":"workspace_list の computers にある ID"},
                 "state": {"enum":["実行中","要対応","完了"]},
-                "limit": limit
+                "limit": limit,
+                "include_archived":{"type":"boolean","default":false,"description":"true でアーカイブしたスレッドも含める"}
             }),
             &[][..],
         ),
@@ -545,6 +546,8 @@ struct List {
     limit: Option<usize>,
     workspace_folder: Option<String>,
     workspace_location: Option<Location>,
+    #[serde(default)]
+    include_archived: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -1070,27 +1073,35 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
     let limit = args.limit.unwrap_or(50).clamp(1, 200);
     let mut append = |meta: ThreadMeta, status: SessionStatus, last_error: Option<String>| {
         let state = state_with_error(status, last_error.is_some());
-        let key = event_replay::session_from_events(&meta.thread_id, Some(&meta), &[]);
-        if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(&key))) {
+        let mut key = event_replay::session_from_events(&meta.thread_id, Some(&meta), &[]);
+        let thread_key = ThreadKey::with_id(&key, &meta.thread_id);
+        let saved = store.threads.get(&thread_key);
+        if hisyocode_core::threads::is_deleted(saved) {
             return false;
         }
+        let archived = hisyocode_core::threads::is_archived(saved);
+        let pinned = saved.is_some_and(|meta| meta.pin.is_some());
         let workspace = workspaces
             .membership(
-                &ThreadKey::of(&key),
+                &thread_key,
                 key.cwd.as_deref(),
                 &key.location.clone().unwrap_or_default(),
                 None,
             )
             .map(|ws| ws.id);
-        if (args.workspace_folder.is_none() || workspace.is_some())
-            && args.workspace.is_none_or(|id| Some(id) == workspace)
-            && args.state.is_none_or(|s| s == state)
-        {
-            rows.push(json!({
-                "thread_id":meta.thread_id,"provider":meta.agent,"title":meta.title,"folder":meta.cwd,
-                "location":meta.location,"workspace":workspace,"state":state,"status":status,
-                "last_error":last_error
-            }));
+        if !archived || args.include_archived {
+            if (args.workspace_folder.is_none() || workspace.is_some())
+                && args.workspace.is_none_or(|id| Some(id) == workspace)
+                && args.state.is_none_or(|s| s == state)
+            {
+                let title = event_replay::presented_title(home, &meta.thread_id, &mut key, saved)
+                    .or(meta.title.clone());
+                rows.push(json!({
+                    "thread_id":meta.thread_id,"provider":meta.agent,"title":title,"folder":meta.cwd,
+                    "location":meta.location,"workspace":workspace,"state":state,"status":status,
+                    "last_error":last_error,"pinned":pinned,"archived":archived
+                }));
+            }
         }
         rows.len() >= limit
     };
@@ -1121,8 +1132,15 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
 fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, String> {
     let id = ThreadId(args.thread_id);
     let info = live_thread(supervisor, &id);
-    let ThreadHistory { session, pending } = session(supervisor, home, &id, info.as_ref())?;
+    let ThreadHistory { mut session, pending } = session(supervisor, home, &id, info.as_ref())?;
     ensure_visible(home, &session)?;
+    let key = ThreadKey::with_id(&session, &id.0);
+    let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
+    let saved = store.threads.get(&key);
+    let pinned = saved.is_some_and(|meta| meta.pin.is_some());
+    let archived = hisyocode_core::threads::is_archived(saved);
+    let title = event_replay::presented_title(home, &id.0, &mut session, saved)
+        .or(session.title.clone());
     let total = session.turns.len();
     let limit = args.limit.unwrap_or(20).clamp(1, 200);
     let offset = args
@@ -1135,7 +1153,8 @@ fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, Strin
         .map_or(SessionStatus::Exited { code: None }, display_status);
     let last_error = last_error(supervisor, home, &id.0, info.as_ref());
     Ok(json!({
-        "thread_id":id,"title":session.title,"folder":session.cwd,"model":session.model,
+        "thread_id":id,"title":title,"folder":session.cwd,"model":session.model,
+        "pinned":pinned,"archived":archived,
         "status":status,"state":state_with_error(status, last_error.is_some()),"last_error":last_error,"pending_approvals":pending,
         "turns":&session.turns[offset..end],"offset":offset,"total":total,"next_offset":(end < total).then_some(end)
     }))
@@ -1711,6 +1730,22 @@ mod resume_permissions_tests {
 mod archive_tests {
     use super::*;
 
+    fn fixture() -> (tempfile::TempDir, Supervisor) {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("codex".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        (home, supervisor)
+    }
+
+    fn launch_thread(supervisor: &Supervisor, home: &Path) -> String {
+        call(supervisor, home, Scope::Full, "thread_launch", json!({
+            "folder":home, "provider":"codex", "permission_mode":"supervised", "prompt":"hello"
+        }), || true, None).unwrap()["thread_id"].as_str().unwrap().to_owned()
+    }
+
     #[test]
     fn archive_tools_are_registered_as_supervised() {
         for name in ["thread_archive", "thread_unarchive"] {
@@ -1772,6 +1807,98 @@ mod archive_tests {
         assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_archive", json!({"thread_id":"h-missing"}), || true, None).is_err());
         let after = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
         assert_eq!(after.threads.len(), before);
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn list_and_read_report_pin_archive_and_filter_archived_threads() {
+        let (home, supervisor) = fixture();
+        let pinned_id = launch_thread(&supervisor, home.path());
+        let archived_id = launch_thread(&supervisor, home.path());
+        let pinned_key = ThreadKey(format!("codex/{pinned_id}"));
+        let archived_key = ThreadKey(format!("codex/{archived_id}"));
+        hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {
+            store.pin(pinned_key.clone(), 1);
+            store.archive(archived_key.clone(), 1);
+            ((), true)
+        }).unwrap();
+
+        for args in [json!({}), json!({"include_archived":false})] {
+            let threads = call(&supervisor, home.path(), Scope::Read, "thread_list", args, || true, None).unwrap();
+            let rows = threads["threads"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["thread_id"], pinned_id);
+            assert_eq!(rows[0]["pinned"], true);
+            assert_eq!(rows[0]["archived"], false);
+        }
+        let threads = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({"include_archived":true}), || true, None).unwrap();
+        let rows = threads["threads"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let archived = rows.iter().find(|row| row["thread_id"] == archived_id).unwrap();
+        assert_eq!(archived["archived"], true);
+        assert_eq!(archived["pinned"], false);
+
+        for (id, pinned, archived) in [(&pinned_id, true, false), (&archived_id, false, true)] {
+            let result = call(&supervisor, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+            assert_eq!(result["pinned"], pinned);
+            assert_eq!(result["archived"], archived);
+        }
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn archive_tool_updates_default_and_inclusive_lists() {
+        use crate::phone_sidebar::{Edit, PhoneSidebar};
+        let (home, supervisor) = fixture();
+        let id = launch_thread(&supervisor, home.path());
+        let key = ThreadKey(format!("codex/{id}"));
+        let sidebar = PhoneSidebar::default();
+        let result = std::thread::scope(|scope| {
+            let request = scope.spawn(|| call_linked(&supervisor, home.path(), json!({"scope":"supervised",
+                "tool":"thread_archive", "arguments":{"thread_id":id}}), || true, Some(&sidebar)));
+            while !request.is_finished() {
+                sidebar.apply_edits(|received, edit, reply| {
+                    assert_eq!(received, key);
+                    assert!(matches!(edit, Edit::McpArchive));
+                    hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {
+                        let undo = store.archive(key.clone(), 1);
+                        ((), store.threads.get(&key) != undo.previous.as_ref())
+                    }).unwrap();
+                    reply.complete(Ok(()));
+                    Ok(())
+                });
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            request.join().unwrap()
+        });
+        result.unwrap();
+        let default = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({}), || true, None).unwrap();
+        assert!(default["threads"].as_array().unwrap().is_empty());
+        let inclusive = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({"include_archived":true}), || true, None).unwrap();
+        assert_eq!(inclusive["threads"][0]["thread_id"], id);
+        assert_eq!(inclusive["threads"][0]["archived"], true);
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn list_and_read_use_sidebar_title_precedence() {
+        let (home, supervisor) = fixture();
+        let manual_id = launch_thread(&supervisor, home.path());
+        let generated_id = launch_thread(&supervisor, home.path());
+        let manual_key = ThreadKey(format!("codex/{manual_id}"));
+        let generated_key = ThreadKey(format!("codex/{generated_id}"));
+        hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {
+            store.set_title(manual_key.clone(), "手動の名前", 1);
+            store.threads.entry(generated_key.clone()).or_default().generated_title.title = Some("生成した名前".into());
+            ((), true)
+        }).unwrap();
+        let listed = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({}), || true, None).unwrap();
+        for (id, expected) in [(&manual_id, "手動の名前"), (&generated_id, "生成した名前")] {
+            let row = listed["threads"].as_array().unwrap().iter().find(|row| row["thread_id"] == *id).unwrap();
+            assert_eq!(row["title"], expected);
+            let result = call(&supervisor, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+            assert_eq!(result["title"], expected);
+        }
         supervisor.shutdown();
     }
 }
