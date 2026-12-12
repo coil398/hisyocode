@@ -1581,8 +1581,14 @@ fn emit_chunk(
     let item_id = update
         .get("messageId")
         .and_then(Value::as_str)
-        .unwrap_or(fallback_id)
-        .to_string();
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| fallback_id.to_string(), |id| {
+            if stream == DeltaStream::Reasoning {
+                format!("{fallback_id}:{id}")
+            } else {
+                id.to_string()
+            }
+        });
     if stream == DeltaStream::Message {
         let images = crate::conversation_image::content_images(&update["content"]);
         if !images.is_empty() {
@@ -2319,6 +2325,31 @@ mod tests {
                 crate::session::TurnItem::UserMessage { text: prompt },
                 crate::session::TurnItem::AssistantMessage { text }
             ] if prompt == "question" && text == &format!("part turn-{}", index + 1)));
+        }
+    }
+
+    #[test]
+    fn separates_thought_and_message_chunks_with_the_same_message_id() {
+        for (update, stream, item_id, fallback_id) in [
+            ("agent_thought_chunk", DeltaStream::Reasoning, "thought:step-59", "thought"),
+            ("agent_message_chunk", DeltaStream::Message, "step-59", "message"),
+        ] {
+            let mut params = json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": update,
+                    "messageId": "step-59",
+                    "content": { "type": "text", "text": "chunk" }
+                }
+            });
+            let expected = |item_id: &str| vec![AgentEvent::Delta {
+                turn_id: "sess-1".into(), item_id: item_id.into(), stream, text: "chunk".into(),
+            }];
+            assert_eq!(map_session_update_for_test(&params), expected(item_id));
+            params["update"]["messageId"] = json!("");
+            assert_eq!(map_session_update_for_test(&params), expected(fallback_id));
+            params["update"].as_object_mut().unwrap().remove("messageId");
+            assert_eq!(map_session_update_for_test(&params), expected(fallback_id));
         }
     }
 

@@ -1,5 +1,6 @@
 //! 会話本文は自前イベント履歴から復元する。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -985,7 +986,12 @@ impl ReplayState {
                 }
                 *native_seed_used |= !*native_from_event && last_started.is_some();
                 let turn_id = output_turn_id(turn_id, native.as_deref(), last_started.as_deref());
-                if is_claude && replayed_claude_item(items, turns, turn_index, item_id, turn_id) {
+                let key = if matches!(kind, ItemKind::Reasoning) {
+                    reasoning_item_key(item_id)
+                } else {
+                    Cow::Borrowed(item_id.as_str())
+                };
+                if is_claude && replayed_claude_item(items, turns, turn_index, &key, turn_id) {
                     return;
                 }
                 let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev, is_claude);
@@ -1007,29 +1013,29 @@ impl ReplayState {
                         _ => None,
                     };
                     if let Some(slot) = pending.and_then(|id| items.remove(id)).filter(|(turn, _)| *turn == pos) {
-                        items.insert(item_id.clone(), slot);
+                        items.insert(key.to_string(), slot);
                     }
                 }
                 for (part, text) in item_parts(kind, text).enumerate() {
                     let indexed;
-                    let item_id = if part == 0 {
-                        item_id.as_str()
+                    let key = if part == 0 {
+                        key.as_ref()
                     } else {
                         indexed = format!("{item_id}/file/{part}");
                         &indexed
                     };
                     let turn = &mut turns[pos];
-                    let previous = items.get(item_id).filter(|(turn, _)| *turn == pos);
+                    let previous = items.get(key).filter(|(turn, _)| *turn == pos);
                     let prefix = previous
                         .filter(|_| matches!(kind, ItemKind::Reasoning))
                         .and_then(|slot| reasoning_prefixes.get(slot))
                         .map(Vec::as_slice);
                     let text = strip_reasoning_prefix(turn, text, prefix);
-                    let slot = item_slot(turn, items, item_id, pos);
+                    let slot = item_slot(turn, items, key, pos);
                     apply_item_content(turn, slot, kind, text, (*phase, *exit_code, *outcome), (index, ev.at_ms));
                     record_work_item_id(turn, slot, ev.seq, part);
                     if matches!(kind, ItemKind::UserMessage) {
-                        if let Some(id) = item_id.strip_prefix(crate::agent::SEND_ITEM_PREFIX) {
+                        if let Some(id) = key.strip_prefix(crate::agent::SEND_ITEM_PREFIX) {
                             turn.user_message_sends.insert(slot, id.to_owned());
                         }
                     }
@@ -1153,13 +1159,6 @@ impl ReplayState {
             } => {
                 *native_seed_used |= !*native_from_event && last_started.is_some();
                 let turn_id = output_turn_id(turn_id, native.as_deref(), last_started.as_deref());
-                if is_claude && replayed_claude_item(items, turns, turn_index, item_id, turn_id) {
-                    return;
-                }
-                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev, is_claude);
-                if is_claude && last_started.is_none() {
-                    *legacy_claude_turn = Some(pos);
-                }
                 let item_id = if is_claude && item_id.len() == 36
                     && item_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
                 {
@@ -1170,22 +1169,38 @@ impl ReplayState {
                         // Old Claude JSON-input chunks repeated the tool arguments as output.
                         DeltaStream::CommandOutput => return,
                     }
-                } else { item_id };
+                } else { item_id.as_str() };
+                let key = if *stream == DeltaStream::Reasoning {
+                    reasoning_item_key(item_id)
+                } else {
+                    Cow::Borrowed(item_id)
+                };
+                let key = key.as_ref();
+                if is_claude && replayed_claude_item(items, turns, turn_index, key, turn_id) {
+                    return;
+                }
+                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev, is_claude);
+                if is_claude && last_started.is_none() {
+                    *legacy_claude_turn = Some(pos);
+                }
                 let turn = &mut turns[pos];
-                let previous = items.get(item_id).copied().filter(|(turn, _)| *turn == pos);
-                if *stream == DeltaStream::Reasoning {
-                    if let Some(slot) = previous.filter(|(_, item)| turn.items[item + 1..].iter().any(|entry| {
+                let previous = items.get(key).copied()
+                    .filter(|&(owner, slot)| owner == pos && slot < turn.items.len());
+                if let Some(slot) = previous {
+                    if !delta_matches_item(&turn.items[slot.1], *stream) {
+                        items.remove(key);
+                    } else if *stream == DeltaStream::Reasoning && turn.items[slot.1 + 1..].iter().any(|entry| {
                         crate::tool_view::is_tool(entry)
                             || matches!(entry, TurnItem::AssistantMessage { .. } | TurnItem::UserMessage { .. })
-                    })) {
+                    }) {
                         let mut prefix = reasoning_prefixes.remove(&slot).unwrap_or_default();
                         prefix.push(slot.1);
                         let next = (pos, turn.items.len());
                         reasoning_prefixes.insert(next, prefix);
-                        items.remove(item_id);
+                        items.remove(key);
                     }
                 }
-                let slot = item_slot(turn, items, item_id, pos);
+                let slot = item_slot(turn, items, key, pos);
                 apply_delta_content(turn, slot, *stream, text, index);
                 record_work_item_id(turn, slot, ev.seq, 0);
                 record(pos, Change::Delta(slot));
@@ -1457,7 +1472,18 @@ fn item_slot(turn: &Turn, items: &mut BTreeMap<String, (usize, usize)>, id: &str
     slot
 }
 
+const REASONING_ITEM_PREFIX: &str = "reasoning:";
+
+fn reasoning_item_key(id: &str) -> Cow<'_, str> {
+    if id.is_empty() || id == "legacy-claude-thought" {
+        Cow::Borrowed(id)
+    } else {
+        Cow::Owned(format!("{REASONING_ITEM_PREFIX}{id}"))
+    }
+}
+
 fn claude_provider_item(id: &str) -> bool {
+    let id = id.strip_prefix(REASONING_ITEM_PREFIX).unwrap_or(id);
     id.starts_with("msg_") || id.starts_with("toolu_") || id.starts_with(crate::agent::SEND_ITEM_PREFIX)
 }
 
@@ -1804,6 +1830,15 @@ fn apply_delta_content(turn: &mut Turn, slot: usize, stream: DeltaStream, text: 
             update.order = index;
         }
     }
+}
+
+fn delta_matches_item(item: &TurnItem, stream: DeltaStream) -> bool {
+    matches!((item, stream),
+        (TurnItem::AssistantMessage { .. }, DeltaStream::Message)
+        | (TurnItem::UserMessage { .. }, DeltaStream::UserMessage)
+        | (TurnItem::Reasoning { .. }, DeltaStream::Reasoning)
+        | (TurnItem::Command { .. }, DeltaStream::CommandOutput)
+    )
 }
 
 fn append_delta(item: &mut TurnItem, stream: DeltaStream, text: &str) {
@@ -2474,6 +2509,79 @@ mod tests {
             TurnItem::Reasoning { text: second }, TurnItem::OtherTool { .. },
         ] if first == "まず調べる。" && second == "続けて読む。"));
         assert_eq!(crate::tool_view::current_activity(turn, 0..4).unwrap().text, "package.json を読んでいる");
+    }
+
+    fn shared_acp_delta(stream: DeltaStream, text: &str) -> AgentEvent {
+        AgentEvent::Delta {
+            turn_id: "t".into(), item_id: "step-59".into(), stream, text: text.into(),
+        }
+    }
+
+    #[test]
+    fn saved_acp_log_restores_all_text_when_thought_and_reply_share_an_id() {
+        let base = tempfile::tempdir().unwrap();
+        let id = "h-1";
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, shared_acp_delta(DeltaStream::Reasoning, "調べました。")),
+            ev(3, shared_acp_delta(DeltaStream::Message, "返答の前半。")),
+            ev(4, shared_acp_delta(DeltaStream::Message, "返答の後半。")),
+            ev(5, AgentEvent::TurnCompleted { turn_id: "t".into(), outcome: TurnOutcome::Completed }),
+        ];
+        for event in &events {
+            append(base.path(), event).unwrap();
+        }
+
+        let expected = [
+            TurnItem::Reasoning { text: "調べました。".into() },
+            TurnItem::AssistantMessage { text: "返答の前半。返答の後半。".into() },
+        ];
+        let session = replay(base.path(), id).unwrap();
+        assert_eq!(session.turns[0].items.as_slice(), expected);
+
+        let mut history = History::new(base.path(), id);
+        history.refresh().unwrap();
+        assert!(history.snapshot(None).1.contains_key(&0));
+        history.set_window(0..1).unwrap();
+        assert_eq!(history.snapshot(None).0.turns[0].items.as_slice(), expected);
+    }
+
+    #[test]
+    fn shared_acp_id_keeps_the_reply_between_thoughts_and_strips_the_snapshot_prefix() {
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, shared_acp_delta(DeltaStream::Reasoning, "最初に調べる。")),
+            ev(3, shared_acp_delta(DeltaStream::Message, "途中の返答。")),
+            ev(4, shared_acp_delta(DeltaStream::Reasoning, "続けて確認する。")),
+            ev(5, AgentEvent::Item {
+                turn_id: "t".into(), item_id: "step-59".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::Reasoning, text: "最初に調べる。続けて確認する。完了。".into(),
+                exit_code: None, outcome: None,
+            }),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        assert_eq!(session.turns[0].items.as_slice(), [
+            TurnItem::Reasoning { text: "最初に調べる。".into() },
+            TurnItem::AssistantMessage { text: "途中の返答。".into() },
+            TurnItem::Reasoning { text: "続けて確認する。完了。".into() },
+        ]);
+    }
+
+    #[test]
+    fn message_delta_gets_its_own_slot_when_its_id_matches_a_command() {
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, AgentEvent::Item {
+                turn_id: "t".into(), item_id: "step-59".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::Command, text: "git status".into(), exit_code: Some(0), outcome: None,
+            }),
+            ev(3, shared_acp_delta(DeltaStream::Message, "コマンドの")),
+            ev(4, shared_acp_delta(DeltaStream::Message, "結果です。")),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        assert!(matches!(session.turns[0].items.as_slice(), [
+            TurnItem::Command { command, .. }, TurnItem::AssistantMessage { text },
+        ] if command == "git status" && text == "コマンドの結果です。"));
     }
 
     #[test]
