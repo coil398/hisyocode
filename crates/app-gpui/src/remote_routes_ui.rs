@@ -508,7 +508,7 @@ mod tests {
         let mut root = RootView::with_sessions(Vec::new());
         root.apply_remote_routes().unwrap();
         root.verify_and_save_remote_route(edit(None), new_route.clone()).unwrap();
-        let job = root.remote_job.take().unwrap();
+        let job = root.take_remote_job().unwrap();
         let add = std::thread::spawn(job);
         verifying.recv_timeout(Duration::from_secs(5)).unwrap();
 

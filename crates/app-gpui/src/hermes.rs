@@ -1,5 +1,6 @@
 use super::plugin_host::NativePlugin;
-use std::collections::BTreeSet;
+use crate::composer::PromptStash;
+use std::collections::{BTreeSet, VecDeque};
 use super::sidebar_reorder::{drag_handle, reorder_target, SidebarItem};
 use super::{
     disclosure_icon, dispatch_icon_button, input_field, Focus, InputField, RootView, Theme,
@@ -119,12 +120,23 @@ pub(crate) struct HermesPanel {
     pub(super) panel_scroll: gpui::ScrollHandle,
     sending: bool,
     voice_submission: Option<u64>,
+    in_flight_draft: Option<(String, PromptStash)>,
+    pending_sends: VecDeque<PendingHermesSend>,
     create_selection: Option<(Option<ThreadKey>, u64)>,
     pub(super) approval_answer_pending: bool,
     answers: Vec<String>,
     completed_pushed: BTreeSet<String>,
     announced_requests: std::collections::HashMap<String, BTreeSet<String>>,
     failed_turns: std::collections::HashMap<String, u64>,
+    #[cfg(test)]
+    test_actions: Option<std::sync::mpsc::Sender<Action>>,
+}
+
+struct PendingHermesSend {
+    session: String,
+    text: String,
+    voice: Option<u64>,
+    draft: Option<PromptStash>,
 }
 
 struct HermesTranscript {
@@ -179,6 +191,9 @@ impl HermesPanel {
         self.clear_detail();
         self.caps = Capabilities::default();
         self.sending = false;
+        self.voice_submission = None;
+        self.in_flight_draft = None;
+        self.pending_sends.clear();
         self.create_selection = None;
     }
 
@@ -212,6 +227,10 @@ impl HermesPanel {
     fn action(&self, action: Action) -> Result<(), String> {
         if !matches!(&self.status, Some(Status::Connected(_))) {
             return Err(self.label());
+        }
+        #[cfg(test)]
+        if let Some(sender) = &self.test_actions {
+            return sender.send(action).map_err(|_| "Hermes に未接続".to_owned());
         }
         self.client
             .as_ref()
@@ -588,8 +607,28 @@ impl RootView {
             match update {
                 Update::Status(status) => {
                     if let Status::Failed(reason) = &status {
+                        let drained: Vec<_> = self.hermes.pending_sends.drain(..).collect();
                         if let Some(id) = self.hermes.voice_submission.take() {
                             self.finish_voice_delivery(id, Err(reason.clone()));
+                        } else if let Some((failed_session, draft)) = self.hermes.in_flight_draft.take() {
+                            let mut pending_drafts = Vec::new();
+                            for pending in drained {
+                                if let Some(id) = pending.voice {
+                                    self.finish_voice_delivery(id, Err(reason.clone()));
+                                } else if let Some(draft) = pending.draft {
+                                    pending_drafts.push((pending.session, draft));
+                                }
+                            }
+                            for (pending_session, draft) in pending_drafts.into_iter().rev() {
+                                self.recover_failed_send(hermes_key(&pending_session), draft, reason.clone());
+                            }
+                            self.recover_failed_send(hermes_key(&failed_session), draft, reason.clone());
+                        } else {
+                            for pending in drained {
+                                if let Some(id) = pending.voice {
+                                    self.finish_voice_delivery(id, Err(reason.clone()));
+                                }
+                            }
                         }
                         self.hermes.sending = false;
                         self.hermes.create_selection = None;
@@ -610,11 +649,14 @@ impl RootView {
                 }
                 Update::Prefill { session, original, text } => {
                     self.hermes.sending = false;
+                    self.hermes.voice_submission = None;
+                    self.hermes.in_flight_draft = None;
                     if self.hermes.selected.as_ref() == Some(&session)
-                        && self.composer.prompt_text() == original
+                        && (self.composer.prompt_text() == original || self.composer.prompt_text().trim().is_empty())
                     {
                         self.composer.set_draft(text);
                     }
+                    self.flush_pending_hermes_send();
                 }
                 Update::Sessions(rows) => {
                     use hisyocode_core::notify::{Activity, Kind};
@@ -701,26 +743,34 @@ impl RootView {
                     if voice == self.hermes.voice_submission {
                         self.hermes.sending = false;
                         self.hermes.voice_submission = None;
+                        let had_stashed = self.hermes.in_flight_draft.take().is_some();
                         if let Some(id) = voice {
                             self.finish_voice_delivery(id, Ok(()));
                             self.fill.announce(hisyocode_core::announce::sent());
-                        } else if self.hermes.selected.as_ref() == Some(&session)
-                            && self.composer.prompt_text() == text
-                        {
-                            self.composer.set_draft("");
+                        } else if self.hermes.selected.as_ref() == Some(&session) {
+                            if !had_stashed && self.composer.prompt_text() == text {
+                                self.composer.set_draft("");
+                            }
                             self.fill.announce(hisyocode_core::announce::sent());
                         }
+                        self.flush_pending_hermes_send();
                     }
                 }
                 Update::SubmitFailed { voice, reason } => {
                     if voice == self.hermes.voice_submission {
                         self.hermes.sending = false;
                         self.hermes.voice_submission = None;
+                        let stashed = self.hermes.in_flight_draft.take();
                         if let Some(id) = voice {
                             self.finish_voice_delivery(id, Err(reason.clone()));
+                        } else if let Some((session, draft)) = stashed {
+                            self.recover_failed_send(hermes_key(&session), draft, reason.clone());
                         }
+                        self.last_error = Some(reason);
+                        self.flush_pending_hermes_send();
+                    } else {
+                        self.last_error = Some(reason);
                     }
-                    self.last_error = Some(reason);
                 }
                 Update::Error(reason) => {
                     self.hermes.loading_transcript = false;
@@ -761,7 +811,7 @@ impl RootView {
             .selected
             .clone()
             .ok_or("Hermes のセッションを選んでください")?;
-        if self.hermes.sending || !self.hermes.caps.submit {
+        if !self.hermes.caps.submit {
             return Err("Hermes に送れません".into());
         }
         if !self.composer.attachments.is_empty() {
@@ -770,10 +820,55 @@ impl RootView {
         if trimmed.is_empty() {
             return Err("空".into());
         }
-        self.hermes.action(Action::Submit { session, text, voice })?;
+        let draft = voice.is_none().then(|| PromptStash {
+            draft: self.composer.draft.clone(),
+            attachments: self.composer.attachments.clone(),
+        });
+        if self.hermes.sending {
+            if !matches!(&self.hermes.status, Some(Status::Connected(_))) {
+                return Err(self.hermes.label());
+            }
+            if voice.is_none() {
+                self.composer.take_sent()?;
+            }
+            self.hermes.pending_sends.push_back(PendingHermesSend { session, text, voice, draft });
+            return Ok(());
+        }
+        self.hermes.action(Action::Submit { session: session.clone(), text, voice })?;
+        if voice.is_none() {
+            self.composer.take_sent()?;
+        }
         self.hermes.voice_submission = voice;
+        self.hermes.in_flight_draft = draft.map(|stash| (session, stash));
         self.hermes.sending = true;
         Ok(())
+    }
+
+    fn flush_pending_hermes_send(&mut self) {
+        while !self.hermes.sending {
+            let Some(next) = self.hermes.pending_sends.pop_front() else {
+                break;
+            };
+            match self.hermes.action(Action::Submit {
+                session: next.session.clone(),
+                text: next.text,
+                voice: next.voice,
+            }) {
+                Ok(()) => {
+                    self.hermes.voice_submission = next.voice;
+                    self.hermes.in_flight_draft = next.draft.map(|draft| (next.session, draft));
+                    self.hermes.sending = true;
+                }
+                Err(reason) => {
+                    if let Some(id) = next.voice {
+                        self.finish_voice_delivery(id, Err(reason.clone()));
+                    } else if let Some(draft) = next.draft {
+                        self.recover_failed_send(hermes_key(&next.session), draft, reason.clone());
+                    }
+                    self.last_error = Some(reason);
+                }
+            }
+        }
     }
 
     pub(super) fn interrupt_hermes(&self) -> Result<(), String> {
@@ -1938,12 +2033,13 @@ impl RootView {
             .and_then(|id| self.hermes.row(id)).is_some_and(|row| row.running || row.waiting);
         let pending = self.hermes.sending;
         let ready = if answering { has_text && !self.hermes.approval_answer_pending }
-            else { self.hermes.caps.submit && has_text && !pending };
-        let interrupt = !answering && !ready && !pending && self.hermes.can_interrupt() && running;
-        let (glyph, tooltip, command) = if pending {
-            (Icon::LoaderCircle, "送信中", "composer.send")
-        } else if interrupt {
+            else { self.hermes.caps.submit && has_text };
+        let interrupt = !answering && !ready && self.hermes.can_interrupt() && running;
+        let showing_pending = pending && !ready && !interrupt;
+        let (glyph, tooltip, command) = if interrupt {
             (Icon::Square, "止める", "thread.interrupt")
+        } else if showing_pending {
+            (Icon::LoaderCircle, "送信中", "composer.send")
         } else {
             (Icon::ArrowUp, "送信", "composer.send")
         };
@@ -1958,11 +2054,11 @@ impl RootView {
             .child(div().flex()
                 .debug_selector(|| if interrupt { "hermes-send-stop" } else if ready { "hermes-send-ready" }
                     else { "hermes-send-idle" }.into())
-                .child(crate::ui::surface_motion((if pending { "hermes-sending" } else if interrupt { "hermes-stop" }
+                .child(crate::ui::surface_motion((if interrupt { "hermes-stop" } else if showing_pending { "hermes-sending" }
                     else { "hermes-send" }, usize::from(ready)), crate::ui::icon(glyph, crate::theme::SP_4, color),
                     crate::theme::MOTION_FAST, px(0.))))
             .debug_selector(|| "hermes-send".into())
-            .when(pending, |button| button.debug_selector(|| "hermes-send-pending".into()))
+            .when(showing_pending, |button| button.debug_selector(|| "hermes-send-pending".into()))
             .when(enabled, |button| button.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                 root.focus_composer();
                 let _ = root.dispatch(command);
@@ -2182,6 +2278,28 @@ mod tests {
         view.update(cx, |root, cx| {
             root.focus = Focus::List;
             root.hermes.sending = true;
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("hermes-send-ready").is_some());
+        let send = cx.debug_bounds("hermes-send").unwrap();
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert_eq!(root.focus, Focus::Composer));
+
+        view.update(cx, |root, cx| {
+            root.focus = Focus::List;
+            root.composer.set_draft("");
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("hermes-send-stop").is_some());
+        let send = cx.debug_bounds("hermes-send").unwrap();
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert_eq!(root.focus, Focus::Composer));
+
+        view.update(cx, |root, cx| {
+            root.focus = Focus::List;
+            root.hermes.rows[0].running = false;
             cx.notify();
         });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
@@ -2537,5 +2655,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved_tg.source_filter, "telegram");
+    }
+
+    #[gpui::test]
+    fn hermes_consecutive_sends_queue_dispatch_on_accept_and_restore_on_failure(cx: &mut gpui::TestAppContext) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = hermes_composer();
+            root.hermes.test_actions = Some(tx);
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("first");
+            root.send_hermes(None).unwrap();
+            assert!(root.composer.draft.is_empty());
+            assert!(root.hermes.sending);
+            assert!(matches!(rx.try_recv(), Ok(Action::Submit { text, voice: None, .. }) if text == "first"));
+
+            root.composer.set_draft("second");
+            root.send_hermes(None).unwrap();
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.hermes.pending_sends.len(), 1);
+            assert!(rx.try_recv().is_err());
+
+            root.composer.set_draft("third draft");
+            root.apply_hermes_updates(vec![
+                Update::Accepted { session: "active".into(), text: "first".into(), voice: None },
+            ], cx);
+            assert_eq!(root.composer.draft, "third draft");
+            assert!(root.hermes.sending);
+            assert!(root.hermes.pending_sends.is_empty());
+            assert!(matches!(rx.try_recv(), Ok(Action::Submit { text, voice: None, .. }) if text == "second"));
+
+            root.composer.set_draft("");
+            root.apply_hermes_updates(vec![
+                Update::SubmitFailed { voice: None, reason: "gateway error".into() },
+            ], cx);
+            assert!(!root.hermes.sending);
+            assert_eq!(root.last_error.as_deref(), Some("gateway error"));
+            assert_eq!(root.composer.draft, "second");
+        });
     }
 }

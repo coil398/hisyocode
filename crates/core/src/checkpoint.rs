@@ -71,6 +71,9 @@ pub fn save_for_turn_if_worktree(
     cwd: &Path, location: &Location, session: &SessionId, turn: impl FnOnce() -> Result<u32, String>,
 ) {
     let root = filesystem_cwd(cwd, Some(location));
+    if quick_has_no_linked_worktree(&root) {
+        return;
+    }
     if is_linked_worktree(&root) {
         if let Err(error) = turn().and_then(|index| save(&root, session, index)) {
             crate::dlog::err("checkpoint.turn.save", &format!("thread={} {error}", session.0));
@@ -88,21 +91,30 @@ pub fn save_for_turn_repos_in(
     home: &Path, repos: &[PathBuf], location: &Location, session: &SessionId, turn: impl FnOnce() -> Result<u32, String>,
 ) {
     let Some(main) = repos.first() else { return; };
-    let started = std::time::Instant::now();
     let main = filesystem_cwd(main, Some(location));
-    let main_root = repo_root(&main).ok();
+    if repos.len() == 1 && quick_has_no_linked_worktree(&main) {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let main_info = inspect_repo(&main).ok().flatten();
+    let main_common = main_info.as_ref().map(|info| info.common_dir.clone());
     let mut seen = std::collections::HashSet::new();
-    let targets: Vec<_> = repos.iter().enumerate().filter_map(|(i, path)| {
-        let repo = filesystem_cwd(path, Some(location));
-        let root = repo_root(&repo).ok()?;
-        if i == 0 {
-            seen.insert(root.clone());
-            return is_linked_worktree(&root).then_some((root, false));
+    let mut targets = Vec::new();
+    if let Some(info) = main_info {
+        seen.insert(info.root.clone());
+        if info.linked {
+            targets.push((info.root, info.git_dir, false));
         }
-        if !seen.insert(root.clone()) { return None; }
-        let private = secondary_ref_is_private(&root, main_root.as_deref());
-        Some((root, private))
-    }).collect();
+    }
+    for path in repos.iter().skip(1) {
+        let repo = filesystem_cwd(path, Some(location));
+        let Some(info) = inspect_repo(&repo).ok().flatten() else { continue; };
+        if !seen.insert(info.root.clone()) {
+            continue;
+        }
+        let private = info.linked || main_common.as_ref().is_some_and(|main| *main == info.common_dir);
+        targets.push((info.root, info.git_dir, private));
+    }
     if targets.is_empty() { return; }
     let index = match turn() {
         Ok(index) => index,
@@ -112,11 +124,11 @@ pub fn save_for_turn_repos_in(
         }
     };
     let results = std::thread::scope(|scope| {
-        let handles: Vec<_> = targets.iter().map(|(root, private)| {
+        let handles: Vec<_> = targets.iter().map(|(root, git_dir, private)| {
             scope.spawn(move || {
                 let started = Instant::now();
                 let git_ref = repo_ref_name(session, index, *private);
-                let result = save_turn_ref_for_turn(root, git_ref, format!("hisyocode checkpoint {index}"));
+                let result = save_turn_ref_for_turn(root, git_dir, git_ref, format!("hisyocode checkpoint {index}"));
                 (result, started.elapsed().as_millis())
             })
         }).collect();
@@ -125,8 +137,8 @@ pub fn save_for_turn_repos_in(
     let mut saved = Vec::new();
     let mut reused = 0;
     let slowest = targets.iter().zip(&results).max_by_key(|(_, (_, ms))| *ms)
-        .map(|((root, _), (_, ms))| (root.display().to_string(), *ms));
-    for ((root, _), (result, _)) in targets.iter().zip(results) {
+        .map(|((root, _, _), (_, ms))| (root.display().to_string(), *ms));
+    for ((root, _, _), (result, _)) in targets.iter().zip(results) {
         match result {
             Ok((_, was_reused)) => {
                 saved.push(root.clone());
@@ -145,6 +157,64 @@ pub fn save_for_turn_repos_in(
         ("slowest_ms", &slowest.as_ref().map_or(0, |(_, ms)| *ms).to_string()),
         ("ms", &started.elapsed().as_millis().to_string()),
     ]);
+}
+
+fn quick_has_no_linked_worktree(path: &Path) -> bool {
+    if !path.is_absolute()
+        || std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some()
+    {
+        return false;
+    }
+    for dir in path.ancestors() {
+        match std::fs::symlink_metadata(dir.join(".git")) {
+            Ok(meta) => return meta.is_dir(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+struct RepoInfo {
+    root: PathBuf,
+    git_dir: PathBuf,
+    common_dir: String,
+    linked: bool,
+}
+
+fn inspect_repo(cwd: &Path) -> Result<Option<RepoInfo>, String> {
+    let args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"];
+    let output = git_command(cwd, &args, None)?.output().map_err(|err| format!("git: {err}"))?;
+    if output.status.code() == Some(128) {
+        let error = String::from_utf8_lossy(&output.stderr);
+        if error.starts_with("fatal: not a git repository (or any ")
+            || error.starts_with("fatal: this operation must be run in a work tree")
+        {
+            return Ok(None);
+        }
+    }
+    let out = git_output(&args, Ok(output))?;
+    let text = String::from_utf8_lossy(&out);
+    let mut lines = text.lines().map(|line| line.trim_end_matches('\r')).filter(|line| !line.is_empty());
+    let (Some(top), Some(git_dir_raw), Some(common_raw)) = (lines.next(), lines.next(), lines.next()) else {
+        return Err("git rev-parse: unexpected output".into());
+    };
+    let root = std::fs::canonicalize(git_filesystem_path(cwd, top))
+        .map(strip_verbatim)
+        .map_err(|error| error.to_string())?;
+    let git_dir_fs = git_filesystem_path(cwd, git_dir_raw);
+    let git_dir = std::fs::canonicalize(&git_dir_fs)
+        .map(strip_verbatim)
+        .unwrap_or_else(|_| strip_verbatim(git_dir_fs));
+    let norm_git = normalize_git_path(cwd, git_dir_raw);
+    let norm_common = normalize_git_path(cwd, common_raw);
+    Ok(Some(RepoInfo {
+        root,
+        git_dir,
+        common_dir: norm_common.clone(),
+        linked: norm_git != norm_common,
+    }))
 }
 
 fn repo_root(cwd: &Path) -> Result<PathBuf, String> {
@@ -323,13 +393,16 @@ pub fn load_turn_baselines(session: &mut Session) {
 }
 
 fn save_turn_ref(repo: &Path, git_ref: String, message: String) -> Result<CheckpointRef, String> {
-    git(repo, &["update-ref", "-d", &git_ref])?;
-    save_at(repo, git_ref, message)
+    save_at(repo, git_ref.clone(), message).inspect_err(|_| {
+        let _ = git(repo, &["update-ref", "-d", &git_ref]);
+    })
 }
 
 type TurnScan = (Instant, Option<String>, String);
 
-fn save_turn_ref_for_turn(repo: &Path, git_ref: String, message: String) -> Result<(CheckpointRef, bool), String> {
+fn save_turn_ref_for_turn(
+    repo: &Path, git_dir: &Path, git_ref: String, message: String,
+) -> Result<(CheckpointRef, bool), String> {
     static SLOTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Option<TurnScan>>>>>> = std::sync::OnceLock::new();
     let arrived = Instant::now();
     let slot = {
@@ -337,20 +410,25 @@ fn save_turn_ref_for_turn(repo: &Path, git_ref: String, message: String) -> Resu
         slots.entry(repo.to_path_buf()).or_default().clone()
     };
     let mut scan = slot.lock().unwrap_or_else(|error| error.into_inner());
-    git(repo, &["update-ref", "-d", &git_ref])?;
-    let head = head_commit(repo);
-    let (tree, reused) = match scan.as_ref() {
-        Some((started, cached_head, tree)) if *started >= arrived && *cached_head == head => (tree.clone(), true),
-        _ => {
-            let started = Instant::now();
-            let tree = turn_worktree_tree(repo, head.as_deref())?;
-            *scan = Some((started, head.clone(), tree.clone()));
-            (tree, false)
-        }
-    };
-    let commit = commit_tree(repo, &tree, head.as_deref(), &message)?;
-    git(repo, &["update-ref", &git_ref, &commit])?;
-    Ok((CheckpointRef { git_ref, commit }, reused))
+    let result = (|| {
+        let head = head_commit(repo);
+        let (tree, reused) = match scan.as_ref() {
+            Some((started, cached_head, tree)) if *started >= arrived && *cached_head == head => (tree.clone(), true),
+            _ => {
+                let started = Instant::now();
+                let tree = turn_worktree_tree_with(repo, head.as_deref(), Some(git_dir))?;
+                *scan = Some((started, head.clone(), tree.clone()));
+                (tree, false)
+            }
+        };
+        let commit = commit_tree(repo, &tree, head.as_deref(), &message)?;
+        git(repo, &["update-ref", &git_ref, &commit])?;
+        Ok((CheckpointRef { git_ref: git_ref.clone(), commit }, reused))
+    })();
+    if result.is_err() {
+        let _ = git(repo, &["update-ref", "-d", &git_ref]);
+    }
+    result
 }
 
 fn checkpoint_repos_path(home: &Path, session: &SessionId) -> PathBuf {
@@ -479,10 +557,14 @@ pub(crate) fn worktree_tree(repo: &Path, head: Option<&str>, archive: bool) -> R
 fn prepare_worktree_index(repo: &Path, head: Option<&str>, index: &Path) -> Result<(), String> {
     let real_index = git(repo, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
     let real_index = git_filesystem_path(repo, &real_index);
+    prepare_worktree_index_with(repo, head, index, &real_index)
+}
+
+fn prepare_worktree_index_with(repo: &Path, head: Option<&str>, index: &Path, real_index: &Path) -> Result<(), String> {
     let copied_index = real_index.is_file();
     if copied_index {
-        let modified = std::fs::metadata(&real_index).map_err(|error| error.to_string())?.modified().map_err(|error| error.to_string())?;
-        std::fs::copy(&real_index, index).map_err(|error| error.to_string())?;
+        let modified = std::fs::metadata(real_index).map_err(|error| error.to_string())?.modified().map_err(|error| error.to_string())?;
+        std::fs::copy(real_index, index).map_err(|error| error.to_string())?;
         std::fs::File::options().write(true).open(index).map_err(|error| error.to_string())?
             .set_modified(modified).map_err(|error| error.to_string())?;
         if let Some(head) = head {
@@ -514,9 +596,18 @@ fn prepare_worktree_index(repo: &Path, head: Option<&str>, index: &Path) -> Resu
     Ok(())
 }
 
+#[cfg(test)]
 fn turn_worktree_tree(repo: &Path, head: Option<&str>) -> Result<String, String> {
-    let index = TempIndex::create(repo)?;
-    prepare_worktree_index(repo, head, &index.path)?;
+    turn_worktree_tree_with(repo, head, None)
+}
+
+fn turn_worktree_tree_with(repo: &Path, head: Option<&str>, git_dir: Option<&Path>) -> Result<String, String> {
+    let index = TempIndex::create_in_git_dir(repo, git_dir)?;
+    let paths_raw = git(repo, &["rev-parse", "--path-format=absolute", "--git-path", "index", "--git-path", "hisyocode-untracked-index"])?;
+    let mut paths = paths_raw.lines().map(|line| line.trim_end_matches('\r'));
+    let real_index = git_filesystem_path(repo, paths.next().ok_or("git rev-parse: missing index path")?);
+    let q = git_filesystem_path(repo, paths.next().ok_or("git rev-parse: missing untracked index path")?);
+    prepare_worktree_index_with(repo, head, &index.path, &real_index)?;
 
     let staged = git_index_bytes(repo, &index.path, &["ls-files", "-s", "-z"])?;
     let gitlinks: Vec<Vec<u8>> = staged.split(|byte| *byte == 0).filter_map(|entry| {
@@ -569,8 +660,6 @@ fn turn_worktree_tree(repo: &Path, head: Option<&str>) -> Result<String, String>
         }
     }
 
-    let qraw = git(repo, &["rev-parse", "--path-format=absolute", "--git-path", "hisyocode-untracked-index"])?;
-    let q = git_filesystem_path(repo, &qraw);
     let mut carry = CarryIndex::create(&q)?;
     if q.exists() {
         // CarryIndex starts at a unique temporary path. Copy the persistent index only when it exists.
@@ -1239,16 +1328,25 @@ struct TempIndex {
 
 impl TempIndex {
     fn create(repo: &Path) -> Result<Self, String> {
+        Self::create_in_git_dir(repo, None)
+    }
+
+    fn create_in_git_dir(repo: &Path, git_dir: Option<&Path>) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("hisyocode-index-{}-{n}", std::process::id());
-        let git_dir = if cfg!(windows) && crate::agent::location::unc_linux(&repo.to_string_lossy()).is_some() {
+        let owned_git_dir;
+        let git_dir = if let Some(dir) = git_dir {
+            dir
+        } else if cfg!(windows) && crate::agent::location::unc_linux(&repo.to_string_lossy()).is_some() {
             let dir = git(repo, &["rev-parse", "--absolute-git-dir"])?;
-            git_filesystem_path(repo, &dir)
+            owned_git_dir = git_filesystem_path(repo, &dir);
+            &owned_git_dir
         } else {
-            repo.join(".git")
+            owned_git_dir = repo.join(".git");
+            &owned_git_dir
         };
-        let path = match std::fs::canonicalize(&git_dir) {
+        let path = match std::fs::canonicalize(git_dir) {
             Ok(dir) if dir.is_dir() => dir.join(name),
             _ => std::env::temp_dir().join(name),
         };
@@ -2793,5 +2891,43 @@ mod tests {
             .find(|s| s.path == Path::new("blob.bin"))
             .expect("binary entry missing");
         assert_eq!((blob.additions, blob.deletions), (0, 0));
+    }
+
+    #[test]
+    fn quick_worktree_check_skips_main_repo_and_detects_linked_worktree() {
+        let tmp = repo_on_main("quick-worktree");
+        let main = tmp.path();
+        let sub = main.join("sub/dir");
+        fs::create_dir_all(&sub).unwrap();
+        let worktree = main.join("linked");
+        sh(main, &["worktree", "add", "-b", "quick-wt", &worktree.to_string_lossy()]);
+        let worktree_sub = worktree.join("nested/dir");
+        fs::create_dir_all(&worktree_sub).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        assert!(quick_has_no_linked_worktree(main));
+        assert!(quick_has_no_linked_worktree(&sub));
+        assert!(quick_has_no_linked_worktree(outside.path()));
+        assert!(!quick_has_no_linked_worktree(&worktree));
+        assert!(!quick_has_no_linked_worktree(&worktree_sub));
+        assert!(!quick_has_no_linked_worktree(Path::new("relative/path")));
+
+        let session = test_session(Some(main.to_owned()), vec![completed(0)]);
+        save_for_turn_repos_in(tmp.path(), &[sub], &Location::Native, &session.id, || {
+            panic!("non-worktree single repo should not compute turn number");
+        });
+
+        save_for_turn_repos_in(tmp.path(), &[worktree.clone()], &Location::Native, &session.id, || Ok(0));
+        let first_ref = repo_ref_name(&session.id, 0, false);
+        assert!(git(&worktree, &["rev-parse", "--verify", &first_ref]).is_ok());
+
+        // Overwrite existing ref on failure should delete stale ref.
+        let info = inspect_repo(&worktree).unwrap().unwrap();
+        let blocker = info.git_dir.join("hisyocode-untracked-index");
+        let _ = fs::remove_file(&blocker);
+        fs::create_dir_all(&blocker).unwrap();
+        assert!(save_turn_ref_for_turn(&info.root, &info.git_dir, first_ref.clone(), "retry".into()).is_err());
+        fs::remove_dir_all(&blocker).unwrap();
+        assert!(git(&worktree, &["rev-parse", "--verify", &first_ref]).is_err());
     }
 }

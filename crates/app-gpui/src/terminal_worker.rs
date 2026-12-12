@@ -82,7 +82,7 @@ pub(super) enum Command {
 }
 
 #[derive(Default)]
-pub(super) struct Wakeup(Mutex<WakeupState>);
+pub(crate) struct Wakeup(Mutex<WakeupState>);
 
 #[derive(Default)]
 struct WakeupState {
@@ -92,7 +92,7 @@ struct WakeupState {
 }
 
 impl Wakeup {
-    fn signal(&self, closed: bool) {
+    pub(crate) fn signal(&self, closed: bool) {
         let waiter = {
             let mut state = self.0.lock().unwrap();
             state.posted = true;

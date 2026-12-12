@@ -2585,7 +2585,7 @@ mod tests {
             assert_eq!(root.displayed_key().as_ref(), Some(&primary));
             assert_eq!(root.saved_thread_permission(&primary), None);
             assert_eq!(root.saved_thread_permission(&key), Some(PermissionMode::AutoReview));
-            root.remote_job.take().unwrap()().unwrap()(root).unwrap();
+            root.take_remote_job().unwrap()().unwrap()(root).unwrap();
         });
         let request = requests.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(request.method, "agent.setPermissionMode");
@@ -2913,13 +2913,13 @@ mod tests {
         root.update(cx, |root, _| {
             assert!(root.local_jobs.is_empty());
             assert_eq!(root.conversation_draft(&key), PromptStash::default());
-            root.remote_job.take().unwrap()().unwrap()(root).unwrap();
+            root.take_remote_job().unwrap()().unwrap()(root).unwrap();
             assert_eq!(root.conversation_draft(&key).draft, "one shared draft");
 
             root.remote_busy = false;
             root.dispatch("composer.send").unwrap();
             root.composer.set_draft("new input");
-            root.remote_job.take().unwrap()().unwrap()(root).unwrap();
+            root.take_remote_job().unwrap()().unwrap()(root).unwrap();
             assert_eq!(root.conversation_draft(&key).draft, "new input");
         });
     }
@@ -3074,7 +3074,7 @@ mod tests {
             cx.run_until_parked();
             root.update(cx, |root, cx| {
                 assert_eq!(root.conversation_draft(&key), PromptStash::default());
-                root.remote_job.take().unwrap()().unwrap()(root).unwrap();
+                root.take_remote_job().unwrap()().unwrap()(root).unwrap();
                 root.remote_busy = false;
                 assert_eq!(root.composer.draft, "main draft");
                 assert_eq!(root.conversation_draft(&key).draft, expected);
@@ -3421,7 +3421,7 @@ mod tests {
     #[gpui::test]
     fn failed_companion_remote_send_restores_text_attachments_and_reply(cx: &mut TestAppContext) {
         let (origin, requests, server) = remote_rpc_fixture(vec![Some("send rejected")]);
-        let (mut remote, _, key) = remote_fixture_at(origin);
+        let (remote, _, key) = remote_fixture_at(origin);
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("note.txt");
         std::fs::write(&path, "attachment").unwrap();
@@ -3676,5 +3676,197 @@ mod tests {
             i18n::format_error(en, "別ウィンドウを開けませんでした: test"),
             "Could not open a separate window: test"
         );
+    }
+
+    #[gpui::test]
+    fn remote_sends_allow_concurrent_threads_and_same_thread_followup_with_optimistic_pending(
+        cx: &mut TestAppContext,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        fn accept_http(listener: &TcpListener) -> (std::net::TcpStream, hisyocode_server::RpcRequest) {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        break stream;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "remote RPC did not arrive");
+                        std::thread::yield_now();
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let request: hisyocode_server::RpcRequest = serde_json::from_slice(&body).unwrap();
+            (stream, request)
+        }
+
+        let listener1 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin1 = format!("http://{}", listener1.local_addr().unwrap());
+        let (pc1_entered_tx, pc1_entered_rx) = mpsc::channel();
+        let (pc1_release_tx, pc1_release_rx) = mpsc::channel();
+        let (pc1_req_tx, pc1_req_rx) = mpsc::channel();
+        let server1 = std::thread::spawn(move || {
+            let mut gated = false;
+            let mut send_prompts = 0usize;
+            while send_prompts < 2 {
+                let (mut stream, req) = accept_http(&listener1);
+                let id = req.id.clone();
+                if req.method == "agent.sendPrompt" {
+                    send_prompts += 1;
+                    pc1_req_tx.send(req).unwrap();
+                    if !gated {
+                        gated = true;
+                        pc1_entered_tx.send(()).unwrap();
+                        pc1_release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                }
+                let resp = serde_json::json!({"id": id, "body": {}, "error": null}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let (origin2, pc2_req_rx, server2) = remote_rpc_fixture(vec![Some("送信エラー")]);
+
+        let mut r1 = RemotePanel::new(Remote {
+            id: "pc1".into(), name: "PC 1".into(), origin: origin1, token: "t1".into(), routes: Vec::new(),
+        });
+        r1.state = crate::remote::RemoteState::Connected;
+        let id1 = ThreadId("t1".into());
+        r1.panel.threads.push(ThreadInfo {
+            thread_id: id1.clone(), parent: None, delegated: false, provider: ProviderId("codex".into()),
+            account_profile: None, native_session_id: None, status: SessionStatus::Idle,
+            pending_approvals_count: 0, started_at_ms: 0, location: Location::Native,
+            supports_images: false, prompt_title: Some("Remote 1".into()), available_commands: None, sidebar: None,
+        });
+        let key1 = r1.key(&id1);
+        r1.insert_test_session(id1.clone(), session(&key1.0, "Remote 1", TurnStatus::Completed));
+
+        let mut r2 = RemotePanel::new(Remote {
+            id: "pc2".into(), name: "PC 2".into(), origin: origin2, token: "t2".into(), routes: Vec::new(),
+        });
+        r2.state = crate::remote::RemoteState::Connected;
+        let id2 = ThreadId("t2".into());
+        r2.panel.threads.push(ThreadInfo {
+            thread_id: id2.clone(), parent: None, delegated: false, provider: ProviderId("codex".into()),
+            account_profile: None, native_session_id: None, status: SessionStatus::Idle,
+            pending_approvals_count: 0, started_at_ms: 0, location: Location::Native,
+            supports_images: false, prompt_title: Some("Remote 2".into()), available_commands: None, sidebar: None,
+        });
+        let key2 = r2.key(&id2);
+        r2.insert_test_session(id2.clone(), session(&key2.0, "Remote 2", TurnStatus::Completed));
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.fill.prefs.thread_info.visible = false;
+            root.remotes = vec![r1, r2];
+            root.select_key(&key1);
+            root
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        draw(cx);
+
+        // 1. Send first message on remote 1; verify optimistic pending bubble & draft cleared.
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("first-1");
+            root.dispatch("composer.send").unwrap();
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.pending_prompts[&key1].len(), 1);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("pending-user-message").is_some());
+        pc1_entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let req1 = pc1_req_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(req1.body["parts"][0]["text"], "first-1");
+
+        // 2. While first-1 is blocked on PC 1, send a follow-up to the SAME remote thread AND send to PC 2!
+        view.update(cx, |root, _| {
+            assert_eq!(root.pending_prompts[&key1].len(), 1);
+            root.composer.set_draft("first-2");
+            root.dispatch("composer.send").unwrap();
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.pending_prompts[&key1].len(), 2);
+
+            root.select_key(&key2);
+            root.composer.set_draft("second-1");
+            root.dispatch("composer.send").unwrap();
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.pending_prompts[&key2].len(), 1);
+        });
+        cx.run_until_parked();
+        let req2 = pc2_req_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(req2.body["parts"][0]["text"], "second-1");
+        // first-2 must still wait for first-1 (per-thread FIFO).
+        assert!(pc1_req_rx.try_recv().is_err());
+
+        // PC 2 fails: removes its pending prompt and restores its conversation draft.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            cx.run_until_parked();
+            let done = view.read_with(cx, |root, _| !root.pending_prompts.contains_key(&key2));
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "pc2 failure did not clear pending prompt");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "second-1");
+            assert!(root.thread_errors.contains_key(&key2));
+        });
+
+        // Release PC 1 so first-1 completes and first-2 dispatches automatically in FIFO order.
+        pc1_release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let req1_followup = loop {
+            cx.run_until_parked();
+            match pc1_req_rx.try_recv() {
+                Ok(req) => break req,
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "pc1 followup did not dispatch");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        assert_eq!(req1_followup.body["parts"][0]["text"], "first-2");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            cx.run_until_parked();
+            let settled = view.read_with(cx, |root, _| !root.has_pending_remote_job() && root.remote_sending.is_empty());
+            if settled {
+                break;
+            }
+            assert!(Instant::now() < deadline, "pc1 followup did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        view.read_with(cx, |root, _| {
+            assert!(!root.thread_errors.contains_key(&key1));
+        });
+        server1.join().unwrap();
+        server2.join().unwrap();
     }
 }

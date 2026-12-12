@@ -3019,6 +3019,21 @@ impl RemotePanel {
         self.displays.get(thread).map(|entry| entry.session.as_ref())
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_test_session(&mut self, thread: ThreadId, session: Session) {
+        let plan = crate::session_list::TranscriptPlan::prepare(&session, None);
+        let progress = session.turns.last().filter(|turn| turn.status.is_active())
+            .map(TurnProgress::from_turn);
+        self.displays.insert(thread, Arc::new(RemoteThreadDisplay {
+            session: Arc::new(session),
+            usage: Arc::default(),
+            latest_turn_id: None,
+            progress,
+            plan,
+            activity: None,
+        }));
+    }
+
     pub(super) fn usage_history(&self, thread: &ThreadId) -> Option<Arc<ThreadUsage>> {
         self.displays.get(thread).map(|entry| entry.usage.clone())
     }

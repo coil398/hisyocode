@@ -126,7 +126,7 @@ impl RootView {
         let text = format!("上限に達したため{label}に切り替えました。続けてください。");
         let key = key.clone();
         let now = self.sidebar.now_ms;
-        self.update_queue(move |queue| queue.enqueue(key, &text, now))?;
+        self.enqueue_queue_prompt(key, &text, Vec::new(), now)?;
         self.fill.note(format!("{label}に切り替えました"));
         Ok(())
     }

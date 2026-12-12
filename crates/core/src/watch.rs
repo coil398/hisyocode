@@ -131,22 +131,29 @@ pub fn start_owned_changes(
     }).map_err(std::io::Error::other)?;
     watcher.watch(&watched_root, RecursiveMode::Recursive).map_err(std::io::Error::other)?;
     std::thread::Builder::new().name("hisyocode-watch-owned".into()).spawn(move || {
+        const OWNED_THROTTLE: Duration = Duration::from_millis(100);
+        const OWNED_LEADING_COALESCE: Duration = Duration::from_millis(10);
         let _watcher = watcher;
         if !publish(OwnedChanges { full: true, ..OwnedChanges::default() }) {
             return;
         }
+        let mut last_published: Option<Instant> = None;
         while !worker_stopped.load(Ordering::Acquire) {
             if rx.recv().is_err() || worker_stopped.load(Ordering::Acquire) {
                 return;
             }
+            let wait = last_published.map_or(OWNED_LEADING_COALESCE, |at| {
+                OWNED_THROTTLE.saturating_sub(at.elapsed()).max(OWNED_LEADING_COALESCE)
+            });
             // A nonempty batch already has a wakeup. Only stopping can wake us again here.
-            if rx.recv_timeout(Duration::from_millis(100)) != Err(RecvTimeoutError::Timeout) {
+            if rx.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
                 return;
             }
             let changes = std::mem::take(&mut *pending.lock().unwrap());
             if worker_stopped.load(Ordering::Acquire) || !publish(changes) {
                 return;
             }
+            last_published = Some(Instant::now());
         }
     })?;
     Ok(OwnedEventWatcher { wake, stopped, root })

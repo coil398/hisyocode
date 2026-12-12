@@ -666,7 +666,7 @@ mod tests {
             });
             root.start_work_from_plan().unwrap();
             assert!(plan_doc::load(home.path(), &key).unwrap().unwrap().planning);
-            let finish = root.remote_job.take().unwrap()().unwrap();
+            let finish = root.take_remote_job().unwrap()().unwrap();
             assert!(plan_doc::load(home.path(), &key).unwrap().unwrap().planning);
             finish(&mut root).unwrap();
             server.join().unwrap();

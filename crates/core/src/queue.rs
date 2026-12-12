@@ -150,6 +150,30 @@ impl QueueStore {
         Ok(item)
     }
 
+    pub fn insert_item(&mut self, mut item: QueueItem) -> Result<(), &'static str> {
+        item.text = normalize_text(&item.text, !item.images.is_empty())?;
+        if let Some((existing_key, idx)) = self.locate(&item.id) {
+            let existing = &self.threads[&existing_key].items[idx];
+            if existing.thread == item.thread
+                && existing.text == item.text
+                && existing.images == item.images
+                && existing.created_at == item.created_at
+                && existing.scheduled == item.scheduled
+            {
+                return Ok(());
+            }
+            item.id = format!("q{}", self.next_id);
+            self.next_id = self.next_id.saturating_add(1);
+        } else if let Some(n) = item.id.strip_prefix('q').and_then(|s| s.parse::<u64>().ok()) {
+            self.next_id = self.next_id.max(n.saturating_add(1));
+        }
+        if self.threads.get(&item.thread).is_some_and(|queue| queue.items.len() >= MAX_ITEMS) {
+            return Err("キューは50件まで");
+        }
+        self.threads.entry(item.thread.clone()).or_default().items.push(item);
+        Ok(())
+    }
+
     pub fn edit(&mut self, id: &str, text: &str) -> Result<(), &'static str> {
         self.edit_item(id, text, None)
     }
@@ -982,5 +1006,65 @@ mod tests {
         fs::write(file_dir.path().join(".hisyocode"), b"x").unwrap();
         assert_eq!(store.save(file_dir.path()).unwrap_err(), "queue file");
         assert_eq!(fs::read(file_dir.path().join(".hisyocode")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn insert_item_preserves_id_advances_next_id_and_handles_external_collision() {
+        let thread = ThreadKey("codex/t1".into());
+        let other = ThreadKey("codex/t2".into());
+
+        let mut store = QueueStore::default();
+        let item = QueueItem {
+            id: "q4".into(),
+            thread: thread.clone(),
+            text: "  hello  ".into(),
+            images: Vec::new(),
+            created_at: 10,
+            front: false,
+            scheduled: None,
+        };
+        store.insert_item(item.clone()).unwrap();
+        assert_eq!(store.next_id, 5);
+        assert_eq!(store.list(&thread).len(), 1);
+        assert_eq!(store.list(&thread)[0].id, "q4");
+        assert_eq!(store.list(&thread)[0].text, "hello");
+
+        // Re-inserting an identical item is idempotent.
+        store.insert_item(item).unwrap();
+        assert_eq!(store.list(&thread).len(), 1);
+        assert_eq!(store.next_id, 5);
+
+        // Colliding ID with different content gets a fresh ID without dropping either item.
+        let external = QueueItem {
+            id: "q4".into(),
+            thread: other.clone(),
+            text: "external".into(),
+            images: Vec::new(),
+            created_at: 20,
+            front: false,
+            scheduled: None,
+        };
+        store.insert_item(external).unwrap();
+        assert_eq!(store.next_id, 6);
+        assert_eq!(store.list(&thread)[0].id, "q4");
+        assert_eq!(store.list(&other).len(), 1);
+        assert_eq!(store.list(&other)[0].id, "q5");
+        assert_eq!(store.list(&other)[0].text, "external");
+
+        // Enforces MAX_ITEMS per thread.
+        let mut full = QueueStore::default();
+        for i in 0..MAX_ITEMS {
+            full.enqueue(thread.clone(), &format!("item-{i}"), i as u64).unwrap();
+        }
+        let overflow = QueueItem {
+            id: "q999".into(),
+            thread: thread.clone(),
+            text: "overflow".into(),
+            images: Vec::new(),
+            created_at: 999,
+            front: false,
+            scheduled: None,
+        };
+        assert_eq!(full.insert_item(overflow).unwrap_err(), "キューは50件まで");
     }
 }

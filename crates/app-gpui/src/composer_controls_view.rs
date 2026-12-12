@@ -554,11 +554,11 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let interrupt = !ready && !pending && !self.new_composer() && self.progress_turn().is_some();
-        let (glyph, tooltip, command) = if pending {
-            (Icon::LoaderCircle, "送信中", "composer.send")
-        } else if interrupt {
+        let interrupt = !ready && !self.new_composer() && self.progress_turn().is_some();
+        let (glyph, tooltip, command) = if interrupt {
             (Icon::Square, "止める", "thread.interrupt")
+        } else if pending {
+            (Icon::LoaderCircle, "送信中", "composer.send")
         } else {
             (Icon::ArrowUp, "送信", "composer.send")
         };
@@ -571,11 +571,11 @@ impl RootView {
             .when(!enabled, |button| button.bg(rgb(theme.bg[2])).opacity(1.))
             .tooltip(crate::theme::command_tooltip(self.label(tooltip).into(), command))
             .child(crate::ui::surface_motion(
-                (if pending { "sending" } else if interrupt { "stop" } else { "send" }, usize::from(ready)),
+                (if interrupt { "stop" } else if pending { "sending" } else { "send" }, usize::from(ready)),
                 icon(glyph, SP_4, color), MOTION_FAST, px(0.),
             ))
             .debug_selector(|| "composer-send".into())
-            .when(pending, |button| button.debug_selector(|| "composer-send-pending".into()))
+            .when(pending && !interrupt, |button| button.debug_selector(|| "composer-send-pending".into()))
             .when(ready || interrupt, |button| {
                 button.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                     root.focus_composer();

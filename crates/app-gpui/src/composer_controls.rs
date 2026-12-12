@@ -2677,12 +2677,16 @@ impl RootView {
             let launch_route = remote.launch_route().cloned();
             let remote_id = remote.remote.id.clone();
             self.queue_remote(move || {
-                let thread = agent.start(&provider, params.clone())?;
-                let options = TurnOptions { ultracode, service_tier: params.service_tier,
-                    plan_mode: planning.then_some(true), ..TurnOptions::default() };
-                let sent = LivePanel::send_input_with_options(&agent, &thread, &text, &images, &options);
+                let started = (|| -> Result<_, String> {
+                    let thread = agent.start(&provider, params.clone())?;
+                    let options = TurnOptions { ultracode, service_tier: params.service_tier,
+                        plan_mode: planning.then_some(true), ..TurnOptions::default() };
+                    let sent = LivePanel::send_input_with_options(&agent, &thread, &text, &images, &options);
+                    Ok((thread, sent))
+                })();
                 Ok(Box::new(move |root| {
                     root.fresh_starting = false;
+                    let (thread, sent) = started?;
                     let key = ThreadKey(format!("@{remote_id}:{}", thread.0));
                     let plan_result = if planning { root.inherit_fresh_plan_mode(&key) } else { Ok(()) };
                     root.record_remote_launch_route(key.clone(), launch_route);
@@ -4468,14 +4472,14 @@ mod tests {
         root.open_new_thread().unwrap();
         root.set_fresh_location(Some("pc".into()), Location::Native);
         root.set_fresh_folder("/remote/project".into());
-        assert!(root.remote_job.is_none());
+        assert!(!root.has_pending_remote_job());
         root.type_text("接続先へ送る");
         root.dispatch("composer.send").unwrap();
         assert!(root.fresh_starting);
         // 開始中にもう一度送っても二重には始めず、エラーも出さない。
         root.dispatch("composer.send").unwrap();
         assert!(root.last_error.is_none());
-        let job = root.remote_job.take().unwrap();
+        let job = root.take_remote_job().unwrap();
         job().unwrap()(&mut root).unwrap();
         let [start, send] = server.join().unwrap();
         assert_eq!(start["method"], "agent.start");

@@ -117,6 +117,31 @@ pub(super) struct RefreshState {
     git_busy: bool,
     pub(super) queue_sending: BTreeMap<ThreadKey, PendingQueueSend>,
     queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
+    pub(super) agent_job_wakeup: Option<AgentJobWakeup>,
+}
+
+pub(super) struct AgentJobWakeup(Arc<super::terminal_worker::Wakeup>);
+
+impl AgentJobWakeup {
+    pub(super) fn new(wakeup: Arc<super::terminal_worker::Wakeup>) -> Self {
+        Self(wakeup)
+    }
+
+    pub(super) fn handle(&self) -> Arc<super::terminal_worker::Wakeup> {
+        self.0.clone()
+    }
+}
+
+impl Drop for AgentJobWakeup {
+    fn drop(&mut self) {
+        self.0.signal(true);
+    }
+}
+
+impl RefreshState {
+    pub(super) fn agent_job_wakeup(&self) -> Option<Arc<super::terminal_worker::Wakeup>> {
+        self.agent_job_wakeup.as_ref().map(AgentJobWakeup::handle)
+    }
 }
 
 type PrDelivery = (hisyocode_core::automation::Event, hisyocode_core::automation::PrDelivery);
@@ -178,9 +203,20 @@ impl<T: Send + 'static> ThreadJob<T> {
     pub(super) fn spawn(
         name: &str, work: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Result<Self, String> {
+        Self::spawn_notifying(name, None, work)
+    }
+
+    pub(super) fn spawn_notifying(
+        name: &str,
+        wakeup: Option<Arc<super::terminal_worker::Wakeup>>,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<Self, String> {
         let (done, result) = mpsc::channel();
         std::thread::Builder::new().name(name.into()).spawn(move || {
             let _ = done.send(work());
+            if let Some(wakeup) = wakeup {
+                wakeup.signal(false);
+            }
         }).map_err(|error| error.to_string())?;
         Ok(Self(result))
     }
@@ -913,7 +949,7 @@ impl RootView {
         // アプリを起動し直しても、スレッドに保存した設定で再開する。
         let permission = self.session_permission(&session);
         let options = self.thread_turn_options(key);
-        let job = ThreadJob::spawn("agent.acp.reconnect", move || {
+        let job = ThreadJob::spawn_notifying("agent.acp.reconnect", self.refresh.agent_job_wakeup(), move || {
             let started = std::time::Instant::now();
             let provider = ProviderId(session_list::runtime_name(&session.agent).into());
             let previous = supervisor.start_meta(&id);
@@ -2121,8 +2157,22 @@ impl QueueWrites {
     }
 }
 
+enum QueueSave {
+    Sync(Box<dyn FnOnce(&Path, &mut QueueWrites) + Send>),
+    Async {
+        generation: u64,
+        apply: Box<dyn FnOnce(&mut QueueStore) -> Result<(), &'static str> + Send>,
+        wakeup: Option<Arc<super::terminal_worker::Wakeup>>,
+    },
+    FinishDelivery {
+        generation: u64,
+        item: QueueItem,
+        sent: bool,
+        wakeup: Option<Arc<super::terminal_worker::Wakeup>>,
+    },
+}
+
 enum StateSave {
-    QueueUpdate(Box<dyn FnOnce(&Path, &mut QueueWrites) + Send>),
     Preferences {
         prefs: Box<hisyocode_core::ui_prefs::UiPrefs>,
         settings_revision: u64,
@@ -2135,8 +2185,12 @@ enum StateSave {
 
 pub(super) struct StateWriter {
     sender: Option<mpsc::Sender<StateSave>>,
+    queue_sender: Option<mpsc::Sender<QueueSave>>,
+    queue_updates: mpsc::Receiver<(u64, QueueStore)>,
+    queue_generation: std::cell::Cell<u64>,
     errors: mpsc::Receiver<String>,
     worker: Option<std::thread::JoinHandle<()>>,
+    queue_worker: Option<std::thread::JoinHandle<()>>,
     queue_loaded: bool,
     file_revision: std::cell::Cell<u64>,
 }
@@ -2152,31 +2206,59 @@ impl StateWriter {
         Some(ready)
     }
 
+    pub(super) fn can_write_queue(&self) -> bool {
+        self.queue_loaded && self.queue_sender.is_some()
+    }
+
+    fn next_queue_generation(&self) -> u64 {
+        let next = self.queue_generation.get().wrapping_add(1);
+        self.queue_generation.set(next);
+        next
+    }
+
     pub(super) fn update_queue<T: Send + 'static>(
         &self,
         apply: impl FnOnce(&mut QueueStore) -> Result<T, &'static str> + Send + 'static,
     ) -> Result<(QueueStore, T), &'static str> {
-        let sender = self.sender.as_ref().filter(|_| self.queue_loaded).ok_or("キューを保存できません")?;
-        self.queue_write(sender, move |home, writes| writes.update(home, apply))
+        let sender = self.queue_sender.as_ref().filter(|_| self.queue_loaded).ok_or("キューを保存できません")?;
+        let _ = self.next_queue_generation();
+        let (saved, result) = mpsc::channel();
+        sender.send(QueueSave::Sync(Box::new(move |home, writes| {
+            let _ = saved.send(writes.update(home, apply));
+        }))).map_err(|_| "キューを保存できません")?;
+        result.recv().map_err(|_| "キューを保存できません")?
+    }
+
+    pub(super) fn persist_queue_async(
+        &self,
+        apply: impl FnOnce(&mut QueueStore) -> Result<(), &'static str> + Send + 'static,
+        wakeup: Option<Arc<super::terminal_worker::Wakeup>>,
+    ) -> Result<(), &'static str> {
+        let sender = self.queue_sender.as_ref().filter(|_| self.queue_loaded).ok_or("キューを保存できません")?;
+        let generation = self.next_queue_generation();
+        sender.send(QueueSave::Async { generation, apply: Box::new(apply), wakeup })
+            .map_err(|_| "キューを保存できません")
+    }
+
+    pub(super) fn finish_queue_delivery_async(
+        &self,
+        item: QueueItem,
+        sent: bool,
+        wakeup: Option<Arc<super::terminal_worker::Wakeup>>,
+    ) -> Result<(), &'static str> {
+        let sender = self.queue_sender.as_ref().filter(|_| self.queue_loaded).ok_or("キューを保存できません")?;
+        let generation = self.next_queue_generation();
+        sender.send(QueueSave::FinishDelivery { generation, item, sent, wakeup })
+            .map_err(|_| "キューを保存できません")
     }
 
     pub(super) fn finish_queue_delivery(&self, item: QueueItem, sent: bool) -> Result<QueueStore, &'static str> {
-        let sender = self.sender.as_ref().filter(|_| self.queue_loaded).ok_or("キューを保存できません")?;
-        self.queue_write(sender, move |home, writes| {
-            // Retain the delivery if saving fails so the next write still applies it.
-            writes.deliveries.push((item, sent));
-            writes.update(home, |_| Ok(())).map(|(queue, ())| queue)
-        })
-    }
-
-    fn queue_write<T: Send + 'static>(
-        &self,
-        sender: &mpsc::Sender<StateSave>,
-        operation: impl FnOnce(&Path, &mut QueueWrites) -> Result<T, &'static str> + Send + 'static,
-    ) -> Result<T, &'static str> {
+        let sender = self.queue_sender.as_ref().filter(|_| self.queue_loaded).ok_or("キューを保存できません")?;
+        let _ = self.next_queue_generation();
         let (saved, result) = mpsc::channel();
-        sender.send(StateSave::QueueUpdate(Box::new(move |home, writes| {
-            let _ = saved.send(operation(home, writes));
+        sender.send(QueueSave::Sync(Box::new(move |home, writes| {
+            writes.deliveries.push((item, sent));
+            let _ = saved.send(writes.update(home, |_| Ok(())).map(|(queue, ())| queue));
         }))).map_err(|_| "キューを保存できません")?;
         result.recv().map_err(|_| "キューを保存できません")?
     }
@@ -2184,7 +2266,11 @@ impl StateWriter {
 
 impl Drop for StateWriter {
     fn drop(&mut self) {
+        self.queue_sender.take();
         self.sender.take();
+        if let Some(worker) = self.queue_worker.take() {
+            let _ = worker.join();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -2248,14 +2334,47 @@ impl RootView {
             }
         };
         let (sender, snapshots) = mpsc::channel();
+        let (queue_sender, queue_snapshots) = mpsc::channel();
+        let (queue_updates_tx, queue_updates) = mpsc::channel();
         let (errors, received_errors) = mpsc::channel();
+        let queue_home = home.clone();
+        let queue_errors = errors.clone();
+        let queue_worker = std::thread::spawn(move || {
+            while let Ok(save) = queue_snapshots.recv() {
+                match save {
+                    QueueSave::Sync(apply) => {
+                        let _timer = hisyocode_core::dlog::slow("queue.update");
+                        apply(&queue_home, &mut queue_writes);
+                    }
+                    QueueSave::Async { generation, apply, wakeup } => {
+                        let _timer = hisyocode_core::dlog::slow("queue.update");
+                        match queue_writes.update(&queue_home, apply) {
+                            Ok((queue, ())) => { let _ = queue_updates_tx.send((generation, queue)); }
+                            Err(error) => {
+                                hisyocode_core::dlog::err("queue.update", error);
+                                if error == "queue file" {
+                                    let _ = queue_errors.send("キューを保存できません".into());
+                                }
+                            }
+                        }
+                        if let Some(wakeup) = wakeup { wakeup.signal(false); }
+                    }
+                    QueueSave::FinishDelivery { generation, item, sent, wakeup } => {
+                        let _timer = hisyocode_core::dlog::slow("queue.delivery.save");
+                        // Retain the delivery if saving fails so the next write still applies it.
+                        queue_writes.deliveries.push((item, sent));
+                        match queue_writes.update(&queue_home, |_| Ok(())) {
+                            Ok((queue, ())) => { let _ = queue_updates_tx.send((generation, queue)); }
+                            Err(error) => hisyocode_core::dlog::err("queue.delivery.save", error),
+                        }
+                        if let Some(wakeup) = wakeup { wakeup.signal(false); }
+                    }
+                }
+            }
+        });
         let worker = std::thread::spawn(move || {
             while let Ok(save) = snapshots.recv() {
                 match save {
-                    StateSave::QueueUpdate(apply) => {
-                        let _timer = hisyocode_core::dlog::slow("queue.update");
-                        apply(&home, &mut queue_writes);
-                    }
                     StateSave::Preferences { prefs, saved, settings_revision } => {
                         let result = hisyocode_core::settings_catalog::update(|| {
                             let mut prefs = *prefs;
@@ -2292,8 +2411,12 @@ impl RootView {
         });
         self.state_writer = Some(StateWriter {
             sender: Some(sender),
+            queue_sender: Some(queue_sender),
+            queue_updates,
+            queue_generation: Default::default(),
             errors: received_errors,
             worker: Some(worker),
+            queue_worker: Some(queue_worker),
             queue_loaded,
             file_revision: Default::default(),
         });
@@ -2359,8 +2482,28 @@ impl RootView {
     }
 
     pub(super) fn poll_state_save(&mut self, cx: &mut Context<Self>) {
-        if let Some(error) = self.state_writer.as_ref().and_then(|writer| writer.errors.try_iter().last()) {
+        let (error, queue_update) = match self.state_writer.as_ref() {
+            Some(writer) => {
+                let error = writer.errors.try_iter().last();
+                let queue_update = writer.queue_updates.try_iter().last()
+                    .filter(|(generation, _)| *generation == writer.queue_generation.get())
+                    .map(|(_, queue)| queue);
+                (error, queue_update)
+            }
+            None => (None, None),
+        };
+        let mut changed = false;
+        if let Some(error) = error {
             self.last_error = Some(error);
+            changed = true;
+        }
+        if let Some(queue) = queue_update {
+            if self.queue != queue {
+                self.queue = queue;
+                changed = true;
+            }
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -2799,6 +2942,7 @@ impl RootView {
     pub(super) fn thread_send_pending(&self, key: &ThreadKey) -> bool {
         self.sending_threads.contains_key(key)
             || self.refresh.queue_sending.contains_key(key)
+            || self.queued_local_sends.contains_key(key)
     }
 
     pub(super) fn poll_thread_send(&mut self, key: &ThreadKey) -> Option<bool> {
@@ -2807,6 +2951,7 @@ impl RootView {
             let accepted = result.is_ok();
             let send = self.sending_threads.remove(key).unwrap();
             self.finish_composer_send(key.clone(), send, result);
+            self.start_next_queued_local_send(key);
             return Some(accepted);
         }
         let result = self.refresh.queue_sending.get(key)?.job.poll()?;
@@ -2816,6 +2961,7 @@ impl RootView {
             self.remove_pending_prompt(key, send.pending);
         }
         self.finish_queue_delivery(send.item, result);
+        self.start_next_queued_local_send(key);
         Some(succeeded)
     }
 
@@ -2897,7 +3043,7 @@ impl RootView {
         }
         if !scheduled.is_empty() {
             changed = self.update_queue(move |queue| {
-                queue.auto_resume.extend(scheduled);
+                queue.auto_resume.extend(scheduled.clone());
                 Ok(())
             }).is_ok();
         }
@@ -2924,23 +3070,44 @@ impl RootView {
             } else {
                 None
             };
+            if self.state_writer.as_ref().is_some_and(|writer| !writer.can_write_queue()) {
+                continue;
+            }
             let queue_key = key.clone();
-            let Ok((id, result)) = self.update_queue(move |queue| {
-                let (id, result) = if let Some(disposition) = disposition {
-                    (None, disposition)
+            let mut created_item = None;
+            let mut resumed = false;
+            let (id, result) = if let Some(disposition) = disposition {
+                (None, disposition)
+            } else {
+                let existing = self.queue.threads.get(&queue_key).and_then(|thread| thread.items.first().cloned());
+                let (id, result) = if let Some(head) = existing {
+                    (head.id, "queued_prompt")
                 } else {
-                    let head = queue.threads.get(&queue_key).and_then(|thread| thread.items.first());
-                    let (id, result) = if let Some(head) = head {
-                        (head.id.clone(), "queued_prompt")
-                    } else {
-                        (queue.enqueue(queue_key.clone(), "続き", now_ms)?.id, "queued_continue")
-                    };
-                    queue.resume(&queue_key);
-                    (Some(id), result)
+                    let Ok(item) = self.queue.enqueue(queue_key.clone(), "続き", now_ms) else { continue };
+                    let id = item.id.clone();
+                    created_item = Some(item);
+                    (id, "queued_continue")
                 };
-                queue.auto_resume.remove(&queue_key);
-                Ok((id, result))
-            }) else { continue };
+                self.queue.resume(&queue_key);
+                resumed = true;
+                (Some(id), result)
+            };
+            self.queue.auto_resume.remove(&queue_key);
+            if let Some(writer) = &self.state_writer {
+                let persist_key = queue_key;
+                if let Err(error) = writer.persist_queue_async(move |queue| {
+                    if let Some(item) = created_item {
+                        queue.insert_item(item)?;
+                    }
+                    if resumed {
+                        queue.resume(&persist_key);
+                    }
+                    queue.auto_resume.remove(&persist_key);
+                    Ok(())
+                }, self.refresh.agent_job_wakeup()) {
+                    hisyocode_core::dlog::err("queue.update", error);
+                }
+            }
             if let Some(id) = id {
                 self.auto_resume_queue_head.insert(key.clone(), id);
             }
@@ -3095,7 +3262,7 @@ impl RootView {
                 }
                 let steer = action == QueueSendAction::Steer;
                 let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images, item.front)).flatten();
-                (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item, action)), pending)
+                (ThreadJob::spawn_notifying("queue.force", self.refresh.agent_job_wakeup(), move || force_queued_prompt(&supervisor, &thread, &item, action)), pending)
             }
             target => {
                 let running = matches!(target, QueueTarget::Running(_));
@@ -3159,7 +3326,7 @@ impl RootView {
                     let session = session.map(|session| self.active_switch_session(session));
                     let cutoff = if running { None } else { self.cache_compact_cutoff(session, &item.text) };
                     let (text, images) = (item.text.clone(), item.images.clone());
-                    ThreadJob::spawn("queue.send", move || {
+                    ThreadJob::spawn_notifying("queue.send", self.refresh.agent_job_wakeup(), move || {
                         target.send(client.as_ref(), &text, &images, options, cutoff, "queue_send", scheduled_send)
                             .map(|(_, compact_error)| QueueDelivery::Sent(compact_error))
                     })
@@ -3188,7 +3355,7 @@ pub(super) fn wait_agent_jobs(root: &mut RootView) {
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while !root.sending_threads.is_empty() || !root.refresh.reconnecting.is_empty()
-        || !root.refresh.queue_sending.is_empty()
+        || !root.refresh.queue_sending.is_empty() || !root.queued_local_sends.is_empty()
     {
         // Tests can inspect completed jobs before explicitly driving the next queue item.
         root.collect_agent_jobs();
@@ -4681,6 +4848,155 @@ mod queue_tests {
         assert_eq!(root.shown_error().map(String::as_str), Some("全体のエラー"));
         root.dismiss_shown_error();
         assert!(root.shown_error().is_none());
+    }
+
+    #[gpui::test]
+    fn thread_job_spawn_notifying_wakes_poll_immediately(cx: &mut gpui::TestAppContext) {
+        let wakeup = Arc::new(super::super::terminal_worker::Wakeup::default());
+        let waiter = wakeup.clone();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_flag = finished.clone();
+        let (release, gate) = mpsc::channel::<()>();
+        let job = ThreadJob::spawn_notifying("test.wakeup", Some(wakeup), move || {
+            let _ = gate.recv();
+            Ok(42usize)
+        }).unwrap();
+        cx.spawn(async move |_| {
+            assert!(waiter.wait().await);
+            done_flag.store(true, std::sync::atomic::Ordering::Release);
+        }).detach();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !finished.load(std::sync::atomic::Ordering::Acquire) {
+            cx.run_until_parked();
+            assert!(Instant::now() < deadline, "wakeup did not fire");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(job.poll(), Some(Ok(42)));
+    }
+
+    #[test]
+    fn dedicated_queue_worker_saves_without_waiting_for_blocked_file_worker() {
+        let home = tempfile::tempdir().unwrap();
+        let mut root = RootView::new();
+        root.start_state_writer(home.path().to_owned());
+        let (entered, file_started) = mpsc::channel::<()>();
+        let (release, file_gate) = mpsc::channel::<()>();
+        root.save_state_file("test.stall", move || {
+            let _ = entered.send(());
+            let _ = file_gate.recv();
+            Ok(())
+        }).unwrap();
+        file_started.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let key = ThreadKey("codex/nonblock-queue".into());
+        let started = Instant::now();
+        let first = root.enqueue_queue_prompt(key.clone(), "first non-blocking", Vec::new(), 1).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(root.queue.list(&key), [first]);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if QueueStore::load(home.path()).unwrap().list(&key).len() == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "dedicated queue worker did not save while file worker was stalled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        root.enqueue_queue_prompt(key.clone(), "second non-blocking", Vec::new(), 2).unwrap();
+        release.send(()).unwrap();
+        drop(root);
+        let saved = QueueStore::load(home.path()).unwrap();
+        assert_eq!(saved.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), [
+            "first non-blocking",
+            "second non-blocking",
+        ]);
+    }
+
+    #[test]
+    fn just_do_and_schedule_local_send_do_not_block_when_send_is_pending() {
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        resume(&root);
+        let (release, gate) = mpsc::channel::<()>();
+        root.sending_threads.insert(key.clone(), ComposerSend {
+            job: ThreadJob::spawn("test.blocked.send", move || {
+                let _ = gate.recv();
+                Ok((super::super::AcceptedPrompt { text: "first".into(), at: Instant::now() }, None))
+            }).unwrap(),
+            draft: None,
+            pending: None,
+            open_new: false,
+            diff_prompt: None,
+        });
+        assert!(root.thread_send_pending(&key));
+
+        root.dispatch("composer.justDo").unwrap();
+        assert_eq!(
+            root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+            ["確認はいらない。止まったところからそのまま進めて"],
+        );
+        root.queue.remove(&root.queue.list(&key)[0].id.clone()).unwrap();
+
+        root.composer.set_draft(MESSAGE);
+        root.schedule_local_send(MESSAGE.into(), Vec::new(), false, None, false).unwrap();
+        assert!(root.composer.draft.is_empty());
+        assert_eq!(root.queued_local_sends.get(&key).map(VecDeque::len), Some(1));
+        assert!(root.pending_prompts.contains_key(&key));
+
+        release.send(()).unwrap();
+        wait_agent_jobs(&mut root);
+        assert!(root.queued_local_sends.is_empty());
+        assert!(!root.thread_send_pending(&key));
+        expect_prompt(&events);
+    }
+
+    #[gpui::test]
+    fn composer_shows_clickable_stop_button_while_running_even_when_send_pending(cx: &mut gpui::TestAppContext) {
+        let mut script = FakeScript::new("running-stop");
+        script.provider_id = Some("codex".into());
+        script.capabilities.interrupt = true;
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events: vec![AgentEvent::TurnStarted { turn_id: "active-turn".into() }],
+        });
+        let mut live = LivePanel::fake(script);
+        live.cwd = "/tmp/example".into();
+        let thread = live.start().unwrap();
+        let supervisor = live.supervisor_handle().unwrap();
+        let (tx, events) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |record| { let _ = tx.send(record.event.clone()); }));
+        supervisor.send(&thread, "working").unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::TurnStarted { .. }));
+        live.refresh();
+
+        let session = super::super::test_session(&thread.0, "Running stop", TurnStatus::Running);
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.live = live;
+        root.list.select(0);
+        let (release, gate) = mpsc::channel::<()>();
+        root.sending_threads.insert(key.clone(), ComposerSend {
+            job: ThreadJob::spawn("test.pending", move || {
+                let _ = gate.recv();
+                Ok((super::super::AcceptedPrompt { text: "sent".into(), at: Instant::now() }, None))
+            }).unwrap(),
+            draft: None,
+            pending: None,
+            open_new: false,
+            diff_prompt: None,
+        });
+
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("composer-send-pending").is_none());
+        let button = cx.debug_bounds("composer-send").unwrap();
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert!(root.thread_controls.contains_key(&(thread.0.clone(), false)));
+        });
+        let _ = release.send(());
     }
 }
 

@@ -97,6 +97,16 @@ struct ComposerSend {
     diff_prompt: Option<DiffPromptBatch>,
 }
 
+struct QueuedLocalSend {
+    text: String,
+    images: Vec<std::path::PathBuf>,
+    open_new: bool,
+    diff_prompt: Option<DiffPromptBatch>,
+    draft: Option<PromptStash>,
+    pending: Option<usize>,
+    options: TurnOptions,
+}
+
 struct AcceptedPrompt {
     text: String,
     at: Instant,
@@ -762,7 +772,9 @@ pub struct RootView {
     pub(crate) remote_selected: Option<(String, ThreadId)>,
     pub(crate) hermes: hermes::HermesPanel,
     pub(crate) plugins: plugins_ui::PluginsPanel,
-    remote_job: Option<RemoteJob>,
+    remote_jobs: VecDeque<RemoteJob>,
+    remote_send_queues: BTreeMap<ThreadKey, VecDeque<RemoteJob>>,
+    remote_sending: BTreeSet<ThreadKey>,
     send_job_context: Option<(gpui::WeakEntity<Self>, gpui::AsyncApp)>,
     pub(crate) archived_worktrees: BTreeMap<String, ArchivedWorktree>,
     archived_worktree_previews: BTreeMap<ThreadKey, std::path::PathBuf>,
@@ -778,6 +790,7 @@ pub struct RootView {
     pending_merge_project: Option<ProjectDirectory>,
     pending_child_worktree: Option<ProjectDirectory>,
     sending_threads: BTreeMap<ThreadKey, ComposerSend>,
+    queued_local_sends: BTreeMap<ThreadKey, VecDeque<QueuedLocalSend>>,
     recent_sent_prompts: BTreeMap<ThreadKey, AcceptedPrompt>,
     pending_prompts: BTreeMap<ThreadKey, Vec<PendingPrompt>>,
     next_pending_prompt: usize,
@@ -1205,7 +1218,9 @@ impl RootView {
             remote_selected: None,
             hermes: hermes::HermesPanel::new(),
             plugins: plugins_ui::PluginsPanel::new(),
-            remote_job: None,
+            remote_jobs: VecDeque::new(),
+            remote_send_queues: BTreeMap::new(),
+            remote_sending: BTreeSet::new(),
             send_job_context: None,
             archived_worktrees: BTreeMap::new(),
             archived_worktree_previews: BTreeMap::new(),
@@ -1221,6 +1236,7 @@ impl RootView {
             pending_merge_project: None,
             pending_child_worktree: None,
             sending_threads: BTreeMap::new(),
+            queued_local_sends: BTreeMap::new(),
             recent_sent_prompts: BTreeMap::new(),
             pending_prompts: BTreeMap::new(),
             next_pending_prompt: 0,
@@ -3215,6 +3231,9 @@ impl RootView {
             self.focus_composer();
         }
         self.refresh_find();
+        if self.desktop_services {
+            self.wake_send_jobs(Self::drive_selected_reconnect);
+        }
     }
 
     pub fn open_deep_link(&mut self, raw: &str) -> Result<(), String> {
@@ -4052,30 +4071,41 @@ impl RootView {
             let options = self.composer_turn_options();
             let selected = self.displayed_key();
             let cutoff = self.cache_compact_cutoff(remote.session(&thread), &text);
-            self.queue_thread_remote(selected.clone(), move || {
-                let compact_error = LivePanel::send_existing_input(&agent, &thread, &text, &[], &options, cutoff, None)?;
+            let pending = selected.as_ref().and_then(|key| self.show_pending_prompt(key, &text, &[], false));
+            let error_key = selected.clone();
+            self.enqueue_remote_thread_send(selected.clone(), move || {
+                let result = LivePanel::send_existing_input(&agent, &thread, &text, &[], &options, cutoff, None);
                 Ok(Box::new(move |root| {
-                    if let Some(key) = &selected {
-                        root.thread_errors.remove(key);
-                        root.recent_sent_prompts.insert(key.clone(), AcceptedPrompt { text, at: Instant::now() });
+                    match result {
+                        Ok(compact_error) => {
+                            if let Some(key) = &selected {
+                                root.thread_errors.remove(key);
+                                root.recent_sent_prompts.insert(key.clone(), AcceptedPrompt { text, at: Instant::now() });
+                            }
+                            if let Some(error) = compact_error.filter(|_| root.displayed_key() == selected) {
+                                root.fill.note(error);
+                            }
+                            if root.displayed_key() == selected {
+                                root.fill.announce(hisyocode_core::announce::sent());
+                            }
+                            Ok(())
+                        }
+                        Err(error) => {
+                            if let Some(key) = &error_key {
+                                root.remove_pending_prompt(key, pending);
+                            }
+                            root.thread_failed(error_key, error)
+                        }
                     }
-                    if let Some(error) = compact_error.filter(|_| root.displayed_key() == selected) {
-                        root.fill.note(error);
-                    }
-                    if root.displayed_key() == selected {
-                        root.fill.announce(hisyocode_core::announce::sent());
-                    }
-                    Ok(())
                 }))
             })?;
-            self.wake_send_jobs(Self::drive_remote_job);
             return Ok(());
         }
 
         let key = self.selected_key().ok_or("この会話には送信できません")?;
-        if self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key) {
+        if self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key) || self.thread_send_pending(&key) {
             let now = self.sidebar.now_ms;
-            let item = self.update_queue(move |queue| queue.enqueue_prompt(key, JUST_DO_PROMPT, Vec::new(), now))?;
+            let item = self.enqueue_queue_prompt(key, JUST_DO_PROMPT, Vec::new(), now)?;
             self.queue_selected = Some(item.id);
             self.fill.announce(hisyocode_core::announce::sent());
             return Ok(());
@@ -4277,7 +4307,9 @@ impl RootView {
             return self.send_goal_action(action, false, None);
         }
         let waiting = self.selected_key().is_some_and(|key| {
-            self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key)
+            self.refresh.reconnecting.contains_key(&key)
+                || self.fresh_launch_waiting(&key)
+                || self.thread_send_pending(&key)
         });
         let busy = self.is_selected_busy();
         if !busy && !waiting {
@@ -4299,7 +4331,7 @@ impl RootView {
         }
         let key = self.queue_key().ok_or("未選択")?;
         let now = self.sidebar.now_ms;
-        let item = self.update_queue(move |queue| queue.enqueue_prompt(key, &text, images, now))?;
+        let item = self.enqueue_queue_prompt(key, &text, images, now)?;
         self.composer.take_sent()?;
         self.queue_selected = Some(item.id);
         self.queue_interrupt_and_send()
@@ -4325,24 +4357,20 @@ impl RootView {
             draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone(),
         });
         if !preserve_composer { self.composer.take_sent()?; }
-        self.serial_command("composer.steer", move || {
-            match supervisor.steer_prompt(&thread, &parts) {
-                Ok(()) => Ok(true),
-                Err(hisyocode_core::agent::AgentError::Unsupported { op }) if op == "steer" => Ok(false),
-                Err(error) => Err(error.to_string()),
-            }
-        }, move |root, result| {
+        let pending = self.show_pending_prompt(&key, &text, &images, false);
+        let error_key = key.clone();
+        let complete = move |root: &mut Self, result: Result<bool, String>| -> Result<(), String> {
             let selected = root.displayed_key().as_ref() == Some(&key);
             match result {
                 Ok(true) => {
-                    root.show_pending_prompt(&key, &text, &images, false);
                     root.thread_errors.remove(&key);
                     root.recent_sent_prompts.insert(key, AcceptedPrompt { text, at: Instant::now() });
                 }
                 Ok(false) => {
+                    root.remove_pending_prompt(&key, pending);
                     let queue_key = key.clone();
                     let now = root.sidebar.now_ms;
-                    let item = match root.update_queue(move |queue| queue.enqueue_prompt(queue_key, &text, images, now)) {
+                    let item = match root.enqueue_queue_prompt(queue_key, &text, images, now) {
                         Ok(item) => item,
                         Err(error) => {
                             match draft {
@@ -4355,6 +4383,7 @@ impl RootView {
                     if selected { root.queue_selected = Some(item.id.clone()); }
                 }
                 Err(error) => {
+                    root.remove_pending_prompt(&key, pending);
                     match draft {
                         Some(draft) => root.recover_failed_send(key, draft, error.clone()),
                         None => { root.thread_failed(Some(key), error.clone())?; }
@@ -4369,9 +4398,53 @@ impl RootView {
                 root.fill.announce(hisyocode_core::announce::sent());
             }
             Ok(())
-        })?;
-        self.wake_send_jobs(Self::drive_manual_jobs);
-        Ok(())
+        };
+        if self.desktop_services {
+            self.local_jobs.push(("composer.steer", Box::new(move || {
+                let result = match supervisor.steer_prompt(&thread, &parts) {
+                    Ok(()) => Ok(true),
+                    Err(hisyocode_core::agent::AgentError::Unsupported { op }) if op == "steer" => Ok(false),
+                    Err(error) => Err(error.to_string()),
+                };
+                Ok(Box::new(move |root| {
+                    complete(root, result).or_else(|error| root.thread_failed(Some(error_key), error))
+                }))
+            })));
+            self.wake_send_jobs(Self::drive_local_jobs);
+            Ok(())
+        } else {
+            let result = match supervisor.steer_prompt(&thread, &parts) {
+                Ok(()) => Ok(true),
+                Err(hisyocode_core::agent::AgentError::Unsupported { op }) if op == "steer" => Ok(false),
+                Err(error) => Err(error.to_string()),
+            };
+            complete(self, result)
+        }
+    }
+
+    fn spawn_composer_send(
+        &self,
+        key: &ThreadKey,
+        target: LocalSendTarget,
+        text: String,
+        images: Vec<std::path::PathBuf>,
+        mut options: TurnOptions,
+        cutoff: Option<u64>,
+        send_id: Option<String>,
+    ) -> Result<refresh::ThreadJob<(AcceptedPrompt, Option<String>)>, String> {
+        let client = self.live.client();
+        options.send_id = send_id;
+        let send_key = key.clone();
+        refresh::ThreadJob::spawn_notifying("supervisor.send", self.refresh.agent_job_wakeup(), move || {
+            let started = Instant::now();
+            let result = target.send(client.as_ref(), &text, &images, options, cutoff, "composer_send", false);
+            let accepted_at = Instant::now();
+            hisyocode_core::dlog::kv("operation.done", &[
+                ("span", "supervisor.send"), ("ms", &(accepted_at - started).as_millis().to_string()),
+                ("thread", &send_key.0), ("result", if result.is_ok() { "sent" } else { "failed" }),
+            ]);
+            result.map(|(_, compact_error)| (AcceptedPrompt { text, at: accepted_at }, compact_error))
+        })
     }
 
     fn schedule_local_send(
@@ -4383,12 +4456,6 @@ impl RootView {
         }
         let key = self.selected_key().ok_or("未選択")?;
         let target = self.local_send_target(&text, false)?;
-        let session = self.list.selected_session().map(|session| self.active_switch_session(session));
-        let cutoff = self.cache_compact_cutoff(session, &text);
-        if self.thread_send_pending(&key) {
-            return Err("送信中".into());
-        }
-        let client = self.live.client();
         let mut options = self.composer_turn_options();
         let draft = if diff_prompt.is_none() && !preserve_composer {
             let draft = PromptStash {
@@ -4401,19 +4468,17 @@ impl RootView {
             None
         };
         let pending = self.show_pending_prompt(&key, &text, &images, false);
-        options.send_id = self.track_pending_send(&key, pending);
-        let send_key = key.clone();
-        let job = refresh::ThreadJob::spawn("supervisor.send", move || {
-            let started = Instant::now();
-            let result = target.send(client.as_ref(), &text, &images, options, cutoff, "composer_send", false);
-            let accepted_at = Instant::now();
-            hisyocode_core::dlog::kv("operation.done", &[
-                ("span", "supervisor.send"), ("ms", &(accepted_at - started).as_millis().to_string()),
-                ("thread", &send_key.0), ("result", if result.is_ok() { "sent" } else { "failed" }),
-            ]);
-            result.map(|(_, compact_error)| (AcceptedPrompt { text, at: accepted_at }, compact_error))
-        });
-        let job = match job {
+        if self.thread_send_pending(&key) {
+            self.queued_local_sends.entry(key).or_default().push_back(QueuedLocalSend {
+                text, images, open_new, diff_prompt, draft, pending, options,
+            });
+            return Ok(());
+        }
+        let session = self.list.selected_session().map(|session| self.active_switch_session(session));
+        let cutoff = self.cache_compact_cutoff(session, &text);
+        let send_id = self.track_pending_send(&key, pending);
+        options.send_id = send_id.clone();
+        let job = match self.spawn_composer_send(&key, target, text, images, options, cutoff, send_id) {
             Ok(job) => job,
             Err(error) => {
                 self.remove_pending_prompt(&key, pending);
@@ -4423,6 +4488,55 @@ impl RootView {
         };
         self.sending_threads.insert(key, ComposerSend { job, draft, pending, open_new, diff_prompt });
         Ok(())
+    }
+
+    pub(super) fn start_next_queued_local_send(&mut self, key: &ThreadKey) {
+        while !self.sending_threads.contains_key(key) && !self.refresh.queue_sending.contains_key(key) {
+            let Some(mut queued) = self.queued_local_sends.get_mut(key).and_then(VecDeque::pop_front) else {
+                self.queued_local_sends.remove(key);
+                return;
+            };
+            if self.queued_local_sends.get(key).is_some_and(VecDeque::is_empty) {
+                self.queued_local_sends.remove(key);
+            }
+            let target = if self.project_git.switching {
+                Err("ブランチを切り替え中".into())
+            } else {
+                self.local_send_target_for(key, &queued.text, false)
+            };
+            let session = self.list.index_of(key)
+                .map(|index| self.active_switch_session(&self.list.sessions[index]));
+            let cutoff = self.cache_compact_cutoff(session, &queued.text);
+            let send_id = self.track_pending_send(key, queued.pending);
+            queued.options.send_id = send_id.clone();
+            let job = target.and_then(|target| {
+                self.spawn_composer_send(
+                    key, target, queued.text, queued.images, queued.options, cutoff, send_id,
+                )
+            });
+            match job {
+                Ok(job) => {
+                    self.sending_threads.insert(key.clone(), ComposerSend {
+                        job, draft: queued.draft, pending: queued.pending,
+                        open_new: queued.open_new, diff_prompt: queued.diff_prompt,
+                    });
+                    return;
+                }
+                Err(error) => {
+                    self.remove_pending_prompt(key, queued.pending);
+                    if let Some(draft) = queued.draft {
+                        self.recover_failed_send(key.clone(), draft, error);
+                    } else if let Some(batch) = queued.diff_prompt {
+                        batch.log_result("failed");
+                        if let Err(error) = self.thread_failed(Some(key.clone()), error) {
+                            self.last_error = Some(error);
+                        }
+                    } else if let Err(error) = self.thread_failed(Some(key.clone()), error) {
+                        self.last_error = Some(error);
+                    }
+                }
+            }
+        }
     }
 
     fn finish_composer_send(
@@ -4547,7 +4661,25 @@ impl RootView {
     }
 
     fn local_send_target(&self, text: &str, scheduled: bool) -> Result<LocalSendTarget, String> {
+        if let Some(key) = self.selected_key() {
+            return self.local_send_target_for(&key, text, scheduled);
+        }
         let session = self.list.selected_session();
+        let slash_command = !scheduled && parse_slash(text).is_some();
+        if let Some((thread, status)) = self.local_thread_state(session) {
+            if !status.is_exited() {
+                return Ok(self.active_send_target(&ThreadKey(thread.0.clone()), thread));
+            }
+        }
+        let session = session.ok_or("未選択")?;
+        if slash_command {
+            return Err("この操作は起動中のプロバイダーにだけ送れます".into());
+        }
+        Ok(self.saved_send_target(session))
+    }
+
+    fn local_send_target_for(&self, key: &ThreadKey, text: &str, scheduled: bool) -> Result<LocalSendTarget, String> {
+        let session = self.list.index_of(key).map(|index| &self.list.sessions[index]);
         let slash_command = !scheduled && parse_slash(text).is_some();
         if let Some(session) = session {
             if threads::is_deleted(self.sidebar.store.threads.get(&ThreadKey::of(session))) {
@@ -4555,16 +4687,16 @@ impl RootView {
             }
         }
         if let Some(session) = session {
-            if let Some(pending) = self.pending_provider_switch().filter(|_| !slash_command) {
+            if let Some(pending) = self.pending_provider_switch_for(key).filter(|_| !slash_command) {
                 return self.provider_switch_target(session, pending);
             }
         }
-        if self.selected_key().is_some_and(|key| self.refresh.reconnecting.contains_key(&key)) {
+        if self.refresh.reconnecting.contains_key(key) {
             return Err("再接続中".into());
         }
         if let Some((thread, status)) = self.local_thread_state(session) {
             if !status.is_exited() {
-                return Ok(self.active_send_target(&session.map_or_else(|| ThreadKey(thread.0.clone()), |session| self.active_switch_key(&ThreadKey::of(session)).clone()), thread));
+                return Ok(self.active_send_target(&session.map_or_else(|| key.clone(), |session| self.active_switch_key(&ThreadKey::of(session)).clone()), thread));
             }
         }
         let session = session.ok_or("未選択")?;
@@ -4653,25 +4785,60 @@ impl RootView {
         }
         let now = self.sidebar.now_ms;
         let text = text.to_owned();
-        let item = self.update_queue(move |queue| queue.enqueue_prompt(key, &text, images, now))?;
+        let item = self.enqueue_queue_prompt(key, &text, images, now)?;
         self.composer.take_sent()?;
         self.queue_selected = Some(item.id);
         Ok(true)
     }
 
+    pub(super) fn enqueue_queue_prompt(
+        &mut self,
+        key: ThreadKey,
+        text: &str,
+        images: Vec<std::path::PathBuf>,
+        now: u64,
+    ) -> Result<QueueItem, &'static str> {
+        let _span = ui_diagnostics::span("queue.save");
+        if let Some(writer) = &self.state_writer {
+            if !writer.can_write_queue() {
+                hisyocode_core::dlog::err("queue.update", "キューを保存できません");
+                return Err("キューを保存できません");
+            }
+        }
+        let item = self.queue.enqueue_prompt(key, text, images, now)?;
+        if let Some(writer) = &self.state_writer {
+            let persisted = item.clone();
+            if let Err(error) = writer.persist_queue_async(
+                move |queue| queue.insert_item(persisted),
+                self.refresh.agent_job_wakeup(),
+            ) {
+                hisyocode_core::dlog::err("queue.update", error);
+            }
+        }
+        Ok(item)
+    }
+
     fn update_queue<T: Send + 'static>(
         &mut self,
-        apply: impl FnOnce(&mut QueueStore) -> Result<T, &'static str> + Send + 'static,
+        apply: impl Fn(&mut QueueStore) -> Result<T, &'static str> + Send + 'static,
     ) -> Result<T, &'static str> {
         let _span = ui_diagnostics::span("queue.save");
-        let Some(writer) = &self.state_writer else {
-            return apply(&mut self.queue);
-        };
-        let (queue, result) = writer.update_queue(apply).inspect_err(|error| {
-            hisyocode_core::dlog::err("queue.update", error);
-        })?;
-        self.queue = queue;
-        Ok(result)
+        if let Some(writer) = &self.state_writer {
+            if !writer.can_write_queue() {
+                hisyocode_core::dlog::err("queue.update", "キューを保存できません");
+                return Err("キューを保存できません");
+            }
+            let result = apply(&mut self.queue)?;
+            if let Err(error) = writer.persist_queue_async(
+                move |queue| apply(queue).map(|_| ()),
+                self.refresh.agent_job_wakeup(),
+            ) {
+                hisyocode_core::dlog::err("queue.update", error);
+            }
+            Ok(result)
+        } else {
+            apply(&mut self.queue)
+        }
     }
 
     pub(super) fn cancel_auto_resume(&mut self, key: &ThreadKey, completed_at_ms: u64) -> bool {
@@ -4849,7 +5016,7 @@ impl RootView {
         let text = self.composer.prompt_text();
         let images = self.composer.image_paths();
         let queue_id = id.clone();
-        self.update_queue(move |queue| queue.edit_prompt(&queue_id, &text, images))?;
+        self.update_queue(move |queue| queue.edit_prompt(&queue_id, &text, images.clone()))?;
         self.cancel_queue_edit();
         self.queue_selected = Some(id);
         Ok(())
@@ -5058,7 +5225,7 @@ impl RootView {
         let result = self.send_local_prompt(&item.text, &item.images, "queue_send", item.front, item.scheduled.as_ref());
         log_queue_send(&item, if result.is_ok() { "sent" } else { "failed" });
         let sent = result.is_ok();
-        self.save_queue_delivery(item, sent);
+        self.save_queue_delivery_sync(item, sent);
         result
     }
 
@@ -5117,6 +5284,15 @@ impl RootView {
     }
 
     fn save_queue_delivery(&mut self, item: QueueItem, sent: bool) {
+        self.queue.finish_delivery(item.clone(), sent);
+        if let Some(writer) = &self.state_writer {
+            if let Err(error) = writer.finish_queue_delivery_async(item, sent, self.refresh.agent_job_wakeup()) {
+                hisyocode_core::dlog::err("queue.delivery.save", error);
+            }
+        }
+    }
+
+    fn save_queue_delivery_sync(&mut self, item: QueueItem, sent: bool) {
         if let Some(writer) = &self.state_writer {
             match writer.finish_queue_delivery(item.clone(), sent) {
                 Ok(queue) => {
@@ -5641,8 +5817,10 @@ impl RootView {
         let input = if slash.is_some() { &draft } else { &text };
         let selected = self.displayed_key();
         let cutoff = self.cache_compact_cutoff(remote.session(&thread), input);
+        let pending = selected.as_ref().filter(|_| slash.is_none())
+            .and_then(|key| self.show_pending_prompt(key, &text, &images, false));
 
-        self.queue_remote_composer(selected.clone(), independent, voice, move || {
+        self.queue_remote_composer(selected.clone(), independent, voice, pending, move || {
             let input = if slash.is_some() { &draft } else { &text };
             let compact_error = LivePanel::send_existing_input(&agent, &thread, input, &images, &options, cutoff, None)?;
             let finish: RemoteCompletion = Box::new(move |root| {
@@ -5670,12 +5848,9 @@ impl RootView {
     }
 
     fn queue_remote_composer(
-        &mut self, key: Option<ThreadKey>, independent: bool, voice: Option<u64>,
+        &mut self, key: Option<ThreadKey>, independent: bool, voice: Option<u64>, pending: Option<usize>,
         job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static,
     ) -> Result<(), String> {
-        if !independent && self.remote_busy {
-            return Err("他の PC と通信中".into());
-        }
         let consumed = PromptStash {
             draft: self.composer.draft.clone(),
             attachments: self.composer.attachments.clone(),
@@ -5685,6 +5860,7 @@ impl RootView {
         if voice.is_none() {
             self.reset_composer_input();
         }
+        let queue_key = key.clone();
         let send = move || {
             let result = job();
             let completion: RemoteCompletion = Box::new(move |root: &mut Self| {
@@ -5694,6 +5870,9 @@ impl RootView {
                 match result {
                     Ok(finish) => finish(root).or_else(|error| root.thread_failed(key, error)),
                     Err(error) => {
+                        if let Some(key) = key.as_ref() {
+                            root.remove_pending_prompt(key, pending);
+                        }
                         if voice.is_none() {
                             if let Some(key) = key.as_ref() {
                                 root.restore_remote_conversation_draft(key, consumed, reply);
@@ -5709,8 +5888,7 @@ impl RootView {
             self.local_jobs.push(("conversation.remote.send", Box::new(send)));
             self.wake_send_jobs(Self::drive_local_jobs);
         } else {
-            self.queue_remote(send)?;
-            self.wake_send_jobs(Self::drive_remote_job);
+            self.enqueue_remote_thread_send(queue_key, send)?;
         }
         Ok(())
     }
@@ -5761,6 +5939,7 @@ impl RootView {
         }
         let (done, result) = std::sync::mpsc::channel();
         let action = if stop { "stop" } else { "interrupt" };
+        let wakeup = self.refresh.agent_job_wakeup();
         std::thread::Builder::new().name(format!("thread-{action}")).spawn(move || {
             let started = std::time::Instant::now();
             let outcome = if stop { client.stop(&thread) } else { client.interrupt(&thread) };
@@ -5770,6 +5949,9 @@ impl RootView {
                 ("result", outcome.as_ref().map_or_else(|error| error.as_str(), |_| "ok")),
             ]);
             let _ = done.send(outcome);
+            if let Some(wakeup) = wakeup {
+                wakeup.signal(false);
+            }
         }).map_err(|error| error.to_string())?;
         self.thread_controls.insert(key, (notify_key, result));
         Ok(())
@@ -5962,12 +6144,14 @@ impl RootView {
         }).detach();
     }
 
-    fn queue_remote(&mut self, job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static) -> Result<(), String> {
-        if self.remote_busy {
-            return Err("他の PC と通信中".into());
+    fn drive_selected_reconnect(&mut self, cx: &mut Context<Self>) {
+        if !self.reconnect_switched_selection() {
+            self.reconnect_selected_acp(cx);
         }
-        self.remote_busy = true;
-        self.remote_job = Some(Box::new(job));
+    }
+
+    fn queue_remote(&mut self, job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static) -> Result<(), String> {
+        self.remote_jobs.push_back(Box::new(job));
         Ok(())
     }
 
@@ -5982,25 +6166,118 @@ impl RootView {
         }))
     }
 
+    fn enqueue_remote_thread_send(
+        &mut self,
+        key: Option<ThreadKey>,
+        job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static,
+    ) -> Result<(), String> {
+        if let Some(key) = key {
+            self.remote_send_queues.entry(key).or_default().push_back(Box::new(job));
+            self.wake_send_jobs(Self::drive_remote_sends);
+            Ok(())
+        } else {
+            self.queue_remote(job)?;
+            self.wake_send_jobs(Self::drive_remote_job);
+            Ok(())
+        }
+    }
+
     fn drive_remote_job(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = self.remote_job.take() {
+        if self.remote_busy {
+            return;
+        }
+        let Some(job) = self.remote_jobs.pop_front() else {
+            return;
+        };
+        self.remote_busy = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update(cx, |root, cx| {
+                root.remote_busy = false;
+                root.last_error = result.and_then(|finish| finish(root)).err();
+                if let Some(error) = root.last_error.as_ref() {
+                    root.fill.announce_error(error);
+                }
+                cx.notify();
+                root.drive_remote_job(cx);
+            });
+        }).detach();
+    }
+
+    fn drive_remote_sends(&mut self, cx: &mut Context<Self>) {
+        let ready: Vec<(ThreadKey, RemoteJob)> = self.remote_send_queues.iter_mut()
+            .filter(|(key, queue)| !queue.is_empty() && !self.remote_sending.contains(*key))
+            .filter_map(|(key, queue)| queue.pop_front().map(|job| (key.clone(), job)))
+            .collect();
+        self.remote_send_queues.retain(|_, queue| !queue.is_empty());
+        for (key, job) in ready {
+            self.remote_sending.insert(key.clone());
+            let wakeup = Arc::new(terminal_worker::Wakeup::default());
+            let (tx, rx) = mpsc::channel();
+            let thread_wakeup = Arc::clone(&wakeup);
+            let spawned = std::thread::Builder::new().name("remote.send".into()).spawn(move || {
+                struct WakeOnDrop(Arc<terminal_worker::Wakeup>);
+                impl Drop for WakeOnDrop {
+                    fn drop(&mut self) {
+                        self.0.signal(false);
+                    }
+                }
+                let _wake = WakeOnDrop(thread_wakeup);
+                {
+                    let tx = tx;
+                    let outcome = job();
+                    let _ = tx.send(outcome);
+                }
+            });
             cx.spawn(async move |this, cx| {
-                let result = cx.background_executor().spawn(async move { job() }).await;
+                let result = match spawned {
+                    Err(error) => Err(format!("送信スレッドを起動できませんでした: {error}")),
+                    Ok(_) => loop {
+                        match rx.try_recv() {
+                            Ok(result) => break result,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                let _ = wakeup.wait().await;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                break Err("送信スレッドが途中で終了しました".into());
+                            }
+                        }
+                    },
+                };
                 let _ = this.update(cx, |root, cx| {
-                    root.remote_busy = false;
-                    root.fresh_starting = false;
-                    root.last_error = result.and_then(|finish| finish(root)).err();
-                    if let Some(error) = root.last_error.as_ref() {
-                        root.fill.announce_error(error);
+                    root.remote_sending.remove(&key);
+                    if let Err(error) = result.and_then(|finish| finish(root)) {
+                        root.fill.announce_error(&error);
+                        root.last_error = Some(error);
                     }
                     cx.notify();
+                    root.drive_remote_sends(cx);
                 });
             }).detach();
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_remote_job(&mut self) -> Option<RemoteJob> {
+        if let Some(job) = self.remote_jobs.pop_front() {
+            return Some(job);
+        }
+        let key = self.remote_send_queues.keys().next()?.clone();
+        let job = self.remote_send_queues.get_mut(&key)?.pop_front();
+        if self.remote_send_queues.get(&key).is_some_and(VecDeque::is_empty) {
+            self.remote_send_queues.remove(&key);
+        }
+        job
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_remote_job(&self) -> bool {
+        !self.remote_jobs.is_empty() || !self.remote_send_queues.is_empty()
+    }
+
     fn drive_remotes(&mut self, started: std::time::Instant, cx: &mut Context<Self>) {
         self.drive_remote_job(cx);
+        self.drive_remote_sends(cx);
         let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
         let model_remote = self.composer_model_remote_id()
             .or_else(|| self.fanout_model_remote_id()).map(str::to_string);
@@ -6045,6 +6322,7 @@ impl RootView {
                                     root.auto_settle_threads(None);
                                 }
                                 root.sync_turn_announcements(notices);
+                                root.reconcile_background_prompts();
                                 root.resolve_pending_deep_link(cx);
                                 cx.notify();
                             }
@@ -8582,7 +8860,7 @@ impl RootView {
                 Ok(Box::new(complete) as RemoteCompletion)
             };
             return if remote_composer {
-                self.queue_remote_composer(target, false, voice, job)
+                self.queue_remote_composer(target, false, voice, None, job)
             } else {
                 self.queue_remote(job)
             };
@@ -9894,15 +10172,19 @@ impl RootView {
     }
 
     pub(super) fn sidebar_session(&self, key: &ThreadKey) -> Option<&Session> {
-        if key.0.starts_with('@') {
-            let (remote_id, thread_id) = key.0[1..].rsplit_once(':')?;
-            let remote = self.remotes.iter().find(|remote| remote.remote.id == remote_id)?;
-            return remote.session(&ThreadId(thread_id.to_string()));
-        }
-        self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
+        Self::session_for_key(&self.remotes, &self.list, key)
     }
 
-    /// プロジェクトごとの見出し。名前・アイコン・ピン・アーカイブを反映する。
+    pub(super) fn session_for_key<'a>(remotes: &'a [RemotePanel], list: &'a SessionList, key: &ThreadKey) -> Option<&'a Session> {
+        if key.0.starts_with('@') {
+            let (remote_id, thread_id) = key.0[1..].rsplit_once(':')?;
+            let remote = remotes.iter().find(|remote| remote.remote.id == remote_id)?;
+            return remote.session(&ThreadId(thread_id.to_string()));
+        }
+        list.index_of(key).and_then(|index| list.sessions.get(index))
+    }
+
+/// プロジェクトごとの見出し。名前・アイコン・ピン・アーカイブを反映する。
     pub fn project_sections(&self) -> Vec<(String, String, Vec<ThreadKey>)> {
         sidebar_index::project_sections(&self.list.sessions, &self.sidebar.store, &self.refresh.frame.projects, self.fill.sidebar.sort)
     }
@@ -10176,8 +10458,7 @@ impl RootView {
         let query = (self.find.open && !self.find.query.trim().is_empty())
             .then_some(self.find.query.as_str());
         let key = self.displayed_key().unwrap_or_else(|| ThreadKey::of(session));
-        let pending = local.then(|| self.pending_prompts.get(&key))
-            .flatten().map_or(&[][..], Vec::as_slice);
+        let pending = self.pending_prompts.get(&key).map_or(&[][..], Vec::as_slice);
         let auto_resume = self.auto_resume_banner(&key, session).map(|entry| (entry, self.sidebar.now_ms));
         let previews = conversation_preview_view::Surface {
             thread: &key, revision: self.selection_revision, panel: self.conversation_preview.as_ref(),
@@ -10432,9 +10713,16 @@ impl RootView {
             })
         });
         let composed = self.provider_switch_transcript().map(|(session, _)| session.clone());
-        if let Some((session, prompts)) = self.list.selected_session()
-            .filter(|session| self.remote_selected.is_none() && key.as_ref() == Some(&ThreadKey::of(session)))
-            .map(|session| composed.as_deref().unwrap_or(session))
+        let pending_session = if let Some((remote_id, thread_id)) = &self.remote_selected {
+            self.remotes.iter().find(|remote| remote.remote.id == *remote_id)
+                .filter(|remote| key.as_ref() == Some(&remote.key(thread_id)))
+                .and_then(|remote| remote.session(thread_id))
+        } else {
+            self.list.selected_session()
+                .filter(|session| key.as_ref() == Some(&ThreadKey::of(session)))
+                .map(|session| composed.as_deref().unwrap_or(session))
+        };
+        if let Some((session, prompts)) = pending_session
             .and_then(|session| self.pending_prompts.get_mut(key.as_ref()?).map(|prompts| (session, prompts)))
         {
             let focused_prompt = self.message_jump.as_ref().and_then(|jump| match jump.target {
@@ -14230,9 +14518,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 {
                     let _span = ui_diagnostics::span("refresh.tick.reconnect");
-                    if !root.reconnect_switched_selection() {
-                        root.reconnect_selected_acp(cx);
-                    }
+                    root.drive_selected_reconnect(cx);
                 }
                 {
                     let _span = ui_diagnostics::span("refresh.tick.detail");
@@ -14373,8 +14659,28 @@ fn start_terminal_wakeup(root: &mut RootView, cx: &mut Context<RootView>) {
     }).detach();
 }
 
+fn start_agent_job_wakeup(root: &mut RootView, cx: &mut Context<RootView>) {
+    let wakeup = Arc::new(terminal_worker::Wakeup::default());
+    root.refresh.agent_job_wakeup = Some(refresh::AgentJobWakeup::new(wakeup.clone()));
+    cx.spawn(async move |this, cx| {
+        while wakeup.wait().await {
+            if this.update(cx, |root, cx| {
+                let jobs = root.poll_agent_jobs();
+                root.poll_state_save(cx);
+                if jobs {
+                    root.refresh_live(cx);
+                    cx.notify();
+                }
+            }).is_err() {
+                break;
+            }
+        }
+    }).detach();
+}
+
 fn start_terminal_tick(root: &mut RootView, window: &mut Window, monitor: std::sync::Arc<ui_diagnostics::Monitor>, cx: &mut Context<RootView>) {
     start_terminal_wakeup(root, cx);
+    start_agent_job_wakeup(root, cx);
     cx.spawn_in(window, async move |this, cx| {
         let _monitor = monitor;
         let mut interval = Duration::from_millis(40);
@@ -14519,7 +14825,7 @@ mod tests {
         let pair = |id: &str| {
             let mut root = RootView::with_sessions(Vec::new());
             root.pair_remote(id.into(), route.clone(), "test-pairing-code".into()).unwrap();
-            let finish = root.remote_job.take().unwrap()().unwrap();
+            let finish = root.take_remote_job().unwrap()().unwrap();
             finish(&mut root).unwrap();
             root
         };
@@ -14684,7 +14990,7 @@ mod tests {
             assert_eq!(root.new_thread.remote.as_deref(), Some("laptop"));
             assert_eq!(root.composer_location(), Location::Wsl { distro: "Ubuntu".into() });
             assert_eq!(root.composer.draft, "abc");
-            assert!(root.remote_job.is_none());
+            assert!(!root.has_pending_remote_job());
         });
     }
 

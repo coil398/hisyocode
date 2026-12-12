@@ -739,7 +739,7 @@ impl RootView {
         if busy && !(can_steer || can_send_during_turn) {
             let key = child.target.key.clone();
             let now = self.sidebar.now_ms;
-            self.update_queue(move |queue| queue.enqueue(key, &text, now))?;
+            self.enqueue_queue_prompt(key, &text, Vec::new(), now)?;
             self.close_child_followup();
             self.fill.note("実行中のためキューに入れました");
             return Ok(());

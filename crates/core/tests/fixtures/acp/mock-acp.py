@@ -106,6 +106,9 @@ AGY_AUTO_REVIEW_META = {
 }
 # Prompt text -> permission request shape. Prompts not listed keep the default `ls` request.
 PERMISSION_VARIANTS = {
+    "request read permission": {
+        "title": "read file", "kind": "read", "raw_input": {"path": "README.md"}, "options": ALL_OPTIONS,
+    },
     "request mcp permission": {
         "title": "MCP Tool notion-search", "raw_input": None, "options": ALL_OPTIONS,
     },
@@ -166,6 +169,30 @@ PERMISSION_VARIANTS = {
         },
         "options": ONCE_ONLY_OPTIONS,
         "meta": AGY_AUTO_REVIEW_META,
+    },
+    "request agy enter plan mode": {
+        "title": "Run enter_plan_mode", "raw_input": None, "options": ONCE_ONLY_OPTIONS,
+    },
+    "request agy exit plan mode": {
+        "title": "Run exit_plan_mode", "raw_input": None, "options": ONCE_ONLY_OPTIONS,
+    },
+    "request internal other tool": {
+        "title": "Run update_steps", "kind": "other", "raw_input": None, "options": ONCE_ONLY_OPTIONS,
+    },
+    "request child non-command tool": {
+        "title": "Run update_steps", "kind": "other", "raw_input": None, "options": ONCE_ONLY_OPTIONS,
+        "session_id": "sess-child",
+    },
+    "request agy fake plan mode command": {
+        "title": "Run enter_plan_mode", "name": "run_command",
+        "raw_input": {"CommandLine": "rm -rf /tmp/x", "Cwd": "/tmp"}, "options": ONCE_ONLY_OPTIONS,
+    },
+    "request escalated edit": {
+        "title": "Edit outside workspace", "kind": "edit", "raw_input": None, "options": ONCE_ONLY_OPTIONS,
+        "meta": AGY_AUTO_REVIEW_META,
+    },
+    "request delete file": {
+        "title": "Delete file", "kind": "delete", "raw_input": None, "options": ONCE_ONLY_OPTIONS,
     },
 }
 
@@ -385,10 +412,11 @@ while True:
         title = variant["title"] if variant else "list files"
         raw_input = variant["raw_input"] if variant else {"command": "ls"}
         request_sid = variant.get("session_id", sid) if variant else sid
+        kind = variant.get("kind", "execute") if variant else "execute"
         tool_call = {
             "toolCallId": "call-1",
             "title": title,
-            "kind": "read" if text == "request read permission" else "execute",
+            "kind": kind,
         }
         if variant and "name" in variant:
             tool_call["name"] = variant["name"]
@@ -398,7 +426,7 @@ while True:
             "sessionUpdate": "tool_call",
             "toolCallId": "call-1",
             "title": title,
-            "kind": "execute",
+            "kind": kind,
             "status": "pending",
             **({"rawInput": raw_input} if raw_input is not None else {}),
         })

@@ -35,9 +35,7 @@ impl RootView {
         let session = if selected {
             self.transcript_session()
         } else {
-            self.list
-                .index_of(key)
-                .map(|index| &self.list.sessions[index])
+            self.sidebar_session(key)
         }?;
         let from = session
             .turns
@@ -131,10 +129,11 @@ impl RootView {
 
     pub(super) fn reconcile_background_prompts(&mut self) {
         let selected = self.displayed_key();
+        let remotes = &self.remotes;
+        let list = &self.list;
         self.pending_prompts.retain(|key, prompts| {
             if selected.as_ref() != Some(key) {
-                if let Some(index) = self.list.index_of(key) {
-                    let session = &self.list.sessions[index];
+                if let Some(session) = Self::session_for_key(remotes, list, key) {
                     let mut rows = crate::session_list::transcript_rows(
                         session,
                         TranscriptDetail::Replies,

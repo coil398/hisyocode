@@ -508,7 +508,8 @@ impl RootView {
                 let thread = id.clone();
                 let key = remote.key(id);
                 let parts = LivePanel::prompt_parts(text, &[]);
-                self.queue_remote_composer(Some(key.clone()), false, Some(delivery), move || {
+                let pending = self.show_pending_prompt(&key, text, &[], false);
+                self.queue_remote_composer(Some(key.clone()), false, Some(delivery), pending, move || {
                     agent.steer_thread(&thread, &parts)?;
                     Ok(Box::new(move |root| {
                         if let Some(remote) = root.remotes.iter_mut().find(|remote| remote.owns(&source)) {
@@ -1051,7 +1052,7 @@ mod tests {
             assert_eq!(root.composer.draft, "Typed draft");
 
             drop(endpoint);
-            let complete = root.remote_job.take().unwrap()().unwrap();
+            let complete = root.take_remote_job().unwrap()().unwrap();
             root.remote_busy = false;
             complete(&mut root).unwrap();
             let error = root.thread_errors[&key].clone();

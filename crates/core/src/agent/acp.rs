@@ -375,7 +375,9 @@ struct PendingApproval {
     options: Vec<Value>,
     session_id: String,
     kind: String,
-    is_mcp_tool: bool,
+    is_command: bool,
+    is_escalated: bool,
+    is_plan_mode_tool: bool,
     session_key: Option<String>,
 }
 
@@ -401,7 +403,6 @@ struct LiveState {
     pending: HashMap<String, PendingApproval>,
     /// 「このセッションで許可」を選んだ操作の `(session_id, key)`。ACP サーバーが allow_always を持たない場合だけ記録し、同一セッション中は再確認しない。
     session_allowed: HashSet<(String, String)>,
-    is_agy: bool,
     permission_mode: PermissionMode,
     base_permission: PermissionMode,
     plan_mode: bool,
@@ -542,12 +543,12 @@ impl Live for AcpLive {
                     let mode = &st.permission_mode;
                     let allowed = &st.session_allowed;
                     let native_id = st.native_id.as_deref();
-                    let (is_agy, plan_mode) = (st.is_agy, st.plan_mode);
+                    let plan_mode = st.plan_mode;
                     st.pending.retain(|id, other| {
                         if other.session_id != resolved.session_id { return true; }
                         let is_primary_session = native_id == Some(other.session_id.as_str());
                         let Some(auto) = auto_approve(
-                            &connection.rpc, other, mode, allowed, is_agy, plan_mode, is_primary_session,
+                            &connection.rpc, other, mode, allowed, plan_mode, is_primary_session,
                         ) else {
                             return true;
                         };
@@ -658,7 +659,6 @@ impl AcpConnection {
             native_id: None,
             pending: HashMap::new(),
             session_allowed: HashSet::new(),
-            is_agy: profile.id == "agy",
             permission_mode: params.permission_mode.clone(),
             base_permission: params.permission_mode.clone(),
             plan_mode: false,
@@ -1729,13 +1729,15 @@ fn handle_permission(
     let pending = PendingApproval {
         id, options, session_id: session_id.clone(),
         kind: tool["kind"].as_str().unwrap_or("").to_owned(),
-        is_mcp_tool,
+        is_command: is_command_request(&tool),
+        is_escalated: is_auto_review_escalated(&params, &tool),
+        is_plan_mode_tool: is_plan_mode_switch_request(&tool),
         session_key: session_allow_key(&tool, is_mcp_tool),
     };
     let mut st = lock(state);
     let is_primary_session = st.native_id.as_deref() == Some(&session_id);
     if auto_approve(
-        rpc, &pending, &st.permission_mode, &st.session_allowed, st.is_agy, st.plan_mode, is_primary_session,
+        rpc, &pending, &st.permission_mode, &st.session_allowed, st.plan_mode, is_primary_session,
     ).is_some() {
         return;
     }
@@ -1769,12 +1771,12 @@ fn apply_permission_mode(
         let had_pending = !st.pending.is_empty();
         let session_allowed = st.session_allowed.clone();
         let native_id = st.native_id.clone();
-        let (is_agy, plan_mode) = (st.is_agy, st.plan_mode);
+        let plan_mode = st.plan_mode;
         st.pending.retain(|id, pending| {
             if pending.session_id != session_id { return true; }
             let is_primary_session = native_id.as_deref() == Some(pending.session_id.as_str());
             let Some(decision) = auto_approve(
-                rpc, pending, mode, &session_allowed, is_agy, plan_mode, is_primary_session,
+                rpc, pending, mode, &session_allowed, plan_mode, is_primary_session,
             ) else { return true; };
             let _ = events.send(AgentEvent::ApprovalResolved {
                 approval_id: id.clone(), decision: Some(decision),
@@ -1810,14 +1812,52 @@ fn has_command_input(tool: &Value) -> bool {
     tool.pointer("/rawInput/command").is_some() || tool.pointer("/rawInput/CommandLine").is_some()
 }
 
+fn is_command_request(tool: &Value) -> bool {
+    tool.get("name").and_then(Value::as_str) == Some("run_command") || has_command_input(tool)
+}
+
 /// `agy acp` の MCP ツール確認は title が `MCP Tool <名前>` になる。
 /// `run_command` やコマンド入力を持つ本物のシェル実行は MCP とみなさない。
 fn is_mcp_tool_request(tool: &Value) -> bool {
-    if tool.get("name").and_then(Value::as_str) == Some("run_command") || has_command_input(tool) {
+    if is_command_request(tool) {
         return false;
     }
     let title = tool.get("title").and_then(Value::as_str).unwrap_or("").trim();
     title.strip_prefix("MCP Tool ").map(str::trim).is_some_and(|name| !name.is_empty())
+}
+
+fn is_plan_mode_switch_request(tool: &Value) -> bool {
+    if is_command_request(tool) {
+        return false;
+    }
+    if tool.get("kind").and_then(Value::as_str) == Some("switch_mode") {
+        return true;
+    }
+    let name = tool.get("name").and_then(Value::as_str).map(str::trim);
+    if matches!(name, Some("enter_plan_mode" | "exit_plan_mode")) {
+        return true;
+    }
+    let title = tool.get("title").and_then(Value::as_str).unwrap_or("").trim();
+    matches!(
+        title,
+        "enter_plan_mode" | "exit_plan_mode" | "Run enter_plan_mode" | "Run exit_plan_mode"
+    )
+}
+
+fn is_auto_review_escalated(params: &Value, tool: &Value) -> bool {
+    [
+        params.pointer("/_meta/antigravity/autoReview"),
+        tool.pointer("/_meta/antigravity/autoReview"),
+        params.pointer("/_meta/autoReview"),
+        tool.pointer("/_meta/autoReview"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|review| format_auto_review_reason(review).is_some())
+}
+
+fn requires_auto_confirmation(pending: &PendingApproval) -> bool {
+    pending.is_command || pending.is_escalated || matches!(pending.kind.as_str(), "delete" | "move")
 }
 
 fn has_allow_always(options: &[Value]) -> bool {
@@ -2138,21 +2178,31 @@ fn command_session_prefix(command: &str) -> Option<String> {
 
 fn auto_approve(
     rpc: &RpcClient, pending: &PendingApproval, mode: &PermissionMode,
-    session_allowed: &HashSet<(String, String)>, is_agy: bool, plan_mode: bool, is_primary_session: bool,
+    session_allowed: &HashSet<(String, String)>, plan_mode: bool, is_primary_session: bool,
 ) -> Option<ApprovalDecision> {
     // An allow-once reply leaves the next request subject to the thread's current mode.
     let remembered = !plan_mode && pending.session_key.as_ref()
         .is_some_and(|key| session_allowed.contains(&(pending.session_id.clone(), key.clone())));
-    let log_mode = if !is_primary_session {
-        if remembered { "session" } else { return None }
+    let log_mode = if pending.is_plan_mode_tool && !pending.is_escalated {
+        "auto"
+    } else if !is_primary_session {
+        if remembered {
+            "session"
+        } else if *mode == PermissionMode::Auto && !requires_auto_confirmation(pending) {
+            "auto"
+        } else {
+            return None;
+        }
     } else if *mode == PermissionMode::FullAccess {
         "bypass"
     } else if remembered {
         "session"
-    } else if *mode == PermissionMode::Auto && is_agy && pending.is_mcp_tool {
+    } else if *mode == PermissionMode::Auto && !requires_auto_confirmation(pending) {
         "auto"
-    } else if matches!(mode, PermissionMode::Auto | PermissionMode::AutoEdits)
-        && matches!(pending.kind.as_str(), "read" | "edit" | "search")
+    } else if *mode == PermissionMode::AutoEdits
+        && !pending.is_command
+        && !pending.is_escalated
+        && matches!(pending.kind.as_str(), "read" | "edit" | "search" | "think" | "fetch")
     {
         "auto"
     } else {
@@ -2415,7 +2465,6 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
         native_id: Some("sess-1".into()),
         pending: HashMap::new(),
         session_allowed: HashSet::new(),
-        is_agy: false,
         permission_mode: PermissionMode::Supervised,
         base_permission: PermissionMode::Supervised,
         plan_mode: false,
@@ -3307,14 +3356,52 @@ while True:
 
     #[cfg(unix)]
     #[test]
-    fn auto_mode_does_not_approve_mcp_tool_requests_of_other_providers() {
+    fn auto_mode_broadly_approves_non_command_tools_and_keeps_commands_deletes_and_escalations() {
+        for profile in [agy_profile(), test_profile(false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("wire.jsonl");
+            let (live, rx) = start_permission_mock_as(
+                profile.clone(),
+                PermissionMode::Auto,
+                "request mcp permission",
+                &log,
+            );
+            expect_turn_without_card(&rx);
+
+            for prompt in [
+                "request agy enter plan mode",
+                "request agy exit plan mode",
+                "request internal other tool",
+                "request child non-command tool",
+            ] {
+                live.send(prompt).unwrap();
+                expect_turn_without_card(&rx);
+            }
+
+            for prompt in [
+                "request agy fake plan mode command",
+                "request escalated edit",
+                "request delete file",
+            ] {
+                live.send(prompt).unwrap();
+                let request = expect_card(&rx);
+                live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+                recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+            }
+            live.stop().unwrap();
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("wire.jsonl");
-        let (live, rx) = start_permission_mock(PermissionMode::Auto, "request mcp permission", &log);
-        let request = expect_card(&rx);
-        assert!(matches!(request.kind, ApprovalKind::Other { ref summary } if summary == "MCP Tool notion-search"));
-        live.respond(&request.id, ApprovalDecision::Accept).unwrap();
-        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        let (live, rx) = start_permission_mock_as(
+            agy_profile(),
+            PermissionMode::Supervised,
+            "request agy enter plan mode",
+            &log,
+        );
+        expect_turn_without_card(&rx);
+        live.send("request agy exit plan mode").unwrap();
+        expect_turn_without_card(&rx);
         live.stop().unwrap();
     }
 

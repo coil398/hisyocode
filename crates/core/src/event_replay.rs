@@ -202,12 +202,193 @@ pub fn replay(base: &Path, thread_id: &str) -> Result<Session, String> {
 /// Checkpoint numbering follows the journal reducer, including legacy
 /// implicit turns and reverts. Native history only enriches existing turns.
 pub fn next_turn_number(base: &Path, thread_id: &str) -> Result<u32, String> {
+    use std::io::BufRead;
+
+    let path = log_path(base, thread_id).map_err(|error| error.to_string())?;
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(1),
+        Err(err) => return Err(err.to_string()),
+    };
+    let meta = load_meta(base, thread_id);
+    let mut replay = ReplayState::new(thread_id, meta.as_ref());
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut any_event = false;
+    let mut prev_seq: Option<u64> = None;
+
+    #[derive(Deserialize)]
+    struct FastTurnEvent<'a> {
+        seq: u64,
+        #[serde(borrow)]
+        event: FastTurnKind<'a>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum FastTurnKind<'a> {
+        Delta {
+            #[serde(borrow)]
+            turn_id: Cow<'a, str>,
+            #[serde(borrow)]
+            item_id: Cow<'a, str>,
+            stream: DeltaStream,
+        },
+        GoalUpdated,
+        GoalCleared,
+        Title,
+        AvailableCommands,
+        Status,
+        GuardianWarning,
+        Approval,
+        ApprovalResolved,
+        Usage,
+        ContextWindow,
+        ContextCompacted,
+        RateLimits,
+        Warning,
+        Error,
+        Subagent,
+        Attachment,
+        Started,
+        TurnStarted,
+        TurnCompleted,
+        TurnReverted,
+        Item,
+        OutputPreviews,
+        OutputImages,
+        ReportedUsage,
+        AutoCompactionStarted,
+        CacheCompactionStarted,
+        ApprovalReview,
+        Exited,
+    }
+
+    loop {
+        buf.clear();
+        let read = reader.read_until(b'\n', &mut buf).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        let line = std::str::from_utf8(&buf)
+            .map_err(|_| "会話の履歴を読めません: ファイルに壊れた行があります".to_string())?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(fast) = serde_json::from_str::<FastTurnEvent<'_>>(trimmed) else {
+            if let Ok(ev) = serde_json::from_str::<ThreadEvent>(trimmed) {
+                if prev_seq.is_some_and(|prev| ev.seq <= prev) {
+                    return next_turn_number_full(base, thread_id, meta.as_ref());
+                }
+                prev_seq = Some(ev.seq);
+                any_event = true;
+                replay.apply(&ev, None, None);
+            }
+            continue;
+        };
+        if prev_seq.is_some_and(|prev| fast.seq <= prev) {
+            return next_turn_number_full(base, thread_id, meta.as_ref());
+        }
+        prev_seq = Some(fast.seq);
+        any_event = true;
+        match fast.event {
+            FastTurnKind::Delta { turn_id, item_id, stream } => {
+                let is_claude = replay.session.agent == AgentKind::Claude;
+                let skippable = if is_claude
+                    && item_id.len() == 36
+                    && item_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                    && stream == DeltaStream::CommandOutput
+                {
+                    true
+                } else if replay.hook_preamble.is_none() && (!is_claude || replay.last_started.is_some()) {
+                    let resolved_turn_id = output_turn_id(
+                        turn_id.as_ref(),
+                        replay.native.as_deref(),
+                        replay.last_started.as_deref(),
+                    );
+                    if !resolved_turn_id.is_empty() && replay.turn_index.contains_key(resolved_turn_id) {
+                        if !is_claude {
+                            true
+                        } else {
+                            let effective_item = if item_id.len() == 36
+                                && item_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                            {
+                                match stream {
+                                    DeltaStream::Message => "legacy-claude-text",
+                                    DeltaStream::UserMessage => item_id.as_ref(),
+                                    DeltaStream::Reasoning => "legacy-claude-thought",
+                                    DeltaStream::CommandOutput => unreachable!(),
+                                }
+                            } else {
+                                item_id.as_ref()
+                            };
+                            let key = if stream == DeltaStream::Reasoning {
+                                reasoning_item_key(effective_item)
+                            } else {
+                                Cow::Borrowed(effective_item)
+                            };
+                            !claude_provider_item(key.as_ref()) || replay.items.contains_key(key.as_ref())
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !skippable {
+                    if let Ok(ev) = serde_json::from_str::<ThreadEvent>(trimmed) {
+                        replay.apply(&ev, None, None);
+                    }
+                }
+            }
+            FastTurnKind::GoalUpdated
+            | FastTurnKind::GoalCleared
+            | FastTurnKind::Title
+            | FastTurnKind::AvailableCommands
+            | FastTurnKind::GuardianWarning
+            | FastTurnKind::Approval
+            | FastTurnKind::ApprovalResolved
+            | FastTurnKind::Usage
+            | FastTurnKind::ContextWindow
+            | FastTurnKind::ContextCompacted
+            | FastTurnKind::RateLimits
+            | FastTurnKind::Warning
+            | FastTurnKind::Error
+            | FastTurnKind::Subagent
+            | FastTurnKind::Attachment => {}
+            FastTurnKind::Status if !replay.cache_compacting => {}
+            FastTurnKind::Status
+            | FastTurnKind::Started
+            | FastTurnKind::TurnStarted
+            | FastTurnKind::TurnCompleted
+            | FastTurnKind::TurnReverted
+            | FastTurnKind::Item
+            | FastTurnKind::OutputPreviews
+            | FastTurnKind::OutputImages
+            | FastTurnKind::ReportedUsage
+            | FastTurnKind::AutoCompactionStarted
+            | FastTurnKind::CacheCompactionStarted
+            | FastTurnKind::ApprovalReview
+            | FastTurnKind::Exited => {
+                if let Ok(ev) = serde_json::from_str::<ThreadEvent>(trimmed) {
+                    replay.apply(&ev, None, None);
+                }
+            }
+        }
+    }
+    if !any_event {
+        return Ok(1);
+    }
+    Ok((replay.session.turns.len() + 1) as u32)
+}
+
+fn next_turn_number_full(base: &Path, thread_id: &str, meta: Option<&ThreadMeta>) -> Result<u32, String> {
     let records = events::load(base, thread_id).map_err(|error| error.to_string())?;
     if records.is_empty() {
         return Ok(1);
     }
-    let meta = load_meta(base, thread_id);
-    let mut replay = ReplayState::new(thread_id, meta.as_ref());
+    let mut replay = ReplayState::new(thread_id, meta);
     for event in &records {
         replay.apply(event, None, None);
     }
@@ -2295,25 +2476,176 @@ pub fn owned_restart_params(
     owned_params(base, thread, session, permission, &Default::default())
 }
 
+#[derive(Default)]
+struct OwnedResumeInfo {
+    has_events: bool,
+    max_seq: u64,
+    native_id: Option<String>,
+    model: Option<String>,
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+fn extract_seq_fast(bytes: &[u8]) -> Option<u64> {
+    if !bytes.starts_with(b"{") || !bytes.ends_with(b"}") {
+        return None;
+    }
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                if depth == 1 && bytes[i..].starts_with(b"\"seq\"") {
+                    let mut j = i + 5;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let start = j;
+                        let mut val = 0u64;
+                        while j < bytes.len() && bytes[j].is_ascii_digit() {
+                            val = val.checked_mul(10)?.checked_add(u64::from(bytes[j] - b'0'))?;
+                            j += 1;
+                        }
+                        if j > start
+                            && (j == bytes.len() || matches!(bytes[j], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'))
+                        {
+                            return Some(val);
+                        }
+                        return None;
+                    }
+                }
+                in_string = true;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_owned_resume_info(base: &Path, thread_id: &str) -> Result<OwnedResumeInfo, &'static str> {
+    use std::io::BufRead;
+
+    #[derive(Deserialize)]
+    struct SeqLine {
+        seq: u64,
+    }
+
+    let path = log_path(base, thread_id)?;
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(OwnedResumeInfo::default()),
+        Err(_) => return Err("会話の履歴を読めません"),
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut has_events = false;
+    let mut max_seq = 0u64;
+    let mut state_events: Vec<(u64, usize, Option<String>, Option<String>)> = Vec::new();
+    let mut line_index = 0usize;
+
+    loop {
+        buf.clear();
+        let read = reader.read_until(b'\n', &mut buf).map_err(|_| "会話の履歴を読めません")?;
+        if read == 0 {
+            break;
+        }
+        let text = std::str::from_utf8(&buf).map_err(|_| "会話の履歴を読めません")?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        if contains_subslice(bytes, b"\"started\"") || contains_subslice(bytes, b"\"turn_reverted\"") {
+            if let Ok(ev) = serde_json::from_str::<ThreadEvent>(trimmed) {
+                has_events = true;
+                max_seq = max_seq.max(ev.seq);
+                match ev.event {
+                    AgentEvent::Started { native_session_id, model } => {
+                        state_events.push((
+                            ev.seq,
+                            line_index,
+                            (!native_session_id.is_empty()).then_some(native_session_id),
+                            (!model.is_empty()).then_some(model),
+                        ));
+                    }
+                    AgentEvent::TurnReverted { native_session_id: Some(id), .. } => {
+                        state_events.push((ev.seq, line_index, Some(id), None));
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(seq) = extract_seq_fast(bytes)
+            .or_else(|| serde_json::from_str::<SeqLine>(trimmed).ok().map(|line| line.seq))
+        {
+            has_events = true;
+            max_seq = max_seq.max(seq);
+        }
+        line_index += 1;
+    }
+
+    state_events.sort_by_key(|(seq, order, _, _)| (*seq, *order));
+    let mut native_id = None;
+    let mut model = None;
+    for (_, _, next_native, next_model) in state_events {
+        if next_native.is_some() {
+            native_id = next_native;
+        }
+        if next_model.is_some() {
+            model = next_model;
+        }
+    }
+    Ok(OwnedResumeInfo { has_events, max_seq, native_id, model })
+}
+
 fn owned_params(
     base: &Path, thread: &crate::agent::ThreadId, session: &Session,
     permission: crate::session::PermissionMode, options: &crate::agent::TurnOptions,
 ) -> Result<(crate::agent::StartParams, u64, Option<String>), String> {
-    let history = events::load(base, &thread.0).map_err(|_| "会話の履歴を読めません")?;
+    let info = scan_owned_resume_info(base, &thread.0).map_err(|_| "会話の履歴を読めません")?;
     let meta = load_meta(base, &thread.0);
-    if history.is_empty() && meta.is_none() {
+    if !info.has_events && meta.is_none() {
         return Err("会話の履歴を読めません".into());
     }
-    let saved = session_from_events(&thread.0, meta.as_ref(), &history);
-    let cwd = saved.cwd.or_else(|| session.cwd.clone()).ok_or("フォルダがありません")?;
-    let location = saved.location.or_else(|| session.location.clone()).unwrap_or_default();
-    let previous = (saved.id.0 != thread.0).then_some(saved.id.0);
+    let meta_cwd = meta.as_ref().and_then(|item| item.cwd.as_deref()).map(PathBuf::from);
+    let meta_location = meta.as_ref().and_then(|item| item.location.clone()).or_else(|| {
+        let (distro, _) = location::unc_linux(meta.as_ref()?.cwd.as_deref()?)?;
+        Some(Location::Wsl { distro })
+    });
+    let saved_native = info.native_id.or_else(|| meta.as_ref().and_then(|item| item.native_session_id.clone()));
+    let saved_model = info.model.or_else(|| meta.as_ref().and_then(|item| item.model.clone()));
+    let cwd = meta_cwd.or_else(|| session.cwd.clone()).ok_or("フォルダがありません")?;
+    let location = meta_location.or_else(|| session.location.clone()).unwrap_or_default();
+    let previous = saved_native.filter(|id| id != &thread.0);
     let params = crate::agent::StartParams {
         side_session: meta.as_ref().is_some_and(|item| item.side_session),
         account_profile: meta.and_then(|item| item.account_profile),
         cwd,
         additional_folders: Vec::new(),
-        model: options.model.clone().or(saved.model.model).or_else(|| session.model.model.clone()),
+        model: options.model.clone().or(saved_model).or_else(|| session.model.model.clone()),
         permission_mode: options.permission_mode.clone().unwrap_or(permission),
         initial_prompt: None,
         resume_native_id: None,
@@ -2322,7 +2654,7 @@ fn owned_params(
         effort: options.effort.clone(),
         location,
     };
-    Ok((params, history.iter().map(|event| event.seq).max().unwrap_or(0), previous))
+    Ok((params, info.max_seq, previous))
 }
 
 pub fn trim_after_turn(session: &mut Session, before_index: u32) {
@@ -4289,5 +4621,158 @@ mod tests {
                 && text == "見て"
                 && second == Path::new("/tmp/steer.png")
         ));
+    }
+
+    #[test]
+    fn owned_start_params_matches_full_replay_across_deltas_started_reverts_and_corrupt_lines() {
+        let base = tempfile::tempdir().unwrap();
+        let thread_id = "h-owned-fast";
+        save_meta(base.path(), &ThreadMeta {
+            side_session: false,
+            account_profile: Some("work".into()),
+            thread_id: thread_id.into(),
+            agent: "agy".into(),
+            cwd: Some("/repo/app".into()),
+            location: None,
+            title: Some("高速再開".into()),
+            native_session_id: Some("native-initial".into()),
+            model: Some("model-meta".into()),
+            parent: None,
+        }).unwrap();
+        let mut seq = 1u64;
+        let mut push = |event| {
+            append(base.path(), &ThreadEvent {
+                thread_id: ThreadId(thread_id.into()),
+                seq,
+                at_ms: seq * 10,
+                event,
+            }).unwrap();
+            seq += 1;
+        };
+        push(AgentEvent::Started { native_session_id: "native-1".into(), model: "model-1".into() });
+        push(AgentEvent::TurnStarted { turn_id: "t1".into() });
+        for i in 0..50 {
+            push(AgentEvent::Delta {
+                turn_id: "t1".into(),
+                item_id: "msg".into(),
+                stream: DeltaStream::Message,
+                text: format!("chunk-{i} with \"started\" and \"seq\":999999 inside text"),
+            });
+        }
+        push(AgentEvent::TurnReverted { before_turn_id: "t1".into(), native_session_id: Some("native-rev".into()) });
+        push(AgentEvent::Started { native_session_id: "".into(), model: "model-2".into() });
+        push(AgentEvent::Usage { usage: TokenUsage { input: 100, ..Default::default() } });
+
+        let path = events::log_path(base.path(), thread_id).unwrap();
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        raw.push_str("{corrupt json line \"seq\": 99999999\n");
+        // Write a line with different field ordering and whitespace for fallback parsing.
+        raw.push_str(&format!(
+            "  {{ \"event\": {{\"type\":\"title\",\"title\":\"hi\"}}, \"seq\" : {seq}, \"atMs\": 1, \"threadId\": \"{thread_id}\" }}\n"
+        ));
+        std::fs::write(&path, raw).unwrap();
+
+        let history = events::load(base.path(), thread_id).unwrap();
+        let meta = load_meta(base.path(), thread_id);
+        let replayed = session_from_events(thread_id, meta.as_ref(), &history);
+        let mut session_hint = replayed.clone();
+        session_hint.id = SessionId(thread_id.into());
+        let expected_seq = history.iter().map(|event| event.seq).max().unwrap_or(0);
+
+        let (params, got_seq) = owned_start_params(
+            base.path(),
+            &ThreadId(thread_id.into()),
+            &session_hint,
+            crate::session::PermissionMode::Auto,
+            &crate::agent::TurnOptions::default(),
+            true,
+        ).unwrap();
+        assert_eq!(got_seq, expected_seq);
+        assert_eq!(params.resume_native_id.as_deref(), Some("native-rev"));
+        assert_eq!(params.model.as_deref(), Some("model-2"));
+        assert_eq!(params.cwd, PathBuf::from("/repo/app"));
+        assert_eq!(params.account_profile.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn next_turn_number_matches_replay_with_deltas_cache_compaction_and_legacy_delta_first() {
+        let base = tempfile::tempdir().unwrap();
+        let thread_id = "h-next-turn-fast";
+        save_meta(base.path(), &ThreadMeta {
+            side_session: false,
+            account_profile: None,
+            thread_id: thread_id.into(),
+            agent: "claude".into(),
+            cwd: None,
+            location: None,
+            title: None,
+            native_session_id: Some("native-id".into()),
+            model: None,
+            parent: None,
+        }).unwrap();
+        let events = [
+            AgentEvent::Delta {
+                turn_id: "native-id".into(),
+                item_id: "11111111-1111-1111-1111-111111111111".into(),
+                stream: DeltaStream::Message,
+                text: "legacy delta starts turn".into(),
+            },
+            AgentEvent::Delta {
+                turn_id: "native-id".into(),
+                item_id: "11111111-1111-1111-1111-111111111111".into(),
+                stream: DeltaStream::Message,
+                text: " second chunk".into(),
+            },
+            AgentEvent::TurnCompleted { turn_id: "legacy-done".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::CacheCompactionStarted,
+            AgentEvent::Item {
+                turn_id: "compact".into(),
+                item_id: "u-compact".into(),
+                phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage,
+                text: "/compact".into(),
+                exit_code: None,
+                outcome: None,
+            },
+            AgentEvent::Status { status: crate::agent::RunStatus::Idle },
+            AgentEvent::TurnStarted { turn_id: "t2".into() },
+            AgentEvent::Delta {
+                turn_id: "t2".into(),
+                item_id: "msg_1".into(),
+                stream: DeltaStream::Message,
+                text: "a".into(),
+            },
+            AgentEvent::Delta {
+                turn_id: "t2".into(),
+                item_id: "msg_1".into(),
+                stream: DeltaStream::Message,
+                text: "b".into(),
+            },
+            AgentEvent::Usage { usage: TokenUsage { input: 50, ..Default::default() } },
+            AgentEvent::Approval {
+                request: crate::agent::ApprovalRequest {
+                    id: "ap1".into(),
+                    turn_id: "t2".into(),
+                    item_id: None,
+                    kind: crate::agent::ApprovalKind::Other { summary: "ok".into() },
+                    detail: None,
+                    reason: None,
+                    diff: None,
+                },
+            },
+            AgentEvent::ApprovalResolved { approval_id: "ap1".into(), decision: Some(ApprovalDecision::Accept) },
+            AgentEvent::TurnStarted { turn_id: "t3".into() },
+            AgentEvent::TurnReverted { before_turn_id: "t3".into(), native_session_id: None },
+        ];
+        for (index, event) in events.into_iter().enumerate() {
+            append(base.path(), &ThreadEvent {
+                thread_id: ThreadId(thread_id.into()),
+                seq: index as u64 + 1,
+                at_ms: index as u64 + 1,
+                event,
+            }).unwrap();
+            let expected = replay_with_supervisor(base.path(), thread_id, None).unwrap().turns.len() as u32 + 1;
+            assert_eq!(next_turn_number(base.path(), thread_id), Ok(expected));
+        }
     }
 }

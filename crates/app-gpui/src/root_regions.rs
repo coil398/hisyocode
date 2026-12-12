@@ -468,7 +468,7 @@ mod tests {
             })));
             let remote_count = count.clone();
             root.composer.set_draft("送信");
-            root.queue_remote_composer(None, false, None, move || {
+            root.queue_remote_composer(None, false, None, None, move || {
                 remote_count.fetch_add(1, Ordering::Relaxed);
                 Ok(Box::new(|_| Ok(())))
             }).unwrap();
