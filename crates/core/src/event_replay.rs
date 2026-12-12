@@ -1187,7 +1187,9 @@ impl ReplayState {
                 let previous = items.get(key).copied()
                     .filter(|&(owner, slot)| owner == pos && slot < turn.items.len());
                 if let Some(slot) = previous {
-                    if !delta_matches_item(&turn.items[slot.1], *stream) {
+                    if !delta_matches_item(&turn.items[slot.1], *stream)
+                        && !(*stream == DeltaStream::CommandOutput && crate::tool_view::is_tool(&turn.items[slot.1]))
+                    {
                         items.remove(key);
                     } else if *stream == DeltaStream::Reasoning && turn.items[slot.1 + 1..].iter().any(|entry| {
                         crate::tool_view::is_tool(entry)
@@ -3180,6 +3182,35 @@ mod tests {
             TurnItem::AssistantMessage { text } if text == "通知への返答 B"));
         assert!(matches!((answer_a, blocked_stop, answer_b),
             (Some(a), Some(hook), Some(b)) if a < hook && hook < b), "{:?}", items);
+    }
+
+    #[test]
+    fn file_change_output_delta_preserves_the_file_change_item() {
+        let file_change = |phase| AgentEvent::Item {
+            turn_id: "t1".into(),
+            item_id: "fc-1".into(),
+            phase,
+            kind: ItemKind::FileChange,
+            text: "a.txt".into(),
+            exit_code: None,
+            outcome: None,
+        };
+        let events = [
+            ev(1, file_change(ItemPhase::Started)),
+            ev(2, AgentEvent::Delta {
+                turn_id: "t1".into(),
+                item_id: "fc-1".into(),
+                stream: DeltaStream::CommandOutput,
+                text: "applied".into(),
+            }),
+            ev(3, file_change(ItemPhase::Completed)),
+        ];
+
+        let session = session_from_events("h-1", None, &events);
+        let turn = &session.turns[0];
+        assert!(matches!(turn.items.as_slice(), [TurnItem::FileChange { path, .. }] if path == "a.txt"),
+            "{:?}", turn.items);
+        assert!(turn.tool_updates[&0].finished);
     }
 
     #[test]
