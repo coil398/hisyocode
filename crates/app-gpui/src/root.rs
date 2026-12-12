@@ -4231,9 +4231,6 @@ impl RootView {
                     }
                     self.send_local_prompt(&text, &images, "composer_send", false, None)?;
                     self.composer.take_sent()?;
-                } else if caps.interrupt && self.composer.send_mode == "now" {
-                    if !self.enqueue_draft(&text, images)? { return Ok(()); }
-                    self.queue_interrupt_and_send()?;
                 } else {
                     if !self.enqueue_draft(&text, images)? { return Ok(()); }
                 }
@@ -4890,12 +4887,18 @@ impl RootView {
     fn queue_send_now(&mut self, shown: Option<QueueSendAction>) -> Result<(), String> {
         let _span = ui_diagnostics::span("queue.send_now");
         let selected = self.selected_queue_item()?;
-        let plan = self.queue_send_plan(selected);
+        let mut plan = self.queue_send_plan(selected);
         if let Some(shown) = shown {
             let (action, _) = plan.as_ref().map_err(|error| *error)?;
             if action.acts_on_running_turn() && *action != shown {
                 return Err("作業の状態が変わった。もう一度押して".into());
             }
+        }
+        if matches!(plan, Ok((QueueSendAction::Interrupt, _))) {
+            if shown == Some(QueueSendAction::Interrupt) {
+                return self.queue_interrupt_and_send();
+            }
+            plan = Ok((QueueSendAction::Wait, None));
         }
         let (id, key) = (selected.id.clone(), selected.thread.clone());
         let queue_id = id.clone();
@@ -21911,14 +21914,14 @@ mod tests {
     }
 
     #[test]
-    fn composer_now_steers_when_supported_and_interrupts_cursor_like_threads() {
+    fn composer_now_steers_and_explicit_interrupt_overrides_provider_capabilities() {
         use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, SessionStatus, StartParams, TurnOutcome};
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
 
         for (steer, mid_turn_prompt, mode) in [
             (true, false, "now"),
-            (false, false, "now"),
+            (false, false, "interrupt"),
             (true, false, "interrupt"),
             (false, true, "interrupt"),
         ] {

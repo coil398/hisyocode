@@ -1024,6 +1024,8 @@ impl Phone {
                     None => hisyocode_core::event_replay::load_meta(home, &session.id.0)
                         .and_then(|meta| meta.account_profile),
                 };
+                let can_send_during_turn = caps.as_ref().is_some_and(|caps| caps.steer || caps.mid_turn_prompt)
+                    && live.is_some_and(|row| row.status == SessionStatus::Running);
                 let detail = Detail {
                     progress: progress(&session, &thread, live),
                     limits: phone_limits(home, backend.supervisor(), &thread, live, account.as_deref(), backend.now_ms()),
@@ -1041,12 +1043,8 @@ impl Phone {
                     supports_images: supports_images(backend, &session, live),
                     can_steer: caps.as_ref().is_some_and(|caps| caps.steer)
                         && live.is_some_and(|row| row.status == SessionStatus::Running),
-                    can_send_now: caps
-                        .as_ref()
-                        .is_some_and(|caps| caps.steer || caps.mid_turn_prompt || caps.interrupt)
-                        && live.is_some_and(|row| row.status == SessionStatus::Running),
-                    can_send_during_turn: caps.as_ref().is_some_and(|caps| caps.steer || caps.mid_turn_prompt)
-                        && live.is_some_and(|row| row.status == SessionStatus::Running),
+                    can_send_now: can_send_during_turn,
+                    can_send_during_turn,
                     can_interrupt: caps.as_ref().is_some_and(|caps| caps.interrupt)
                         && live.is_some_and(|row| busy(row.status)),
                     can_send: !archived && (live.is_some_and(|row| !row.status.is_exited())
@@ -1261,7 +1259,7 @@ impl Phone {
             .iter()
             .any(|queued| matches_target(queued, &item.key, live.map(|row| &row.thread_id)));
         let now = if steer { Some(prepare_send_now(backend, live, force_interrupt)?) } else { None };
-        let reply = if now == Some(SendNow::Interrupted) || (!steer && (waiting || earlier)) {
+        let reply = if matches!(now, Some(SendNow::Wait | SendNow::Interrupted)) || (!steer && (waiting || earlier)) {
             let id = item.id.clone();
             let pos = if steer { 0 } else { self.queue.len() };
             self.queue.insert(pos, item);
@@ -1331,7 +1329,7 @@ impl Phone {
             return Err("承認に答えるまで送信できません".into());
         }
         let now = if status == "running" || (status == "waitingApproval" && force_interrupt) { Some(prepare_send_now(backend, info, force_interrupt)?) } else { None };
-        if now == Some(SendNow::Interrupted) {
+        if matches!(now, Some(SendNow::Wait | SendNow::Interrupted)) {
             let mut item = self.queue.remove(pos).expect("queue position");
             let old_error = item.error.take();
             self.queue.push_front(item);
@@ -2314,10 +2312,10 @@ enum SendNow {
     Steer,
     /// 作業中に送った文をアダプタが預かり、止めずに同じターンへ取り込む。
     Plain,
+    Wait,
     Interrupted,
 }
 
-// Providers without steer or mid-turn prompts can interrupt before draining the front of the queue.
 fn prepare_send_now(backend: &impl Backend, info: Option<&ThreadInfo>, force_interrupt: bool) -> Result<SendNow, String> {
     let info = info.ok_or("今すぐ送れません")?;
     let supervisor = backend.supervisor().ok_or("今すぐ送れません")?;
@@ -2332,6 +2330,9 @@ fn prepare_send_now(backend: &impl Backend, info: Option<&ThreadInfo>, force_int
     }
     if !caps.interrupt {
         return Err("今すぐ送れません".into());
+    }
+    if !force_interrupt {
+        return Ok(SendNow::Wait);
     }
     supervisor
         .interrupt(&info.thread_id)
@@ -3011,6 +3012,48 @@ mod tests {
                 AgentEvent::Item { text, .. } if text == "中断後の項目")));
             assert_eq!(phone.queue.front().unwrap().id, first["id"]);
         }
+    }
+
+    #[test]
+    fn phone_now_prioritizes_queued_prompts_without_interrupting() {
+        use hisyocode_core::agent::{AgentEvent, Capabilities, TurnOutcome};
+        use std::sync::Arc;
+
+        let home = tempfile::tempdir().unwrap();
+        let (supervisor, thread) = live_fake(Capabilities {
+            steer: false, mid_turn_prompt: false, interrupt: true, ..Capabilities::all()
+        });
+        let (tx, events) = std::sync::mpsc::channel();
+        supervisor.handle().subscribe(Arc::new(move |event| {
+            let _ = tx.send(event.event.clone());
+        }));
+        let row = live_session(&thread);
+        let key = ThreadKey::of(&row).0;
+        let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.insert_session(row);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+
+        let first = call(&mut phone, &mut backend, home.path(), "phone.send", json!({
+            "key": key, "parts": [{ "type": "text", "text": "先の項目" }]
+        })).body.unwrap();
+        let urgent = call(&mut phone, &mut backend, home.path(), "phone.send", json!({
+            "key": key, "now": true, "parts": [{ "type": "text", "text": "優先する項目" }]
+        })).body.unwrap();
+        assert_eq!(urgent["queued"], true);
+        assert_eq!(supervisor.handle().status(&thread), Some(SessionStatus::Running));
+        assert_eq!(phone.queue.front().unwrap().id, urgent["id"]);
+
+        let moved = call(&mut phone, &mut backend, home.path(), "phone.queueNow", json!({
+            "id": first["id"]
+        }));
+        assert!(moved.error.is_none(), "{:?}", moved.error);
+        assert_eq!(phone.queue.len(), 2);
+        assert_eq!(phone.queue.front().unwrap().id, first["id"]);
+        assert_eq!(supervisor.handle().status(&thread), Some(SessionStatus::Running));
+        assert!(!events.try_iter().any(|event| matches!(event,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })));
     }
 
     #[test]

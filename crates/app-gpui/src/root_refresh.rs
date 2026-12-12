@@ -3090,6 +3090,9 @@ impl RootView {
             QueueTarget::Running(thread) if force_interrupt || (item.scheduled.is_none() && !queue_mid_turn_prompt(&supervisor, &thread)) => {
                 let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
                 let action = if force_interrupt { QueueSendAction::Interrupt } else { QueueSendAction::for_busy(&supervisor, &thread)? };
+                if action == QueueSendAction::Interrupt && !force_interrupt {
+                    return Ok(false);
+                }
                 let steer = action == QueueSendAction::Steer;
                 let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images, item.front)).flatten();
                 (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item, action)), pending)
@@ -4004,6 +4007,127 @@ mod queue_tests {
         wait_agent_jobs(&mut root);
         assert!(root.queue.list(&key).is_empty());
         assert!(root.queue_send_now_item.is_empty());
+    }
+
+    #[test]
+    fn queue_send_now_without_an_explicit_interrupt_waits_for_idle() {
+        let (mut root, key, events) = queued_root(TurnStatus::Running);
+        let thread = resume(&root);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::Approval { .. }));
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        // A shared queue can already have a front item when the desktop sees it.
+        root.queue.send_now(&item.id).unwrap();
+        assert!(!root.try_start_queue_send(&key).unwrap());
+
+        root.queue_selected = Some(item.id.clone());
+        root.dispatch("queue.sendNow").unwrap();
+        assert!(root.refresh.queue_sending.is_empty());
+        assert_eq!(root.queue.list(&key), [item]);
+        assert!(supervisor.status(&thread).is_some_and(queue_thread_busy));
+
+        supervisor.approve(&thread, "finish", ApprovalDecision::Accept).unwrap();
+        expect_event(&events, |event| matches!(event,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. }));
+        assert!(root.try_start_queue_send(&key).unwrap());
+        wait_agent_jobs(&mut root);
+        expect_prompt(&events);
+    }
+
+    #[test]
+    fn composer_send_with_a_mid_turn_provider_and_earlier_queued_prompt() {
+        for (mode, state) in [
+            ("queue", "normal"),
+            ("queue", "held"),
+            ("queue", "front"),
+            ("now", "normal"),
+            ("now", "held"),
+            ("now", "front"),
+            ("now", "editing"),
+            ("now", "sending"),
+            ("now", "reconnecting"),
+        ] {
+            let (mut root, key, events) = queued_root_with(TurnStatus::Running, true);
+            let thread = resume(&root);
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let caps = supervisor.thread_capabilities(&thread).unwrap();
+            assert!(!caps.steer && caps.mid_turn_prompt && caps.interrupt);
+            supervisor.send(&thread, "working").unwrap();
+            expect_event(&events, |event| matches!(event, AgentEvent::TurnStarted { .. }));
+            root.live.refresh();
+            let earlier = root.queue.enqueue(key.clone(), "earlier prompt", 1).unwrap();
+            let (done, result) = mpsc::channel();
+            let (connected, reconnect_result) = mpsc::channel();
+            match state {
+                "held" => root.dispatch("queue.hold").unwrap(),
+                "front" => root.queue.send_now(&earlier.id).unwrap(),
+                "editing" => {
+                    root.queue_selected = Some(earlier.id.clone());
+                    root.dispatch("queue.edit").unwrap();
+                }
+                "sending" => {
+                    root.refresh.queue_sending.insert(key.clone(), PendingQueueSend {
+                        item: earlier.clone(), job: ThreadJob(result), pending: None,
+                    });
+                }
+                "reconnecting" => {
+                    root.refresh.reconnecting.insert(key.clone(), ThreadJob(reconnect_result));
+                }
+                _ => {}
+            }
+            root.composer.send_mode = mode.into();
+            root.composer.set_draft(MESSAGE);
+            root.dispatch("composer.send").unwrap();
+            assert!(root.queue_interrupt_item.is_empty(), "{mode}, {state}");
+            match state {
+                "sending" => done.send(Ok(QueueDelivery::Sent(None))).unwrap(),
+                "reconnecting" => connected.send(Ok(thread.clone())).unwrap(),
+                _ => {}
+            }
+            wait_agent_jobs(&mut root);
+            if mode == "now" && matches!(state, "normal" | "held" | "front") {
+                expect_event(&events, |event| {
+                    assert!(!matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
+                    matches!(event, AgentEvent::Item { turn_id, text, .. } if turn_id == "working" && text == MESSAGE)
+                });
+                assert_eq!(root.queue.list(&key)[0].id, earlier.id);
+            } else {
+                let expected = match state {
+                    "editing" | "sending" => vec![MESSAGE],
+                    _ => vec!["earlier prompt", MESSAGE],
+                };
+                assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), expected);
+                assert!(supervisor.status(&thread).is_some_and(queue_thread_busy));
+            }
+            if state == "front" && root.try_start_queue_send(&key).unwrap() {
+                wait_agent_jobs(&mut root);
+            }
+            assert!(!events.try_iter().any(|event| matches!(event,
+                AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })), "{mode}, {state}");
+        }
+    }
+
+    #[test]
+    fn composer_send_now_keeps_working_without_mid_turn_support() {
+        let (mut root, key, events) = queued_root(TurnStatus::Running);
+        let thread = resume(&root);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::Approval { .. }));
+        root.live.refresh();
+        let earlier = root.queue.enqueue(key.clone(), "earlier prompt", 1).unwrap();
+        root.dispatch("queue.hold").unwrap();
+        root.composer.send_mode = "now".into();
+        root.composer.set_draft(MESSAGE);
+        root.dispatch("composer.send").unwrap();
+        wait_agent_jobs(&mut root);
+
+        assert!(supervisor.status(&thread).is_some_and(queue_thread_busy),
+            "ordinary composer.send interrupted the current turn");
+        assert!(root.queue_interrupt_item.is_empty());
+        assert_eq!(root.queue.list(&key)[0], earlier);
+        assert_eq!(root.queue.list(&key)[1].text, MESSAGE);
     }
 
     #[test]
