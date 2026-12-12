@@ -18,6 +18,7 @@ use crate::provider_login::{self, ProviderLogin};
 use crate::{dlog, provider_status, sys};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+const AUTO_REFRESH_TTL_MS: u64 = 6 * 60 * 60 * 1_000;
 const CACHE: &str = "model-catalog.json";
 const CLI_CACHE: &str = "models-cache.json";
 const CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -192,7 +193,7 @@ pub fn request_refresh(force: bool) {
     state.started = true;
     state.catalog.refreshing = true;
     state.catalog.revision += 1;
-    thread::spawn(move || refresh(first));
+    thread::spawn(move || refresh(first, force));
 }
 
 /// A caller with the current revision needs no replacement snapshot.
@@ -201,7 +202,8 @@ pub fn snapshot(after: Option<u64>) -> Option<ModelCatalog> {
     (after != Some(state.catalog.revision)).then(|| state.catalog.clone())
 }
 
-fn refresh(first: bool) {
+fn refresh(first: bool, force: bool) {
+    let started = Instant::now();
     let home = sys::home_dir();
     if first {
         match load_cache(&home) {
@@ -215,7 +217,9 @@ fn refresh(first: bool) {
         }
     }
     let locations = location::try_list_location_choices(HostOs::current());
-    let jobs = prepare_refresh(&mut discovery().catalog, locations, &crate::acp_agents::list(&home));
+    let registered = crate::acp_agents::list(&home);
+    let (jobs, skipped) = prepare_refresh(&mut discovery().catalog, locations, &registered, force, epoch_ms());
+    let probes = jobs.len();
 
     thread::scope(|scope| {
         for (index, target, location) in jobs {
@@ -272,13 +276,22 @@ fn refresh(first: bool) {
         }
     });
 
-    let entries = discovery().catalog.entries.clone();
-    if let Err(error) = save_cache(&home, &entries) {
-        dlog::err("models-cache-save", &error.kind().to_string());
+    if probes != 0 {
+        let entries = discovery().catalog.entries.clone();
+        if let Err(error) = save_cache(&home, &entries) {
+            dlog::err("models-cache-save", &error.kind().to_string());
+        }
     }
     let mut state = discovery();
     state.catalog.refreshing = false;
     state.catalog.revision += 1;
+    drop(state);
+    dlog::kv("models-refresh", &[
+        ("forced", &force.to_string()),
+        ("probes", &probes.to_string()),
+        ("fresh_cache", &skipped.to_string()),
+        ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+    ]);
 }
 
 /// モデル一覧を取りに行く相手。
@@ -291,7 +304,9 @@ fn prepare_refresh(
     catalog: &mut ModelCatalog,
     locations: Result<Vec<Location>, location::LocationError>,
     registered: &[crate::acp_agents::AcpAgent],
-) -> Vec<(usize, Target, Location)> {
+    force: bool,
+    now_ms: u64,
+) -> (Vec<(usize, Target, Location)>, usize) {
     let mut entries = Vec::new();
     let mut jobs = Vec::new();
     let keep_wsl = locations.is_err();
@@ -312,8 +327,13 @@ fn prepare_refresh(
                     fetched_at_ms: None,
                     models: Vec::new(),
                 });
-            entry.state = ModelState::Loading;
-            jobs.push((entries.len(), Target::Provider(kind), location.clone()));
+            let fresh = entry.state == ModelState::Ready && entry.fetched_at_ms
+                .and_then(|fetched| now_ms.checked_sub(fetched))
+                .is_some_and(|age| age < AUTO_REFRESH_TTL_MS);
+            if force || !fresh {
+                entry.state = ModelState::Loading;
+                jobs.push((entries.len(), Target::Provider(kind), location.clone()));
+            }
             entries.push(entry);
         }
         // 登録した ACP の AI は、この PC だけで探す。
@@ -334,6 +354,7 @@ fn prepare_refresh(
             entries.push(entry);
         }
     }
+    let skipped = entries.len() - jobs.len();
     if keep_wsl {
         entries.extend(catalog.entries.drain(..).filter(|entry| {
             matches!(entry.location, Location::Wsl { .. })
@@ -341,7 +362,7 @@ fn prepare_refresh(
     }
     catalog.entries = entries;
     catalog.revision += 1;
-    jobs
+    (jobs, skipped)
 }
 
 fn epoch_ms() -> u64 {
@@ -472,13 +493,10 @@ fn fetch_non_acp(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Mo
             Some(sys::home_dir().to_string_lossy().into_owned()),
         ),
         Location::Wsl { distro } => {
-            if location::wsl_program_path(distro, cli.official_name)
-                .map_err(|_| "location")?.is_none()
-            {
-                return Err("not_installed");
-            }
+            let program = location::wsl_program_path(distro, cli.official_name)
+                .map_err(|_| "location")?.ok_or("not_installed")?;
             if let Some(path) = location::wsl_login_path(distro) { env.push(("PATH".into(), path)); }
-            (cli.official_name.into(), location::wsl_home(distro).ok())
+            (program, location::wsl_home(distro).ok())
         }
     };
     let mut args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
@@ -966,7 +984,7 @@ mod tests {
             fetched_at_ms: Some(123),
         };
         let mut catalog = ModelCatalog { entries: vec![wsl.clone()], ..Default::default() };
-        let jobs = prepare_refresh(&mut catalog, Err(location::LocationError::Unsupported), &[]);
+        let (jobs, _) = prepare_refresh(&mut catalog, Err(location::LocationError::Unsupported), &[], false, 123);
         assert!(!jobs.is_empty());
         assert!(jobs.iter().all(|(index, _, location)| *location == Location::Native
             && catalog.entries[*index].location == Location::Native));
@@ -974,8 +992,37 @@ mod tests {
         save_cache(home.path(), &catalog.entries).unwrap();
         let cached = ModelList { state: ModelState::Ready, failure: None, ..wsl.clone() };
         assert_eq!(load_cache(home.path()).unwrap(), [cached]);
-        prepare_refresh(&mut catalog, Ok(vec![Location::Native]), &[]);
+        prepare_refresh(&mut catalog, Ok(vec![Location::Native]), &[], false, 123);
         assert!(catalog.get("Codex", &wsl.location).is_none());
+    }
+
+    #[test]
+    fn auto_refresh_skips_only_fresh_provider_entries() {
+        let location = Location::Wsl { distro: "Ubuntu".into() };
+        let now = 2 * AUTO_REFRESH_TTL_MS;
+        let cached = ModelList {
+            provider: "Codex".into(),
+            location: location.clone(),
+            models: vec![Model { id: "cached-model".into(), ..Model::default() }],
+            state: ModelState::Ready,
+            failure: None,
+            fetched_at_ms: Some(now - 1),
+        };
+        for (force, fetched_at_ms, skip) in [
+            (false, now - 1, true),
+            (true, now - 1, false),
+            (false, now - AUTO_REFRESH_TTL_MS, false),
+            (false, now + 1, false),
+        ] {
+            let entry = ModelList { fetched_at_ms: Some(fetched_at_ms), ..cached.clone() };
+            let mut catalog = ModelCatalog { entries: vec![entry.clone()], ..Default::default() };
+            let (jobs, skipped) = prepare_refresh(&mut catalog, Ok(vec![location.clone()]), &[], force, now);
+            assert_eq!(skipped, usize::from(skip));
+            assert_eq!(jobs.len() + skipped, provider_status::providers().count());
+            let actual = catalog.get("Codex", &location).unwrap();
+            assert_eq!(actual.state, if skip { ModelState::Ready } else { ModelState::Loading });
+            assert_eq!(actual.models, entry.models);
+        }
     }
 
     #[test]

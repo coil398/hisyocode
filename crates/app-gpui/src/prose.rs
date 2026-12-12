@@ -1,13 +1,20 @@
 //! Measured soft wrapping for prose. Ranges refer to the original UTF-8 text.
 
-use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{HashMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui::{
     point, px, size, App, AppContext, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    div, fill, rgb, AnyElement, ClickEvent, FontStyle, FontWeight,
+    div, fill, rgb, AnyElement, ClickEvent, FontStyle, FontWeight, Global,
     HighlightStyle, InspectorElementId, InteractiveElement, IntoElement,
     LayoutId, Pixels,
-    ShapedLine, SharedString, StatefulInteractiveElement, StrikethroughStyle, Style, Styled,
+    ShapedLine, SharedString, Size, StatefulInteractiveElement, StrikethroughStyle, Style, Styled,
     TextRun, TextStyle, UnderlineStyle, WhiteSpace, Window,
 };
 
@@ -155,18 +162,7 @@ fn slice_runs(
     parts
 }
 
-fn shape(
-    window: &Window,
-    text: &SharedString,
-    font_size: Pixels,
-    runs: &[TextRun],
-    width: Option<Pixels>,
-) -> Vec<ShapedLine> {
-    let system = window.text_system();
-    let line = system.shape_line(text.clone(), font_size, runs, None);
-    let Some(width) = width.filter(|width| *width < line.width) else {
-        return vec![line];
-    };
+fn cluster_advances(text: &str, line: &ShapedLine) -> Vec<(usize, Pixels)> {
     // Derive advances in visual order, then collect them by logical cluster.
     let mut glyphs = line.runs.iter().flat_map(|run| &run.glyphs).peekable();
     let mut clusters = Vec::new();
@@ -185,14 +181,163 @@ fn shape(
             unique.push((index, advance));
         }
     }
-    let (mut offset, mut index) = (0, 0);
-    wrap(text, &unique, width)
-        .into_iter()
-        .map(|range| {
-            let parts = slice_runs(runs, &range, &mut offset, &mut index);
-            system.shape_line(text[range].to_owned().into(), font_size, &parts, None)
+    unique
+}
+
+const PARAGRAPH_CACHE_SIZE: usize = 512;
+const WIDTHS_PER_PARAGRAPH: usize = 4;
+
+#[derive(Default)]
+struct Paragraphs {
+    use_seq: u64,
+    entries: HashMap<u64, (u64, Rc<Paragraph>)>,
+}
+
+#[derive(Default)]
+struct ProseCache(RefCell<Paragraphs>);
+
+impl Global for ProseCache {}
+
+impl ProseCache {
+    fn paragraph(&self, text: &SharedString, font_size: Pixels, runs: Vec<TextRun>) -> Rc<Paragraph> {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        font_size.hash(&mut hasher);
+        for run in &runs {
+            run.len.hash(&mut hasher);
+            run.font.hash(&mut hasher);
+            run.color.hash(&mut hasher);
+            run.background_color.hash(&mut hasher);
+            run.underline.hash(&mut hasher);
+            run.strikethrough.hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        let mut cache = self.0.borrow_mut();
+        cache.use_seq += 1;
+        let use_seq = cache.use_seq;
+        if let Some((used, paragraph)) = cache.entries.get_mut(&hash).filter(|(_, paragraph)| {
+            paragraph.text == *text && paragraph.font_size == font_size && paragraph.runs == runs
+        }) {
+            *used = use_seq;
+            return paragraph.clone();
+        }
+        if cache.entries.len() == PARAGRAPH_CACHE_SIZE && !cache.entries.contains_key(&hash) {
+            let (&oldest, _) = cache.entries.iter().min_by_key(|(_, (used, _))| *used).unwrap();
+            cache.entries.remove(&oldest);
+        }
+        let paragraph = Rc::new(Paragraph {
+            text: text.clone(),
+            font_size,
+            runs,
+            unwrapped: OnceCell::new(),
+            clusters: OnceCell::new(),
+            min_content: OnceCell::new(),
+            wrapped: RefCell::default(),
+        });
+        cache.entries.insert(hash, (use_seq, paragraph.clone()));
+        paragraph
+    }
+}
+
+struct MeasuredLines {
+    lines: Vec<ShapedLine>,
+    widest: Pixels,
+}
+
+impl MeasuredLines {
+    fn new(lines: Vec<ShapedLine>) -> Self {
+        let widest = lines.iter().map(|line| line.width).fold(px(0.), Pixels::max).ceil();
+        Self { lines, widest }
+    }
+
+    fn dimensions(&self, width: Option<Pixels>, line_height: Pixels) -> Size<Pixels> {
+        size(width.map_or(self.widest, |width| width.min(self.widest)), line_height * self.lines.len() as f32)
+    }
+}
+
+struct WrappedLines {
+    width: Pixels,
+    bucket: Pixels,
+    ranges: Rc<[Range<usize>]>,
+    measured: Rc<MeasuredLines>,
+}
+
+struct Paragraph {
+    text: SharedString,
+    font_size: Pixels,
+    runs: Vec<TextRun>,
+    unwrapped: OnceCell<Rc<MeasuredLines>>,
+    clusters: OnceCell<Vec<(usize, Pixels)>>,
+    min_content: OnceCell<(Pixels, usize)>,
+    wrapped: RefCell<VecDeque<WrappedLines>>,
+}
+
+impl Paragraph {
+    fn unwrapped(&self, window: &Window) -> &Rc<MeasuredLines> {
+        self.unwrapped.get_or_init(|| {
+            let line = window.text_system().shape_line(self.text.clone(), self.font_size, &self.runs, None);
+            Rc::new(MeasuredLines::new(vec![line]))
         })
-        .collect()
+    }
+
+    fn clusters(&self, window: &Window) -> &[(usize, Pixels)] {
+        self.clusters.get_or_init(|| cluster_advances(&self.text, &self.unwrapped(window).lines[0]))
+    }
+
+    fn min_content(&self, line_height: Pixels, window: &Window) -> Size<Pixels> {
+        let &(width, line_count) = self.min_content.get_or_init(|| {
+            let clusters = self.clusters(window);
+            // 既存の禁則と強制改行で分けた各区間を、元のグリフの送り幅で測る。
+            let ranges = wrap(&self.text, clusters, px(0.));
+            let mut clusters = clusters.iter().peekable();
+            let mut widest = px(0.);
+            for range in &ranges {
+                let mut width = px(0.);
+                while let Some((_, advance)) = clusters.next_if(|cluster| cluster.0 < range.end) {
+                    width += *advance;
+                }
+                widest = widest.max(width);
+            }
+            (widest.ceil(), ranges.len())
+        });
+        size(width, line_height * line_count as f32)
+    }
+
+    fn measure(&self, width: Option<Pixels>, window: &Window) -> Rc<MeasuredLines> {
+        let unwrapped = self.unwrapped(window);
+        let Some(width) = width.filter(|width| *width < unwrapped.lines[0].width) else {
+            return unwrapped.clone();
+        };
+        let bucket = (width * 2.).round() / 2.;
+        let mut wrapped = self.wrapped.borrow_mut();
+        // 同じ 0.5 px 区間でも境界の前後で改行が変わるため、実幅も照合する。
+        if let Some(index) = wrapped.iter().position(|entry| entry.bucket == bucket && entry.width == width) {
+            let entry = wrapped.remove(index).unwrap();
+            let measured = entry.measured.clone();
+            wrapped.push_back(entry);
+            return measured;
+        }
+
+        let ranges = wrap(&self.text, self.clusters(window), width);
+        let (ranges, measured) = if let Some(entry) = wrapped.iter()
+            .find(|entry| entry.bucket == bucket && entry.ranges.as_ref() == ranges.as_slice())
+        {
+            (entry.ranges.clone(), entry.measured.clone())
+        } else {
+            let (mut offset, mut index) = (0, 0);
+            let lines = ranges.iter().map(|range| {
+                let parts = slice_runs(&self.runs, range, &mut offset, &mut index);
+                let text = self.text[range.clone()].to_owned().into();
+                window.text_system().shape_line(text, self.font_size, &parts, None)
+            }).collect();
+            (ranges.into(), Rc::new(MeasuredLines::new(lines)))
+        };
+        if wrapped.len() == WIDTHS_PER_PARAGRAPH {
+            wrapped.pop_front();
+        }
+        wrapped.push_back(WrappedLines { width, bucket, ranges, measured: measured.clone() });
+        measured
+    }
 }
 
 pub(crate) type OpenLink = Rc<dyn Fn(&Target, &mut Window, &mut App)>;
@@ -295,26 +440,32 @@ impl IntoElement for Prose {
     }
 }
 
+struct FittedProse {
+    width: Option<Pixels>,
+    measured: Rc<MeasuredLines>,
+}
+
 pub(crate) struct ProseLayoutState {
-    /// 最後に測ったときの折り返し幅と行。
-    lines: Rc<RefCell<(Option<Pixels>, Vec<ShapedLine>)>>,
+    fitted: Rc<RefCell<Option<FittedProse>>>,
+    paragraph: Rc<Paragraph>,
     line_height: Pixels,
-    font_size: Pixels,
-    runs: Vec<TextRun>,
     wraps: bool,
 }
 
 impl ProseLayoutState {
     /// 配置の測定は幅の違う試し測りを何度も呼び、最後の結果が確定した幅のものとは限らない。
     /// 確定した幅と違う幅で割った行なら、描く前にその幅で割り直す。
-    fn fit(&self, text: &SharedString, width: Pixels, window: &Window) {
+    fn fit(&self, width: Pixels, window: &Window) {
         let wanted = self.wraps.then_some(width);
-        let stale = match (self.lines.borrow().0, wanted) {
+        let stale = self.fitted.borrow().as_ref().is_none_or(|fitted| match (fitted.width, wanted) {
             (Some(measured), Some(wanted)) => (measured - wanted).abs() > px(0.5),
             (measured, wanted) => measured.is_some() != wanted.is_some(),
-        };
+        });
         if stale {
-            *self.lines.borrow_mut() = (wanted, shape(window, text, self.font_size, &self.runs, wanted));
+            *self.fitted.borrow_mut() = Some(FittedProse {
+                width: wanted,
+                measured: self.paragraph.measure(wanted, window),
+            });
         }
     }
 }
@@ -336,53 +487,46 @@ impl Element for Prose {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let height = style
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
-        let runs = self.runs(&style);
-        let measured_runs = runs.clone();
-        let text = self.text.clone();
-        let lines = Rc::new(RefCell::new((None, Vec::new())));
-        let measured_lines = lines.clone();
-        let white_space = style.white_space;
+        if cx.try_global::<ProseCache>().is_none() {
+            cx.set_global(ProseCache::default());
+        }
+        let paragraph = cx.global::<ProseCache>().paragraph(&self.text, font_size, self.runs(&style));
+        let measured_paragraph = paragraph.clone();
+        let fitted = Rc::new(RefCell::new(None));
+        let measured_lines = fitted.clone();
+        let wraps = style.white_space == WhiteSpace::Normal;
         let id =
             window.request_measured_layout(Style::default(), move |known, available, window, _| {
-                let min_content = known.width.is_none() && available.width == AvailableSpace::MinContent;
-                let width = if white_space == WhiteSpace::Normal {
+                if wraps && known.width.is_none() && available.width == AvailableSpace::MinContent {
+                    return measured_paragraph.min_content(height, window);
+                }
+                let width = if wraps {
                     known.width.or(match available.width {
                         AvailableSpace::Definite(width) => Some(width),
-                        // 最小幅は折り返せる単位ごとに割ったときの最大幅。
-                        AvailableSpace::MinContent => Some(px(0.)),
-                        AvailableSpace::MaxContent => None,
+                        _ => None,
                     })
                 } else {
                     None
                 };
-                let shaped = shape(window, &text, font_size, &measured_runs, width);
-                let widest = shaped
-                    .iter()
-                    .map(|line| line.width)
-                    .fold(px(0.), Pixels::max)
-                    .ceil();
-                let dimensions = size(
-                    if min_content { widest } else { width.map_or(widest, |width| width.min(widest)) },
-                    height * shaped.len() as f32,
-                );
-                *measured_lines.borrow_mut() = (width, shaped);
+                let shaped = measured_paragraph.measure(width, window);
+                let dimensions = shaped.dimensions(width, height);
+                *measured_lines.borrow_mut() = Some(FittedProse { width, measured: shaped });
                 dimensions
             });
         (
             id,
             ProseLayoutState {
-                lines,
+                fitted,
                 line_height: height,
-                font_size,
-                runs,
-                wraps: white_space == WhiteSpace::Normal,
+                paragraph,
+                wraps,
             },
         )
     }
@@ -396,7 +540,7 @@ impl Element for Prose {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        state.fit(&self.text, bounds.size.width, window);
+        state.fit(bounds.size.width, window);
         let rich = self.rich.as_ref()?;
         let clip = window.content_mask().bounds;
         if rich.line.text.is_empty() || !clip.intersects(&bounds) {
@@ -409,7 +553,9 @@ impl Element for Prose {
         let span = self.span.as_ref()?;
         let (turn, item) = span.id_key()?;
         let line_offset = rich.line.offset;
-        for (index, line) in state.lines.borrow().1.iter().enumerate() {
+        let fitted = state.fitted.borrow();
+        let lines = &fitted.as_ref().unwrap().measured.lines;
+        for (index, line) in lines.iter().enumerate() {
             let end = start + line.len();
             let y = bounds.origin.y + height * index as f32;
             while let Some((link_index, (range, target))) = link_ranges.peek() {
@@ -474,9 +620,9 @@ impl Element for Prose {
         window: &mut Window,
         cx: &mut App,
     ) {
-        state.fit(&self.text, bounds.size.width, window);
-        let lines = state.lines.borrow();
-        let lines = &lines.1;
+        state.fit(bounds.size.width, window);
+        let fitted = state.fitted.borrow();
+        let lines = &fitted.as_ref().unwrap().measured.lines;
         let height = state.line_height;
         let mut code = self.rich.as_ref().map(|rich| {
             (rich.line.styles.iter().filter(|(_, style)| style.code).peekable(), rich.theme.bg[2])
@@ -507,7 +653,7 @@ impl Element for Prose {
             start = end;
         }
         if let Some(span) = &self.span {
-            span.paint_prose(bounds, &lines, height, window, cx);
+            span.paint_prose(bounds, lines, height, window, cx);
         }
         if let Some(interaction) = interaction {
             for overlay in &mut interaction.links {
@@ -542,13 +688,58 @@ mod tests {
             size(AvailableSpace::MinContent, AvailableSpace::MinContent),
             |_, _| Prose::new("あいうえお", Vec::new()),
         );
-        assert_eq!(state.lines.borrow().1.len(), 5);
+        assert_eq!(state.fitted.borrow().as_ref().unwrap().measured.lines.len(), 5);
         let (state, _) = cx.draw(
             point(px(0.), px(0.)),
             size(AvailableSpace::Definite(px(1000.)), AvailableSpace::MinContent),
             |_, _| Prose::new("あいうえお", Vec::new()),
         );
-        assert_eq!(state.lines.borrow().1.len(), 1);
+        assert_eq!(state.fitted.borrow().as_ref().unwrap().measured.lines.len(), 1);
+    }
+
+    #[gpui::test]
+    fn min_content_measures_clusters_without_shaping_wrapped_lines(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let text = SharedString::from("長い段落には、English words と日本語を含めます。".repeat(8));
+            let runs = vec![window.text_style().to_run(text.len())];
+            let paragraph = ProseCache::default().paragraph(&text, px(14.), runs);
+            let height = px(21.);
+            let min = paragraph.min_content(height, window);
+
+            assert!(paragraph.wrapped.borrow().is_empty());
+            assert!(min.width > px(0.) && min.width < paragraph.unwrapped(window).widest);
+            let legacy_lines = paragraph.measure(Some(px(0.)), window);
+            assert_eq!(min.height, height * legacy_lines.lines.len() as f32);
+        });
+    }
+
+    #[gpui::test]
+    fn reuses_prose_widths_across_probes_and_frames(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let draw = |cx: &mut gpui::VisualTestContext, width| cx.draw(
+            point(px(0.), px(0.)),
+            size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
+            |_, _| Prose::new("日本語を含む a paragraph long enough to wrap", Vec::new()),
+        ).0;
+        let first = draw(cx, px(75.));
+        let narrower = draw(cx, px(45.));
+        let again = draw(cx, px(75.));
+
+        let first_lines = first.fitted.borrow().as_ref().unwrap().measured.clone();
+        let narrower_lines = narrower.fitted.borrow().as_ref().unwrap().measured.clone();
+        let again_lines = again.fitted.borrow().as_ref().unwrap().measured.clone();
+        assert!(narrower_lines.lines.len() > first_lines.lines.len());
+        assert!(Rc::ptr_eq(&first_lines, &again_lines));
+
+        cx.update(|window, cx| {
+            let text = &first.paragraph.text;
+            let mut runs = first.paragraph.runs.clone();
+            runs[0].background_color = Some(gpui::red());
+            let recolored = cx.global::<ProseCache>().paragraph(text, first.paragraph.font_size, runs);
+            assert!(!Rc::ptr_eq(&first.paragraph, &recolored));
+            assert!(!Rc::ptr_eq(&first_lines, &recolored.measure(Some(px(75.)), window)));
+        });
     }
 
     #[test]

@@ -145,10 +145,11 @@ impl Adapter for ClaudeAdapter {
 struct LiveState {
     account_label: String,
     account_is_default: bool,
+    account_host: Option<PathBuf>,
     auth_failed: bool,
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
-    control_replies: HashMap<String, Sender<Result<Value, AgentError>>>,
+    control_replies: HashMap<String, ControlReply>,
     model_scoped_limits: Vec<RateWindow>,
     unknown: AtomicU64,
     stopped: bool,
@@ -157,7 +158,7 @@ struct LiveState {
     fatal_seen: bool,
     interrupt_requested: bool,
     slash_commands: Vec<SlashCommand>,
-    command_report: Option<CommandReport>,
+    command_report: Option<Arc<CommandReport>>,
     commands_reported: bool,
     command_location: Location,
     command_cwd: Option<PathBuf>,
@@ -173,14 +174,33 @@ struct LiveState {
     waiting_prompts: HashSet<String>,
     backgrounded_tools: HashSet<String>,
     agent_tools: HashMap<String, bool>,
-    /// The mode hisyocode asked for, spelled as Claude's wire value.
-    permission: &'static str,
+    requested_model: Option<String>,
+    resolved_model: Option<String>,
+    effort: Option<String>,
+    ultracode: bool,
+    ultracode_applied: Option<bool>,
+    auto_compact: AutoCompact,
+    /// The last mode acknowledged by Claude, spelled as its wire value.
+    permission: Option<&'static str>,
+    permission_rejected: Option<&'static str>,
     base_permission: &'static str,
     plan_mode: bool,
     /// Set after putting the mode back once; cleared by the next submit or mode change.
     permission_restored: bool,
     /// Claude reported `command_lifecycle` for our prompts, so it says when each one is taken in.
     lifecycle: bool,
+}
+
+struct ControlReply {
+    reply: Option<Sender<Result<Value, AgentError>>>,
+    on_success: Option<ControlEffect>,
+}
+
+enum ControlEffect {
+    SetPermission { wire: &'static str, base_permission: &'static str, planning: bool },
+    RestorePermission { base: &'static str },
+    SetModel { model: String },
+    ApplyFlags { effort: Option<String>, ultracode: Option<bool>, compact: Option<bool> },
 }
 
 struct SubmittedTurn {
@@ -214,6 +234,25 @@ impl SubmittedTurn {
 }
 
 impl LiveState {
+    fn observe_permission(&mut self, reported: &str) {
+        if self.permission != Some(reported) {
+            self.permission = None;
+        }
+        if self.permission_rejected == Some(reported) {
+            self.permission_rejected = None;
+        }
+    }
+
+    fn observe_model(&mut self, reported: &str) {
+        if self.resolved_model.as_deref().is_some_and(|previous| previous != reported) {
+            self.requested_model = None;
+            self.effort = None;
+            self.ultracode_applied = None;
+        }
+        self.resolved_model = Some(reported.to_owned());
+        self.context.model = reported.to_owned();
+    }
+
     fn publish_turn(&self, events: &Sender<AgentEvent>) {
         if let Some(turn) = &self.turn {
             let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
@@ -275,34 +314,30 @@ struct ClaudeLive {
     proc: Arc<ChildProc>,
     state: Arc<Mutex<LiveState>>,
     prompt_gate: Mutex<()>,
-    /// 最後に CLI に送った ultracode。思考量だけ変えると CLI は ultracode を外すので、毎回これも送る。
-    ultracode: Mutex<bool>,
     events: Sender<AgentEvent>,
-    auto_compact: Mutex<AutoCompact>,
     _mcp_config: Option<tempfile::TempPath>,
 }
 
 /// 自動圧縮の今の状態と、起動時に止めたか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AutoCompact {
-    on: bool,
+    applied: Option<bool>,
     launched_off: bool,
 }
 
 impl AutoCompact {
     fn launched(on: bool) -> Self {
-        Self { on, launched_off: !on }
+        Self { applied: Some(on), launched_off: !on }
     }
 }
 
 /// 自動圧縮を切り替える `apply_flag_settings`。
-fn auto_compact_request(on: bool, launched_off: bool) -> Value {
-    let value = match (on, launched_off) {
+fn auto_compact_setting(on: bool, launched_off: bool) -> Value {
+    match (on, launched_off) {
         (false, _) => json!(false),
         (true, true) => json!(true),
         (true, false) => Value::Null,
-    };
-    json!({"subtype": "apply_flag_settings", "settings": {"autoCompactEnabled": value}})
+    }
 }
 
 /// 自動圧縮を止める起動引数。既にある `--settings` には混ぜる（後の `--settings` が前を消すため）。
@@ -366,14 +401,16 @@ impl ClaudeLive {
         Ok(())
     }
 
-    fn apply_control(&self, request: Value) -> Result<(), AgentError> {
-        self.request_control(request, Duration::from_secs(3)).map(|_| ())
+    fn apply_control(&self, request: Value, on_success: Option<ControlEffect>) -> Result<(), AgentError> {
+        self.request_control(request, Duration::from_secs(3), on_success).map(|_| ())
     }
 
-    fn request_control(&self, request: Value, timeout: Duration) -> Result<Value, AgentError> {
+    fn request_control(
+        &self, request: Value, timeout: Duration, on_success: Option<ControlEffect>,
+    ) -> Result<Value, AgentError> {
         let id = next_control_id(&self.state);
         let (reply, result) = mpsc::channel();
-        lock(&self.state).control_replies.insert(id.clone(), reply);
+        lock(&self.state).control_replies.insert(id.clone(), ControlReply { reply: Some(reply), on_success });
         let command = json!({"type": "control_request", "request_id": id, "request": request});
         let result = write_json(&self.proc, &command).and_then(|()| {
             result.recv_timeout(timeout).map_err(|error| AgentError::Io {
@@ -385,36 +422,119 @@ impl ClaudeLive {
     }
 
     fn apply_permission(&self, base: Option<&PermissionMode>, plan: Option<bool>) -> Result<(), AgentError> {
-        let (base_permission, planning, current) = {
-            let state = lock(&self.state);
-            (base.map_or(state.base_permission, permission_wire), plan.unwrap_or(state.plan_mode), state.permission)
+        let (base_permission, planning, wire, restored) = {
+            let mut state = lock(&self.state);
+            if base.is_some() || plan.is_some() {
+                state.permission_rejected = None;
+            }
+            let base_permission = base.map_or(state.base_permission, permission_wire);
+            let planning = plan.unwrap_or(state.plan_mode);
+            let wire = if planning { "plan" } else { base_permission };
+            if state.permission == Some(wire) {
+                state.base_permission = base_permission;
+                state.plan_mode = planning;
+                return Ok(());
+            }
+            // Do not queue a status-driven restore of the old mode while this change is in flight.
+            (base_permission, planning, wire, std::mem::replace(&mut state.permission_restored, true))
         };
-        let wire = if planning { "plan" } else { base_permission };
-        if wire != current || (base.is_some() && !planning) {
-            self.apply_control(json!({"subtype": "set_permission_mode", "mode": wire}))?;
+        let effect = ControlEffect::SetPermission { wire, base_permission, planning };
+        if let Err(error) = self.apply_control(json!({"subtype": "set_permission_mode", "mode": wire}), Some(effect)) {
+            let mut state = lock(&self.state);
+            if !matches!(error, AgentError::Rejected { .. }) {
+                state.base_permission = base_permission;
+                state.plan_mode = planning;
+                state.permission = None;
+            }
+            state.permission_restored = restored;
+            return Err(error);
         }
-        let mut state = lock(&self.state);
-        state.base_permission = base_permission;
-        state.plan_mode = planning;
-        state.permission = wire;
-        state.permission_restored = false;
         Ok(())
     }
 
-    /// 次の送信の前に自動圧縮を合わせる。失敗しても送信は止めない。
-    fn sync_auto_compact(&self, want: Option<bool>) {
-        let Some(want) = want else { return };
-        let current = *lock(&self.auto_compact);
-        if current.on == want {
-            return;
-        }
-        match self.apply_control(auto_compact_request(want, current.launched_off)) {
-            Ok(()) => {
-                lock(&self.auto_compact).on = want;
-                lock(&self.state).context.auto_compact_off = !want;
+    fn resync_permission(&self) -> Result<(), AgentError> {
+        let desired = {
+            let state = lock(&self.state);
+            let desired = if state.plan_mode { "plan" } else { state.base_permission };
+            if state.permission == Some(desired) || state.permission_rejected == Some(desired) {
+                return Ok(());
             }
-            Err(error) => crate::dlog::err("claude.auto_compact", &error.to_string()),
+            desired
+        };
+        match self.apply_permission(None, None) {
+            Err(AgentError::Rejected { message }) => {
+                crate::dlog::err("claude.permission.resync", &message);
+                lock(&self.state).permission_rejected = Some(desired);
+                Ok(())
+            }
+            result => result,
         }
+    }
+
+    fn apply_turn_flags(&self, options: &super::TurnOptions) -> Result<(), AgentError> {
+        let (effort, ultracode, thinking_changed, mut compact) = {
+            let state = lock(&self.state);
+            let ultracode = options.ultracode.unwrap_or(state.ultracode);
+            let ultracode_changed = state.ultracode_applied != Some(ultracode);
+            let effort = options.effort.as_ref().filter(|effort| Some(*effort) != state.effort.as_ref());
+            let thinking_changed = effort.is_some() || ultracode_changed;
+            let compact = options.auto_compact.filter(|&on| state.auto_compact.applied != Some(on))
+                .map(|on| (on, auto_compact_setting(on, state.auto_compact.launched_off)));
+            (effort, ultracode, thinking_changed, compact)
+        };
+        if !thinking_changed && compact.is_none() {
+            return Ok(());
+        }
+        let mut settings = json!({});
+        if thinking_changed {
+            // effortLevel を設定すると ultracode も上書きされる。
+            settings["ultracode"] = json!(ultracode);
+            if let Some(effort) = effort {
+                settings["effortLevel"] = json!(effort);
+            }
+        }
+        if let Some((_, value)) = &compact {
+            settings["autoCompactEnabled"] = value.clone();
+        }
+        let effect = |compact| ControlEffect::ApplyFlags {
+            effort: effort.cloned(),
+            ultracode: thinking_changed.then_some(ultracode),
+            compact,
+        };
+        let result = self.apply_control(
+            json!({"subtype": "apply_flag_settings", "settings": settings}),
+            Some(effect(compact.as_ref().map(|(on, _)| *on))),
+        );
+        let result = match result {
+            Err(error @ AgentError::Rejected { .. }) if thinking_changed && compact.is_some() => {
+                // A CLI that rejects the combined update can still accept the thinking flags.
+                crate::dlog::err("claude.auto_compact.combine", &error.to_string());
+                compact = None;
+                settings.as_object_mut().unwrap().remove("autoCompactEnabled");
+                self.apply_control(
+                    json!({"subtype": "apply_flag_settings", "settings": settings}),
+                    Some(effect(None)),
+                )
+            }
+            result => result,
+        };
+        if let Err(error) = result {
+            if !matches!(error, AgentError::Rejected { .. }) {
+                let mut state = lock(&self.state);
+                if thinking_changed {
+                    state.effort = None;
+                    state.ultracode_applied = None;
+                }
+                if compact.is_some() {
+                    state.auto_compact.applied = None;
+                }
+            }
+            if thinking_changed {
+                return Err(error);
+            }
+            crate::dlog::err("claude.auto_compact", &error.to_string());
+        }
+        Ok(())
     }
 
     fn has_slash(&self, name: &str) -> bool {
@@ -480,11 +600,11 @@ fn parse_mcp_status(value: &Value) -> Result<Vec<super::McpServerStatus>, AgentE
 
 impl Live for ClaudeLive {
     fn mcp_status(&self) -> Result<Vec<super::McpServerStatus>, AgentError> {
-        parse_mcp_status(&self.request_control(json!({"subtype": "mcp_status"}), Duration::from_secs(10))?)
+        parse_mcp_status(&self.request_control(json!({"subtype": "mcp_status"}), Duration::from_secs(10), None)?)
     }
 
     fn reconnect_mcp(&self, name: &str) -> Result<(), AgentError> {
-        self.request_control(json!({"subtype": "mcp_reconnect", "serverName": name}), Duration::from_secs(60)).map(|_| ())
+        self.request_control(json!({"subtype": "mcp_reconnect", "serverName": name}), Duration::from_secs(60), None).map(|_| ())
     }
 
     fn process_ids(&self) -> Option<(u32, Option<u32>)> {
@@ -501,6 +621,7 @@ impl Live for ClaudeLive {
 
     fn send(&self, text: &str) -> Result<(), AgentError> {
         let _guard = lock(&self.prompt_gate);
+        self.resync_permission()?;
         self.submit(user_message(text), text, None, Vec::new())
     }
 
@@ -510,6 +631,14 @@ impl Live for ClaudeLive {
 
     fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
         let _guard = lock(&self.prompt_gate);
+        {
+            let mut state = lock(&self.state);
+            if state.plan_mode {
+                state.base_permission = permission_wire(mode);
+                state.permission_rejected = None;
+                return Ok(());
+            }
+        }
         self.apply_permission(Some(mode), None)
     }
 
@@ -518,21 +647,29 @@ impl Live for ClaudeLive {
         let _guard = lock(&self.prompt_gate);
         if options.permission_mode.is_some() || options.plan_mode.is_some() {
             self.apply_permission(options.permission_mode.as_ref(), options.plan_mode)?;
+        } else {
+            self.resync_permission()?;
         }
         if let Some(model) = &options.model {
-            self.apply_control(json!({"subtype": "set_model", "model": model}))?;
-        }
-        if options.effort.is_some() || options.ultracode.is_some() {
-            let mut ultracode = lock(&self.ultracode);
-            let next = options.ultracode.unwrap_or(*ultracode);
-            let mut settings = json!({"ultracode": next});
-            if let Some(effort) = &options.effort {
-                settings["effortLevel"] = json!(effort);
+            let changed = {
+                let state = lock(&self.state);
+                state.requested_model.as_ref() != Some(model) && state.resolved_model.as_ref() != Some(model)
+            };
+            if changed {
+                let effect = ControlEffect::SetModel { model: model.clone() };
+                if let Err(error) = self.apply_control(json!({"subtype": "set_model", "model": model}), Some(effect)) {
+                    if !matches!(error, AgentError::Rejected { .. }) {
+                        let mut state = lock(&self.state);
+                        state.requested_model = None;
+                        state.resolved_model = None;
+                        state.effort = None;
+                        state.ultracode_applied = None;
+                    }
+                    return Err(error);
+                }
             }
-            self.apply_control(json!({"subtype": "apply_flag_settings", "settings": settings}))?;
-            *ultracode = next;
         }
-        self.sync_auto_compact(options.auto_compact);
+        self.apply_turn_flags(options)?;
         let images = parts.iter().filter_map(|part| match part {
             super::PromptPart::LocalImage { path } => Some(path.clone()),
             _ => None,
@@ -608,15 +745,16 @@ impl Live for ClaudeLive {
                 state.pending.insert(approval_id.to_owned(), pending);
                 return Err(error);
             }
-            {
-                let mut state = lock(&self.state);
-                state.plan_mode = false;
-                state.permission = base;
-            }
+            lock(&self.state).plan_mode = false;
             self.resolved(approval_id, decision);
-            let result = self.apply_control(json!({"subtype": "set_permission_mode", "mode": base}));
-            lock(&self.state).permission_restored = false;
-            if let Err(error) = result {
+            let effect = ControlEffect::RestorePermission { base };
+            if let Err(error) = self.apply_control(json!({"subtype": "set_permission_mode", "mode": base}), Some(effect)) {
+                let mut state = lock(&self.state);
+                state.permission_restored = true;
+                if !matches!(error, AgentError::Rejected { .. }) {
+                    state.permission = None;
+                }
+                drop(state);
                 crate::dlog::err("claude.exit_plan.permission", &error.to_string());
             }
             return Ok(());
@@ -701,9 +839,9 @@ pub(super) fn start_claude(
     add_auto_compact_arg(&mut mcp.args, auto_compact);
     let spec = launch_spec(&params, resume_at, &mcp, profile.as_ref(), HostOs::current())?;
     if let Some(profile) = &profile {
-        use crate::provider_status::{account_status, AuthState};
+        use crate::provider_status::{cached_account_status, AuthState};
         // 状態確認がタイムアウトしただけ (Unknown) なら起動を止めない。
-        if account_status("claude", &params.location, profile) == AuthState::Unauthenticated {
+        if cached_account_status("claude", &params.location, profile) == AuthState::Unauthenticated {
             let name = params.account_profile.as_deref().expect("選択中のアカウント名");
             return Err(AgentError::Rejected {
                 message: format!("Claude のアカウント「{name}」にログインしていません。設定の「アカウント」で「{name}」にログインしてから、もう一度送ってください。"),
@@ -712,7 +850,7 @@ pub(super) fn start_claude(
     }
     let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
     let proc = ChildProc::spawn_for(&spec, "claude", &params)?;
-    start_live(proc, params, events, title, mcp.config, auto_compact)
+    start_live(proc, params, events, title, mcp.config, auto_compact, profile.map(|profile| profile.host))
 }
 
 pub(crate) struct NativeTurn {
@@ -937,6 +1075,7 @@ fn start_live(
     branch_title: Option<&str>,
     mcp_config: Option<tempfile::TempPath>,
     auto_compact: bool,
+    account_host: Option<PathBuf>,
 ) -> Result<Box<dyn Live>, AgentError> {
     let context = ClaudeContext {
         settings: ClaudeCompactSettings::load(Some(&params.cwd)),
@@ -957,6 +1096,7 @@ fn start_live(
     let state = Arc::new(Mutex::new(LiveState {
         account_label: params.account_profile.clone().unwrap_or_else(|| "既定のアカウント".into()),
         account_is_default: params.account_profile.is_none(),
+        account_host,
         auth_failed: false,
         native_id: None,
         pending: HashMap::new(),
@@ -988,7 +1128,14 @@ fn start_live(
         waiting_prompts: HashSet::new(),
         backgrounded_tools: HashSet::new(),
         agent_tools: HashMap::new(),
-        permission: permission_wire(&params.permission_mode),
+        requested_model: params.model.clone(),
+        resolved_model: None,
+        effort: params.effort.clone(),
+        ultracode: false,
+        ultracode_applied: Some(false),
+        auto_compact: AutoCompact::launched(auto_compact),
+        permission: Some(permission_wire(&params.permission_mode)),
+        permission_rejected: None,
         base_permission: permission_wire(&params.permission_mode),
         plan_mode: false,
         permission_restored: false,
@@ -1014,8 +1161,7 @@ fn start_live(
         .spawn(move || pump(incoming, pump_proc, pump_state, pump_events));
 
     let live = ClaudeLive {
-        proc, state, prompt_gate: Mutex::new(()), ultracode: Mutex::new(false), events,
-        auto_compact: Mutex::new(AutoCompact::launched(auto_compact)), _mcp_config: mcp_config,
+        proc, state, prompt_gate: Mutex::new(()), events, _mcp_config: mcp_config,
     };
     if let Some(prompt) = params.initial_prompt.as_deref() {
         if let Err(err) = live.send(prompt) {
@@ -1188,21 +1334,34 @@ fn permission_wire(mode: &PermissionMode) -> &'static str {
 /// status line. Put the chosen mode back once so the thread keeps the
 /// mode the user picked; a second drop in the same turn is left alone.
 fn restore_permission(value: &Value, proc: &ChildProc, state: &Arc<Mutex<LiveState>>) {
-    if value["subtype"] != "status" || value["permissionMode"] != "default" {
+    if value["subtype"] != "status" {
         return;
     }
-    let request = {
-        let mut st = lock(state);
-        let wire = if st.plan_mode { "plan" } else { st.permission };
-        if wire == "default" || st.permission_restored || st.stopped {
-            return;
+    let Some(reported) = value["permissionMode"].as_str() else { return };
+    let mut st = lock(state);
+    st.observe_permission(reported);
+    if reported != "default" {
+        return;
+    }
+    let wire = if st.plan_mode { "plan" } else { st.base_permission };
+    if wire == "default" || st.permission_restored || st.permission_rejected == Some(wire) || st.stopped {
+        return;
+    }
+    st.permission_restored = true;
+    let id = format!("hisyocode-{}", st.next_control.fetch_add(1, Ordering::Relaxed));
+    let request = json!({"type": "control_request", "request_id": id,
+        "request": {"subtype": "set_permission_mode", "mode": wire}});
+    // Keep only the latest unattended restore if the CLI drops a reply.
+    st.control_replies.retain(|_, pending| pending.reply.is_some());
+    match write_json(proc, &request) {
+        Ok(()) => {
+            st.control_replies.insert(id, ControlReply {
+                reply: None,
+                on_success: Some(ControlEffect::RestorePermission { base: wire }),
+            });
         }
-        st.permission_restored = true;
-        let id = format!("hisyocode-{}", st.next_control.fetch_add(1, Ordering::Relaxed));
-        json!({"type": "control_request", "request_id": id,
-            "request": {"subtype": "set_permission_mode", "mode": wire}})
-    };
-    let _ = write_json(proc, &request);
+        Err(error) => crate::dlog::err("claude.permission.restore", &error.to_string()),
+    }
 }
 
 fn write_background_tasks(proc: &ChildProc, state: &mut LiveState, tool_use_id: &str) {
@@ -1392,6 +1551,7 @@ fn pump(
             ProcLine::Closed { code } => {
                 let (unexpected, fatal_seen, message) = {
                     let mut st = lock(&state);
+                    st.command_report = None;
                     st.control_replies.clear();
                     st.foreground_tools.clear();
                     st.waiting_prompts.clear();
@@ -1477,9 +1637,49 @@ fn handle_line(
                 return;
             }
             if let Some(id) = value.pointer("/response/request_id").and_then(Value::as_str) {
-                if let Some(reply) = lock(state).control_replies.remove(id) {
+                let mut st = lock(state);
+                if let Some(ControlReply { reply, on_success }) = st.control_replies.remove(id) {
                     let response = &value["response"];
                     let result = if response["subtype"] == "success" {
+                        // Apply the acknowledgement before the next status or init line can invalidate it.
+                        if let Some(effect) = on_success {
+                            match effect {
+                                ControlEffect::SetPermission { wire, base_permission, planning } => {
+                                    st.base_permission = base_permission;
+                                    st.plan_mode = planning;
+                                    st.permission = Some(wire);
+                                    st.permission_rejected = None;
+                                    st.permission_restored = false;
+                                }
+                                ControlEffect::RestorePermission { base } => {
+                                    st.permission = Some(base);
+                                    st.permission_rejected = None;
+                                    if reply.is_some() {
+                                        st.permission_restored = false;
+                                    }
+                                }
+                                ControlEffect::SetModel { model } => {
+                                    st.requested_model = Some(model.clone());
+                                    st.resolved_model = None;
+                                    st.context.model = model;
+                                    st.effort = None;
+                                    st.ultracode_applied = None;
+                                }
+                                ControlEffect::ApplyFlags { effort, ultracode, compact } => {
+                                    if let Some(effort) = effort {
+                                        st.effort = Some(effort);
+                                    }
+                                    if let Some(ultracode) = ultracode {
+                                        st.ultracode = ultracode;
+                                        st.ultracode_applied = Some(ultracode);
+                                    }
+                                    if let Some(on) = compact {
+                                        st.auto_compact.applied = Some(on);
+                                        st.context.auto_compact_off = !on;
+                                    }
+                                }
+                            }
+                        }
                         Ok(response["response"].clone())
                     } else {
                         Err(AgentError::Rejected { message: bound(
@@ -1487,7 +1687,11 @@ fn handle_line(
                             DETAIL_MAX_BYTES,
                         ) })
                     };
-                    let _ = reply.send(result);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    } else if let Err(error) = result {
+                        crate::dlog::err("claude.permission.restore", &error.to_string());
+                    }
                 }
             }
         }
@@ -1668,7 +1872,12 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
                 let first = !st.started;
                 st.native_id = Some(session_id.clone());
                 st.started = true;
-                st.context.model = model.clone();
+                if let Some(reported) = value["permissionMode"].as_str() {
+                    st.observe_permission(reported);
+                }
+                if !model.is_empty() {
+                    st.observe_model(&model);
+                }
                 if first {
                     let _ = events.send(AgentEvent::Started {
                         native_session_id: session_id,
@@ -1678,25 +1887,37 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
                 }
             }
             if let Some(report) = CommandReport::from_init(value) {
-                let source = {
-                    let st = lock(state);
-                    if st.command_report.as_ref() == Some(&report) {
+                let report = Arc::new(report);
+                let (location, cwd, folders) = {
+                    let mut st = lock(state);
+                    if st.stopped || st.command_report.as_deref() == Some(report.as_ref()) {
                         return;
                     }
+                    let commands = report.command_names(&st.slash_commands);
+                    publish_commands(&mut st, commands, events);
+                    st.command_report = Some(Arc::clone(&report));
                     (st.command_location.clone(), st.command_cwd.clone(), st.command_folders.clone())
                 };
-                let (location, cwd, folders) = source;
-                let mut commands = report.commands(&location, cwd.as_deref(), &folders);
-                let mut st = lock(state);
-                st.command_report = Some(report);
-                for command in &mut commands {
-                    if command.description.is_empty() {
-                        if let Some(previous) = st.slash_commands.iter().find(|previous| previous.name == command.name) {
-                            command.description.clone_from(&previous.description);
+                let state = Arc::clone(state);
+                let events = events.clone();
+                if let Err(error) = thread::Builder::new().name("claude-commands".into()).spawn(move || {
+                    let _timer = crate::dlog::slow("claude.commands");
+                    let mut commands = report.commands(&location, cwd.as_deref(), &folders);
+                    let mut st = lock(&state);
+                    if st.stopped || !st.command_report.as_ref().is_some_and(|current| Arc::ptr_eq(current, &report)) {
+                        return;
+                    }
+                    for command in &mut commands {
+                        if command.description.is_empty() {
+                            if let Some(previous) = st.slash_commands.iter().find(|previous| previous.name == command.name) {
+                                command.description.clone_from(&previous.description);
+                            }
                         }
                     }
+                    publish_commands(&mut st, commands, &events);
+                }) {
+                    crate::dlog::err("claude.commands.spawn", &error.to_string());
                 }
-                publish_commands(&mut st, commands, events);
             }
         }
         "commands_changed" => {
@@ -1713,6 +1934,9 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
             }
         }
         "status" => {
+            if let Some(model) = value["model"].as_str().filter(|model| !model.is_empty()) {
+                lock(state).observe_model(model);
+            }
             let status = value.get("status").and_then(Value::as_str).unwrap_or("");
             if status == "requesting" {
                 let _ = events.send(AgentEvent::Status {
@@ -1980,7 +2204,11 @@ fn turn_id_of(value: &Value, state: &Arc<Mutex<LiveState>>) -> String {
 
 fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
     if value.get("error").and_then(Value::as_str) == Some("authentication_failed") {
-        lock(state).auth_failed = true;
+        let mut st = lock(state);
+        st.auth_failed = true;
+        if let Some(host) = &st.account_host {
+            crate::provider_status::invalidate_account_status("claude", &st.command_location, host);
+        }
     }
     let message = match value.get("message") {
         Some(m) => m,
@@ -2820,7 +3048,7 @@ pub(super) fn start_live_for_test(
     params: StartParams,
     events: Sender<AgentEvent>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    start_live(ChildProc::spawn(&spec)?, params, events, None, None, true)
+    start_live(ChildProc::spawn(&spec)?, params, events, None, None, true, None)
 }
 
 #[cfg(test)]
@@ -2849,6 +3077,7 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
     let state = Arc::new(Mutex::new(LiveState {
         account_label: "既定のアカウント".into(),
         account_is_default: true,
+        account_host: None,
         auth_failed: false,
         native_id: None,
         pending: HashMap::new(),
@@ -2877,7 +3106,14 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         waiting_prompts: HashSet::new(),
         backgrounded_tools: HashSet::new(),
         agent_tools: HashMap::new(),
-        permission: "default",
+        requested_model: None,
+        resolved_model: None,
+        effort: None,
+        ultracode: false,
+        ultracode_applied: Some(false),
+        auto_compact: AutoCompact::launched(true),
+        permission: Some("default"),
+        permission_rejected: None,
         base_permission: "default",
         plan_mode: false,
         permission_restored: false,
@@ -3226,11 +3462,10 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         assert_eq!(serde_json::from_str::<Value>(&args[1]).unwrap(),
             json!({"deniedMcpServers": [{"serverName": "x"}], "autoCompactEnabled": false}));
 
-        let settings = |on, launched_off| auto_compact_request(on, launched_off)["settings"]["autoCompactEnabled"].clone();
+        let settings = |on, launched_off| auto_compact_setting(on, launched_off);
         assert_eq!(settings(false, false), json!(false));
         assert_eq!(settings(true, false), Value::Null);
         assert_eq!(settings(true, true), json!(true));
-        assert_eq!(auto_compact_request(false, false)["subtype"], "apply_flag_settings");
     }
 
     #[test]
@@ -3290,19 +3525,48 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
     }
 
     #[test]
+    fn system_status_invalidates_model_and_thinking_settings_after_init_alias_resolution() {
+        let (_, state) = replay("");
+        let (events, _rx) = mpsc::channel();
+        {
+            let mut live = lock(&state);
+            live.requested_model = Some("sonnet".into());
+            live.effort = Some("high".into());
+            live.ultracode_applied = Some(false);
+        }
+        handle_system(&json!({
+            "subtype": "init", "session_id": "session", "model": "claude-sonnet-version",
+        }), &state, &events);
+        {
+            let live = lock(&state);
+            assert_eq!(live.requested_model.as_deref(), Some("sonnet"));
+            assert_eq!(live.effort.as_deref(), Some("high"));
+            assert_eq!(live.ultracode_applied, Some(false));
+        }
+        handle_system(&json!({"subtype": "status", "model": "claude-opus-version"}), &state, &events);
+        let live = lock(&state);
+        assert_eq!(live.resolved_model.as_deref(), Some("claude-opus-version"));
+        assert_eq!(live.requested_model, None);
+        assert_eq!(live.effort, None);
+        assert_eq!(live.ultracode_applied, None);
+    }
+
+    #[test]
     fn fixture_replay_publishes_init_and_replacement_slash_commands() {
         let (events, _) = replay(include_str!("../../tests/fixtures/claude/available-commands.jsonl"));
         let updates: Vec<_> = events.iter().filter_map(|event| match event {
             AgentEvent::AvailableCommands { commands } => Some(commands.as_slice()),
             _ => None,
         }).collect();
-        let names: Vec<Vec<_>> = updates.iter().map(|commands| commands.iter().map(|item| item.name.as_str()).collect()).collect();
+        let mut names: Vec<Vec<_>> = updates.iter().map(|commands| commands.iter().map(|item| item.name.as_str()).collect()).collect();
+        names.dedup(); // A description may arrive before the next command list.
         assert_eq!(names, vec![
             vec!["compact", "project-command", "tools:review", "skill-only", "user-skill"],
             vec!["model", "new-skill"],
             vec![],
         ]);
-        assert_eq!(updates[1][1].description, "New skill");
+        let replacement = updates.iter().find(|commands| commands.iter().any(|item| item.name == "new-skill")).unwrap();
+        assert_eq!(replacement[1].description, "New skill");
         assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::Started { .. })).count(), 1);
     }
 
@@ -4173,7 +4437,7 @@ for line in sys.stdin:
         let live = start_live_for_test(slow_startup_claude(&log), sample_start("/tmp/example"), tx).unwrap();
         let error = live.send_prompt_with_options(
             &[super::super::PromptPart::Text("hello".into())],
-            &super::super::TurnOptions { permission_mode: Some(PermissionMode::Supervised), ..Default::default() },
+            &super::super::TurnOptions { permission_mode: Some(PermissionMode::AutoEdits), ..Default::default() },
         ).unwrap_err();
         assert!(error.to_string().contains("応答がありません"), "{error}");
         let _ = live.stop();
@@ -4197,6 +4461,205 @@ for line in sys.stdin:
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["type"], "user");
         let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_ack_is_applied_before_the_following_status_and_reply_consumer() {
+        let (_, state) = replay("");
+        let proc = Arc::new(ChildProc::spawn(&one_prompt_claude("import sys\nsys.stdin.read()\n")).unwrap());
+        let (events, _rx) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        {
+            let mut st = lock(&state);
+            st.permission = Some("bypassPermissions");
+            st.base_permission = "bypassPermissions";
+            st.permission_restored = true;
+            st.control_replies.insert("hisyocode-1".into(), ControlReply {
+                reply: Some(reply),
+                on_success: Some(ControlEffect::SetPermission {
+                    wire: "default", base_permission: "default", planning: false,
+                }),
+            });
+        }
+        let success = json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "hisyocode-1", "response": {},
+        }});
+        handle_line(&success, &proc, &state, &events);
+        assert_eq!(lock(&state).permission, Some("default"));
+        handle_line(&json!({
+            "type": "system", "subtype": "status", "permissionMode": "bypassPermissions",
+        }), &proc, &state, &events);
+        assert_eq!(result.try_recv().unwrap().unwrap(), json!({}));
+        handle_line(&success, &proc, &state, &events);
+        assert_eq!(lock(&state).permission, None);
+        assert_eq!(lock(&state).base_permission, "default");
+        proc.stop(Duration::from_millis(500)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_send_reapplies_permission_after_timeout_and_cli_mode_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let script = r#"
+import json, sys
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+with open(sys.argv[1], "w") as log:
+    permission_requests = 0
+    for line in sys.stdin:
+        message = json.loads(line)
+        is_control = message["type"] == "control_request"
+        if is_control and message["request"]["subtype"] == "get_usage":
+            continue
+        log.write(line)
+        log.flush()
+        if is_control:
+            request = message["request"]
+            if request["subtype"] == "set_permission_mode":
+                permission_requests += 1
+                if permission_requests == 1:
+                    continue
+            send({"type": "control_response", "response": {
+                "subtype": "success", "request_id": message["request_id"], "response": {}}})
+            if permission_requests == 2:
+                send({"type": "system", "subtype": "status", "permissionMode": "bypassPermissions"})
+        elif message["type"] == "user":
+            text = message["message"]["content"][0]["text"]
+            if text == "hello":
+                send({"type": "system", "subtype": "init", "session_id": "permission-reapply", "permissionMode": "default"})
+            elif text == "after status":
+                send({"type": "system", "subtype": "init", "session_id": "permission-reapply", "permissionMode": "plan"})
+            send({"type": "result", "subtype": "success", "session_id": "permission-reapply"})
+"#;
+        let mut launch = one_prompt_claude(script);
+        launch.args.push(log.to_string_lossy().into_owned());
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start(dir.path().to_str().unwrap());
+        params.permission_mode = PermissionMode::FullAccess;
+        let live = start_live_for_test(launch, params, tx).unwrap();
+        assert!(matches!(live.set_permission_mode(&PermissionMode::Supervised),
+            Err(AgentError::Io { ref message }) if message.contains("timed out")));
+        for text in ["hello", "after status", "after init"] {
+            live.send(text).unwrap();
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        }
+        live.stop().unwrap();
+
+        let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|line| {
+            let mut message: Value = serde_json::from_str(line).unwrap();
+            if let Some(request) = message.get_mut("request") {
+                return request.take();
+            }
+            message.as_object_mut().unwrap().remove("uuid");
+            message
+        }).collect();
+        let supervised = json!({"subtype": "set_permission_mode", "mode": "default"});
+        assert_eq!(wire, [
+            supervised.clone(),
+            supervised.clone(),
+            user_message("hello"),
+            supervised.clone(),
+            user_message("after status"),
+            supervised,
+            user_message("after init"),
+        ]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_permission_resync_allows_prompts_and_explicit_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let script = r#"
+import json, sys
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+status = {"type": "system", "subtype": "status", "permissionMode": "default"}
+send(status)
+send({"type": "system", "subtype": "init", "session_id": "permission-resync", "permissionMode": "default"})
+with open(sys.argv[1], "w") as log:
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message["type"] == "control_request":
+            request = message["request"]
+            if request["subtype"] != "set_permission_mode":
+                continue
+            mode = request["mode"]
+            print("mode", mode, file=log, flush=True)
+            send({"type": "control_response", "response": {
+                "subtype": "error" if mode == "auto" else "success", "request_id": message["request_id"],
+                "error": "auto mode unavailable", "response": {}}})
+        elif message["type"] == "user":
+            print("user", message["message"]["content"][0]["text"], file=log, flush=True)
+            send(status)
+            send({"type": "result", "subtype": "success", "session_id": "permission-resync"})
+"#;
+        let mut launch = one_prompt_claude(script);
+        launch.args.push(log.to_string_lossy().into_owned());
+        let mut params = sample_start(dir.path().to_str().unwrap());
+        params.permission_mode = PermissionMode::Auto;
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(launch, params, tx).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Started { .. }));
+        let wait_turn = || {
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        };
+        for prompt in ["hello", "hello 2"] {
+            live.send(prompt).unwrap();
+            wait_turn();
+        }
+        live.send_prompt(&[super::super::PromptPart::Text("implicit options".into())]).unwrap();
+        wait_turn();
+        assert!(matches!(live.set_permission_mode(&PermissionMode::Auto), Err(AgentError::Rejected { .. })));
+        live.set_permission_mode(&PermissionMode::Supervised).unwrap();
+        live.stop().unwrap();
+
+        let wire = fs::read_to_string(&log).unwrap();
+        assert_eq!(wire.lines().collect::<Vec<_>>(), [
+            "mode auto", // Status-driven restore.
+            "mode auto", // First prompt's resync.
+            "user hello",
+            "user hello 2",
+            "user implicit options",
+            "mode auto", // Explicit mode selection.
+            "mode default",
+        ]);
+    }
+
+    #[test]
+    fn cli_model_change_invalidates_the_requested_model_after_initial_resolution() {
+        let (_, state) = replay("");
+        {
+            let mut st = lock(&state);
+            st.requested_model = Some("opus".into());
+            st.effort = Some("medium".into());
+            st.ultracode_applied = Some(false);
+        }
+        let (events, _rx) = mpsc::channel();
+
+        let init = |model| handle_system(&json!({
+            "type": "system", "subtype": "init", "session_id": "model-change", "model": model,
+        }), &state, &events);
+        for model in ["claude-opus-4-6[1m]", "claude-opus-4-6[1m]", ""] {
+            init(model);
+            let st = lock(&state);
+            assert_eq!(st.requested_model.as_deref(), Some("opus"));
+            assert_eq!(st.resolved_model.as_deref(), Some("claude-opus-4-6[1m]"));
+            assert_eq!(st.effort.as_deref(), Some("medium"));
+            assert_eq!(st.ultracode_applied, Some(false));
+        }
+        init("claude-sonnet-4-6");
+        let st = lock(&state);
+        assert_eq!(st.requested_model, None);
+        assert_eq!(st.resolved_model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(st.effort, None);
+        assert_eq!(st.ultracode_applied, None);
     }
 
     #[cfg(unix)]
@@ -4288,7 +4751,11 @@ with open(sys.argv[1], "w") as log:
         let (_, state) = replay("");
         let drop_to_default = json!({"type":"system","subtype":"status","status":null,"permissionMode":"default"});
         restore_permission(&drop_to_default, &proc, &state);
-        lock(&state).permission = "auto";
+        {
+            let mut state = lock(&state);
+            state.permission = Some("auto");
+            state.base_permission = "auto";
+        }
         restore_permission(&json!({"type":"system","subtype":"status","permissionMode":"plan"}), &proc, &state);
         restore_permission(&drop_to_default, &proc, &state);
         restore_permission(&drop_to_default, &proc, &state);
@@ -4429,10 +4896,9 @@ with open(sys.argv[1], "w") as log:
             .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| v["request"]["subtype"] != "get_usage").collect();
         assert_eq!(wire[2]["request"], json!({"subtype":"set_permission_mode","mode":"acceptEdits"}));
         assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
-        assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":true}}));
-        assert_eq!(wire[5]["request"], json!({"subtype":"apply_flag_settings","settings":{"autoCompactEnabled":false}}));
-        assert!(uuid::Uuid::parse_str(wire[6]["uuid"].as_str().unwrap()).is_ok(), "{}", wire[6]);
-        let mut sent = wire[6].clone();
+        assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":true,"autoCompactEnabled":false}}));
+        assert!(uuid::Uuid::parse_str(wire[5]["uuid"].as_str().unwrap()).is_ok(), "{}", wire[5]);
+        let mut sent = wire[5].clone();
         sent.as_object_mut().unwrap().remove("uuid");
         assert_eq!(sent, user_message("next message"));
 
@@ -4472,6 +4938,269 @@ with open(sys.argv[1], "w") as log:
         live.stop().unwrap();
         live.stop().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sends_control_requests_only_for_changed_turn_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let script = r#"
+import json, sys
+
+assert sys.argv[sys.argv.index("--model") + 1] == "opus"
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+with open(sys.argv[1], "w") as log:
+    first = True
+    for line in sys.stdin:
+        message = json.loads(line)
+        request = message.get("request", {})
+        if request.get("subtype") != "get_usage":
+            log.write(line)
+            log.flush()
+        if message["type"] == "control_request":
+            rejected = request.get("settings", {}).get("autoCompactEnabled", False) is None
+            send({"type": "control_response", "response": {
+                "subtype": "error" if rejected else "success", "request_id": message["request_id"],
+                "error": "test rejection" if rejected else None, "response": {}}})
+        elif message["type"] == "user":
+            if first:
+                first = False
+                send({"type": "system", "subtype": "init", "session_id": "same-options", "model": "claude-opus-4-6[1m]"})
+            elif message["message"]["content"][0]["text"] == "resolved model":
+                send({"type": "system", "subtype": "init", "session_id": "same-options", "model": "claude-sonnet-4-6"})
+            send({"type": "result", "subtype": "success", "session_id": "same-options"})
+"#;
+        let mut launch = one_prompt_claude(script);
+        launch.args.push(log.to_string_lossy().into_owned());
+        let mut params = sample_start(dir.path().to_str().unwrap());
+        params.model = Some("opus".into());
+        params.effort = Some("medium".into());
+        launch.args.extend(cli_args(&params));
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(launch, params, tx).unwrap();
+        let mut options = super::super::TurnOptions {
+            model: Some("opus".into()),
+            effort: Some("medium".into()),
+            ultracode: Some(false),
+            auto_compact: Some(true),
+            permission_mode: Some(PermissionMode::Supervised),
+            plan_mode: Some(false),
+            ..Default::default()
+        };
+        let send = |text: &str, options: &super::super::TurnOptions| {
+            live.send_prompt_with_options(&[super::super::PromptPart::Text(text.into())], options).unwrap();
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        };
+        send("launch settings", &options);
+        send("same settings", &options);
+        options.model = Some("claude-opus-4-6[1m]".into());
+        send("resolved model", &options);
+
+        options.model = Some("claude-sonnet-4-6".into());
+        send("model changed by CLI", &options);
+        send("same CLI model", &options);
+
+        options.permission_mode = Some(PermissionMode::AutoEdits);
+        options.model = Some("sonnet".into());
+        options.effort = Some("high".into());
+        options.ultracode = Some(true);
+        options.auto_compact = Some(false);
+        send("changed settings", &options);
+        send("same changed settings", &options);
+
+        options.model = Some("haiku".into());
+        send("only model changes", &options);
+
+        options.effort = Some("low".into());
+        options.ultracode = None;
+        send("only effort changes", &options);
+
+        options.effort = Some("medium".into());
+        options.auto_compact = Some(true);
+        send("optional change rejected", &options);
+        options.auto_compact = Some(false);
+        send("same accepted flags", &options);
+        live.stop().unwrap();
+
+        let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|line| {
+            let mut message: Value = serde_json::from_str(line).unwrap();
+            if let Some(request) = message.get_mut("request") {
+                return request.take();
+            }
+            message.as_object_mut().unwrap().remove("uuid");
+            message
+        }).collect();
+        assert_eq!(wire, [
+            user_message("launch settings"),
+            user_message("same settings"),
+            user_message("resolved model"),
+            json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "medium", "ultracode": false}}),
+            user_message("model changed by CLI"),
+            user_message("same CLI model"),
+            json!({"subtype": "set_permission_mode", "mode": "acceptEdits"}),
+            json!({"subtype": "set_model", "model": "sonnet"}),
+            json!({"subtype": "apply_flag_settings", "settings": {
+                "effortLevel": "high", "ultracode": true, "autoCompactEnabled": false}}),
+            user_message("changed settings"),
+            user_message("same changed settings"),
+            json!({"subtype": "set_model", "model": "haiku"}),
+            json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "high", "ultracode": true}}),
+            user_message("only model changes"),
+            json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "low", "ultracode": true}}),
+            user_message("only effort changes"),
+            json!({"subtype": "apply_flag_settings", "settings": {
+                "effortLevel": "medium", "ultracode": true, "autoCompactEnabled": null}}),
+            json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "medium", "ultracode": true}}),
+            user_message("optional change rejected"),
+            user_message("same accepted flags"),
+        ]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_init_after_flag_ack_reapplies_thinking_flags_on_the_next_prompt() {
+        use super::super::{PromptPart, TurnOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let script = r#"
+import json, sys
+
+def write(*messages):
+    sys.stdout.write("".join(json.dumps(message) + "\n" for message in messages))
+    sys.stdout.flush()
+
+def init(model):
+    return {"type": "system", "subtype": "init", "session_id": "flag-ack", "model": model}
+
+with open(sys.argv[1], "w") as log:
+    write(init("claude-opus-4-6"))
+    first = True
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message["type"] == "control_request":
+            request = message["request"]
+            if request["subtype"] != "apply_flag_settings":
+                continue
+            print(json.dumps(request), file=log, flush=True)
+            ack = {"type": "control_response", "response": {
+                "subtype": "success", "request_id": message["request_id"], "response": {}}}
+            if first:
+                first = False
+                write(ack, init("claude-sonnet-4-6"))
+            else:
+                write(ack)
+        elif message["type"] == "user":
+            write({"type": "result", "subtype": "success", "session_id": "flag-ack"})
+"#;
+        let mut launch = one_prompt_claude(script);
+        launch.args.push(log.to_string_lossy().into_owned());
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(launch, sample_start(dir.path().to_str().unwrap()), tx).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Started { .. }));
+        let options = TurnOptions { effort: Some("high".into()), ultracode: Some(true), ..Default::default() };
+        for text in ["first", "after model change", "same model"] {
+            live.send_prompt_with_options(&[PromptPart::Text(text.into())], &options).unwrap();
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        }
+        live.stop().unwrap();
+
+        let requests: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        let flags = json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "high", "ultracode": true}});
+        assert_eq!(requests, [flags.clone(), flags]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retries_previous_turn_settings_after_control_timeouts() {
+        use super::super::{PromptPart, TurnOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let script = r#"
+import json, sys
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+ignored_once = {"set_permission_mode", "set_model"}
+with open(sys.argv[1], "w") as log:
+    first = True
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message["type"] == "user":
+            if first:
+                first = False
+                send({"type": "system", "subtype": "init", "session_id": "timeouts", "model": "claude-opus-4-6[1m]"})
+            send({"type": "result", "subtype": "success", "session_id": "timeouts"})
+        elif message["type"] == "control_request":
+            request = message["request"]
+            subtype = request["subtype"]
+            if subtype == "get_usage":
+                continue
+            log.write(json.dumps(request) + "\n")
+            log.flush()
+            if subtype in ignored_once:
+                ignored_once.remove(subtype)
+                continue
+            if subtype == "apply_flag_settings" and request["settings"].get("effortLevel") == "high":
+                continue
+            send({"type": "control_response", "response": {
+                "subtype": "success", "request_id": message["request_id"], "response": {}}})
+"#;
+        let mut launch = one_prompt_claude(script);
+        launch.args.push(log.to_string_lossy().into_owned());
+        let mut params = sample_start(dir.path().to_str().unwrap());
+        params.model = Some("opus".into());
+        params.effort = Some("medium".into());
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(launch, params, tx).unwrap();
+        let send = |options: TurnOptions| {
+            live.send_prompt_with_options(&[PromptPart::Text("prompt".into())], &options)
+        };
+        let wait_turn = || {
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        };
+        send(TurnOptions::default()).unwrap();
+        wait_turn();
+        for (changed, previous) in [
+            (
+                TurnOptions { permission_mode: Some(PermissionMode::FullAccess), ..Default::default() },
+                TurnOptions { permission_mode: Some(PermissionMode::Supervised), ..Default::default() },
+            ),
+            (
+                TurnOptions { model: Some("sonnet".into()), ..Default::default() },
+                TurnOptions { model: Some("claude-opus-4-6[1m]".into()), effort: Some("medium".into()), ..Default::default() },
+            ),
+            (
+                TurnOptions { effort: Some("high".into()), ultracode: Some(true), auto_compact: Some(false), ..Default::default() },
+                TurnOptions { effort: Some("medium".into()), auto_compact: Some(true), ..Default::default() },
+            ),
+        ] {
+            assert!(matches!(send(changed), Err(AgentError::Io { ref message }) if message.contains("timed out")));
+            send(previous).unwrap();
+            wait_turn();
+        }
+        live.stop().unwrap();
+
+        let requests: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(requests, [
+            json!({"subtype": "set_permission_mode", "mode": "bypassPermissions"}),
+            json!({"subtype": "set_permission_mode", "mode": "default"}),
+            json!({"subtype": "set_model", "model": "sonnet"}),
+            json!({"subtype": "set_model", "model": "claude-opus-4-6[1m]"}),
+            json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "medium", "ultracode": false}}),
+            json!({"subtype": "apply_flag_settings", "settings": {
+                "effortLevel": "high", "ultracode": true, "autoCompactEnabled": false}}),
+            json!({"subtype": "apply_flag_settings", "settings": {
+                "effortLevel": "medium", "ultracode": false, "autoCompactEnabled": null}}),
+        ]);
     }
 
     #[test]

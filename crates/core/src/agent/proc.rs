@@ -374,6 +374,13 @@ impl ProcShared {
             Ok(Some(status)) => {
                 let code = exit_code(status);
                 slot.code = Some(code);
+                if self.wsl && status.success() {
+                    for lease in &slot.leases {
+                        if let Err(error) = lease.finish_reaped() {
+                            crate::dlog::err("agent.session_lease.finish", &format!("session={} {error}", lease.id()));
+                        }
+                    }
+                }
                 slot.leases.clear();
                 Some(code)
             }
@@ -630,6 +637,31 @@ mod tests {
         stdout.read_line(&mut line).unwrap();
         assert_eq!(line.trim_end().parse::<u32>().unwrap(), reported);
         assert!(child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaped_wsl_claude_clears_the_lease_only_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = location::Location::Wsl { distro: "test".into() };
+        for (id, code) in [("clean", 0), ("failed", 1)] {
+            let lease = SessionLease::acquire_in(dir.path(), "claude", &place, id, false).unwrap();
+            lease.publish(&ProcessIdentity { pid: 7, started: "1:2".into() }).unwrap();
+            let record = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json")).unwrap();
+            let child = Command::new("/bin/sh").args(["-c", &format!("exit {code}")]).spawn().unwrap();
+            let shared = ProcShared {
+                pid: child.id(), provider_pid: AtomicU32::new(0), wsl: true, stdin: Mutex::new(None),
+                child: Mutex::new(ChildSlot { child: Some(child), code: None, leases: vec![lease] }),
+                stderr: Mutex::new(Vec::new()), life: Mutex::new(Life::Running), life_cv: Condvar::new(),
+            };
+            assert_eq!(shared.wait_reaped(Duration::from_secs(3)), Some(Some(code)));
+            assert_eq!(record.exists(), code != 0);
+            if code == 0 {
+                // The distro is a fixture. A successful resume means no wsl.exe probe was needed.
+                SessionLease::acquire_in(dir.path(), "claude", &place, id, true).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -153,12 +153,14 @@ impl AccountHome {
                 err.to_string()
             }
         })?;
+        crate::provider_status::invalidate_account_path(provider, &profile.host);
         Ok(profile)
     }
 
     pub fn delete(&self, provider: &str, name: &str) -> Result<(), String> {
         let profile = self.resolve(provider, name)?;
-        std::fs::remove_dir_all(profile.host).map_err(|err| err.to_string())?;
+        std::fs::remove_dir_all(&profile.host).map_err(|err| err.to_string())?;
+        crate::provider_status::invalidate_account_path(provider, &profile.host);
         // A stale label is harmless, so a failure here does not undo the delete.
         let _ = self.set_label(provider, Some(name), "");
         Ok(())

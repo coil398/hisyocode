@@ -4,7 +4,11 @@ use crate::account_profiles::ProfilePaths;
 use crate::agent::location::{self, HostOs, Location};
 use crate::provider_login::{self, AccountAction, AccountCommand, ProviderLogin};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -218,7 +222,57 @@ fn claude_account_auth(success: bool, stdout: &str) -> AuthState {
     }
 }
 
+// Only Claude launch uses cached authentication. Explicit account checks refresh it.
+const CLAUDE_AUTH_TTL: Duration = Duration::from_secs(5 * 60);
+type ClaudeAccountKey = (Option<String>, PathBuf);
+enum ClaudeAuth {
+    Checking(u64),
+    Authenticated(Instant),
+}
+static CLAUDE_AUTH: LazyLock<Mutex<HashMap<ClaudeAccountKey, ClaudeAuth>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_ACCOUNT_CHECK: AtomicU64 = AtomicU64::new(0);
+
+fn claude_account_key(place: &Location, host: &Path) -> ClaudeAccountKey {
+    let distro = match place {
+        Location::Native => None,
+        Location::Wsl { distro } => Some(distro.clone()),
+    };
+    (distro, host.to_owned())
+}
+
+pub(crate) fn invalidate_account_status(provider: &str, place: &Location, host: &Path) {
+    if provider == "claude" {
+        CLAUDE_AUTH.lock().unwrap_or_else(|err| err.into_inner())
+            .remove(&claude_account_key(place, host));
+    }
+}
+
+pub(crate) fn invalidate_account_path(provider: &str, host: &Path) {
+    if provider == "claude" {
+        CLAUDE_AUTH.lock().unwrap_or_else(|err| err.into_inner())
+            .retain(|(_, path), _| path != host);
+    }
+}
+
+pub(crate) fn cached_account_status(provider: &str, place: &Location, profile: &ProfilePaths) -> AuthState {
+    if provider == "claude" && CLAUDE_AUTH.lock().unwrap_or_else(|err| err.into_inner())
+        .get(&claude_account_key(place, &profile.host))
+        .is_some_and(|entry| matches!(entry, ClaudeAuth::Authenticated(at) if at.elapsed() < CLAUDE_AUTH_TTL))
+    {
+        return AuthState::Authenticated;
+    }
+    account_status(provider, place, profile)
+}
+
 pub fn account_status(provider: &str, place: &Location, profile: &ProfilePaths) -> AuthState {
+    let check = (provider == "claude").then(|| {
+        let key = claude_account_key(place, &profile.host);
+        let id = NEXT_ACCOUNT_CHECK.fetch_add(1, Ordering::Relaxed);
+        CLAUDE_AUTH.lock().unwrap_or_else(|err| err.into_inner())
+            .insert(key.clone(), ClaudeAuth::Checking(id));
+        (key, id)
+    });
     let started = Instant::now();
     let auth = provider_login::account_launch(provider, place, profile, AccountAction::Status)
         .ok().and_then(run_account)
@@ -234,6 +288,20 @@ pub fn account_status(provider: &str, place: &Location, profile: &ProfilePaths) 
             }
             _ => AuthState::Unknown,
         });
+    if let Some((key, id)) = check {
+        let mut cache = CLAUDE_AUTH.lock().unwrap_or_else(|err| err.into_inner());
+        // Logout, auth failure, or a newer probe may have superseded this probe.
+        if matches!(cache.get(&key), Some(ClaudeAuth::Checking(current)) if *current == id) {
+            if auth == AuthState::Authenticated {
+                cache.retain(|_, entry| {
+                    !matches!(entry, ClaudeAuth::Authenticated(at) if at.elapsed() >= CLAUDE_AUTH_TTL)
+                });
+                cache.insert(key, ClaudeAuth::Authenticated(Instant::now()));
+            } else {
+                cache.remove(&key);
+            }
+        }
+    }
     crate::dlog::kv("provider.account.status", &[
         ("provider", provider),
         ("location", &format!("{place:?}")),
@@ -250,6 +318,7 @@ pub fn account_logout(provider: &str, place: &Location, profile: &ProfilePaths) 
             Some(result) if result.success => Ok(()),
             _ => Err("ログアウトできませんでした".into()),
         });
+    invalidate_account_status(provider, place, &profile.host);
     crate::dlog::kv("provider.account.logout", &[
         ("provider", provider),
         ("location", &format!("{place:?}")),
@@ -484,6 +553,45 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn claude_launch_uses_a_fresh_authenticated_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = crate::account_profiles::AccountHome::for_location(directory.path(), &Location::Native).unwrap();
+        let profile = home.create("claude", "work").unwrap();
+        let key = claude_account_key(&Location::Native, &profile.host);
+        CLAUDE_AUTH.lock().unwrap_or_else(|err| err.into_inner())
+            .insert(key.clone(), ClaudeAuth::Authenticated(Instant::now()));
+
+        // The profile cannot be probed after its working directory disappears.
+        std::fs::remove_dir(&profile.host).unwrap();
+        assert_eq!(cached_account_status("claude", &Location::Native, &profile), AuthState::Authenticated);
+        assert_eq!(account_status("claude", &Location::Native, &profile), AuthState::Unknown);
+        assert!(!CLAUDE_AUTH.lock().unwrap_or_else(|err| err.into_inner()).contains_key(&key));
+    }
+
+    #[test]
+    fn creating_and_deleting_claude_profiles_clears_auth_for_all_locations() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = crate::account_profiles::AccountHome::for_location(directory.path(), &Location::Native).unwrap();
+        let profile = home.create("claude", "work").unwrap();
+        let seed_cache = || {
+            let mut cache = CLAUDE_AUTH.lock().unwrap_or_else(|err| err.into_inner());
+            cache.insert((None, profile.host.clone()), ClaudeAuth::Authenticated(Instant::now()));
+            cache.insert((Some("test".into()), profile.host.clone()), ClaudeAuth::Checking(0));
+        };
+        let assert_cleared = || {
+            let cache = CLAUDE_AUTH.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(cache.keys().all(|(_, path)| path != &profile.host));
+        };
+
+        seed_cache();
+        home.delete("claude", "work").unwrap();
+        assert_cleared();
+        seed_cache();
+        assert_eq!(home.create("claude", "work").unwrap().host, profile.host);
+        assert_cleared();
+    }
 
     #[test]
     fn antigravity_models_output_identifies_auth_state() {

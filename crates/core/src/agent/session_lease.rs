@@ -1,8 +1,10 @@
 //! Ownership of a provider conversation, independent of the app's thread ID.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -10,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{location::Location, AgentError};
+
+// Keys include the provider and location, as does the on-disk lease.
+static CHECKED_WSL_SESSIONS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct ProcessIdentity {
@@ -22,6 +28,7 @@ pub(super) struct SessionLease {
     record: PathBuf,
     /// 別のアプリが同じ会話を持っているときは None。送信は止めず、相手のプロセスにも触らない。
     lock: Option<File>,
+    wsl_claude: bool,
 }
 
 impl SessionLease {
@@ -32,7 +39,17 @@ impl SessionLease {
         resume: bool,
     ) -> Result<Self, AgentError> {
         let dir = crate::sys::home_dir().join(".hisyocode/agent-processes");
-        fs::create_dir_all(&dir).map_err(io_error)?;
+        Self::acquire_in(&dir, provider, location, id, resume)
+    }
+
+    pub(super) fn acquire_in(
+        dir: &Path,
+        provider: &str,
+        location: &Location,
+        id: &str,
+        resume: bool,
+    ) -> Result<Self, AgentError> {
+        fs::create_dir_all(dir).map_err(io_error)?;
         let place = match location {
             Location::Native => "native".into(),
             Location::Wsl { distro } => format!("wsl:{}", distro.to_ascii_lowercase()),
@@ -49,6 +66,7 @@ impl SessionLease {
             .open(dir.join(format!("{key}.lease")))
             .map_err(io_error)?;
         let record = dir.join(format!("{key}.json"));
+        let wsl_claude = provider == "claude" && matches!(location, Location::Wsl { .. });
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -64,12 +82,15 @@ impl SessionLease {
                     id: id.into(),
                     record,
                     lock: None,
+                    wsl_claude,
                 });
             }
             Err(TryLockError::Error(error)) => return Err(io_error(error)),
         }
         let saved = read_identity(&record)?;
-        let legacy = (resume && provider == "claude").then_some(id);
+        let check_legacy = wsl_claude && resume && (saved.is_some()
+            || !CHECKED_WSL_SESSIONS.lock().unwrap_or_else(|err| err.into_inner()).contains(&record));
+        let legacy = check_legacy.then_some(id);
         let result = match location {
             Location::Native => saved
                 .as_ref()
@@ -115,14 +136,41 @@ impl SessionLease {
         if killed {
             log("agent.orphan.killed", id, &place, pid, state);
         }
-        if saved.is_some() {
-            fs::remove_file(&record).map_err(io_error)?;
-        }
-        Ok(Self {
+        let lease = Self {
             id: id.into(),
             record,
             lock: Some(lock),
-        })
+            wsl_claude: wsl_claude && busy.is_none(),
+        };
+        if legacy.is_some() && busy.is_none() {
+            lease.finish_reaped().map_err(io_error)?;
+        } else {
+            if busy.is_some() {
+                CHECKED_WSL_SESSIONS.lock().unwrap_or_else(|err| err.into_inner()).remove(&lease.record);
+            }
+            if saved.is_some() {
+                lease.clear_record().map_err(io_error)?;
+            }
+        }
+        Ok(lease)
+    }
+
+    /// Clear a checked WSL Claude lease while it is still exclusively held.
+    /// The process owner may also call this once guest exit is confirmed.
+    pub(super) fn finish_reaped(&self) -> io::Result<()> {
+        if self.wsl_claude && self.lock.is_some() {
+            self.clear_record()?;
+            CHECKED_WSL_SESSIONS.lock().unwrap_or_else(|err| err.into_inner())
+                .insert(self.record.clone());
+        }
+        Ok(())
+    }
+
+    fn clear_record(&self) -> io::Result<()> {
+        match fs::remove_file(&self.record) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -221,6 +269,19 @@ mod reap_args_tests {
         let args = reap_wsl_args("Ubuntu", None, None);
         assert!(args.iter().all(|arg| !arg.contains('\r')));
         assert!(!include_str!("reap_agent.bash").contains('\r'));
+    }
+
+    #[test]
+    fn shared_wsl_lease_cannot_clear_the_owner_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Location::Wsl { distro: "test".into() };
+        let owner = SessionLease::acquire_in(dir.path(), "claude", &place, "session", false).unwrap();
+        owner.publish(&ProcessIdentity { pid: 7, started: "1:2".into() }).unwrap();
+        let shared = SessionLease::acquire_in(dir.path(), "claude", &place, "session", true).unwrap();
+        shared.finish_reaped().unwrap();
+        assert_eq!(read_identity(&owner.record).unwrap().unwrap().pid, 7);
+        owner.finish_reaped().unwrap();
+        assert!(read_identity(&owner.record).unwrap().is_none());
     }
 }
 

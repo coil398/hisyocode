@@ -64,6 +64,8 @@ use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 #[cfg(windows)]
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +75,18 @@ const LOGIN_EXEC: &str = r#"exec "$0" "$@""#;
 const LOGIN_PATH_SCRIPT: &str = r#"
 shell=$(getent passwd "$(id -un)" | cut -d: -f7)
 [ -n "$shell" ] || shell=/bin/sh
+if [ "$1" = non_interactive ]; then
+    # Capture the user's login PATH first, then append common install locations.
+    path=$("$shell" -lc 'exec /bin/sh -c '"'"'printf "\n__HISYOCODE_PATH__%s\n" "$PATH"'"'"'' </dev/null) || exit $?
+    path=$(printf '%s\n' "$path" | sed -n 's/^__HISYOCODE_PATH__//p' | tail -n 1)
+    [ -n "$path" ] || exit 1
+    for dir in "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/bin" /usr/local/bin "$HOME/.npm-global/bin"; do
+        [ -d "$dir" ] || continue
+        case ":$path:" in *":$dir:"*) ;; *) path="$path:$dir";; esac
+    done
+    printf '\n__HISYOCODE_PATH__%s\n' "$path"
+    exit 0
+fi
 if [ "$1" = tty ]; then
     exec env HISYOCODE_LOGIN_SHELL="$shell" SHELL=/bin/sh TERM=dumb timeout -k 1s 4s \
         script -qec 'exec "$HISYOCODE_LOGIN_SHELL" -lic '"'"'printf "\n__HISYOCODE_PATH__%s\n" "$PATH"'"'"'' \
@@ -687,17 +701,16 @@ pub fn which_launch(distro: &str, program: &str, login_path: Option<&str>) -> Re
     })
 }
 
-/// Windows ではディストロの対話ログインシェルが作る PATH を返す。
+/// Windows ではログイン PATH と探索済みの補完パスを返す。
 pub fn wsl_login_path(distro: &str) -> Option<String> {
     #[cfg(windows)]
     {
         let paths = WslPaths::for_distro(distro).ok()?;
-        let Ok(interactive) = paths.interactive(distro) else {
-            return paths.terminal(distro).as_ref().ok().cloned();
+        let Ok(mut path) = paths.non_interactive(distro) else {
+            return paths.interactive(distro).or_else(|_| paths.terminal(distro)).ok();
         };
-        let mut path = interactive.clone();
-        if let Some(Ok(terminal)) = paths.terminal.get() {
-            for dir in terminal.split(':') {
+        for extra in [paths.interactive.success(), paths.terminal.success()].into_iter().flatten() {
+            for dir in extra.split(':').filter(|dir| !dir.is_empty()) {
                 if !path.split(':').any(|entry| entry == dir) {
                     path.push(':');
                     path.push_str(dir);
@@ -716,26 +729,74 @@ pub fn wsl_login_path(distro: &str) -> Option<String> {
 #[cfg(windows)]
 #[derive(Default)]
 struct WslPaths {
-    interactive: OnceLock<Result<String, LocationError>>,
-    terminal: OnceLock<Result<String, LocationError>>,
+    home: WslProbe<String>,
+    non_interactive: WslProbe<String>,
+    interactive: WslProbe<String>,
+    terminal: WslProbe<String>,
+    programs: Mutex<HashMap<String, Arc<WslProbe<Option<String>>>>>,
+}
+
+#[cfg(any(windows, test))]
+struct WslProbe<T>(std::sync::Mutex<Option<(Instant, Result<T, LocationError>)>>);
+
+#[cfg(any(windows, test))]
+impl<T> Default for WslProbe<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<T: Clone> WslProbe<T> {
+    fn get(
+        &self,
+        success_ttl: Duration,
+        failure_ttl: Duration,
+        probe: impl FnOnce() -> Result<T, LocationError>,
+    ) -> Result<T, LocationError> {
+        let mut cached = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((at, result)) = cached.as_ref() {
+            let ttl = if result.is_ok() { success_ttl } else { failure_ttl };
+            if at.elapsed() < ttl {
+                return result.clone();
+            }
+        }
+        let result = probe();
+        *cached = (result.is_ok() || !failure_ttl.is_zero()).then(|| (Instant::now(), result.clone()));
+        result
+    }
+
+    #[cfg(windows)]
+    fn success(&self) -> Option<T> {
+        let cached = self.0.try_lock().ok()?;
+        let (at, result) = cached.as_ref()?;
+        (at.elapsed() < WslPaths::PATH_TTL).then(|| result.as_ref().ok().cloned()).flatten()
+    }
 }
 
 #[cfg(windows)]
 impl WslPaths {
+    const PATH_TTL: Duration = Duration::from_secs(300);
+    const RETRY_AFTER: Duration = Duration::from_secs(30);
+
     fn for_distro(distro: &str) -> Result<Arc<Self>, LocationError> {
         validate_distro(distro)?;
         static CACHE: OnceLock<Mutex<HashMap<String, Arc<WslPaths>>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         Ok(cache.lock().unwrap_or_else(|err| err.into_inner())
-            .entry(distro.to_string()).or_default().clone())
+            .entry(distro.to_lowercase()).or_default().clone())
     }
 
-    fn interactive(&self, distro: &str) -> &Result<String, LocationError> {
-        self.interactive.get_or_init(|| Self::probe(distro, "interactive"))
+    fn non_interactive(&self, distro: &str) -> Result<String, LocationError> {
+        self.non_interactive.get(Self::PATH_TTL, Self::RETRY_AFTER, || Self::probe(distro, "non_interactive"))
     }
 
-    fn terminal(&self, distro: &str) -> &Result<String, LocationError> {
-        self.terminal.get_or_init(|| Self::probe(distro, "tty"))
+    fn interactive(&self, distro: &str) -> Result<String, LocationError> {
+        self.interactive.get(Self::PATH_TTL, Self::RETRY_AFTER, || Self::probe(distro, "interactive"))
+    }
+
+    fn terminal(&self, distro: &str) -> Result<String, LocationError> {
+        self.terminal.get(Self::PATH_TTL, Self::RETRY_AFTER, || Self::probe(distro, "tty"))
     }
 
     fn probe(distro: &str, mode: &str) -> Result<String, LocationError> {
@@ -746,7 +807,7 @@ impl WslPaths {
             "hisyocode".into(), mode.into(),
         ], std::time::Duration::from_secs(15))
         .and_then(|bytes| parse_login_path(&bytes)
-            .ok_or_else(|| LocationError::Spawn("interactive shell did not report PATH".into())));
+            .ok_or_else(|| LocationError::Spawn("login shell did not report PATH".into())));
         crate::dlog::kv("wsl-login-path", &[
             ("distro", distro),
             ("mode", mode),
@@ -762,39 +823,56 @@ impl WslPaths {
 }
 
 pub(crate) fn wsl_program_path(distro: &str, program: &str) -> Result<Option<String>, LocationError> {
+    validate_distro(distro)?;
+    validate_program(program)?;
     #[cfg(windows)]
     {
         let paths = WslPaths::for_distro(distro)?;
-        let primary = paths.interactive(distro).as_deref();
-        let check = |path: Option<&str>| {
-            let mut spec = which_launch(distro, program, path)?;
+        let probe = paths.programs.lock().unwrap_or_else(|err| err.into_inner())
+            .entry(program.to_owned()).or_default().clone();
+        let check = |path: &str| {
+            let mut spec = which_launch(distro, program, Some(path))?;
             if let Some(script) = spec.args.last_mut() {
-                script.push_str(r#" || [ "$?" -eq 1 ]"#);
+                script.push_str(r#"; status=$?; case "$status" in 1|127) exit 0;; *) exit "$status";; esac"#);
             }
             Ok::<_, LocationError>(parse_command_v(&capture_wsl(&spec.args)?))
         };
-        if let Ok(path) = primary {
-            if let Some(found) = check(Some(path))? {
-                return Ok(Some(found));
-            }
-        }
-        if let Ok(terminal) = paths.terminal(distro).as_deref() {
-            if primary != Ok(terminal) {
-                return check(Some(terminal));
-            }
-        }
-        match primary {
-            Ok(_) => Ok(None),
-            Err(error) => match check(None)? {
-                Some(path) => Ok(Some(path)),
-                None => Err(error.clone()),
-            },
-        }
+        probe.get(Duration::from_secs(60), WslPaths::RETRY_AFTER, || {
+            resolve_wsl_program(
+                || paths.non_interactive(distro),
+                || paths.interactive(distro),
+                || paths.terminal(distro),
+                check,
+            )
+        })
     }
     #[cfg(not(windows))]
     {
-        let _ = (distro, program);
         Err(LocationError::Unsupported)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_wsl_program(
+    non_interactive: impl FnOnce() -> Result<String, LocationError>,
+    interactive: impl FnOnce() -> Result<String, LocationError>,
+    terminal: impl FnOnce() -> Result<String, LocationError>,
+    check: impl Fn(&str) -> Result<Option<String>, LocationError>,
+) -> Result<Option<String>, LocationError> {
+    let primary = non_interactive().ok();
+    if let Some(path) = primary.as_deref() {
+        if let Some(found) = check(path)? {
+            return Ok(Some(found));
+        }
+    }
+    match interactive() {
+        Ok(path) if primary.as_deref() == Some(&path) => Ok(None),
+        Ok(path) => check(&path),
+        Err(error) => match terminal() {
+            Ok(path) if primary.as_deref() == Some(&path) => Ok(None),
+            Ok(path) => check(&path),
+            Err(_) => Err(error),
+        },
     }
 }
 
@@ -969,15 +1047,7 @@ impl WslProgram {
 
 /// 指定したディストロの PATH にある実行ファイルを返す。
 pub(crate) fn program_in_distro(distro: &str, program: &str) -> Result<Option<String>, LocationError> {
-    validate_distro(distro)?;
-    validate_program(program)?;
-    let login_path = wsl_login_path(distro);
-    let mut spec = which_launch(distro, program, login_path.as_deref())?;
-    // command -v の「見つからない」と WSL の起動失敗を区別する。
-    if let Some(script) = spec.args.last_mut() {
-        script.push_str("; status=$?; case \"$status\" in 1|127) exit 0;; *) exit \"$status\";; esac");
-    }
-    capture_wsl(&spec.args).map(|out| parse_command_v(&out))
+    wsl_program_path(distro, program)
 }
 
 /// Windows では `wsl.exe -l -q` のあと、各ディストロで `command -v` する。
@@ -1045,22 +1115,30 @@ pub fn wsl_home(distro: &str) -> Result<String, LocationError> {
     validate_distro(distro)?;
     #[cfg(windows)]
     {
-        let bytes = capture_wsl(&[
-            "-d".to_string(),
-            distro.to_string(),
-            "--exec".to_string(),
-            "bash".to_string(),
-            "-lc".to_string(),
-            r#"printf %s "$HOME""#.to_string(),
-        ])?;
-        let home = decode_wsl_text(&bytes).trim().to_string();
-        if !home.starts_with('/') || home.contains('\n') || home.contains('\0') {
-            return Err(LocationError::Spawn("HOME is not a linux path".to_string()));
-        }
-        return Ok(home);
+        return WslPaths::for_distro(distro)?.home.get(Duration::from_secs(300), Duration::ZERO, || {
+            let bytes = capture_wsl(&[
+                "-d".into(), distro.into(), "--exec".into(), "bash".into(), "-lc".into(),
+                r#"printf '\0hisyocode-home\0%s\0' "$HOME""#.into(),
+            ])?;
+            let marker = b"\0hisyocode-home\0";
+            bytes.windows(marker.len()).position(|part| part == marker)
+                .and_then(|at| bytes[at + marker.len()..].split(|byte| *byte == 0).next())
+                .and_then(|home| std::str::from_utf8(home).ok())
+                .filter(|home| home.starts_with('/') && !home.chars().any(char::is_control))
+                .map(str::to_owned)
+                .ok_or_else(|| LocationError::Spawn("HOME is not a linux path".into()))
+        });
     }
     #[cfg(not(windows))]
     Err(LocationError::Unsupported)
+}
+
+#[cfg(windows)]
+pub(crate) fn remember_wsl_home(distro: &str, home: String) {
+    if let Ok(paths) = WslPaths::for_distro(distro) {
+        let mut cached = paths.home.0.lock().unwrap_or_else(|err| err.into_inner());
+        *cached = Some((Instant::now(), Ok(home)));
+    }
 }
 
 #[cfg(windows)]
@@ -1755,6 +1833,47 @@ mod tests {
             Some("/home/me/bin/codex"));
     }
 
+    #[test]
+    fn wsl_program_probes_only_the_paths_it_needs() {
+        let found = Some("/bin/test-agent".to_owned());
+        assert_eq!(
+            resolve_wsl_program(
+                || Ok("/bin".into()), || panic!("interactive probe"), || panic!("terminal probe"),
+                |_| Ok(found.clone()),
+            ),
+            Ok(found.clone()),
+        );
+        assert_eq!(
+            resolve_wsl_program(
+                || Ok("/bin".into()), || Ok("/interactive/bin".into()), || panic!("terminal probe"),
+                |_| Ok(None),
+            ),
+            Ok(None),
+        );
+        assert_eq!(
+            resolve_wsl_program(
+                || Ok("/bin".into()), || Err(LocationError::Timeout), || Ok("/tty/bin".into()),
+                |path| Ok(if path == "/tty/bin" { found.clone() } else { None }),
+            ),
+            Ok(found),
+        );
+    }
+
+    #[test]
+    fn wsl_probe_shares_negative_lookups_and_retries_failures_after_cooldown() {
+        let ttl = Duration::from_secs(30);
+        let probe = WslProbe::<Option<String>>::default();
+        assert_eq!(probe.get(ttl, ttl, || Err(LocationError::Timeout)), Err(LocationError::Timeout));
+        assert_eq!(probe.get(ttl, ttl, || panic!("repeated failure")), Err(LocationError::Timeout));
+        probe.0.lock().unwrap().as_mut().unwrap().0 -= ttl;
+        assert_eq!(probe.get(ttl, ttl, || Ok(None)), Ok(None));
+        assert_eq!(probe.get(ttl, ttl, || panic!("repeated miss")), Ok(None));
+
+        let home = WslProbe::<String>::default();
+        assert_eq!(home.get(ttl, Duration::ZERO, || Err(LocationError::Timeout)), Err(LocationError::Timeout));
+        assert_eq!(home.get(ttl, Duration::ZERO, || Ok("/home/test".into())), Ok("/home/test".into()));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn probe_finds_executable_added_by_interactive_shell() {
@@ -1771,6 +1890,7 @@ mod tests {
         write_executable(&executable, "#!/bin/sh\nexit 0\n");
         let shell = temp.path().join("login-shell");
         write_executable(&shell, r#"#!/bin/sh
+[ "$1" != "-lc" ] || exec /bin/sh -c "$2"
 [ "$1" = "-lic" ] || exit 2
 exec /bin/bash --noprofile --rcfile "$TEST_RC" -ic "$2"
 "#);
@@ -1780,6 +1900,8 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
         let rc = temp.path().join("bashrc");
         fs::write(&rc, "printf 'shell startup notice\\n'\nexport PATH=\"$TEST_BIN:$PATH\"\n").unwrap();
         let clean_path = format!("{}:/usr/bin:/bin", temp.path().display());
+        let cargo_bin = temp.path().join(".cargo/bin");
+        fs::create_dir_all(&cargo_bin).unwrap();
         let run_probe = |path: &str| {
             let spec = which_launch("Ubuntu", "interactive-agent", Some(path)).unwrap();
             crate::sys::cmd(&spec.args[3]).args(&spec.args[4..]).output().unwrap()
@@ -1788,6 +1910,7 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
         let login_path = |mode| {
             let output = crate::sys::cmd("/bin/sh")
                 .args(["-c", LOGIN_PATH_SCRIPT, "hisyocode", mode])
+                .env("HOME", temp.path())
                 .env("PATH", &clean_path)
                 .env("TEST_SHELL", &shell)
                 .env("TEST_RC", &rc)
@@ -1796,6 +1919,9 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
             assert!(output.status.success(), "{:?}", output);
             parse_login_path(&output.stdout).unwrap()
         };
+        let path = login_path("non_interactive");
+        assert!(path.split(':').any(|dir| Some(dir) == cargo_bin.to_str()));
+        assert!(!run_probe(&path).status.success());
         let found = run_probe(&login_path("interactive"));
         assert_eq!(parse_command_v(&found.stdout).as_deref(), executable.to_str());
 

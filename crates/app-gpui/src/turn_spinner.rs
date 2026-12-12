@@ -7,8 +7,8 @@ use std::{
 
 use gpui::{
     canvas, div, percentage, prelude::*, px, rgb, size, Animation, AnimationElement, AnimationExt,
-    AnyElement, AnyView, App, Bounds, ContentMask, Context, Entity, Pixels, ShapedLine, Svg,
-    SharedString, TextStyle, Transformation, Window,
+    AnyElement, AnyView, App, Bounds, ContentMask, Context, Entity, Global, Pixels, ShapedLine, Svg,
+    SharedString, TextRun, TextStyle, Transformation, Window,
 };
 
 use super::{live_duration::LiveDurations, RootView};
@@ -32,6 +32,18 @@ pub(super) struct ShimmerPlacement {
 }
 
 type ShimmerSlots = Rc<RefCell<HashMap<String, Rc<RefCell<Option<ShimmerPlacement>>>>>>;
+
+struct ShimmerText {
+    font_size: Pixels,
+    run: TextRun,
+    colors: (u32, u32),
+    lines: [ShapedLine; 3],
+}
+
+#[derive(Default)]
+struct ShimmerTextCache(RefCell<HashMap<SharedString, ShimmerText>>);
+
+impl Global for ShimmerTextCache {}
 
 #[derive(Clone)]
 pub(super) struct TurnSpinner {
@@ -103,18 +115,34 @@ impl TurnSpinner {
             .child(text.clone())
             .child(canvas(
                 |_, _, _| (),
-                move |bounds, (), window, _| {
+                move |bounds, (), window, cx| {
                     let clip = window.content_mask().bounds.intersect(&bounds);
                     if clip.is_empty() {
                         *placement.borrow_mut() = None;
                         return;
                     }
+                    let style = window.text_style();
+                    let font_size = style.font_size.to_pixels(window.rem_size());
+                    let mut run = style.to_run(text.len());
+                    run.color = rgb(base).into();
+                    if cx.try_global::<ShimmerTextCache>().is_none() {
+                        cx.set_global(ShimmerTextCache::default());
+                    }
+                    let mut cache = cx.global::<ShimmerTextCache>().0.borrow_mut();
+                    let colors = (base, highlight);
+                    if cache.get(&text).is_none_or(|cached| {
+                        cached.font_size != font_size || cached.run != run || cached.colors != colors
+                    }) {
+                        if cache.len() == 512 && !cache.contains_key(&text) {
+                            cache.clear();
+                        }
+                        let lines = shape_shimmer_lines(&text, font_size, &run, colors, window);
+                        cache.insert(text.clone(), ShimmerText { font_size, run, colors, lines });
+                    }
                     *placement.borrow_mut() = Some(ShimmerPlacement {
                         bounds,
                         clip,
-                        bands: shape_shimmer_bands(
-                            &text, &window.text_style(), (base, highlight), bounds.size.width, window,
-                        ),
+                        bands: shimmer_bands(cache[&text].lines.clone(), bounds.size.width),
                         line_height: window.line_height(),
                     });
                 },
@@ -142,19 +170,29 @@ pub(super) fn shimmer_phase() -> f32 {
 }
 
 pub(super) fn shape_shimmer_bands(
-    text: &SharedString, style: &TextStyle, (base, highlight): (u32, u32), width: Pixels, window: &Window,
+    text: &SharedString, style: &TextStyle, colors: (u32, u32), width: Pixels, window: &Window,
 ) -> [(ShapedLine, Pixels); 3] {
     let font_size = style.font_size.to_pixels(window.rem_size());
+    let lines = shape_shimmer_lines(text, font_size, &style.to_run(text.len()), colors, window);
+    shimmer_bands(lines, width)
+}
+
+fn shape_shimmer_lines(
+    text: &SharedString, font_size: Pixels, run: &TextRun, (base, highlight): (u32, u32), window: &Window,
+) -> [ShapedLine; 3] {
     let shape = |color| {
-        let mut style = style.clone();
-        style.color = rgb(color).into();
-        let run = style.to_run(text.len());
+        let mut run = run.clone();
+        run.color = rgb(color).into();
         window.text_system().shape_line(text.clone(), font_size, &[run], None)
     };
+    [shape(mix_color(base, highlight, 0.28)), shape(mix_color(base, highlight, 0.62)), shape(highlight)]
+}
+
+fn shimmer_bands([outer, inner, highlight]: [ShapedLine; 3], width: Pixels) -> [(ShapedLine, Pixels); 3] {
     [
-        (shape(mix_color(base, highlight, 0.28)), px(42.).min(width * 0.8)),
-        (shape(mix_color(base, highlight, 0.62)), px(24.).min(width * 0.5)),
-        (shape(highlight), px(10.).min(width * 0.25)),
+        (outer, px(42.).min(width * 0.8)),
+        (inner, px(24.).min(width * 0.5)),
+        (highlight, px(10.).min(width * 0.25)),
     ]
 }
 

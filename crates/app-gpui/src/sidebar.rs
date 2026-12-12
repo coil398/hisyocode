@@ -61,6 +61,19 @@ struct AutoPlacementResult {
     archived: Vec<ThreadKey>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl DiskStamp {
+    fn read(base: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(threads::threads_path(base)).ok()?;
+        Some(Self { modified: metadata.modified().ok()?, len: metadata.len() })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SidebarWriter {
     sender: Option<mpsc::Sender<(MetadataUpdate, Vec<PendingOp>, u64)>>,
@@ -99,7 +112,7 @@ pub struct Sidebar {
     pub pending: PendingQueue,
     writer: Option<Arc<SidebarWriter>>,
     sent: u64,
-    disk_stamp: Option<std::time::SystemTime>,
+    disk_stamp: Option<DiskStamp>,
     pub auto_settle_enabled: bool,
     pub auto_archive: AutoArchivePolicy,
     pub collapsed: bool,
@@ -153,6 +166,8 @@ impl Sidebar {
     }
 
     pub fn load_from(base: PathBuf) -> Self {
+        // Sample before reading so a concurrent replacement is picked up by the next poll.
+        let disk_stamp = DiskStamp::read(&base);
         let loaded = MetaStore::load(&base);
         let store_unreadable = loaded.is_err();
         let mut store = loaded.unwrap_or_default();
@@ -190,7 +205,7 @@ impl Sidebar {
             pending,
             writer: None,
             sent: 0,
-            disk_stamp: None,
+            disk_stamp,
             auto_settle_enabled: true,
             auto_archive: archive_off(),
             collapsed: false,
@@ -815,13 +830,13 @@ impl Sidebar {
         if self.writer.as_ref().is_some_and(|writer| writer.done.load(Ordering::Acquire) != self.sent) {
             return false;
         }
-        let base = self.base();
-        let stamp = std::fs::metadata(threads::threads_path(&base)).and_then(|meta| meta.modified()).ok();
+        let base = self.base.as_deref().unwrap();
+        let stamp = DiskStamp::read(base);
         if stamp.is_none() || stamp == self.disk_stamp {
             return false;
         }
         self.disk_stamp = stamp;
-        match MetaStore::load(&base) {
+        match MetaStore::load(base) {
             Ok(disk) => self.store.absorb_disk(disk),
             Err(_) => false,
         }
@@ -855,6 +870,29 @@ mod tests {
     use hisyocode_core::session::{
         AgentKind, ModelSelection, Session, SessionId, TokenUsage, Turn, TurnStatus,
     };
+
+    #[test]
+    fn absorb_disk_picks_up_a_length_change_at_the_same_mtime() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path();
+        let path = threads::threads_path(base);
+        let mut disk = MetaStore::default();
+        disk.save(base).unwrap();
+        let mut sidebar = Sidebar::load_from(base.to_owned());
+        let original = sidebar.disk_stamp.unwrap();
+        assert!(!sidebar.absorb_disk());
+
+        let key = ThreadKey("codex/external-edit".into());
+        disk.set_title(key.clone(), "別のウィンドウで編集", sidebar.now_ms);
+        disk.save(base).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(original.modified).unwrap();
+
+        assert_eq!(DiskStamp::read(base).unwrap().modified, original.modified);
+        assert!(sidebar.absorb_disk());
+        assert_eq!(sidebar.store.threads[&key].title.as_deref(), Some("別のウィンドウで編集"));
+        assert!(!sidebar.absorb_disk());
+    }
 
     #[test]
     fn archive_remains_after_undoing_a_title_edit() {

@@ -188,7 +188,7 @@ pub fn branches(project: &ProjectDirectory) -> Result<Option<Branches>, String> 
     if uses_wsl_process(project) {
         return Ok(wsl_refresh(project, false, &[])?.map(|refresh| refresh.branches));
     }
-    Ok(native_branches(project)?.map(|(branches, _)| branches))
+    Ok(native_branches(project)?.map(|(branches, _, _)| branches))
 }
 
 pub fn branch_upstream(project: &ProjectDirectory, branch: &str) -> Result<Option<String>, String> {
@@ -209,18 +209,28 @@ pub(crate) fn uses_wsl_process(project: &ProjectDirectory) -> bool {
 
 type Status = HashMap<PathBuf, GitStatus>;
 
-fn native_branches(project: &ProjectDirectory) -> Result<Option<(Branches, Status)>, String> {
-    let root = match git(project, &["rev-parse", "--show-toplevel"]) {
-        Ok(root) => git_path(root.strip_suffix(b"\n").unwrap_or(&root)),
-        Err(err) if err.contains("not a git repository") => return Ok(None),
-        Err(err) => return Err(err),
+fn native_branches(project: &ProjectDirectory) -> Result<Option<(Branches, Status, PathBuf)>, String> {
+    let info = output(project, &["rev-parse", "--show-toplevel", "--absolute-git-dir", "--verify", "--quiet", "HEAD"])?;
+    let has_head = info.status.success();
+    let info = match stdout(info, true) {
+        Ok(info) => info,
+        Err(error) if error.contains("not a git repository") => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let lines: Vec<_> = info.strip_suffix(b"\n").unwrap_or(&info).split(|byte| *byte == b'\n').collect();
+    let (root, git_dir) = if lines.len() == 2 + usize::from(has_head) {
+        (git_path(lines[0]), git_path(lines[1]))
+    } else {
+        // rev-parse separates paths with LF, which can itself occur in a path.
+        let root = git(project, &["rev-parse", "--show-toplevel"])?;
+        let git_dir = git(project, &["rev-parse", "--absolute-git-dir"])?;
+        (git_path(root.strip_suffix(b"\n").unwrap_or(&root)), git_path(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir)))
     };
     let repo = ProjectDirectory::new(&root, project.location.clone())?;
     let current = git(&repo, &["branch", "--show-current"])?;
     let local = git(&repo, &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"])?;
-    let status = parse_porcelain(&git(&repo, &["status", "--porcelain", "-z", "-uall"])?, b"");
-    let has_head = output(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"])?.status.success();
-    Ok(Some((branch_info(root, &current, &local, status.len(), has_head), status)))
+    let status = parse_porcelain(&git(&repo, &["status", "--porcelain", "-z", "-uall", "--ignore-submodules=none"])?, b"");
+    Ok(Some((branch_info(root, &current, &local, status.len(), has_head), status, git_dir)))
 }
 
 fn branch_info(root: PathBuf, current: &[u8], local: &[u8], changed: usize, has_head: bool) -> Branches {
@@ -1082,8 +1092,8 @@ pub fn refresh(project: &ProjectDirectory, with_diff: bool, patches: &[PatchRequ
     if uses_wsl_process(project) {
         return wsl_refresh(project, with_diff, patches);
     }
-    let Some((branches, status)) = native_branches(project)? else { return Ok(None) };
-    let diff = with_diff.then(|| native_diff(project, &branches, status, patches));
+    let Some((branches, status, git_dir)) = native_branches(project)? else { return Ok(None) };
+    let diff = with_diff.then(|| native_diff(project, &branches, status, git_dir, patches));
     Ok(Some(Refresh { branches, diff }))
 }
 
@@ -1091,22 +1101,25 @@ fn native_diff(
     project: &ProjectDirectory,
     branches: &Branches,
     status: Status,
+    git_dir: PathBuf,
     patches: &[PatchRequest],
 ) -> Result<WorkingDiff, String> {
     let repo = ProjectDirectory::new(&branches.root, project.location.clone())?;
-    let empty;
-    let head = if branches.has_head {
-        "HEAD"
+    let tracked = if branches.has_head && status.values().all(|status| *status == GitStatus::Untracked) {
+        Vec::new()
     } else {
-        empty = String::from_utf8_lossy(&git(&repo, &["hash-object", "-t", "tree", "--stdin"])?).trim().to_owned();
-        &empty
+        let empty;
+        let head = if branches.has_head {
+            "HEAD"
+        } else {
+            empty = String::from_utf8_lossy(&git(&repo, &["hash-object", "-t", "tree", "--stdin"])?).trim().to_owned();
+            &empty
+        };
+        let mut args = vec!["diff", "--raw", "-z", "--patch", "--find-renames", "--ignore-submodules=none"];
+        args.extend(PATCH_OPTIONS);
+        args.extend([head, "--", "."]);
+        git(&repo, &args)?
     };
-    let mut args = vec!["diff", "--raw", "-z", "--patch", "--find-renames", "--ignore-submodules=none"];
-    args.extend(PATCH_OPTIONS);
-    args.extend([head, "--", "."]);
-    let tracked = git(&repo, &args)?;
-    let git_dir = git(&repo, &["rev-parse", "--absolute-git-dir"])?;
-    let git_dir = git_path(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir));
     let root = filesystem_root(&repo)?;
     let patches = patches.iter().map(|request| {
         let version = native_version(&root.join(&request.path));
@@ -1159,33 +1172,96 @@ pub(crate) fn load_untracked_diffs<'a>(
     if paths.is_empty() { return Vec::new(); }
     if uses_wsl_process(repo) {
         let requests = paths.iter().map(|path| (path.as_path(), "", "force")).collect::<Vec<_>>();
-        return match run_batch(repo, "patch", &requests) {
+        return match run_batch(repo, "patches", &requests) {
             Ok(data) => {
                 let mut cursor = data.as_slice();
-                paths.iter().filter_map(|path| match read_patch(&mut cursor, path) {
-                Ok(patch) => match patch.result {
-                    Ok(file) => Some(file),
-                    Err(_) => None
-                },
-                Err(_) => None
-                }).collect()
+                paths.iter().filter_map(|path| read_patch_data(&mut cursor, path).ok()?.ok()).collect()
             },
             Err(_) => Vec::new()
         };
     }
-    paths.into_iter().filter_map(|path| match untracked_patch(repo, &path).result {
-        Ok(file) => Some(file),
-        Err(_) => None
+    let attrs = diff_attributes(repo, &paths);
+    paths.into_iter().enumerate().filter_map(|(index, path)| {
+        native_patch_with_attr(repo, &path, attrs.get(index).copied().flatten()).ok()
     }).collect()
 }
 
 fn native_patch(repo: &ProjectDirectory, path: &Path) -> Result<FileDiff, String> {
+    let attrs = diff_attributes(repo, &[path]);
+    native_patch_with_attr(repo, path, attrs.first().copied().flatten())
+}
+
+// None leaves the patch to Git. Some indicates plain text, with or without binary detection.
+fn diff_attributes(repo: &ProjectDirectory, paths: &[impl AsRef<Path>]) -> Vec<Option<bool>> {
+    let result = project_command(repo, "git", &["check-attr", "-z", "diff", "--"])
+        .and_then(|mut command| {
+            command.args(paths.iter().map(|path| Path::new(".").join(path)))
+                .output().map_err(|error| error.to_string())
+        }).and_then(|output| stdout(output, false));
+    let Ok(bytes) = result else { return Vec::new() };
+    bytes.split(|byte| *byte == 0).skip(2).step_by(3).map(|value| match value {
+        b"set" => Some(true),
+        b"unspecified" => Some(false),
+        _ => None,
+    }).collect()
+}
+
+fn native_patch_with_attr(repo: &ProjectDirectory, path: &Path, force_text: Option<bool>) -> Result<FileDiff, String> {
+    let relative = Path::new(".").join(path);
+    let full_path = repo.cwd.join(&relative);
+    let meta = std::fs::symlink_metadata(&full_path).map_err(|error| error.to_string())?;
+    if let Some(force_text) = force_text.filter(|_| meta.is_file()) {
+        let mut file = std::fs::File::open(&full_path).map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        if !force_text {
+            (&mut file).take(8_000).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+        }
+        if !bytes.contains(&0) {
+            file.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o100 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = false;
+            return Ok(text_untracked_patch(path, executable, &bytes));
+        }
+    }
+    // Preserve Git's output for symlinks, binaries, and custom diff drivers.
     let mut args = vec!["--no-optional-locks", "diff", "--no-index"];
     args.extend(PATCH_OPTIONS);
     args.extend(["--", "/dev/null"]);
     let patch = project_command(repo, "git", &args)?
-        .arg(Path::new(".").join(path)).output().map_err(|err| err.to_string())?;
+        .arg(relative).output().map_err(|err| err.to_string())?;
     Ok(parse_untracked(path.to_owned(), &stdout(patch, true)?))
+}
+
+fn text_untracked_patch(path: &Path, executable: bool, bytes: &[u8]) -> FileDiff {
+    let mut file = parse_untracked(path.to_owned(), b"");
+    let mode = if executable { "100755" } else { "100644" };
+    file.summary.push(format!("new file mode {mode}"));
+    if bytes.is_empty() {
+        return file;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines: Vec<_> = text.split_terminator('\n').enumerate().map(|(index, text)| Line {
+        old: None,
+        new: Some(index as u32 + 1),
+        mark: '+',
+        text: text.to_owned(),
+    }).collect();
+    file.added = lines.len();
+    let header = if file.added == 1 {
+        "@@ -0,0 +1 @@".to_owned()
+    } else {
+        format!("@@ -0,0 +1,{} @@", file.added)
+    };
+    if !bytes.ends_with(b"\n") {
+        lines.push(Line { old: None, new: None, mark: '\\', text: " No newline at end of file".into() });
+    }
+    file.hunks.push(Hunk { header, lines });
+    file
 }
 
 fn native_version(path: &Path) -> String {
@@ -1205,6 +1281,14 @@ fn wsl_refresh(project: &ProjectDirectory, with_diff: bool, patches: &[PatchRequ
     }).collect::<Vec<_>>();
     let data = run_batch(project, if with_diff { "diff" } else { "branches" }, &requests)?;
     parse_refresh(&data, with_diff, patches)
+}
+
+pub(crate) fn wsl_flow_info(project: &ProjectDirectory) -> Result<(Vec<u8>, PathBuf), String> {
+    let data = run_batch(project, "flow", &[])?;
+    let mut frames = data.as_slice();
+    let status = frame_output(read_frame(&mut frames)?, false)?.to_vec();
+    let dir = frame_output(read_frame(&mut frames)?, false)?;
+    Ok((status, git_path(dir.strip_suffix(b"\n").unwrap_or(dir))))
 }
 
 fn batch_command(project: &ProjectDirectory, mode: &str) -> Result<Command, String> {
@@ -1261,30 +1345,79 @@ frame() {
     cat -- "$data"
 }
 patch_version() { stat -c '%y %z %s %i %d' -- "$1" 2>/dev/null || :; }
-load_patch() {
-    printf '%s\n' "$version"
+read_text_patch() {
+    local source sample result=1
+    exec {source}<"$path" || return 1
+    if [[ $1 == set ]]; then
+        cat <&"$source" >"$tmp/contents" && result=0
+    elif head -c 8000 <&"$source" >"$tmp/contents"; then
+        # With LC_ALL=C, a successful short read encountered NUL in Git's binary sample.
+        if ! IFS= read -r -d '' -n 8000 sample <"$tmp/contents" || (( ${#sample} == 8000 )); then
+            cat <&"$source" >>"$tmp/contents" && result=0
+        fi
+    fi
+    exec {source}<&-
+    return "$result"
+}
+patch_data() {
+    local attribute=$1 permissions size
+    if [[ -f $path && ! -L $path ]] &&
+        [[ $attribute == unspecified || $attribute == set ]] &&
+        permissions=$(stat -c %a -- "$path") &&
+        read_text_patch "$attribute"
+    then
+        size=$(wc -c <"$tmp/contents")
+        printf 'text\n0 %s\n%s\n' "$((size + 2))" "$(( (8#$permissions & 0100) != 0 ))"
+        cat -- "$tmp/contents"
+        return
+    fi
+    printf 'git\n'
     frame 1 g diff --no-index "${options[@]}" -- /dev/null "$path"
 }
-if [[ $mode == patch ]]; then
+load_patch() {
+    local attr=()
+    if [[ -f $path && ! -L $path ]]; then
+        mapfile -d '' -t attr < <(g check-attr -z diff -- "$path")
+    fi
+    printf '%s\n' "$version"
+    patch_data "${attr[2]-}"
+}
+if [[ $mode == patch || $mode == patches ]]; then
+    if [[ $mode == patches && ${#requests[@]} -gt 0 ]]; then
+        paths=()
+        for ((i=0; i<${#requests[@]}; i+=3)); do paths+=("./${requests[i]}"); done
+        mapfile -d '' -t attributes < <(g check-attr -z diff -- "${paths[@]}")
+    fi
     for ((i=0; i<${#requests[@]}; i+=3)); do
         path="./${requests[i]}"
-        version=$(patch_version "$path")
-        load_patch
+        if [[ $mode == patch ]]; then
+            version=$(patch_version "$path")
+            load_patch
+        else
+            patch_data "${attributes[i+2]-}"
+        fi
     done
     exit 0
 fi
-frame 0 g rev-parse --show-toplevel
-(( code == 0 )) || exit 0
+if [[ $mode == flow ]]; then
+    frame 0 g status --porcelain=v2 --branch -z -uno
+    (( code == 0 )) || exit 0
+    frame 0 g rev-parse --absolute-git-dir
+    exit 0
+fi
+frame 1 g rev-parse --show-toplevel --verify --quiet HEAD
+(( code <= 1 )) || exit 0
+unborn=$code
 IFS= read -r -d '' root <"$tmp/out" || :
-cd -- "${root%$'\n'}"
+root=${root%$'\n'}
+if (( !unborn )); then root=${root%$'\n'*}; fi
+cd -- "$root"
 frame 0 g branch --show-current
 (( code == 0 )) || exit 0
 frame 0 g for-each-ref '--format=%(refname:lstrip=2)' refs/heads/
 (( code == 0 )) || exit 0
-frame 0 g status --porcelain -z -uall
+frame 0 g status --porcelain -z -uall --ignore-submodules=none
 (( code == 0 )) || exit 0
-frame 0 g rev-parse --verify --quiet HEAD
-(( code <= 1 )) || exit 0
 [[ $mode == diff ]] || exit 0
 tracked_diff() {
     local head=HEAD
@@ -1293,9 +1426,21 @@ tracked_diff() {
     fi
     g diff --raw -z --patch --find-renames --ignore-submodules=none "${options[@]}" "$head" -- .
 }
-unborn=$code
-frame 0 tracked_diff
-(( code == 0 )) || exit 0
+tracked=$unborn
+if (( !tracked )); then
+    while IFS= read -r -d '' record; do
+        if [[ $record != '?? '* ]]; then
+            tracked=1
+            break
+        fi
+    done <"$tmp/out"
+fi
+if (( tracked )); then
+    frame 0 tracked_diff
+    (( code == 0 )) || exit 0
+else
+    printf '0 0\n'
+fi
 for ((i=0; i<${#requests[@]}; i+=3)); do
     path="./${requests[i]}"
     version=$(patch_version "$path")
@@ -1341,22 +1486,50 @@ fn frame_output((code, bytes): (i32, &[u8]), allow_change: bool) -> Result<&[u8]
 
 fn read_patch(data: &mut &[u8], path: &Path) -> Result<UntrackedPatch, String> {
     let version = String::from_utf8_lossy(read_line(data)?).into_owned();
-    let result = frame_output(read_frame(data)?, true).map(|patch| parse_untracked(path.to_owned(), patch));
+    let result = read_patch_data(data, path)?;
     Ok(UntrackedPatch { version, result })
 }
 
+fn read_patch_data(data: &mut &[u8], path: &Path) -> Result<Result<FileDiff, String>, String> {
+    let mode = read_line(data)?;
+    let frame = read_frame(data)?;
+    match mode {
+        b"git" => Ok(frame_output(frame, true).map(|patch| parse_untracked(path.to_owned(), patch))),
+        b"text" => match frame_output(frame, false) {
+            Ok(mut bytes) => {
+                let executable = match read_line(&mut bytes)? {
+                    b"0" => false,
+                    b"1" => true,
+                    _ => return Err(invalid_batch()),
+                };
+                Ok(Ok(text_untracked_patch(path, executable, bytes)))
+            }
+            Err(error) => Ok(Err(error)),
+        },
+        _ => Err(invalid_batch()),
+    }
+}
 fn parse_refresh(mut data: &[u8], with_diff: bool, patches: &[PatchRequest]) -> Result<Option<Refresh>, String> {
-    let root = match frame_output(read_frame(&mut data)?, false) {
-        Ok(root) => git_path(root.strip_suffix(b"\n").unwrap_or(root)),
+    let repo = read_frame(&mut data)?;
+    let has_head = repo.0 == 0;
+    let root = match frame_output(repo, true) {
+        Ok(info) => {
+            let info = info.strip_suffix(b"\n").unwrap_or(info);
+            let root = if has_head {
+                let end = info.iter().rposition(|byte| *byte == b'\n').ok_or_else(invalid_batch)?;
+                &info[..end]
+            } else {
+                info
+            };
+            git_path(root)
+        }
         Err(err) if err.contains("not a git repository") => return Ok(None),
         Err(err) => return Err(err),
     };
     let current = frame_output(read_frame(&mut data)?, false)?;
     let local = frame_output(read_frame(&mut data)?, false)?;
     let status = parse_porcelain(frame_output(read_frame(&mut data)?, false)?, b"");
-    let head = read_frame(&mut data)?;
-    frame_output(head, true)?;
-    let branches = branch_info(root, current, local, status.len(), head.0 == 0);
+    let branches = branch_info(root, current, local, status.len(), has_head);
     let diff = with_diff.then(|| {
         let tracked = frame_output(read_frame(&mut data)?, false)?;
         let patches = patches.iter().map(|request| {
@@ -1836,10 +2009,15 @@ mod tests {
         let tracked = repo.cwd.join("tracked");
         std::fs::write(&tracked, "before\n").unwrap();
         commit(&repo);
-        std::fs::write(&tracked, "after\n").unwrap();
-
         let first = PathBuf::from("first");
         std::fs::write(repo.cwd.join(&first), "new\n").unwrap();
+        let (clean, clean_calls) = count_commands(|| refresh(&repo, true, &[]).unwrap().unwrap());
+        let clean = clean.diff.unwrap().unwrap();
+        assert_eq!(clean_calls, 4);
+        assert_eq!(clean.files.len(), 1);
+        assert!(clean.files[0].untracked);
+
+        std::fs::write(&tracked, "after\n").unwrap();
         let (few, few_calls) = count_commands(|| refresh(&repo, true, &[]).unwrap().unwrap());
         let few = few.diff.unwrap().unwrap();
         for index in 0..2_280 {
@@ -1856,7 +2034,7 @@ mod tests {
         assert!(many.patches.is_empty());
         assert_eq!(many.watch, few.watch);
         assert_eq!(many.watch.len(), 2);
-        assert_eq!((few_calls, many_calls), (7, 7));
+        assert_eq!((few_calls, many_calls), (5, 5));
 
         let (loaded, calls) = count_commands(|| untracked_patch(&repo, &first));
         assert_eq!(calls, 1);
@@ -1885,6 +2063,31 @@ mod tests {
         assert_eq!(updated.result.as_ref().unwrap().added, 2);
     }
 
+    #[test]
+    fn bulk_untracked_patches_match_git_and_share_an_attribute_lookup() {
+        let (_dir, repo) = repo("project-git-untracked");
+        let names = ["empty.txt", "line-endings.txt", "trailing.txt"];
+        for (name, bytes) in names.into_iter().zip([b"".as_slice(), b"first\r\nsecond\n", b"last"]) {
+            std::fs::write(repo.cwd.join(name), bytes).unwrap();
+        }
+        let original = |name: &str| {
+            let mut args = vec!["--no-optional-locks", "diff", "--no-index"];
+            args.extend(PATCH_OPTIONS);
+            args.extend(["--", "/dev/null"]);
+            let patch = project_command(&repo, "git", &args).unwrap()
+                .arg(Path::new(".").join(name)).output().unwrap();
+            parse_untracked(name.into(), &stdout(patch, true).unwrap())
+        };
+        let (patches, calls) = count_commands(|| load_untracked_diffs(&repo, names.map(str::as_bytes), &[]));
+        assert_eq!(calls, 1);
+        assert_eq!(patches, names.map(original));
+
+        std::fs::write(repo.cwd.join(".gitattributes"), "trailing.txt -diff\n").unwrap();
+        let binary = untracked_patch(&repo, Path::new("trailing.txt")).result.unwrap();
+        assert_eq!(binary, original("trailing.txt"));
+        assert_eq!(binary.added, 0);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn wsl_batch_frames_status_and_patches_in_one_launch() {
@@ -1899,7 +2102,7 @@ mod tests {
         let trace = dir.path().join(".git/trace.jsonl");
         let batch = |mode, requests: &[(&Path, &str, &str)], expected_git: usize| {
             let (output, launches) = count_commands(|| {
-                let mut command = batch_command(if mode == "patch" { &repo } else { &nested }, mode).unwrap();
+                let mut command = batch_command(if matches!(mode, "patch" | "patches") { &repo } else { &nested }, mode).unwrap();
                 command.env("GIT_TRACE2_EVENT", &trace);
                 batch_output(command, requests).unwrap()
             });
@@ -1911,10 +2114,10 @@ mod tests {
             }).count(), expected_git);
             output
         };
-        let branches = parse_refresh(&batch("branches", &[], 5), false, &[]).unwrap().unwrap();
+        let branches = parse_refresh(&batch("branches", &[], 4), false, &[]).unwrap().unwrap();
         assert_eq!(branches.branches.changed, 2);
         assert!(branches.diff.is_none());
-        let snapshot = parse_refresh(&batch("diff", &[], 6), true, &[]).unwrap().unwrap();
+        let snapshot = parse_refresh(&batch("diff", &[], 5), true, &[]).unwrap().unwrap();
         let diff = snapshot.diff.unwrap().unwrap();
         assert_eq!(diff.files.len(), 2);
         assert_eq!(diff.files[0].removed, 1);
@@ -1926,6 +2129,15 @@ mod tests {
         let patch = read_patch(&mut data.as_slice(), &name).unwrap();
         assert_eq!(patch.result.unwrap().added, 1);
         assert!(!patch.version.is_empty());
+        let data = batch("patches", &[(name.as_path(), "", "force")], 1);
+        let bulk_patch = read_patch_data(&mut data.as_slice(), &name).unwrap().unwrap();
+        assert_eq!(bulk_patch.added, 1);
+        let flow = batch("flow", &[], 2);
+        let mut frames = flow.as_slice();
+        let status = frame_output(read_frame(&mut frames).unwrap(), false).unwrap();
+        assert!(status.split(|byte| *byte == 0).any(|record| record == b"# branch.head main"));
+        let git_dir = frame_output(read_frame(&mut frames).unwrap(), false).unwrap();
+        assert_eq!(git_path(git_dir.strip_suffix(b"\n").unwrap()), repo.cwd.join(".git"));
         std::fs::write(repo.cwd.join(&name), "first\nsecond\n").unwrap();
         let missing = PathBuf::from("missing");
         let requests = [
@@ -1933,13 +2145,19 @@ mod tests {
             PatchRequest { path: name, version: patch.version, open: true },
         ];
         let input = requests.each_ref().map(|request| (request.path.as_path(), request.version.as_str(), "open"));
-        let diff = parse_refresh(&batch("diff", &input, 8), true, &requests).unwrap().unwrap().diff.unwrap().unwrap();
+        let diff = parse_refresh(&batch("diff", &input, 7), true, &requests).unwrap().unwrap().diff.unwrap().unwrap();
         assert_eq!(diff.files.len(), 2);
         let [PatchUpdate::Loaded(failed), PatchUpdate::Loaded(updated)] = diff.patches.as_slice() else {
             panic!("expected two independent patch results");
         };
         assert!(failed.result.is_err());
         assert_eq!(updated.result.as_ref().unwrap().added, 2);
+
+        std::fs::write(repo.cwd.join("nested/tracked"), "before\n").unwrap();
+        let snapshot = parse_refresh(&batch("diff", &[], 4), true, &[]).unwrap().unwrap();
+        let diff = snapshot.diff.unwrap().unwrap();
+        assert_eq!(diff.files.len(), 1);
+        assert!(diff.files[0].untracked);
     }
 
     #[test]

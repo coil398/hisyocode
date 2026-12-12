@@ -64,7 +64,7 @@ impl ProjectWatcher {
 
     pub fn take_changes(&self) -> bool {
         let mut pending = self.changed.lock().unwrap();
-        if pending.is_some_and(|since| since.elapsed() >= Duration::from_millis(150)) {
+        if pending.is_some_and(|since| since.elapsed() >= Duration::from_millis(350)) {
             *pending = None;
             return true;
         }

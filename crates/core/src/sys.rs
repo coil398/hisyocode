@@ -30,10 +30,29 @@ pub fn local_utc_offset(at_ms: u64) -> Option<i32> {
         FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToFileTime,
         SystemTimeToTzSpecificLocalTimeEx, DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID,
     };
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     const EPOCH_TICKS: u64 = 116_444_736_000_000_000;
     const TICKS_PER_SECOND: i128 = 10_000_000;
+    const ZONE_TTL: Duration = Duration::from_secs(60);
+    static CACHED_ZONE: Mutex<Option<(Instant, DYNAMIC_TIME_ZONE_INFORMATION)>> = Mutex::new(None);
+
     let ticks = at_ms.checked_mul(10_000)?.checked_add(EPOCH_TICKS)?;
+    let zone = {
+        let mut cached = CACHED_ZONE.lock().unwrap();
+        match *cached {
+            Some((at, zone)) if at.elapsed() < ZONE_TTL => zone,
+            _ => {
+                let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+                if unsafe { GetDynamicTimeZoneInformation(&mut zone) } == TIME_ZONE_ID_INVALID {
+                    return None;
+                }
+                *cached = Some((Instant::now(), zone));
+                zone
+            }
+        }
+    };
     let utc_file = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -41,11 +60,9 @@ pub fn local_utc_offset(at_ms: u64) -> Option<i32> {
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
     let mut local_file = FILETIME::default();
-    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
     // ローカルの年月日時分秒を UTC として戻し、元の値との差を取る。
     unsafe {
-        if GetDynamicTimeZoneInformation(&mut zone) == TIME_ZONE_ID_INVALID
-            || FileTimeToSystemTime(&utc_file, &mut utc) == 0
+        if FileTimeToSystemTime(&utc_file, &mut utc) == 0
             || SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut local) == 0
             || SystemTimeToFileTime(&local, &mut local_file) == 0
         {

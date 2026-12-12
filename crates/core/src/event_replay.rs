@@ -183,6 +183,21 @@ pub fn replay(base: &Path, thread_id: &str) -> Result<Session, String> {
     replay_with_supervisor(base, thread_id, None)
 }
 
+/// Checkpoint numbering follows the journal reducer, including legacy
+/// implicit turns and reverts. Native history only enriches existing turns.
+pub fn next_turn_number(base: &Path, thread_id: &str) -> Result<u32, String> {
+    let records = events::load(base, thread_id).map_err(|error| error.to_string())?;
+    if records.is_empty() {
+        return Ok(1);
+    }
+    let meta = load_meta(base, thread_id);
+    let mut replay = ReplayState::new(thread_id, meta.as_ref());
+    for event in &records {
+        replay.apply(event, None, None);
+    }
+    Ok((replay.session.turns.len() + 1) as u32)
+}
+
 pub fn replay_with_supervisor(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
 ) -> Result<Session, String> {
@@ -1962,6 +1977,25 @@ pub fn persist(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> Res
 }
 
 pub fn touch_meta(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> Result<(), String> {
+    // A failed launch or turn can be the only record carrying the thread's hint.
+    let carries_meta = match &event.event {
+        AgentEvent::Started { .. } | AgentEvent::Title { .. } | AgentEvent::TurnReverted { .. } => true,
+        AgentEvent::Error { .. } | AgentEvent::Exited { .. }
+        | AgentEvent::TurnCompleted { outcome: TurnOutcome::Failed { .. }, .. } => hint.is_some(),
+        AgentEvent::GoalUpdated { .. } | AgentEvent::GoalCleared | AgentEvent::AvailableCommands { .. }
+        | AgentEvent::Status { .. } | AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
+        | AgentEvent::Item { .. } | AgentEvent::Subagent { .. } | AgentEvent::OutputPreviews { .. }
+        | AgentEvent::OutputImages { .. } | AgentEvent::Attachment { .. } | AgentEvent::Delta { .. }
+        | AgentEvent::ApprovalReview { .. } | AgentEvent::GuardianWarning { .. }
+        | AgentEvent::Approval { .. } | AgentEvent::ApprovalResolved { .. } | AgentEvent::Usage { .. }
+        | AgentEvent::ReportedUsage { .. } | AgentEvent::ContextWindow { .. }
+        | AgentEvent::ContextCompacted { .. } | AgentEvent::AutoCompactionStarted { .. }
+        | AgentEvent::CacheCompactionStarted | AgentEvent::RateLimits { .. }
+        | AgentEvent::Warning { .. } => false,
+    };
+    if !carries_meta {
+        return Ok(());
+    }
     let previous = load_meta(base, &event.thread_id.0);
     let mut meta = previous.clone().unwrap_or_else(|| ThreadMeta {
         side_session: false,
@@ -2199,6 +2233,88 @@ mod tests {
         let records = events::load(base, thread_id).unwrap();
         let session = session_from_events(thread_id, Some(&meta), &records);
         (thread_id.into(), crate::threads::ThreadKey::of(&session))
+    }
+
+    #[test]
+    fn next_turn_number_matches_replay_with_legacy_turns_and_rewinds() {
+        let base = tempfile::tempdir().unwrap();
+        let thread_id = "h-next-turn";
+        save_meta(base.path(), &ThreadMeta {
+            side_session: false, account_profile: None, thread_id: thread_id.into(), agent: "claude".into(),
+            cwd: None, location: None, title: None, native_session_id: Some("native".into()),
+            model: None, parent: None,
+        }).unwrap();
+        let records = [
+            AgentEvent::Item {
+                turn_id: "native".into(), item_id: "legacy-answer".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage, text: "old reply".into(), exit_code: None, outcome: None,
+            },
+            AgentEvent::TurnCompleted { turn_id: "legacy-result".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::TurnStarted { turn_id: "new-turn".into() },
+            AgentEvent::TurnStarted { turn_id: "new-turn".into() },
+            AgentEvent::TurnReverted { before_turn_id: "new-turn".into(), native_session_id: Some("rewound".into()) },
+        ];
+        assert_eq!(next_turn_number(base.path(), thread_id), Ok(1));
+        for (index, event) in records.into_iter().enumerate() {
+            append(base.path(), &ThreadEvent {
+                thread_id: ThreadId(thread_id.into()), seq: index as u64, at_ms: index as u64, event,
+            }).unwrap();
+            let session = replay_with_supervisor(base.path(), thread_id, None).unwrap();
+            assert_eq!(next_turn_number(base.path(), thread_id), Ok(session.turns.len() as u32 + 1));
+        }
+        assert_eq!(next_turn_number(base.path(), thread_id), Ok(2));
+    }
+
+    #[test]
+    fn next_turn_number_propagates_journal_read_errors() {
+        let base = tempfile::tempdir().unwrap();
+        let thread_id = "h-next-turn-unreadable";
+        assert_eq!(next_turn_number(base.path(), thread_id), Ok(1));
+
+        let path = events::log_path(base.path(), thread_id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, [0xff, b'\n']).unwrap();
+        assert!(next_turn_number(base.path(), thread_id).is_err());
+    }
+
+    #[test]
+    fn stream_events_leave_meta_alone_and_title_reads_an_external_edit() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path();
+        let hint = MetaHint { agent: "claude".into(), ..Default::default() };
+        let delta = ev(1, AgentEvent::Delta {
+            turn_id: "turn".into(), item_id: "text".into(), stream: DeltaStream::Message, text: "hello".into(),
+        });
+        persist(path, &delta, Some(&hint)).unwrap();
+        assert!(!meta_path(path, &delta.thread_id.0).unwrap().exists());
+
+        let started = ev(2, AgentEvent::Started { native_session_id: "native".into(), model: "model".into() });
+        persist(path, &started, Some(&hint)).unwrap();
+        let mut meta = load_meta(path, &delta.thread_id.0).unwrap();
+        meta.cwd = Some("/external".into());
+        let meta_path = meta_path(path, &delta.thread_id.0).unwrap();
+        let external = serde_json::to_string(&meta).unwrap();
+        fs::write(&meta_path, &external).unwrap();
+        let stream_hint = MetaHint { cwd: Some("/stream".into()), ..hint };
+        persist(path, &delta, Some(&stream_hint)).unwrap();
+        assert_eq!(fs::read_to_string(&meta_path).unwrap(), external);
+        let titled = ev(3, AgentEvent::Title { title: "new title".into() });
+        persist(path, &titled, None).unwrap();
+        meta.title = Some("new title".into());
+        assert_eq!(load_meta(path, &delta.thread_id.0), Some(meta));
+    }
+
+    #[test]
+    fn a_failed_turn_can_create_meta_from_its_hint() {
+        let base = tempfile::tempdir().unwrap();
+        let event = ev(1, AgentEvent::TurnCompleted {
+            turn_id: "failed".into(), outcome: TurnOutcome::Failed { message: "failed".into() },
+        });
+        let hint = MetaHint { agent: "claude".into(), title: Some("prompt".into()), ..Default::default() };
+        persist(base.path(), &event, Some(&hint)).unwrap();
+        let meta = load_meta(base.path(), &event.thread_id.0).unwrap();
+        assert_eq!(meta.agent, "claude");
+        assert_eq!(meta.title.as_deref(), Some("prompt"));
     }
 
     #[test]

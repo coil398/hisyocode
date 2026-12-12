@@ -6,12 +6,12 @@ use std::cell::Cell;
 #[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use std::time::Duration;
+use std::{cell::RefCell, collections::HashMap, time::Duration};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyView, App, AvailableSpace, Bounds, Div, Element, ElementId, Global, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, Rems, Render, Rgba, ShapedLine, SharedString, Window,
+    AnyView, App, AvailableSpace, Bounds, Div, Element, ElementId, Font, Global, GlobalElementId,
+    Hsla, InspectorElementId, LayoutId, Pixels, Rems, Render, Rgba, ShapedLine, SharedString, TextRun, Window,
     div, px, rgb, rgba, size,
 };
 
@@ -750,6 +750,66 @@ struct SingleLine {
     after_paint: Option<SingleLinePaint>,
 }
 
+type TruncatedLine = Option<(ShapedLine, Hsla, usize)>;
+
+struct Truncation {
+    width: Pixels,
+    layout_font: Font,
+    layout_font_size: Pixels,
+    font_size: Pixels,
+    run: TextRun,
+    line: TruncatedLine,
+}
+
+#[derive(Default)]
+struct SingleLineCache {
+    ellipsis_widths: RefCell<HashMap<(Font, Pixels), Pixels>>,
+    truncations: RefCell<HashMap<SharedString, Truncation>>,
+}
+
+impl Global for SingleLineCache {}
+
+fn ellipsis_prefix(line: &ShapedLine, available: Pixels) -> usize {
+    let mut boundaries = Vec::new();
+    let mut required_width = px(0.);
+    // x_for_index uses the first glyph whose byte index covers the boundary.
+    // Keep those glyphs in paint order, including when bidi reorders indices.
+    for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
+        if boundaries.last().is_none_or(|&(index, _)| glyph.index > index) {
+            required_width = required_width.max(glyph.position.x);
+            boundaries.push((glyph.index, required_width));
+        }
+    }
+    let fit = boundaries.partition_point(|&(_, width)| width <= available);
+    let end = boundaries[..fit].last().map_or(0, |&(index, _)| index);
+    line.text.floor_char_boundary(end.min(line.text.len().saturating_sub(1)))
+}
+
+fn truncate_line(
+    line: &ShapedLine,
+    width: Pixels,
+    ellipsis_width: Pixels,
+    color: Hsla,
+    shape: impl Fn(SharedString) -> ShapedLine,
+) -> TruncatedLine {
+    if ellipsis_width > width {
+        return None;
+    }
+
+    let mut prefix = line.text[..ellipsis_prefix(line, width - ellipsis_width)].trim_end();
+    while !prefix.is_empty() {
+        let shortened = shape(format!("{prefix}…").into());
+        if shortened.width <= width {
+            return Some((shortened, color, prefix.len()));
+        }
+        // The ellipsis can change the shaping of the preceding cluster. Test
+        // remaining candidates in order so contextual substitutions stay exact.
+        let (end, _) = prefix.char_indices().next_back().unwrap();
+        prefix = prefix[..end].trim_end();
+    }
+    Some((shape("…".into()), color, 0))
+}
+
 impl IntoElement for SingleLine {
     type Element = Self;
 
@@ -757,8 +817,8 @@ impl IntoElement for SingleLine {
 }
 
 impl Element for SingleLine {
-    type RequestLayoutState = (ShapedLine, gpui::Hsla);
-    type PrepaintState = Option<(ShapedLine, gpui::Hsla, usize)>;
+    type RequestLayoutState = (ShapedLine, TextRun);
+    type PrepaintState = TruncatedLine;
 
     fn id(&self) -> Option<ElementId> { None }
 
@@ -777,9 +837,9 @@ impl Element for SingleLine {
             self.text.clone()
         };
         let style = window.text_style();
-        let color = style.color;
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = window.text_system().shape_line(text.clone(), font_size, &[style.to_run(text.len())], None);
+        let run = style.to_run(text.len());
+        let line = window.text_system().shape_line(text, font_size, std::slice::from_ref(&run), None);
         let width = line.width.ceil();
         let height = window.line_height();
         let id = window.request_measured_layout(gpui::Style::default(), move |known, available, _, _| {
@@ -789,7 +849,7 @@ impl Element for SingleLine {
             };
             size(known.width.unwrap_or(width.min(available)), height)
         });
-        (id, (line, color))
+        (id, (line, run))
     }
 
     fn prepaint(
@@ -799,36 +859,59 @@ impl Element for SingleLine {
         bounds: Bounds<Pixels>,
         state: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
-        let (line, shaped_color) = state;
+        let (line, layout_run) = state;
         let width = bounds.size.width;
         if line.width <= width {
-            return Some((line.clone(), *shaped_color, line.len()));
+            return Some((line.clone(), layout_run.color, line.len()));
         }
-        // レイアウト後の実幅とフォールバック書体の字幅で省略位置を決める。
         let style = window.text_style();
-        let color = style.color;
         let font_size = style.font_size.to_pixels(window.rem_size());
+        let run = style.to_run(line.text.len());
+        if cx.try_global::<SingleLineCache>().is_none() {
+            cx.set_global(SingleLineCache::default());
+        }
+        let cache = cx.global::<SingleLineCache>();
+        let mut truncations = cache.truncations.borrow_mut();
+        if let Some(cached) = truncations.get(&line.text).filter(|cached| {
+            cached.width == width && cached.layout_font == layout_run.font
+                && cached.layout_font_size == line.font_size
+                && cached.font_size == font_size && cached.run == run
+        }) {
+            return cached.line.clone();
+        }
+
         let shape = |text: SharedString| {
             window.text_system().shape_line(text.clone(), font_size, &[style.to_run(text.len())], None)
         };
-        let suffix = shape("…".into());
-        if suffix.width > width {
-            return None;
-        }
-        let mut end = line.text.char_indices().take_while(|(index, _)| {
-            line.x_for_index(*index) <= width - suffix.width
-        }).last().map_or(0, |(index, _)| index);
-        while end > 0 {
-            let prefix = line.text[..end].trim_end();
-            let shortened = shape(format!("{prefix}…").into());
-            if shortened.width <= width {
-                return Some((shortened, color, prefix.len()));
+        let ellipsis_width = {
+            let mut widths = cache.ellipsis_widths.borrow_mut();
+            let key = (run.font.clone(), font_size);
+            if let Some(&width) = widths.get(&key) {
+                width
+            } else {
+                if widths.len() == 64 {
+                    widths.clear();
+                }
+                let width = shape("…".into()).width;
+                widths.insert(key, width);
+                width
             }
-            end = line.text[..end].char_indices().next_back().map_or(0, |(index, _)| index);
+        };
+        let shortened = truncate_line(line, width, ellipsis_width, run.color, shape);
+        if truncations.len() == 1024 && !truncations.contains_key(&line.text) {
+            truncations.clear();
         }
-        Some((suffix, color, 0))
+        truncations.insert(line.text.clone(), Truncation {
+            width,
+            layout_font: layout_run.font.clone(),
+            layout_font_size: line.font_size,
+            font_size,
+            run,
+            line: shortened.clone(),
+        });
+        shortened
     }
 
     fn paint(
@@ -1021,6 +1104,47 @@ pub fn font_mono() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn single_line_ellipsis_matches_the_previous_cutoff(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let style = window.text_style();
+            let font_size = px(14.);
+            let shape = |text: SharedString| {
+                let run = style.to_run(text.len());
+                window.text_system().shape_line(text, font_size, &[run], None)
+            };
+            let suffix = shape("…".into());
+            for text in [
+                "A long  thread title with spaces",
+                "差分のある長いファイル名.txt",
+                "AV office affinity — combining e\u{301}",
+                "hello 👩‍💻 あいうえお",
+                "שלום world אבגדה",
+                "محادثة طويلة with a mixed-direction title",
+            ] {
+                let full = shape(text.into());
+                for width in (0..32).map(|i| full.width * (i as f32 / 32.)) {
+                    let expected = if suffix.width > width {
+                        None
+                    } else {
+                        let candidates: Vec<_> = text.char_indices()
+                            .take_while(|&(end, _)| full.x_for_index(end) <= width - suffix.width)
+                            .map(|(end, _)| text[..end].trim_end())
+                            .collect();
+                        candidates.into_iter().rev().find_map(|prefix| {
+                            let candidate = shape(format!("{prefix}…").into());
+                            (candidate.width <= width).then_some((candidate.text, prefix.len()))
+                        }).or_else(|| Some((suffix.text.clone(), 0)))
+                    };
+                    let actual = truncate_line(&full, width, suffix.width, style.color, shape)
+                        .map(|(line, _, len)| (line.text, len));
+                    assert_eq!(actual, expected, "{text:?} at {width:?}");
+                }
+            }
+        });
+    }
 
     #[test]
     fn mix_blends_like_color_mix() {

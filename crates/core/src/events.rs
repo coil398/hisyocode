@@ -8,13 +8,15 @@
 //! イベント本文に利用者が貼った秘密が残る可能性はある。壊れた行は飛ばす
 //! （ファイルは上書きしない）。
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::agent::{
-    bound, AgentEvent, ApprovalKind, ApprovalRequest, EventWindow, ThreadEvent,
+    bound, AgentEvent, ApprovalKind, ApprovalRequest, EventWindow, ItemPhase, ThreadEvent,
     DETAIL_MAX_BYTES, EVENT_RING, ITEM_TEXT_MAX_BYTES,
 };
 use crate::session::Timestamp;
@@ -65,17 +67,37 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
     let mut capped = cap_thread_event(event);
     store_output_images(base, &mut capped.event)?;
     let path = log_path(base, &capped.thread_id.0)?;
-    if let Some(dir) = path.parent() {
-        ensure_dir(dir)?;
-    }
+    let dir = path.parent().ok_or(OTHER)?;
+    ensure_dir_once(dir, false)?;
     let mut line = serde_json::to_vec(&capped).map_err(|_| ENCODE)?;
     line.push(b'\n');
-    let mut file = open_append(&path)?;
+    let mut file = match open_append(&path) {
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            ensure_dir_once(dir, true)?;
+            open_append(&path)
+        }
+        result => result,
+    }.map_err(io)?;
     file.write_all(&line).map_err(io)?;
-    file.sync_all().map_err(io)?;
+    if should_sync_event(&capped.event) {
+        file.sync_all().map_err(io)?;
+    }
     // Age-based pruning handles retention separately. Rewriting a full journal
     // here invalidates live readers after every appended record.
     Ok(())
+}
+
+// A saved boundary also flushes the stream updates already appended to this file.
+fn should_sync_event(event: &AgentEvent) -> bool {
+    !matches!(event,
+        AgentEvent::Delta { .. }
+        | AgentEvent::Item { phase: ItemPhase::Updated, .. }
+        | AgentEvent::Status { .. }
+        | AgentEvent::Usage { .. }
+        | AgentEvent::ReportedUsage { .. }
+        | AgentEvent::ContextWindow { .. }
+        | AgentEvent::RateLimits { .. }
+    )
 }
 
 /// Store decoded bytes alongside the journal so image output does not consume the event window.
@@ -416,7 +438,22 @@ pub fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn open_append(path: &Path) -> Result<File, &'static str> {
+fn ensure_dir_once(dir: &Path, refresh: bool) -> Result<(), &'static str> {
+    static READY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    {
+        let mut ready = READY.lock().unwrap_or_else(|err| err.into_inner());
+        if refresh {
+            ready.remove(dir);
+        } else if ready.contains(dir) {
+            return Ok(());
+        }
+    }
+    ensure_dir(dir)?;
+    READY.lock().unwrap_or_else(|err| err.into_inner()).insert(dir.to_path_buf());
+    Ok(())
+}
+
+fn open_append(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -424,11 +461,13 @@ fn open_append(path: &Path) -> Result<File, &'static str> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(path).map_err(io)?;
+    let file = opts.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io)?;
+        if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
     }
     Ok(file)
 }
@@ -615,6 +654,67 @@ mod tests {
         });
         let ids: Vec<_> = load(base, "shared").unwrap().into_iter().map(|e| e.seq).collect();
         assert_eq!(ids, (0..128).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn stream_updates_defer_sync_to_durability_boundaries() {
+        use crate::agent::{DeltaStream, ItemKind, RateLimitSnapshot, RunStatus, TurnOutcome};
+        use crate::session::{ContextWindow, TokenUsage};
+
+        let item = |phase| AgentEvent::Item {
+            turn_id: "turn".into(), item_id: "item".into(), phase,
+            kind: ItemKind::AgentMessage, text: "hello".into(), exit_code: None, outcome: None,
+        };
+        for event in [
+            AgentEvent::Delta {
+                turn_id: "turn".into(), item_id: "item".into(), stream: DeltaStream::Message, text: "hello".into(),
+            },
+            item(ItemPhase::Updated),
+            AgentEvent::Status { status: RunStatus::Running },
+            AgentEvent::Usage { usage: TokenUsage::default() },
+            AgentEvent::ReportedUsage { records: Vec::new() },
+            AgentEvent::ContextWindow { context: ContextWindow { used: 1, max: None, auto_compact_threshold: None } },
+            AgentEvent::RateLimits { snapshot: RateLimitSnapshot { windows: Vec::new(), plan: None } },
+        ] {
+            assert!(!should_sync_event(&event), "{event:?}");
+        }
+
+        for event in [
+            AgentEvent::Started { native_session_id: "native".into(), model: "model".into() },
+            AgentEvent::TurnStarted { turn_id: "turn".into() },
+            AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::TurnReverted { before_turn_id: "turn".into(), native_session_id: None },
+            AgentEvent::ApprovalResolved { approval_id: "approval".into(), decision: None },
+            AgentEvent::Title { title: "title".into() },
+            AgentEvent::Error { message: "error".into(), fatal: true },
+            AgentEvent::Exited { code: Some(0) },
+            AgentEvent::OutputImages { turn_id: "turn".into(), item_id: "item".into(), images: Vec::new(), tool: false },
+            item(ItemPhase::Started),
+            item(ItemPhase::Completed),
+        ] {
+            assert!(should_sync_event(&event), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn append_recovers_a_removed_directory() {
+        let tmp = Tmp::new("recreate");
+        let event = ev("nested/s", 1, 10, "small");
+        append(&tmp.0, &event).unwrap();
+        fs::remove_dir_all(events_dir(&tmp.0)).unwrap();
+
+        append(&tmp.0, &event).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let path = log_path(&tmp.0, "nested/s").unwrap();
+            assert_eq!(fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            append(&tmp.0, &event).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(load(&tmp.0, "nested/s").unwrap(), vec![event]);
     }
 
     #[test]

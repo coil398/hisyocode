@@ -3,11 +3,11 @@ use serde_json::Value;
 
 use crate::session::{CommandContext, ErrorClass, PlanStep, PlanStepStatus, ReasoningEffort, TokenUsage, TurnItem};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
@@ -3188,7 +3188,7 @@ fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> O
 
 pub(crate) struct ScanDb {
     conn: rusqlite::Connection,
-    _snapshot: Option<ScanDbSnapshot>,
+    _snapshot: Option<Arc<ScanDbSnapshot>>,
 }
 
 impl std::ops::Deref for ScanDb {
@@ -3207,24 +3207,48 @@ impl Drop for ScanDbSnapshot {
     }
 }
 
+static SCAN_DB_CACHE: Mutex<ScanDbCache> = Mutex::new(ScanDbCache(VecDeque::new()));
+
+fn scan_db_cache() -> Option<&'static Mutex<ScanDbCache>> {
+    static CLEANUP_REGISTERED: OnceLock<bool> = OnceLock::new();
+    // Rust statics do not run Drop. Release the cache on normal process exit too.
+    extern "C" fn cleanup() {
+        if let Ok(mut cache) = SCAN_DB_CACHE.try_lock() {
+            cache.0.clear();
+        }
+    }
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+    (*CLEANUP_REGISTERED.get_or_init(|| unsafe { atexit(cleanup) == 0 })).then_some(&SCAN_DB_CACHE)
+}
+
 pub(crate) fn open_scan_db(path: &Path) -> rusqlite::Result<ScanDb> {
     use rusqlite::{Connection, OpenFlags};
-    let snapshot = if is_unc_scan_db(path) {
+    if is_unc_scan_db(path) {
         // UNC のロックを避け、チェックポイント前の WAL も手元で読む。
-        Some(copy_scan_db(path).map_err(|error| {
+        let cache = scan_db_cache();
+        let snapshot = match cache {
+            Some(cache) => cache.lock().unwrap().snapshot(path),
+            None => ScanDbCache::default().snapshot(path),
+        }.map_err(|error| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
                 Some(format!("SQLite の一時コピーを作れません: {error}")),
             )
-        })?)
-    } else {
-        None
-    };
-    let copied_path = snapshot.as_ref().map(|snapshot| snapshot.0.join("scan.db"));
-    let conn = Connection::open_with_flags(
-        copied_path.as_deref().unwrap_or(path), OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    Ok(ScanDb { conn, _snapshot: snapshot })
+        })?;
+        return match Connection::open_with_flags(snapshot.0.join("scan.db"), OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => Ok(ScanDb { conn, _snapshot: Some(snapshot) }),
+            Err(error) => {
+                if let Some(cache) = cache {
+                    cache.lock().unwrap().0.retain(|entry| !Arc::ptr_eq(&entry.snapshot, &snapshot));
+                }
+                Err(error)
+            }
+        };
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(ScanDb { conn, _snapshot: None })
 }
 
 fn is_unc_scan_db(path: &Path) -> bool {
@@ -3242,7 +3266,104 @@ pub(crate) fn wal_path(path: &Path) -> PathBuf {
     name.into()
 }
 
-fn copy_scan_db(path: &Path) -> std::io::Result<ScanDbSnapshot> {
+#[derive(PartialEq, Eq)]
+struct ScanDbFileStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(windows)]
+    created: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl ScanDbFileStamp {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(windows)]
+            created: meta.creation_time(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ScanDbStamp {
+    db: ScanDbFileStamp,
+    wal: Option<ScanDbFileStamp>,
+}
+
+impl ScanDbStamp {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let db = ScanDbFileStamp::read(path)?;
+        let wal = match ScanDbFileStamp::read(&wal_path(path)) {
+            Ok(stamp) => Some(stamp),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { db, wal })
+    }
+
+    fn bytes(&self) -> u64 {
+        self.db.len.saturating_add(self.wal.as_ref().map_or(0, |wal| wal.len))
+    }
+}
+
+struct ScanDbCacheEntry {
+    path: PathBuf,
+    stamp: ScanDbStamp,
+    snapshot: Arc<ScanDbSnapshot>,
+}
+
+#[derive(Default)]
+struct ScanDbCache(VecDeque<ScanDbCacheEntry>);
+
+impl ScanDbCache {
+    fn snapshot(&mut self, path: &Path) -> std::io::Result<Arc<ScanDbSnapshot>> {
+        const MAX_ENTRIES: usize = 16;
+        const MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+        let Ok(canonical) = path.canonicalize() else {
+            return copy_scan_db(path, ScanDbStamp::read(path)?).map(|(_, snapshot)| Arc::new(snapshot));
+        };
+        let stamp = ScanDbStamp::read(&canonical)?;
+        if let Some(index) = self.0.iter().position(|entry| entry.path == canonical) {
+            let entry = self.0.remove(index).unwrap();
+            if entry.stamp == stamp {
+                let snapshot = Arc::clone(&entry.snapshot);
+                self.0.push_back(entry);
+                return Ok(snapshot);
+            }
+        }
+
+        let started = Instant::now();
+        let (stamp, snapshot) = copy_scan_db(&canonical, stamp)?;
+        let bytes = stamp.bytes();
+        crate::dlog::kv("scan.db-snapshot", &[
+            ("bytes", &bytes.to_string()),
+            ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+        ]);
+        let snapshot = Arc::new(snapshot);
+        if bytes <= MAX_BYTES {
+            while self.0.len() >= MAX_ENTRIES
+                || self.0.iter().map(|entry| entry.stamp.bytes()).sum::<u64>() > MAX_BYTES - bytes
+            {
+                self.0.pop_front();
+            }
+            self.0.push_back(ScanDbCacheEntry { path: canonical, stamp, snapshot: Arc::clone(&snapshot) });
+        }
+        Ok(snapshot)
+    }
+}
+
+fn copy_scan_db(path: &Path, mut before: ScanDbStamp) -> std::io::Result<(ScanDbStamp, ScanDbSnapshot)> {
     use std::io::{Error, ErrorKind};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -3268,32 +3389,29 @@ fn copy_scan_db(path: &Path) -> std::io::Result<ScanDbSnapshot> {
     let target = snapshot.0.join("scan.db");
     let source_wal = wal_path(path);
     let target_wal = wal_path(&target);
-    let stamp = |path: &Path| -> std::io::Result<_> {
-        match fs::metadata(path) {
-            Ok(meta) => Ok(Some((meta.len(), meta.modified()?))),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    };
     let copy = |from: &Path, to: &Path| -> std::io::Result<u64> {
         let mut source = fs::File::open(from)?;
         std::io::copy(&mut source, &mut fs::File::create(to)?)
     };
     for _ in 0..2 {
-        let before = (stamp(path)?, stamp(&source_wal)?);
         copy(path, &target)?;
-        if before.1.is_some() {
+        if before.wal.is_some() {
             match copy(&source_wal, &target_wal) {
                 Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    before = ScanDbStamp::read(path)?;
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
         } else if target_wal.exists() {
             fs::remove_file(&target_wal)?;
         }
-        if before == (stamp(path)?, stamp(&source_wal)?) {
-            return Ok(snapshot);
+        let after = ScanDbStamp::read(path)?;
+        if before == after {
+            return Ok((after, snapshot));
         }
+        before = after;
     }
     Err(Error::new(ErrorKind::WouldBlock, "コピー中に SQLite が更新されました"))
 }
@@ -9826,7 +9944,7 @@ mod tests {
         let writer = rusqlite::Connection::open(&path).unwrap();
         writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE messages (text); INSERT INTO messages VALUES ('latest');").unwrap();
         assert!(wal_path(&path).is_file());
-        let snapshot = copy_scan_db(&path).unwrap();
+        let (_, snapshot) = copy_scan_db(&path, ScanDbStamp::read(&path).unwrap()).unwrap();
         let copied_dir = snapshot.0.clone();
         let reader = rusqlite::Connection::open_with_flags(
             copied_dir.join("scan.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -9838,6 +9956,48 @@ mod tests {
         assert!(!copied_dir.exists());
         drop(writer);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sqlite_snapshot_cache_reuses_current_copy_and_replaces_changed_or_removed_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.db");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1);",
+        ).unwrap();
+
+        let mut cache = ScanDbCache::default();
+        let first = cache.snapshot(&path).unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.snapshot(&path).unwrap()));
+        let query = |snapshot: &ScanDbSnapshot| {
+            let reader = rusqlite::Connection::open_with_flags(
+                snapshot.0.join("scan.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ).unwrap();
+            reader.query_row("SELECT MAX(id) FROM items", [], |row| row.get::<_, i64>(0)).unwrap()
+        };
+        assert_eq!(query(&first), 1);
+
+        writer.execute("INSERT INTO items VALUES (2)", []).unwrap();
+        let second = cache.snapshot(&path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(query(&first), 1);
+        assert_eq!(query(&second), 2);
+        let first_dir = first.0.clone();
+        drop(first);
+        assert!(!first_dir.exists());
+
+        drop(writer);
+        assert!(!wal_path(&path).exists());
+        let third = cache.snapshot(&path).unwrap();
+        assert!(!Arc::ptr_eq(&second, &third));
+        assert!(!wal_path(&third.0.join("scan.db")).exists());
+        assert_eq!(query(&third), 2);
+        let third_dir = third.0.clone();
+        drop(third);
+        drop(cache);
+        assert!(!third_dir.exists());
     }
 
     #[test]

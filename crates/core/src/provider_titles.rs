@@ -5,12 +5,12 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::OptionalExtension;
 use serde_json::Value;
 
-use crate::agent::location::Location;
+use crate::agent::location::{location_cwd, HostOs, Location};
 use crate::provider_paths::ProviderPaths;
 use crate::session::{AgentKind, Session};
 
@@ -114,9 +114,12 @@ pub(crate) fn owned_title(home: &Path, session: &Session) -> Option<String> {
     let id = &session.id.0;
     match &session.agent {
         AgentKind::Claude => {
-            let cwd = session.cwd.as_deref().and_then(Path::to_str);
-            let path =
-                crate::agent::claude::transcript_path(&paths.claude().join("projects"), cwd, id);
+            let cwd = session.cwd.as_deref().and_then(|cwd| {
+                location_cwd(&cwd.to_string_lossy(), location, HostOs::current()).ok()
+            });
+            let path = crate::agent::claude::transcript_path(
+                &paths.claude().join("projects"), cwd.as_deref(), id,
+            );
             path.as_deref()
                 .and_then(claude_log_title)
                 .or_else(|| claude_desktop_title(&paths.home, id))
@@ -273,32 +276,46 @@ fn claude_log_title(path: &Path) -> Option<String> {
     log.title.title().map(str::to_owned)
 }
 
+struct ClaudeDesktopTitles {
+    loaded: Instant,
+    stores: [Option<SystemTime>; 2],
+    titles: HashMap<String, String>,
+}
+
 fn claude_desktop_title(home: &Path, id: &str) -> Option<String> {
+    const TTL: Duration = Duration::from_secs(5);
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, ClaudeDesktopTitles>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
     let root = home.join("AppData/Roaming/Claude");
-    ["claude-code-sessions", "local-agent-mode-sessions"]
-        .iter()
-        .find_map(|store| {
-            walkdir::WalkDir::new(root.join(store))
-                .max_depth(3)
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter(|entry| {
-                    entry.file_type().is_file()
-                        && entry.file_name().to_str().is_some_and(|name| {
-                            name.starts_with("local_") && name.ends_with(".json")
-                        })
-                })
-                .find_map(|entry| {
-                    let record: Value = serde_json::from_reader(BufReader::new(
-                        File::open(entry.path()).ok()?,
-                    ))
-                    .ok()?;
-                    (record["cliSessionId"].as_str() == Some(id)
-                        || record["sessionId"].as_str() == Some(id))
-                    .then(|| record["title"].as_str().and_then(usable).map(str::to_owned))
-                    .flatten()
-                })
-        })
+    let stores = ["claude-code-sessions", "local-agent-mode-sessions"].map(|store| root.join(store));
+    let mut cache = CACHE.lock().unwrap();
+    let stamp = stores.each_ref().map(|store| fs::metadata(store).ok()?.modified().ok());
+    if let Some(index) = cache.get(&root) {
+        if index.stores == stamp && index.loaded.elapsed() < TTL {
+            return index.titles.get(id).cloned();
+        }
+    }
+    let mut titles = HashMap::new();
+    for store in stores {
+        for entry in walkdir::WalkDir::new(store).max_depth(3).into_iter().filter_map(Result::ok) {
+            if !entry.file_type().is_file() || !entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with("local_") && name.ends_with(".json")
+            }) {
+                continue;
+            }
+            let Ok(file) = File::open(entry.path()) else { continue };
+            let Ok(record) = serde_json::from_reader::<_, Value>(BufReader::new(file)) else { continue };
+            let Some(title) = record["title"].as_str().and_then(usable) else { continue };
+            for id in ["cliSessionId", "sessionId"].into_iter().filter_map(|key| record[key].as_str()) {
+                titles.entry(id.to_owned()).or_insert_with(|| title.to_owned());
+            }
+        }
+    }
+    let title = titles.get(id).cloned();
+    // In-place writes and changes under nested directories are picked up on expiry.
+    cache.insert(root, ClaudeDesktopTitles { loaded: Instant::now(), stores: stamp, titles });
+    title
 }
 
 fn grok_title(dir: &Path) -> Option<String> {
@@ -318,6 +335,29 @@ pub(crate) fn grok_summary_title(summary: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_desktop_index_preserves_title_priority_and_detects_store_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("AppData/Roaming/Claude");
+        let fallback = root.join("local-agent-mode-sessions");
+        fs::create_dir_all(&fallback).unwrap();
+        fs::write(
+            fallback.join("local_first.json"),
+            r#"{"cliSessionId":"cli-id","sessionId":"desktop-id","title":"Fallback"}"#,
+        ).unwrap();
+        assert_eq!(claude_desktop_title(home.path(), "desktop-id").as_deref(), Some("Fallback"));
+        assert_eq!(claude_desktop_title(home.path(), "cli-id").as_deref(), Some("Fallback"));
+
+        let primary = root.join("claude-code-sessions");
+        fs::create_dir(&primary).unwrap();
+        fs::write(
+            primary.join("local_first.json"),
+            r#"{"cliSessionId":"cli-id","title":"Preferred"}"#,
+        ).unwrap();
+        assert_eq!(claude_desktop_title(home.path(), "cli-id").as_deref(), Some("Preferred"));
+        assert_eq!(claude_desktop_title(home.path(), "desktop-id").as_deref(), Some("Fallback"));
+    }
 
     #[test]
     fn claude_custom_title_wins_over_later_automatic_and_summary_records() {

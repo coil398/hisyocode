@@ -132,9 +132,15 @@ fn parse_status(bytes: &[u8]) -> FlowState {
 }
 
 pub fn state(project: &ProjectDirectory) -> Result<FlowState, String> {
-    let status = git(project, &["status", "--porcelain=v2", "--branch", "-z", "-uno"])?;
+    let (status, dir) = if project_git::uses_wsl_process(project) {
+        let (status, dir) = project_git::wsl_flow_info(project)?;
+        (status, host_path(project, &dir)?)
+    } else {
+        let status = git(project, &["status", "--porcelain=v2", "--branch", "-z", "-uno"])?;
+        (status, git_dir(project)?)
+    };
     let mut state = parse_status(&status);
-    state.operation = operation_in(&git_dir(project)?);
+    state.operation = operation_in(&dir);
     if state.operation.is_none() {
         state.conflicts.clear();
     }

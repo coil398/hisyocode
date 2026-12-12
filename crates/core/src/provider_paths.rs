@@ -175,7 +175,7 @@ fn wsl_paths(distro: &str) -> Result<ProviderPaths, LocationError> {
     const RETRY_AFTER: Duration = Duration::from_secs(120);
 
     location::validate_distro(distro)?;
-    let key = distro.to_ascii_lowercase();
+    let key = distro.to_lowercase();
     let probe = {
         let mut cache = CACHE.lock().unwrap();
         let probe = cache.iter().position(|(name, _)| name == &key)
@@ -206,7 +206,15 @@ fn wsl_paths(distro: &str) -> Result<ProviderPaths, LocationError> {
         "hisyocode-provider-paths".into(),
         WSL_PROBE.into(),
     ])
-    .and_then(|bytes| parse_wsl_paths(&bytes, distro));
+    .and_then(|bytes| parse_wsl_paths(&bytes, distro))
+    .inspect(|paths| {
+        let location = Location::Wsl { distro: distro.into() };
+        if let Ok(home) = location::location_cwd(
+            &paths.home.to_string_lossy(), &location, location::HostOs::Windows,
+        ) {
+            location::remember_wsl_home(distro, home);
+        }
+    });
     crate::dlog::kv(
         "wsl.provider-paths",
         &[

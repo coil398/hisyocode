@@ -876,6 +876,13 @@ pub(crate) fn claude_launch(
         }
         return Ok(launch);
     }
+    if prefs.claude_off.is_empty() && managed_entries.is_empty() {
+        if let Some(endpoint) = own {
+            let paths = Paths::resolve(home, location, None)?;
+            add_own_config(&mut launch, &paths, Some(endpoint))?;
+        }
+        return Ok(launch);
+    }
     let paths = Paths::resolve(home, location, Some(cwd))?;
     let sources = ClaudeSources::read(&paths);
     let mut selected = sources.selected(&prefs);
@@ -884,7 +891,7 @@ pub(crate) fn claude_launch(
         || (!prefs.claude_ai
             && prefs.claude_off.iter().all(|server| server.source == Source::ClaudeAi))
     {
-        add_own_config(&mut launch, home, location, cwd, own)?;
+        add_own_config(&mut launch, &paths, own)?;
         return Ok(launch);
     }
     let disabled: BTreeSet<_> = sources
@@ -900,7 +907,7 @@ pub(crate) fn claude_launch(
         .map(|server| server.name.as_str())
         .collect();
     if disabled.is_empty() {
-        add_own_config(&mut launch, home, location, cwd, own)?;
+        add_own_config(&mut launch, &paths, own)?;
         return Ok(launch);
     }
     // Strict mode also removes live account connectors. Let Claude resolve and
@@ -919,7 +926,7 @@ pub(crate) fn claude_launch(
             "--settings".into(),
             json!({ "deniedMcpServers": denied }).to_string(),
         ]);
-        add_own_config(&mut launch, home, location, cwd, own)?;
+        add_own_config(&mut launch, &paths, own)?;
     } else {
         if let Some(endpoint) = own {
             selected.insert(HISYOCODE_SERVER.into(), hisyocode_definition(endpoint));
@@ -947,18 +954,15 @@ pub(crate) fn claude_launch(
 /// Adds hisyocode's server alongside the agent's own MCP configuration.
 fn add_own_config(
     launch: &mut ClaudeLaunch,
-    home: &Path,
-    location: &Location,
-    cwd: &Path,
+    paths: &Paths,
     own: Option<&LaunchEndpoint>,
 ) -> Result<(), AgentError> {
     let Some(endpoint) = own else { return Ok(()) };
-    let paths = Paths::resolve(home, location, Some(cwd))?;
     let bytes = serde_json::to_vec(&json!({
         "mcpServers": {HISYOCODE_SERVER: hisyocode_definition(endpoint)}
     }))
     .map_err(launch_error)?;
-    let config = private_config(&paths, &bytes).map_err(launch_error)?;
+    let config = private_config(paths, &bytes).map_err(launch_error)?;
     launch.args.extend(["--mcp-config".into(), paths.cli_path(&config)]);
     launch.config = Some(config);
     Ok(())
@@ -1416,6 +1420,29 @@ mod tests {
         params.location = Location::Native;
         let own = agent_endpoint(&params);
         assert!(codex_args(home.path(), &params.location, &cwd, None, own.as_ref()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn default_claude_launch_skips_wsl_path_resolution_without_an_endpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let location = Location::Wsl { distro: "missing-fixture-distro".into() };
+        let launch = claude_launch(home.path(), &location, Path::new("/work"), None, None).unwrap();
+        assert!(launch.args.is_empty());
+        assert!(launch.config.is_none());
+    }
+
+    #[test]
+    fn default_claude_launch_writes_only_the_hisyocode_endpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = fixture(home.path());
+        let endpoint = LaunchEndpoint { url: "http://localhost:1234/mcp".into(), token: "fixture".into() };
+        let launch = claude_launch(home.path(), &Location::Native, &cwd, None, Some(&endpoint)).unwrap();
+        let path = launch.config.as_deref().unwrap();
+        assert_eq!(launch.args, ["--mcp-config", path.to_str().unwrap()]);
+        assert_eq!(
+            read_json(path),
+            json!({"mcpServers": {HISYOCODE_SERVER: hisyocode_definition(&endpoint)}}),
+        );
     }
 
     #[test]

@@ -9,8 +9,8 @@ use std::sync::{Arc, Weak};
 
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, CursorStyle, MouseButton,
-    MouseDownEvent, Window,
+    div, img, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, CursorStyle, Font, MouseButton,
+    MouseDownEvent, Pixels, Window,
 };
 use hisyocode_core::{
     agent::location::Location,
@@ -77,6 +77,7 @@ pub(super) struct RightPanel {
     pub(super) preview: DevelopmentPreview,
     browser_actions: Vec<(PathBuf, project_actions::ProjectAction)>,
     pub(super) overflow_open: bool,
+    tab_widths: RefCell<Option<TabWidths>>,
     visible_tab: Option<PanelTab>,
     reveal: f32,
     reveal_motion: Option<PanelReveal>,
@@ -94,6 +95,13 @@ pub(super) struct RightPanel {
     devices: device_panel::DevicePanel,
     prompts: PromptPanel,
     artifacts: Artifacts,
+}
+
+struct TabWidths {
+    font: Font,
+    font_size: Pixels,
+    choices: Vec<(PanelTab, &'static str)>,
+    sizes: Vec<Pixels>,
 }
 
 impl RightPanel {
@@ -461,15 +469,24 @@ impl RootView {
         let rem = window.rem_size();
         let mut text = window.text_style();
         text.font_weight = gpui::FontWeight::MEDIUM;
-        let sizes: Vec<_> = choices.iter().map(|(_, label)| {
-            let run = text.to_run(label.len());
-            window.text_system()
-                .shape_line((*label).into(), theme::TEXT_SM.to_pixels(rem), &[run], None)
-                .width.ceil() + theme::SP_2 * 2. + theme::SP_HALF
-        }).collect();
+        let font = text.font();
+        let font_size = theme::TEXT_SM.to_pixels(rem);
+        let mut widths = self.right_panel.tab_widths.borrow_mut();
+        if widths.as_ref().is_none_or(|widths|
+            widths.font != font || widths.font_size != font_size || widths.choices != choices
+        ) {
+            let sizes = choices.iter().map(|(_, label)| {
+                let run = text.to_run(label.len());
+                window.text_system()
+                    .shape_line((*label).into(), font_size, &[run], None)
+                    .width.ceil() + theme::SP_2 * 2. + theme::SP_HALF
+            }).collect();
+            *widths = Some(TabWidths { font, font_size, choices: choices.clone(), sizes });
+        }
+        let sizes = &widths.as_ref().unwrap().sizes;
         let control = theme::CONTROL_SM_H.to_pixels(rem);
         let available = px(width) - theme::SP_2 * 2. - control - theme::SP_1 - px(1.);
-        let (visible, overflow) = panel_tab_layout(&choices, &sizes, tab, available, control);
+        let (visible, overflow) = panel_tab_layout(&choices, sizes, tab, available, control);
         let strip = ui::tabs("right-panel-tabs", theme);
         let tabs = visible.into_iter().map(|index| {
             let (item, label) = choices[index];

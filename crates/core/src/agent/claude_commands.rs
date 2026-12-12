@@ -497,6 +497,15 @@ impl Report {
         })
     }
 
+    pub(super) fn command_names(&self, previous: &[SlashCommand]) -> Vec<SlashCommand> {
+        let fallback = Catalog::default();
+        self.names.iter().map(|name| SlashCommand {
+            name: name.clone(),
+            description: previous.iter().find(|command| command.name == *name && !command.description.is_empty())
+                .map_or_else(|| fallback.description(name), |command| command.description.clone()),
+        }).collect()
+    }
+
     pub(super) fn commands(
         &self,
         location: &Location,
@@ -526,6 +535,20 @@ mod tests {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn init_command_names_keep_previous_descriptions_before_discovery() {
+        let report = Report::from_init(&json!({
+            "slash_commands": ["compact", "project-command", "undiscovered", "compact"],
+        })).unwrap();
+        let previous = [SlashCommand { name: "project-command".into(), description: "Project".into() }];
+        let commands = report.command_names(&previous);
+        assert_eq!(commands.iter().map(|command| command.name.as_str()).collect::<Vec<_>>(),
+            ["compact", "project-command", "undiscovered"]);
+        assert!(!commands[0].description.is_empty());
+        assert_eq!(commands[1].description, "Project");
+        assert!(commands[2].description.is_empty());
     }
 
     #[test]

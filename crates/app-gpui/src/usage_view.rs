@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{format_exact_tokens, Forecast, format_usage_tokens, format_usage_usd, quote_usage};
 use hisyocode_core::usage_history::{
     self, day_label, AgyCache, Day, LimitCache, ModelSummary, Project, ThreadUsage, Totals,
-    UsageReport, UsageThread,
+    ForkPrefix, StampedUsage, UsageFileStamp, UsageLog, UsageReport, UsageThread,
 };
 use hisyocode_core::{account_profiles, dlog, event_replay, events, model_prefs, sys, workspaces::Workspaces};
 
@@ -41,6 +41,8 @@ pub(super) struct UsagePage {
     pub(super) data_revision: u64,
     pub(super) agy: Arc<Mutex<AgyCache>>,
     busy: bool,
+    report_job: u64,
+    local_usage_cache: LocalUsageCache,
     next_refresh: Option<Instant>,
     limits: LimitCache,
     limit_cache_loaded: bool,
@@ -55,6 +57,34 @@ pub(super) struct UsagePage {
 
 impl UsagePage {
     pub(super) fn with_tab(tab: Tab) -> Self { Self { tab, ..Default::default() } }
+
+    fn start_report(&mut self, now: Instant) -> Option<u64> {
+        if self.busy || (self.data.is_some() && self.next_refresh.is_some_and(|at| now < at)) {
+            return None;
+        }
+        self.busy = true;
+        self.report_job += 1;
+        self.next_refresh = Some(now);
+        Some(self.report_job)
+    }
+
+    fn finish_report(&mut self, job: u64, data: Option<PageData>, cache: LocalUsageCache, now: Instant) -> bool {
+        if !self.busy || job != self.report_job {
+            return false;
+        }
+        self.busy = false;
+        self.local_usage_cache = cache;
+        // An explicit refresh requested mid-flight stays due on the next render.
+        if self.next_refresh.is_some() {
+            self.next_refresh = Some(now + Duration::from_secs(if self.open { 4 } else { 10 }));
+        }
+        if let Some(data) = data {
+            self.merge_history_limits(&data.local.threads);
+            self.data = Some(data);
+            self.data_revision += 1;
+        }
+        true
+    }
 }
 
 const LIMIT_VISIBLE_INTERVAL: Duration = Duration::from_secs(60);
@@ -168,7 +198,6 @@ struct PageData {
     reports: [Option<UsageReport>; 2],
     summary: ModelSummary,
     local: Arc<LocalUsage>,
-    revision: u64,
     inputs: Option<Arc<ReportInputs>>,
 }
 
@@ -202,13 +231,13 @@ impl ReportInputs {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct LocalUsage {
     threads: Vec<Source>,
     skipped: usize,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Source {
     key: ThreadKey,
     title: String,
@@ -220,6 +249,15 @@ struct Source {
     account: Option<String>,
     usage: Arc<ThreadUsage>,
     agy_id: Option<String>,
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.title == other.title && self.provider == other.provider
+            && self.tier == other.tier && self.cwd == other.cwd && self.location == other.location
+            && self.remote == other.remote && self.account == other.account && self.agy_id == other.agy_id
+            && (Arc::ptr_eq(&self.usage, &other.usage) || self.usage == other.usage)
+    }
 }
 
 impl Source {
@@ -294,33 +332,97 @@ pub(super) fn load_thread_usage(home: &Path, id: &str) -> Result<(Session, Threa
     Ok((session, usage, meta.and_then(|meta| meta.account_profile)))
 }
 
-fn load_local(home: &Path) -> LocalUsage {
-    let mut local = LocalUsage::default();
-    for id in event_replay::list_thread_ids(home) {
-        let (mut session, usage, account) = match load_thread_usage(home, &id) {
-            Ok(thread) => thread,
-            Err(error) => {
-                dlog::err("app.usage.history", &format!("thread={id} {error}"));
-                local.skipped += 1;
-                continue;
-            }
-        };
-        let agy_id = (usage_history::is_agy(runtime_name(&session.agent)) && session.id.0 != id)
-            .then(|| session.id.0.clone());
-        session.id.0 = id;
-        if session.title.is_none() {
-            session.title = hisyocode_core::titles::suggest(&session);
+#[derive(Clone, PartialEq, Eq)]
+struct ThreadStamp {
+    log: UsageFileStamp,
+    meta: Option<UsageFileStamp>,
+}
+
+struct CachedThreadUsage {
+    stamp: ThreadStamp,
+    parent: Option<PathBuf>,
+    parent_stamp: Option<ThreadStamp>,
+    prefix: ForkPrefix,
+    stamped_usage: StampedUsage,
+    source: Source,
+}
+
+#[derive(Default)]
+struct LocalUsageCache {
+    home: Option<PathBuf>,
+    threads: BTreeMap<String, CachedThreadUsage>,
+}
+
+impl LocalUsageCache {
+    fn load(&mut self, home: Option<&Path>) -> (LocalUsage, usize) {
+        if self.home.as_deref() != home {
+            self.threads.clear();
+            self.home = home.map(Path::to_owned);
         }
-        let mut source = Source::from_session(
-            &session,
-            ThreadKey::of(&session),
-            Arc::new(usage),
-            account,
-        );
-        source.agy_id = agy_id;
-        local.threads.push(source);
+        let Some(home) = home else { return (LocalUsage::default(), 0) };
+        let ids = event_replay::list_thread_ids(home);
+        let present: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+        self.threads.retain(|id, _| present.contains(id.as_str()));
+        let mut local = LocalUsage::default();
+        let mut reads = 0;
+        let mut prefixes = BTreeMap::new();
+        for id in &ids {
+            let loaded = (|| -> Result<_, String> {
+                let path = events::log_path(home, id)?;
+                let log = UsageFileStamp::read(&path).map_err(|error| error.to_string())?;
+                let meta = UsageFileStamp::read(&path.with_extension("meta.json")).ok();
+                let stamp = ThreadStamp { log, meta };
+                if self.threads.get(id).is_none_or(|cached| cached.stamp != stamp) {
+                    reads += 1;
+                    let meta = event_replay::load_meta(home, id);
+                    let log = UsageLog::load(&path, meta.as_ref().is_some_and(|meta| meta.title.is_some()))
+                        .map_err(|error| error.to_string())?;
+                    let prefix = log.prefix.clone();
+                    let (mut session, stamped_usage) = log.replay(id, meta.as_ref());
+                    let parent = meta.as_ref().and_then(|meta| meta.parent.as_deref())
+                        .filter(|parent| *parent != id)
+                        .and_then(|parent| events::log_path(home, parent).ok());
+                    let agy_id = (usage_history::is_agy(runtime_name(&session.agent)) && session.id.0 != *id)
+                        .then(|| session.id.0.clone());
+                    session.id.0.clone_from(id);
+                    if session.title.is_none() {
+                        session.title = hisyocode_core::titles::suggest(&session);
+                    }
+                    let mut source = Source::from_session(
+                        &session, ThreadKey::of(&session), stamped_usage.after_prefix(0),
+                        meta.and_then(|meta| meta.account_profile),
+                    );
+                    source.agy_id = agy_id;
+                    self.threads.insert(id.clone(), CachedThreadUsage {
+                        stamp: stamp.clone(), parent, parent_stamp: None, prefix, stamped_usage, source,
+                    });
+                }
+                Ok((path, stamp))
+            })();
+            match loaded {
+                Ok((path, stamp)) => {
+                    prefixes.insert(path, (stamp, self.threads[id].prefix.clone()));
+                }
+                Err(error) => {
+                    dlog::err("app.usage.history", &format!("thread={id} {error}"));
+                    self.threads.remove(id);
+                    local.skipped += 1;
+                }
+            }
+        }
+        for id in &ids {
+            let Some(cached) = self.threads.get_mut(id) else { continue };
+            let parent = cached.parent.as_ref().and_then(|path| prefixes.get(path));
+            let parent_stamp = parent.map(|(stamp, _)| stamp);
+            if cached.parent_stamp.as_ref() != parent_stamp {
+                let inherited = parent.map_or(0, |(_, prefix)| cached.prefix.inherited_from(prefix));
+                cached.source.usage = cached.stamped_usage.after_prefix(inherited);
+                cached.parent_stamp = parent_stamp.cloned();
+            }
+            local.threads.push(cached.source.clone());
+        }
+        (local, reads)
     }
-    local
 }
 
 impl RootView {
@@ -384,25 +486,23 @@ impl RootView {
     }
 
     pub(super) fn trim_usage_report(&mut self) -> bool {
-        !self.usage_visible() && self.usage_page.data.take().is_some()
+        if self.usage_visible() {
+            return false;
+        }
+        let page = &mut self.usage_page;
+        let trimmed = !page.local_usage_cache.threads.is_empty() || page.data.is_some();
+        page.local_usage_cache = LocalUsageCache::default();
+        page.data = None;
+        trimmed
     }
 
     fn refresh_usage_report(&mut self, home: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         let page = &mut self.usage_page;
-        if page.busy {
-            return;
-        }
+        let Some(job) = page.start_report(cx.background_executor().now()) else { return };
         let revision = self.refresh.revision;
-        let previous = page
-            .data
-            .as_ref()
-            .filter(|data| data.revision == revision);
-        if previous.is_some() && page.next_refresh.is_some_and(|at| Instant::now() < at) {
-            return;
-        }
-        let cached_local = previous.map(|data| data.local.clone());
-        let previous_inputs = previous.and_then(|data| data.inputs.clone());
-        page.busy = true;
+        let mut local_cache = std::mem::take(&mut page.local_usage_cache);
+        let previous_local = page.data.as_ref().map(|data| data.local.clone());
+        let previous_inputs = page.data.as_ref().and_then(|data| data.inputs.clone());
         let agy = page.agy.clone();
         let now = self.sidebar.now_ms;
         let workspaces = self.workspaces.clone();
@@ -440,29 +540,21 @@ impl RootView {
             }
         }
         cx.spawn(async move |root, cx| {
-            let (data, accounts) = cx
+            let (data, accounts, local_cache) = cx
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let reused_local = cached_local.is_some();
-                    let mut local = cached_local.unwrap_or_else(|| {
-                        Arc::new(home.as_deref().map(load_local).unwrap_or_default())
-                    });
-                    let mut agy_changed = false;
+                    let (mut local, reads) = local_cache.load(home.as_deref());
                     if let Some(home) = home.as_deref() {
-                        for index in 0..local.threads.len() {
-                            let source = &local.threads[index];
+                        for source in &mut local.threads {
                             if let Some(native_id) = source.agy_id.as_deref() {
                                 let records = agy.lock().unwrap().read(home, &source.location, native_id);
-                                if records == source.usage.records {
-                                    continue;
+                                if records != source.usage.records {
+                                    source.usage = Arc::new(ThreadUsage {
+                                        records,
+                                        limits: source.usage.limits.clone(),
+                                    });
                                 }
-                                agy_changed = true;
-                                let source = &mut Arc::make_mut(&mut local).threads[index];
-                                source.usage = Arc::new(ThreadUsage {
-                                    records,
-                                    limits: source.usage.limits.clone(),
-                                });
                             }
                         }
                     }
@@ -498,10 +590,10 @@ impl RootView {
                         at_ms: now,
                         next_record: None,
                     };
-                    if reused_local && !agy_changed
+                    if previous_local.as_deref() == Some(&local)
                         && previous_inputs.as_ref().is_some_and(|previous| previous.matches(&inputs))
                     {
-                        return (None, accounts);
+                        return (None, accounts, local_cache);
                     }
                     let sources: Vec<_> = local
                         .threads
@@ -509,15 +601,13 @@ impl RootView {
                         .chain(&inputs.remote)
                         .map(|source| (source, source.project(&inputs.workspaces)))
                         .collect();
-                    inputs.next_record = sources.iter()
-                        .filter_map(|(source, _)| source.usage.next_record_after(now)).min();
                     let prefs = &inputs.prefs;
                     let rates = inputs.rates.as_deref();
-                    let mut summary = ModelSummary::collect(
+                    let (mut summary, reports, next_record) = usage_history::collect_reports(
                         sources.iter().map(|(source, project)| source.thread(project)),
-                        prefs,
-                        rates,
+                        now, sys::local_utc_offset, prefs, rates,
                     );
+                    inputs.next_record = next_record;
                     // 設定では、OpenCode のネイティブ履歴から一覧に補われた使用量も集計する。
                     for source in &local.threads {
                         let Some((usage, model)) = inputs.opencode.get(&source.key) else { continue };
@@ -529,26 +619,19 @@ impl RootView {
                             summary.add(model.model.as_deref(), &extra, quote);
                         }
                     }
-                    let reports = [7, 30].map(|days| {
-                        UsageReport::collect(
-                            sources
-                                .iter()
-                                .map(|(source, project)| source.thread(project)),
-                            days,
-                            now,
-                            sys::local_utc_offset,
-                            prefs,
-                            rates,
-                        )
-                        .inspect_err(|at_ms| {
+                    let reports = match reports {
+                        Ok(reports) => reports.map(Some),
+                        Err(at_ms) => {
                             dlog::kv("app.usage.local_time_error", &[("at_ms", &at_ms.to_string())]);
-                        })
-                        .ok()
-                    });
+                            [None, None]
+                        }
+                    };
                     dlog::kv(
                         "app.usage.aggregate",
                         &[
+                            ("revision", &revision.to_string()),
                             ("local", &local.threads.len().to_string()),
+                            ("log_reads", &reads.to_string()),
                             ("remote", &inputs.remote.len().to_string()),
                             ("skipped", &local.skipped.to_string()),
                             ("priced_table", if rates.is_some() { "yes" } else { "no" }),
@@ -558,25 +641,22 @@ impl RootView {
                     (Some(PageData {
                         reports,
                         summary,
-                        local,
-                        revision,
+                        local: Arc::new(local),
                         inputs: Some(Arc::new(inputs)),
-                    }), accounts)
+                    }), accounts, local_cache)
                 })
                 .await;
             let _ = root.update(cx, |root, cx| {
                 let page = &mut root.usage_page;
-                page.busy = false;
-                if page.limit_accounts != accounts {
-                    page.limit_accounts = accounts;
-                    cx.notify();
-                }
-                page.next_refresh = Some(Instant::now() + Duration::from_secs(10));
-                if let Some(data) = data.filter(|_| root.refresh.revision == revision) {
-                    page.merge_history_limits(&data.local.threads);
-                    page.data = Some(data);
-                    page.data_revision += 1;
-                    cx.notify();
+                let data_changed = data.is_some();
+                if page.finish_report(job, data, local_cache, cx.background_executor().now()) {
+                    let accounts_changed = page.limit_accounts != accounts;
+                    if accounts_changed {
+                        page.limit_accounts = accounts;
+                    }
+                    if data_changed || accounts_changed || page.next_refresh.is_none() || page.data.is_none() {
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1008,7 +1088,8 @@ fn choice(
         .flex_shrink_0()
         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
             root.usage_page.hovered = None;
-            let previous_tab = root.usage_page.tab;
+            let page = &root.usage_page;
+            let (previous_tab, range, metric, breakdown) = (page.tab, page.long_range, page.metric, page.breakdown);
             change(root);
             if previous_tab != root.usage_page.tab {
                 root.fill.prefs.usage_tab = match root.usage_page.tab {
@@ -1017,6 +1098,11 @@ fn choice(
                     Tab::Limits => hisyocode_core::ui_prefs::UsageTab::Limits,
                 };
                 root.last_error = root.save_ui_preferences().err();
+            }
+            let page = &mut root.usage_page;
+            if (previous_tab, range, metric, breakdown) != (page.tab, page.long_range, page.metric, page.breakdown) {
+                page.next_refresh = None;
+                root.refresh_usage(cx);
             }
             if root.usage_page.tab == Tab::Limits {
                 root.refresh_limits(window.is_window_active() || !root.desktop_services, cx);
@@ -1863,7 +1949,6 @@ mod tests {
                 ],
                 summary: ModelSummary::default(),
                 local: Arc::default(),
-                revision: 0,
                 inputs: None,
             });
             root
@@ -2341,7 +2426,7 @@ mod limit_tests {
             }, None).unwrap();
             event_replay::save_meta(&home, &meta).unwrap();
         }
-        let local = load_local(&home);
+        let (local, _) = LocalUsageCache::default().load(Some(&home));
         let (_, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::new();
             root.usage_page.open = true;
@@ -2675,6 +2760,126 @@ mod limit_tests {
         });
     }
 
+    #[gpui::test]
+    fn usage_report_accepts_completion_during_revision_changes_and_throttles(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|_| {
+            let mut root = RootView::new();
+            root.usage_page.open = true;
+            root.sidebar.now_ms = 1_795_780_800_010;
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.refresh_usage_report(None, cx);
+            assert!(root.usage_page.busy);
+            root.refresh.revision += 1;
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert!(root.today_usage().is_some());
+            assert_eq!(root.usage_page.data_revision, 1);
+            assert_eq!(root.usage_page.next_refresh, Some(cx.background_executor().now() + Duration::from_secs(4)));
+            let first_job = root.usage_page.report_job;
+            root.refresh.revision += 1;
+            root.refresh_usage_report(None, cx);
+            assert_eq!(root.usage_page.report_job, first_job);
+            assert!(!root.usage_page.busy);
+            root.usage_page.next_refresh = None;
+            root.refresh_usage_report(None, cx);
+            assert!(root.usage_page.busy);
+            assert!(root.usage_page.report_job > first_job);
+            assert!(!root.usage_page.finish_report(first_job, None, LocalUsageCache::default(), Instant::now()));
+            root.refresh.revision += 1;
+            // A second explicit refresh during the job remains due after it completes.
+            root.usage_page.next_refresh = None;
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            assert!(root.today_usage().is_some());
+            assert!(!root.usage_page.busy);
+            assert!(root.usage_page.next_refresh.is_none());
+        });
+        view.update(cx, |root, cx| {
+            root.usage_page.open = false;
+            root.refresh_usage_report(None, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert_eq!(root.usage_page.next_refresh, Some(cx.background_executor().now() + Duration::from_secs(10)));
+        });
+    }
+
+    #[test]
+    fn usage_cache_reloads_only_changed_logs_and_updates_both_forks() {
+        use hisyocode_core::agent::{AgentEvent, DeltaStream, ThreadEvent, ThreadId};
+        let home = tempfile::tempdir().unwrap();
+        let history = |id: &str, seq, event| ThreadEvent {
+            thread_id: ThreadId(id.into()), seq, at_ms: seq * 100, event,
+        };
+        let delta = |text: &str| AgentEvent::Delta {
+            turn_id: "legacy-turn".into(), item_id: "cmd".into(),
+            stream: DeltaStream::CommandOutput, text: text.into(),
+        };
+        let usage = |input| AgentEvent::Usage { usage: TokenUsage { input, ..TokenUsage::default() } };
+        for id in ["child-a", "child-b", "parent", "unchanged"] {
+            event_replay::save_meta(home.path(), &ThreadMeta {
+                thread_id: id.into(), agent: "codex".into(), title: Some(id.into()),
+                parent: id.starts_with("child").then(|| "parent".into()),
+                side_session: false, account_profile: None, cwd: None, location: None,
+                native_session_id: None, model: None,
+            }).unwrap();
+            for event in [history(id, 1, delta("copied")), history(id, 2, usage(10))] {
+                event_replay::append(home.path(), &event).unwrap();
+            }
+        }
+        let mut cache = LocalUsageCache::default();
+        let (first, reads) = cache.load(Some(home.path()));
+        assert_eq!(reads, 4);
+        let tokens = |local: &LocalUsage, title: &str| {
+            local.threads.iter().find(|source| source.title == title).unwrap().usage.tokens().input
+        };
+        assert_eq!(tokens(&first, "child-a"), 0);
+        assert_eq!(tokens(&first, "child-b"), 0);
+        assert_eq!(cache.load(Some(home.path())).1, 0);
+
+        event_replay::append(home.path(), &history("child-a", 3, usage(15))).unwrap();
+        let (updated, reads) = cache.load(Some(home.path()));
+        assert_eq!(reads, 1);
+        assert_eq!(tokens(&updated, "child-a"), 15);
+        assert_eq!(tokens(&updated, "child-b"), 0);
+        assert!(Arc::ptr_eq(&first.threads[3].usage, &updated.threads[3].usage));
+
+        let mut meta = event_replay::load_meta(home.path(), "unchanged").unwrap();
+        meta.title = Some("new title".into());
+        event_replay::save_meta(home.path(), &meta).unwrap();
+        let (updated, reads) = cache.load(Some(home.path()));
+        assert_eq!(reads, 1);
+        assert_eq!(tokens(&updated, "new title"), 10);
+
+        let parent_log = events::log_path(home.path(), "parent").unwrap();
+        let modified = std::fs::metadata(&parent_log).unwrap().modified().unwrap();
+        let replacement = parent_log.with_extension("replacement");
+        let original = std::fs::read_to_string(&parent_log).unwrap();
+        let changed = original.replace("copied", "edited");
+        assert_ne!(changed, original);
+        std::fs::write(&replacement, changed).unwrap();
+        std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
+        std::fs::rename(replacement, parent_log).unwrap();
+        let (updated, reads) = cache.load(Some(home.path()));
+        assert_eq!(reads, 1);
+        assert_eq!(tokens(&updated, "child-a"), 15);
+        assert_eq!(tokens(&updated, "child-b"), 10);
+
+        std::fs::remove_file(events::log_path(home.path(), "unchanged").unwrap()).unwrap();
+        std::fs::remove_file(events::log_path(home.path(), "parent").unwrap()).unwrap();
+        event_replay::append(home.path(), &history("new", 1, delta("new"))).unwrap();
+        let (updated, reads) = cache.load(Some(home.path()));
+        assert_eq!(reads, 1);
+        assert!(!cache.threads.contains_key("unchanged"));
+        assert!(!cache.threads.contains_key("parent"));
+        assert!(cache.threads.contains_key("new"));
+        assert_eq!(tokens(&updated, "child-b"), 10);
+    }
+
     #[test]
     fn usage_report_is_reused_until_the_day_or_report_inputs_change() {
         let inputs = |day, at_ms| ReportInputs {
@@ -2832,7 +3037,6 @@ mod limit_tests {
                 ],
                 summary: ModelSummary::default(),
                 local: Arc::default(),
-                revision: 0,
                 inputs: None,
             });
             root

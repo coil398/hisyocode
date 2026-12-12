@@ -1,12 +1,17 @@
 //! 日別の使用量。ターンの累積スナップショットは、再生後の値を一度だけ集計する。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::agent::location::Location;
-use crate::agent::{AgentEvent, LocatedLimit, ProviderId, RateWindow, ThreadEvent, UsageState};
+use crate::agent::{AgentEvent, DeltaStream, ItemKind, ItemOutcome, ItemPhase, LocatedLimit, ProviderId, RateWindow, ThreadEvent, ThreadId, UsageState};
 use crate::event_replay::{self, ThreadMeta};
 
 use crate::model_prefs::ModelPrefs;
@@ -136,13 +141,10 @@ impl ThreadUsage {
     pub(crate) fn from_stamps(
         session: &Session, stamps: &[Option<event_replay::UsageStamp>], inherited: usize,
     ) -> Self {
-        let mut records = Vec::new();
-        for (turn, stamp) in session.turns.iter().zip(stamps) {
-            let Some(stamp) = stamp.as_ref().filter(|stamp| stamp.event_index >= inherited) else {
-                continue;
-            };
-            records.extend(stamp.records(turn));
-        }
+        let records = stamped_turns(session, stamps)
+            .filter(|(_, stamp)| stamp.event_index >= inherited)
+            .flat_map(|(turn, stamp)| stamp.records(turn))
+            .collect();
         Self { records, limits: None }
     }
 
@@ -171,6 +173,12 @@ impl ThreadUsage {
         }
         totals
     }
+}
+
+fn stamped_turns<'a>(
+    session: &'a Session, stamps: &'a [Option<event_replay::UsageStamp>],
+) -> impl Iterator<Item = (&'a Turn, &'a event_replay::UsageStamp)> {
+    session.turns.iter().zip(stamps).filter_map(|(turn, stamp)| Some((turn, stamp.as_ref()?)))
 }
 
 pub fn is_agy(provider: &str) -> bool {
@@ -293,6 +301,239 @@ fn limit_time(state: &UsageState) -> Option<Timestamp> {
     match state {
         UsageState::Known { snapshot, at_ms } if !snapshot.windows.is_empty() => Some(*at_ms),
         _ => None,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct UsageFileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl UsageFileStamp {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        let (metadata, identity) = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(path)?;
+            let identity = (metadata.dev(), metadata.ino());
+            (metadata, identity)
+        };
+        #[cfg(windows)]
+        let (metadata, identity) = {
+            let file = File::open(path)?;
+            let metadata = file.metadata()?;
+            let identity = event_replay::file_identity(&file, &metadata)?;
+            (metadata, identity)
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            identity,
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+/// Ordered event identities for fork comparison. Keeping these across refreshes
+/// lets a new or changed fork compare with its parent without rereading its log.
+#[derive(Clone, Default)]
+pub struct ForkPrefix(Arc<[ForkEvent]>);
+
+struct ForkEvent {
+    at_ms: Timestamp,
+    digest: [u8; 32],
+    inherited: bool,
+}
+
+impl ForkPrefix {
+    pub fn inherited_from(&self, parent: &Self) -> usize {
+        self.0.iter().zip(parent.0.iter().filter(|event| event.inherited))
+            .take_while(|(copy, source)| copy.at_ms == source.at_ms && copy.digest == source.digest)
+            .count()
+    }
+}
+
+pub struct UsageLog {
+    events: Vec<ThreadEvent>,
+    pub prefix: ForkPrefix,
+}
+
+impl UsageLog {
+    /// Full replay keeps implicit/legacy turns, model changes, reverts and limits.
+    /// Conversation bodies that cannot affect usage or the source title are elided.
+    pub fn load(path: &Path, has_title: bool) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut encoded = Vec::new();
+        let mut events = Vec::new();
+        while reader.read_line(&mut line)? != 0 {
+            if let Some((mut event, body)) = usage_event(&line) {
+                encoded.clear();
+                // Hash typed values so field order, legacy defaults and JSON escapes
+                // have the same equality as the ordinary event reader.
+                event.event.serialize(&mut serde_json::Serializer::with_formatter(
+                    &mut encoded, EventFingerprintFormatter,
+                ))?;
+                let mut digest = Sha256::new();
+                digest.update(&encoded);
+                if let Some(body) = body {
+                    digest.update(body.as_bytes());
+                    // An older tool result can reuse a user item ID and update the
+                    // prompt text. Keep that text when a title may be inferred.
+                    if !has_title {
+                        if let AgentEvent::Item { text, .. } = &mut event.event {
+                            *text = body.into_owned();
+                        }
+                    }
+                }
+                let prefix = ForkEvent {
+                    at_ms: event.at_ms,
+                    digest: digest.finalize().into(),
+                    inherited: inherited_by_fork(&event.event),
+                };
+                events.push((event, prefix));
+            }
+            line.clear();
+        }
+        events.sort_by_key(|(event, _)| event.seq);
+        events.dedup_by(|(a, a_prefix), (b, b_prefix)| a.seq == b.seq && a_prefix.digest == b_prefix.digest);
+        let (events, prefix): (Vec<_>, Vec<_>) = events.into_iter().unzip();
+        Ok(Self { events, prefix: ForkPrefix(prefix.into()) })
+    }
+
+    pub fn replay(self, id: &str, meta: Option<&ThreadMeta>) -> (Session, StampedUsage) {
+        let mut stamps = Vec::new();
+        let session = event_replay::replay_events(id, meta, &self.events, Some(&mut stamps));
+        let track_prefix = meta.is_some_and(|meta| meta.parent.is_some());
+        let mut event_indices = Vec::new();
+        let mut records = Vec::new();
+        for (turn, stamp) in stamped_turns(&session, &stamps) {
+            for record in stamp.records(turn) {
+                records.push(record);
+                if track_prefix {
+                    event_indices.push(stamp.event_index);
+                }
+            }
+        }
+        let mut limits = None;
+        for event in &self.events {
+            observe_limits(&mut limits, event);
+        }
+        (session, StampedUsage { full: Arc::new(ThreadUsage { records, limits }), event_indices })
+    }
+}
+
+pub struct StampedUsage {
+    full: Arc<ThreadUsage>,
+    // In turn order. A late usage update can stamp an earlier turn.
+    event_indices: Vec<usize>,
+}
+
+impl StampedUsage {
+    pub fn after_prefix(&self, inherited: usize) -> Arc<ThreadUsage> {
+        if inherited == 0 || self.event_indices.iter().all(|&index| index >= inherited) {
+            return self.full.clone();
+        }
+        Arc::new(ThreadUsage {
+            records: self.full.records.iter().zip(&self.event_indices)
+                .filter(|(_, index)| **index >= inherited)
+                .map(|(record, _)| record.clone())
+                .collect(),
+            limits: self.full.limits.clone(),
+        })
+    }
+}
+
+// Borrow large strings from the JSONL line when they require no unescaping.
+// Retain the event envelope: these events can create implicit turns in replay.
+fn usage_event(line: &str) -> Option<(ThreadEvent, Option<Cow<'_, str>>)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ContentRecord<'a> {
+        thread_id: ThreadId,
+        seq: u64,
+        at_ms: Timestamp,
+        #[serde(borrow)]
+        event: ContentEvent<'a>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum ContentEvent<'a> {
+        Delta {
+            turn_id: String,
+            item_id: String,
+            stream: DeltaStream,
+            #[serde(borrow)]
+            text: Cow<'a, str>,
+        },
+        Item {
+            turn_id: String,
+            item_id: String,
+            phase: ItemPhase,
+            kind: ItemKind,
+            #[serde(borrow)]
+            text: Cow<'a, str>,
+            exit_code: Option<i32>,
+            outcome: Option<ItemOutcome>,
+        },
+    }
+
+    let head = &line.as_bytes()[..line.len().min(256)];
+    let contains = |tag: &[u8]| head.windows(tag.len()).any(|chunk| chunk == tag);
+    if contains(b"\"event\":{\"type\":\"delta\"") || contains(b"\"name\":\"tool_result\"") {
+        if let Ok(ContentRecord { thread_id, seq, at_ms, event }) = serde_json::from_str(line) {
+            let (event, body) = match event {
+                ContentEvent::Delta { turn_id, item_id, stream, text } => {
+                    let (text, body) = if stream == DeltaStream::UserMessage {
+                        (text.into_owned(), None)
+                    } else {
+                        (String::new(), Some(text))
+                    };
+                    (AgentEvent::Delta { turn_id, item_id, stream, text }, body)
+                }
+                ContentEvent::Item { turn_id, item_id, phase, kind, text, exit_code, outcome } => {
+                    let (text, body) = if matches!(&kind, ItemKind::Other { name } if name == "tool_result") {
+                        (String::new(), Some(text))
+                    } else {
+                        (text.into_owned(), None)
+                    };
+                    (AgentEvent::Item { turn_id, item_id, phase, kind, text, exit_code, outcome }, body)
+                }
+            };
+            return Some((ThreadEvent { thread_id, seq, at_ms, event }, body));
+        }
+    }
+    let mut event = serde_json::from_str::<ThreadEvent>(line).ok()?;
+    let body = match &mut event.event {
+        AgentEvent::Delta { stream, text, .. } if *stream != DeltaStream::UserMessage => {
+            Some(Cow::Owned(std::mem::take(text)))
+        }
+        AgentEvent::Item { kind: ItemKind::Other { name }, text, .. } if name == "tool_result" => {
+            Some(Cow::Owned(std::mem::take(text)))
+        }
+        _ => None,
+    };
+    Some((event, body))
+}
+
+struct EventFingerprintFormatter;
+impl serde_json::ser::Formatter for EventFingerprintFormatter {
+    // Typed event equality treats both spellings of floating-point zero alike.
+    fn write_f32<W: io::Write + ?Sized>(&mut self, writer: &mut W, value: f32) -> io::Result<()> {
+        serde_json::ser::CompactFormatter.write_f32(writer, if value == 0. { 0. } else { value })
+    }
+
+    fn write_f64<W: io::Write + ?Sized>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
+        serde_json::ser::CompactFormatter.write_f64(writer, if value == 0. { 0. } else { value })
     }
 }
 
@@ -423,6 +664,7 @@ impl ModelSummary {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct Day {
     pub index: i64,
     pub total: Totals,
@@ -430,6 +672,7 @@ pub struct Day {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct UsageReport {
     pub total: Totals,
     pub days: Vec<Day>,
@@ -450,59 +693,87 @@ impl UsageReport {
     ) -> Result<Self, Timestamp> {
         let day_at = |at_ms| local_day(at_ms, utc_offset(at_ms)).ok_or(at_ms);
         let end = day_at(now_ms)? + 1;
-        let start = end.saturating_sub_unsigned(days);
-        let mut report = Self {
-            days: (start..end)
-                .map(|index| Day {
-                    index,
-                    ..Day::default()
-                })
-                .collect(),
-            ..Self::default()
-        };
+        let mut report = Self::for_days(days, end);
         for thread in threads {
             for record in &thread.usage.records {
                 if record.at_ms > now_ms {
                     continue;
                 }
                 let day = day_at(record.at_ms)?;
-                if !(start..end).contains(&day) {
-                    continue;
+                if let Some(index) = report.day_index(day) {
+                    let quote = record.quote(thread.provider, thread.tier, prefs, rates);
+                    report.add(index, &thread, record, quote);
                 }
-                let model = record.model.as_deref().unwrap_or(UNKNOWN_MODEL);
-                let quote = record.quote(thread.provider, thread.tier, prefs, rates);
-                let day = &mut report.days[(day - start) as usize];
-                day.total.add(&record.usage, quote);
-                day.providers
-                    .entry(thread.provider.into())
-                    .or_default()
-                    .add(&record.usage, quote);
-                report.total.add(&record.usage, quote);
-                report
-                    .providers
-                    .entry(thread.provider.into())
-                    .or_default()
-                    .add(&record.usage, quote);
-                report
-                    .models
-                    .entry((thread.provider.into(), model.into()))
-                    .or_default()
-                    .add(&record.usage, quote);
-                report
-                    .projects
-                    .entry(thread.project.clone())
-                    .or_default()
-                    .add(&record.usage, quote);
-                report
-                    .threads
-                    .entry(thread.key.clone())
-                    .or_insert_with(|| (thread.title.into(), Totals::default()))
-                    .1
-                    .add(&record.usage, quote);
             }
         }
         Ok(report)
     }
+
+    fn for_days(days: u64, end: i64) -> Self {
+        Self {
+            days: (end.saturating_sub_unsigned(days)..end)
+                .map(|index| Day { index, ..Day::default() })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn day_index(&self, day: i64) -> Option<usize> {
+        let index = usize::try_from(day.checked_sub(self.days.first()?.index)?).ok()?;
+        (index < self.days.len()).then_some(index)
+    }
+
+    fn add(&mut self, index: usize, thread: &UsageThread<'_>, record: &UsageRecord, quote: Option<UsageQuote>) {
+        let model = record.model.as_deref().unwrap_or(UNKNOWN_MODEL);
+        let day = &mut self.days[index];
+        day.total.add(&record.usage, quote);
+        day.providers.entry(thread.provider.into()).or_default().add(&record.usage, quote);
+        self.total.add(&record.usage, quote);
+        self.providers.entry(thread.provider.into()).or_default().add(&record.usage, quote);
+        self.models.entry((thread.provider.into(), model.into())).or_default().add(&record.usage, quote);
+        self.projects.entry(thread.project.clone()).or_default().add(&record.usage, quote);
+        self.threads.entry(thread.key.clone())
+            .or_insert_with(|| (thread.title.into(), Totals::default()))
+            .1.add(&record.usage, quote);
+    }
+}
+
+/// Collect all-time model totals and both date ranges with one quote per record.
+/// The next future record determines when an otherwise unchanged report expires.
+pub fn collect_reports<'a>(
+    threads: impl IntoIterator<Item = UsageThread<'a>>,
+    now_ms: Timestamp,
+    utc_offset: impl Fn(Timestamp) -> Option<i32>,
+    prefs: &ModelPrefs,
+    rates: Option<&Rates>,
+) -> (ModelSummary, Result<[UsageReport; 2], Timestamp>, Option<Timestamp>) {
+    let day_at = |at_ms| local_day(at_ms, utc_offset(at_ms)).ok_or(at_ms);
+    let mut reports = day_at(now_ms).map(|day| [7, 30].map(|days| UsageReport::for_days(days, day + 1)));
+    let mut summary = ModelSummary::default();
+    let mut next_record: Option<Timestamp> = None;
+    for thread in threads {
+        for record in &thread.usage.records {
+            let quote = record.quote(thread.provider, thread.tier, prefs, rates);
+            summary.add(record.model.as_deref(), &record.usage, quote);
+            if record.at_ms > now_ms {
+                next_record = Some(next_record.map_or(record.at_ms, |next| next.min(record.at_ms)));
+                continue;
+            }
+            if let Ok(ranges) = &mut reports {
+                match day_at(record.at_ms) {
+                    Ok(day) => {
+                        for report in ranges {
+                            if let Some(index) = report.day_index(day) {
+                                report.add(index, &thread, record, quote);
+                            }
+                        }
+                    }
+                    Err(at_ms) => reports = Err(at_ms),
+                }
+            }
+        }
+    }
+    (summary, reports, next_record)
 }
 
 pub fn local_day(at_ms: Timestamp, utc_offset: Option<i32>) -> Option<i64> {
@@ -575,6 +846,120 @@ mod tests {
     use super::*;
     use crate::agent::ThreadId;
     use serde_json::json;
+
+    #[test]
+    fn usage_history_combined_reports_match_the_separate_collectors() {
+        let now = 40 * DAY_SECONDS as u64 * 1_000 + 12_000;
+        let day = DAY_SECONDS as u64 * 1_000;
+        let record = |at_ms, model: Option<&str>, input, reported| UsageRecord {
+            at_ms, model: model.map(str::to_owned), service_tier: None,
+            usage: TokenUsage { input, ..TokenUsage::default() }, cost_basis: None, reported,
+        };
+        let usage = ThreadUsage { records: vec![
+            record(now - 31 * day, Some("priced"), 19, None),
+            record(now + 20, Some("priced"), 7, None),
+            record(now - 29 * day - 12_001, Some("priced"), 11, Some(0.1)),
+            record(now - 6 * day - 12_001, Some("priced"), 5, Some(0.2)),
+            record(now, None, 3, None),
+            record(now + 1, Some("priced"), 23, None),
+            record(now, Some("priced"), 2, Some(0.3)),
+            record(now, None, 0, None),
+        ], limits: None };
+        let project = Project { key: "project".into(), name: "Project".into(), detail: Some("path".into()) };
+        let keys = [ThreadKey("one".into()), ThreadKey("two".into())];
+        let threads = || ["claude", "codex"].into_iter().zip(&keys).map(|(provider, key)| UsageThread {
+            key, provider, project: &project, title: provider, tier: Some("fast"), usage: &usage,
+        });
+        let prefs = ModelPrefs::default();
+        let rates = serde_json::from_value(json!({"priced": {"input_cost_per_token": 0.125}})).unwrap();
+        let offset = |at| Some(if at >= now - 28 * day { 0 } else { 3_600 });
+        let (summary, reports, next) = collect_reports(threads(), now, offset, &prefs, Some(&rates));
+        let expected = ModelSummary::collect(threads(), &prefs, Some(&rates));
+        assert_eq!(summary.models, expected.models);
+        assert_eq!(summary.total, expected.total);
+        assert_eq!(next, Some(now + 1));
+        for (report, days) in reports.unwrap().into_iter().zip([7, 30]) {
+            let expected = UsageReport::collect(threads(), days, now, offset, &prefs, Some(&rates)).unwrap();
+            assert_eq!(report, expected);
+            assert_eq!(report.days.last().unwrap().total.cost.map(f64::to_bits),
+                expected.days.last().unwrap().total.cost.map(f64::to_bits));
+        }
+        let bad_day = now - 31 * day;
+        let offset = |at| (at != bad_day).then_some(0);
+        let (summary, reports, next) = collect_reports(threads(), now, offset, &prefs, Some(&rates));
+        assert_eq!(reports.unwrap_err(), bad_day);
+        assert_eq!(summary.total, expected.total);
+        assert_eq!(next, Some(now + 1));
+    }
+
+    #[test]
+    fn usage_history_compact_log_matches_full_replay_and_fork_prefix() {
+        use crate::agent::{ItemPhase, TurnOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let id = "fork";
+        let turn = |id: &str| id.to_owned();
+        let usage = |input| AgentEvent::Usage { usage: TokenUsage { input, ..TokenUsage::default() } };
+        let item = |kind, text: String| AgentEvent::Item {
+            turn_id: turn("implicit"), item_id: "cmd".into(), phase: ItemPhase::Completed, kind, text,
+            exit_code: None, outcome: None,
+        };
+        let events = [
+            AgentEvent::Started { native_session_id: "native".into(), model: "first".into() },
+            AgentEvent::RateLimits { snapshot: crate::agent::RateLimitSnapshot { windows: Vec::new(), plan: None } },
+            AgentEvent::AvailableCommands { commands: Vec::new() },
+            AgentEvent::Delta { turn_id: turn("implicit"), item_id: "cmd".into(),
+                stream: DeltaStream::CommandOutput, text: "出力\n\"".repeat(8_000) },
+            item(ItemKind::Other { name: "tool_result".into() }, "出力\n\"".repeat(8_000)),
+            usage(10),
+            AgentEvent::TurnCompleted { turn_id: turn("implicit"), outcome: TurnOutcome::Completed },
+            AgentEvent::TurnStarted { turn_id: turn("throw-away") },
+            usage(100),
+            AgentEvent::TurnReverted { before_turn_id: turn("throw-away"), native_session_id: Some("rewound".into()) },
+            AgentEvent::Started { native_session_id: "fork-native".into(), model: "second".into() },
+            AgentEvent::Title { title: "Saved title".into() },
+            AgentEvent::TurnStarted { turn_id: turn("new") },
+            AgentEvent::ReportedUsage { records: vec![crate::session::ReportedUsage {
+                request: None, model: "reported".into(), usage: TokenUsage { input: 12, ..TokenUsage::default() },
+                cost_usd: Some(serde_json::Number::from_f64(0.25).unwrap()), service_tier: Some("fast".into()),
+            }] },
+            usage(8),
+            AgentEvent::TurnCompleted { turn_id: turn("new"), outcome: TurnOutcome::Completed },
+        ];
+        let meta = ThreadMeta {
+            thread_id: id.into(), agent: "claude".into(), title: Some("Meta title".into()), parent: Some("parent".into()),
+            side_session: false, account_profile: None, cwd: None, location: None, native_session_id: None, model: None,
+        };
+        for (index, event) in events.into_iter().enumerate().rev() {
+            let record = |thread: &str| ThreadEvent {
+                thread_id: ThreadId(thread.into()), seq: index as u64 + 1, at_ms: 100 + index as u64, event: event.clone(),
+            };
+            if index < 7 {
+                crate::events::append(dir.path(), &record("parent")).unwrap();
+            }
+            if index >= 7 || inherited_by_fork(&event) {
+                crate::events::append(dir.path(), &record(id)).unwrap();
+                if index == 4 {
+                    crate::events::append(dir.path(), &record(id)).unwrap();
+                }
+            }
+        }
+        let full_parent = crate::events::load(dir.path(), "parent").unwrap();
+        let full_child = crate::events::load(dir.path(), id).unwrap();
+        let parent = UsageLog::load(&crate::events::log_path(dir.path(), "parent").unwrap(), false).unwrap();
+        let child = UsageLog::load(&crate::events::log_path(dir.path(), id).unwrap(), true).unwrap();
+        let inherited = inherited_prefix(&full_child, &full_parent);
+        assert_eq!(inherited, 5);
+        assert_eq!(child.prefix.inherited_from(&parent.prefix), inherited);
+        let (full_session, full_usage) = from_events(id, Some(&meta), &full_child, inherited);
+        let (session, usage) = child.replay(id, Some(&meta));
+        assert_eq!(session.id, full_session.id);
+        assert_eq!(session.title, full_session.title);
+        assert_eq!(session.usage, full_session.usage);
+        let compact = usage.after_prefix(inherited);
+        assert!(compact.as_ref() == &full_usage);
+        assert_eq!(compact.tokens().input, 8);
+        assert_eq!(compact.totals("claude", None, &ModelPrefs::default(), None).cost, Some(0.25));
+    }
 
     #[test]
     fn usage_history_prices_mixed_claude_speeds_and_marks_missing_tiers() {
