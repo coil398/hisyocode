@@ -1,5 +1,111 @@
 use super::*;
 use gpui::{AnyElement, AnyView, Entity, WeakEntity};
+use hisyocode_core::{defaults::Defaults, project_meta, ui_prefs::UiLanguage, workspaces::Workspaces};
+
+// Compare the inputs to SidebarRequest and the phone sidebar by reference before
+// cloning either snapshot. Session and remote revisions come from their owners.
+pub(super) struct SidebarInputs {
+    owned_revision: (u64, u64, usize),
+    remotes: Vec<SidebarRemote>,
+    language: UiLanguage,
+    live: Vec<ThreadInfo>,
+    pending: Vec<(ThreadId, ApprovalRequest)>,
+    mode: ListMode,
+    sort: hisyocode_core::sidebar_layout::ThreadSort,
+    filter: SidebarFilter,
+    workspaces: Workspaces,
+    projects: project_meta::Store,
+    project_order: Vec<String>,
+    meta: threads::MetaStore,
+    clock: u64,
+    next_snooze: Option<u64>,
+    fresh_workspaces: BTreeMap<ThreadKey, u64>,
+    unread: u64,
+    models: u64,
+    defaults: Defaults,
+    rail: bool,
+    show_working: bool,
+    open_children: BTreeMap<ThreadKey, bool>,
+    initial_pending: bool,
+}
+
+struct SidebarRemote {
+    id: String,
+    name: String,
+    generation: u64,
+    revision: u64,
+}
+
+impl SidebarInputs {
+    fn owned_revision(root: &RootView) -> (u64, u64, usize) {
+        (root.refresh.revision, root.list.sidebar_revision, root.list.sessions.len())
+    }
+
+    fn fresh_workspaces(root: &RootView) -> impl Iterator<Item = (&ThreadKey, u64)> {
+        root.fresh_launches.iter().filter_map(|(key, launch)| Some((key, launch.workspace?)))
+    }
+
+    fn same_remote_sources(&self, root: &RootView) -> bool {
+        self.language == root.fill.prefs.language && self.remotes.len() == root.remotes.len()
+            && self.remotes.iter().zip(&root.remotes).all(|(old, new)| {
+                old.id == new.remote.id && old.name == new.remote.name && old.generation == new.generation
+            })
+    }
+
+    fn matches(&self, root: &RootView) -> bool {
+        self.owned_revision == Self::owned_revision(root)
+            && self.same_remote_sources(root)
+            && self.remotes.iter().zip(&root.remotes).all(|(old, new)| old.revision == new.sidebar_revision)
+            && self.mode == root.list_mode && self.sort == root.fill.sidebar.sort
+            && self.filter == root.sidebar_filter
+            && self.unread == root.unread.revision && self.models == root.models.revision
+            && self.rail == root.sidebar.collapsed && self.show_working == root.fill.prefs.show_working
+            && self.initial_pending == root.initial_list_pending()
+            && self.clock <= root.sidebar.now_ms
+            && self.next_snooze.is_none_or(|until| root.sidebar.now_ms < until)
+            && self.live == root.live.threads && self.pending == root.live.pending
+            && self.workspaces == root.workspaces && self.projects == root.refresh.frame.projects
+            && self.project_order == root.fill.sidebar.project_order && self.meta == root.sidebar.store
+            && self.defaults == root.frame_data().defaults && self.open_children == root.open_children
+            && self.fresh_workspaces.iter().map(|(key, &id)| (key, id)).eq(Self::fresh_workspaces(root))
+    }
+
+    fn capture(root: &RootView) -> Self {
+        let clock = root.sidebar.now_ms;
+        Self {
+            owned_revision: Self::owned_revision(root),
+            remotes: root.remotes.iter().map(|remote| SidebarRemote {
+                id: remote.remote.id.clone(),
+                name: remote.remote.name.clone(),
+                generation: remote.generation,
+                revision: remote.sidebar_revision,
+            }).collect(),
+            language: root.fill.prefs.language,
+            live: root.live.threads.clone(),
+            pending: root.live.pending.clone(),
+            mode: root.list_mode,
+            sort: root.fill.sidebar.sort,
+            filter: root.sidebar_filter.clone(),
+            workspaces: root.workspaces.clone(),
+            projects: root.refresh.frame.projects.clone(),
+            project_order: root.fill.sidebar.project_order.clone(),
+            meta: root.sidebar.store.clone(),
+            clock,
+            next_snooze: root.sidebar.store.threads.values().filter_map(|meta| match meta.placement {
+                threads::Placement::Snoozed { until } if until > clock => Some(until),
+                _ => None,
+            }).min(),
+            fresh_workspaces: Self::fresh_workspaces(root).map(|(key, id)| (key.clone(), id)).collect(),
+            unread: root.unread.revision,
+            models: root.models.revision,
+            defaults: root.frame_data().defaults.clone(),
+            rail: root.sidebar.collapsed,
+            show_working: root.fill.prefs.show_working,
+            open_children: root.open_children.clone(),
+            initial_pending: root.initial_list_pending(),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct WindowRegions {
@@ -116,20 +222,43 @@ impl RootView {
             return;
         }
         self.window_regions = Some(WindowRegions::new(cx));
-        self.request_sidebar_index(cx);
+        self.send_job_context = Some((cx.weak_entity(), cx.to_async()));
+        self.request_sidebar_index_if_changed(cx);
+        let mut right_panel_was_open = self.rendered_right_panel_tab().is_some();
         // GPUI visits ancestors of a dirty view, so composer edits still pass through
         // the root layout. The sibling views can replay their cached frames until a
         // root notification or a change to their bounds invalidates them.
-        cx.observe_self(|root, cx| {
-            root.request_sidebar_index(cx);
+        cx.observe_self(move |root, cx| {
+            root.request_sidebar_index_if_changed(cx);
             root.turn_progress_cache.take();
             root.fill_panel_cache.take();
+            let right_panel_open = root.rendered_right_panel_tab().is_some();
             let views = root.window_regions.as_ref().unwrap();
             App::notify(cx, views.transcript.entity_id());
             App::notify(cx, views.sidebar.entity_id());
-            App::notify(cx, views.right_panel.entity_id());
+            if right_panel_open || right_panel_was_open {
+                App::notify(cx, views.right_panel.entity_id());
+            }
+            right_panel_was_open = right_panel_open;
         })
         .detach();
+    }
+
+    fn request_sidebar_index_if_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.desktop_services {
+            self.sidebar_inputs = None;
+        } else {
+            if self.sidebar_inputs.as_ref().is_some_and(|inputs| inputs.matches(self)) {
+                return;
+            }
+            // SidebarRequest keys remote rows by ID and revision. Force a new
+            // index if a connection was replaced, renamed, or relocalized.
+            if self.sidebar_inputs.as_ref().is_some_and(|inputs| !inputs.same_remote_sources(self)) {
+                self.sidebar_request = None;
+            }
+            self.sidebar_inputs = Some(SidebarInputs::capture(self));
+        }
+        self.request_sidebar_index(cx);
     }
 
     pub(super) fn window_widths(&self, window: &Window) -> WindowWidths {
@@ -191,7 +320,7 @@ impl RootView {
         field: Option<InputField>,
         cx: &Context<Self>,
     ) -> gpui::EntityId {
-        if field == Some(InputField::Composer) && self.focus == Focus::Composer {
+        if matches!(field, Some(InputField::Composer | InputField::Model)) && self.focus == Focus::Composer {
             if let Some(views) = &self.window_regions {
                 return views.composer.entity_id();
             }
@@ -211,6 +340,14 @@ impl RootView {
             .filter(|_| !self.displaying_hermes() || self.hermes.can_compose())
         {
             App::notify(cx, views.composer.entity_id());
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn notify_sidebar(&self, cx: &mut Context<Self>) {
+        if let Some(views) = &self.window_regions {
+            App::notify(cx, views.sidebar.entity_id());
         } else {
             cx.notify();
         }
@@ -254,5 +391,71 @@ impl RootView {
                 cx,
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_snapshot_detects_content_changes_and_snooze_expiry() {
+        let row = test_session("sidebar-input", "A", TurnStatus::Completed);
+        let key = ThreadKey::of(&row);
+        let mut root = RootView::with_sessions(vec![row]);
+        let meta = root.sidebar.store.threads.entry(key.clone()).or_default();
+        meta.placement = threads::Placement::Snoozed { until: 110 };
+        root.sidebar.now_ms = 100;
+        let inputs = SidebarInputs::capture(&root);
+
+        root.composer.set_draft("編集中");
+        root.sidebar.now_ms = 109;
+        assert!(inputs.matches(&root));
+        root.sidebar_filter.text = "検索".into();
+        assert!(!inputs.matches(&root));
+        root.sidebar_filter.text.clear();
+        root.unread.revision += 1;
+        assert!(!inputs.matches(&root));
+        root.unread.revision -= 1;
+        root.sidebar.now_ms = 110;
+        assert!(!inputs.matches(&root));
+        root.sidebar.now_ms = 109;
+        root.sidebar.store.threads.get_mut(&key).unwrap().title = Some("B".into());
+        assert!(!inputs.matches(&root));
+    }
+
+    #[gpui::test]
+    fn send_jobs_wake_without_waiting_for_a_tick(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let view = cx.new(|_| RootView::with_sessions(Vec::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        view.update(cx, |root, cx| {
+            root.init_window_regions(cx);
+            let local_count = count.clone();
+            root.local_jobs.push(("test.start", Box::new(move || {
+                local_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(|_| Ok(())))
+            })));
+            let manual_count = count.clone();
+            root.manual_jobs.push_back(("test.steer", Box::new(move || {
+                manual_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(|_| Ok(())))
+            })));
+            let remote_count = count.clone();
+            root.composer.set_draft("送信");
+            root.queue_remote_composer(None, false, None, move || {
+                remote_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(|_| Ok(())))
+            }).unwrap();
+            root.wake_send_jobs(RootView::drive_local_jobs);
+            root.wake_send_jobs(RootView::drive_manual_jobs);
+            root.wake_send_jobs(RootView::drive_remote_job);
+        });
+        cx.run_until_parked();
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        view.read_with(cx, |root, _| {
+            assert!(!root.remote_busy && !root.manual_job_busy);
+        });
     }
 }

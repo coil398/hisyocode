@@ -1,8 +1,9 @@
 //! 会話本文は自前イベント履歴から復元する。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -49,14 +50,28 @@ pub fn meta_path(base: &Path, thread_id: &str) -> Result<PathBuf, &'static str> 
 
 pub fn save_meta(base: &Path, meta: &ThreadMeta) -> Result<(), String> {
     let path = meta_path(base, &meta.thread_id).map_err(|e| e.to_string())?;
+    let mut touched = TOUCHED_META.lock().unwrap_or_else(|err| err.into_inner());
+    write_meta(&path, meta)?;
+    touched.remove(&path);
+    Ok(())
+}
+
+fn write_meta(path: &Path, meta: &ThreadMeta) -> Result<(), String> {
     let dir = path.parent().ok_or_else(|| "meta dir missing".to_string())?;
     events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
-    events::save_atomic(dir, &path, &bytes).map_err(|e| e.to_string())
+    events::save_atomic(dir, path, &bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+thread_local! {
+    static META_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub fn load_meta(base: &Path, thread_id: &str) -> Option<ThreadMeta> {
     let path = meta_path(base, thread_id).ok()?;
+    #[cfg(test)]
+    META_READS.set(META_READS.get() + 1);
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -1957,7 +1972,7 @@ pub fn truncate_before(base: &Path, thread_id: &str, before_turn_id: &str) -> Re
     Ok((records.len() - keep.len()) as u32)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetaHint {
     pub side_session: bool,
     pub account_profile: Option<String>,
@@ -1970,6 +1985,10 @@ pub struct MetaHint {
     pub title: Option<String>,
 }
 
+const TOUCHED_META_LIMIT: usize = 512;
+static TOUCHED_META: LazyLock<Mutex<HashMap<PathBuf, Option<MetaHint>>>> =
+    LazyLock::new(Mutex::default);
+
 pub fn persist(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> Result<(), String> {
     let meta = touch_meta(base, event, hint);
     append(base, event)?;
@@ -1977,23 +1996,14 @@ pub fn persist(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> Res
 }
 
 pub fn touch_meta(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> Result<(), String> {
-    // A failed launch or turn can be the only record carrying the thread's hint.
-    let carries_meta = match &event.event {
-        AgentEvent::Started { .. } | AgentEvent::Title { .. } | AgentEvent::TurnReverted { .. } => true,
-        AgentEvent::Error { .. } | AgentEvent::Exited { .. }
-        | AgentEvent::TurnCompleted { outcome: TurnOutcome::Failed { .. }, .. } => hint.is_some(),
-        AgentEvent::GoalUpdated { .. } | AgentEvent::GoalCleared | AgentEvent::AvailableCommands { .. }
-        | AgentEvent::Status { .. } | AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
-        | AgentEvent::Item { .. } | AgentEvent::Subagent { .. } | AgentEvent::OutputPreviews { .. }
-        | AgentEvent::OutputImages { .. } | AgentEvent::Attachment { .. } | AgentEvent::Delta { .. }
-        | AgentEvent::ApprovalReview { .. } | AgentEvent::GuardianWarning { .. }
-        | AgentEvent::Approval { .. } | AgentEvent::ApprovalResolved { .. } | AgentEvent::Usage { .. }
-        | AgentEvent::ReportedUsage { .. } | AgentEvent::ContextWindow { .. }
-        | AgentEvent::ContextCompacted { .. } | AgentEvent::AutoCompactionStarted { .. }
-        | AgentEvent::CacheCompactionStarted | AgentEvent::RateLimits { .. }
-        | AgentEvent::Warning { .. } => false,
-    };
-    if !carries_meta {
+    let path = meta_path(base, &event.thread_id.0).map_err(|e| e.to_string())?;
+    let updates_meta = matches!(
+        &event.event,
+        AgentEvent::Started { .. } | AgentEvent::Title { .. } | AgentEvent::TurnReverted { .. }
+    );
+    // Keep the cache in step with the disk write and with explicit save_meta calls.
+    let mut touched = TOUCHED_META.lock().unwrap_or_else(|err| err.into_inner());
+    if !updates_meta && touched.get(&path).is_some_and(|saved| saved.as_ref() == hint) {
         return Ok(());
     }
     let previous = load_meta(base, &event.thread_id.0);
@@ -2059,10 +2069,14 @@ pub fn touch_meta(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> 
         }
         _ => {}
     }
-    if previous.as_ref() == Some(&meta) {
-        return Ok(());
+    if previous.as_ref() != Some(&meta) {
+        write_meta(&path, &meta)?;
     }
-    save_meta(base, &meta)
+    if touched.len() >= TOUCHED_META_LIMIT && !touched.contains_key(&path) {
+        touched.clear();
+    }
+    touched.insert(path, hint.cloned());
+    Ok(())
 }
 
 /// スキャン結果に、自前履歴があるスレッドを足す／上書きする。
@@ -2278,28 +2292,63 @@ mod tests {
     }
 
     #[test]
-    fn stream_events_leave_meta_alone_and_title_reads_an_external_edit() {
+    fn completed_turn_saves_its_first_hint_and_deltas_skip_meta_reads() {
+        let base = tempfile::tempdir().unwrap();
+        let completed = ev(1, AgentEvent::TurnCompleted {
+            turn_id: "turn".into(),
+            outcome: TurnOutcome::Completed,
+        });
+        let hint = MetaHint {
+            agent: "claude".into(),
+            title: Some("launch marker".into()),
+            native_session_id: Some("native".into()),
+            ..Default::default()
+        };
+        persist(base.path(), &completed, Some(&hint)).unwrap();
+        let meta = load_meta(base.path(), &completed.thread_id.0).unwrap();
+        assert_eq!(meta.agent, hint.agent);
+        assert_eq!(meta.title, hint.title);
+        assert_eq!(meta.native_session_id, hint.native_session_id);
+
+        let reads = META_READS.get();
+        for seq in 2..=17 {
+            let delta = ev(seq, AgentEvent::Delta {
+                turn_id: "turn".into(),
+                item_id: "text".into(),
+                stream: DeltaStream::Message,
+                text: "hello".into(),
+            });
+            persist(base.path(), &delta, Some(&hint)).unwrap();
+        }
+        assert_eq!(META_READS.get(), reads);
+    }
+
+    #[test]
+    fn changed_stream_hint_and_title_merge_with_disk_meta() {
         let base = tempfile::tempdir().unwrap();
         let path = base.path();
         let hint = MetaHint { agent: "claude".into(), ..Default::default() };
-        let delta = ev(1, AgentEvent::Delta {
+        let started = ev(1, AgentEvent::Started { native_session_id: "native".into(), model: "model".into() });
+        persist(path, &started, Some(&hint)).unwrap();
+        let delta = ev(2, AgentEvent::Delta {
             turn_id: "turn".into(), item_id: "text".into(), stream: DeltaStream::Message, text: "hello".into(),
         });
-        persist(path, &delta, Some(&hint)).unwrap();
-        assert!(!meta_path(path, &delta.thread_id.0).unwrap().exists());
-
-        let started = ev(2, AgentEvent::Started { native_session_id: "native".into(), model: "model".into() });
-        persist(path, &started, Some(&hint)).unwrap();
-        let mut meta = load_meta(path, &delta.thread_id.0).unwrap();
-        meta.cwd = Some("/external".into());
-        let meta_path = meta_path(path, &delta.thread_id.0).unwrap();
-        let external = serde_json::to_string(&meta).unwrap();
-        fs::write(&meta_path, &external).unwrap();
         let stream_hint = MetaHint { cwd: Some("/stream".into()), ..hint };
         persist(path, &delta, Some(&stream_hint)).unwrap();
-        assert_eq!(fs::read_to_string(&meta_path).unwrap(), external);
+        let mut meta = load_meta(path, &delta.thread_id.0).unwrap();
+        assert_eq!(meta.cwd, stream_hint.cwd);
+
+        meta.cwd = Some("/saved".into());
+        save_meta(path, &meta).unwrap();
+        persist(path, &delta, Some(&stream_hint)).unwrap();
+        meta.cwd.clone_from(&stream_hint.cwd);
+        assert_eq!(load_meta(path, &delta.thread_id.0), Some(meta.clone()));
+
+        meta.parent = Some("external-parent".into());
+        let meta_path = meta_path(path, &delta.thread_id.0).unwrap();
+        fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
         let titled = ev(3, AgentEvent::Title { title: "new title".into() });
-        persist(path, &titled, None).unwrap();
+        persist(path, &titled, Some(&stream_hint)).unwrap();
         meta.title = Some("new title".into());
         assert_eq!(load_meta(path, &delta.thread_id.0), Some(meta));
     }

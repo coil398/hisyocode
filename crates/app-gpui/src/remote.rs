@@ -33,7 +33,7 @@ use hisyocode_server::terminal_tunnel::RemoteShell;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use crate::live::{AgentClient, LivePanel};
+use crate::live::{AgentClient, CACHE_COMPACTION_HISTORY_CHANGED, CacheCompactionProgress, LivePanel};
 use crate::root::TurnProgress;
 
 const MAX_RPC_RESPONSE: u64 = 32 * 1024 * 1024;
@@ -253,6 +253,44 @@ mod tests {
         AgentEvent, ApprovalKind, DeltaStream, RateLimitSnapshot, SessionStatus, TurnOutcome,
     };
     use hisyocode_core::session::{ReportedUsage, TokenUsage};
+
+    #[test]
+    fn remote_cache_compaction_with_truncated_history_still_sends_the_prompt() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let agent = RemoteAgent::new(format!("http://{}", listener.local_addr().unwrap()), "test");
+        let thread_name = "remote-claude";
+        let thread = ThreadId(thread_name.into());
+        let started = AgentEventsResult::Window(EventWindow {
+            events: vec![ThreadEvent {
+                thread_id: thread.clone(), seq: 8, at_ms: 1,
+                event: AgentEvent::TurnStarted { turn_id: "compact".into() },
+            }],
+            truncated: false,
+        });
+        let replaced = AgentEventsResult::Window(EventWindow { events: Vec::new(), truncated: true });
+        let expected = [
+            ("agent.compactAfterCacheExpiry", json!({"threadId": thread, "idleCutoffMs": 40}), json!({"cursor": 7})),
+            ("agent.eventsBatch", json!({"threads": [{"threadId": thread, "sinceSeq": 7}]}), json!({(thread_name): started})),
+            ("agent.eventsBatch", json!({"threads": [{"threadId": thread, "sinceSeq": 8}]}), json!({(thread_name): replaced})),
+            ("agent.sendPrompt", json!({"threadId": thread, "parts": [{"type": "text", "text": "続きの質問"}]}), json!({})),
+        ];
+        let server = std::thread::spawn(move || {
+            for (method, body, result) in expected {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let request = hisyocode_server::http::read_request(&mut stream).unwrap();
+                let rpc: hisyocode_server::RpcRequest = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(rpc.method, method);
+                assert_eq!(rpc.body, body);
+                let reply = json!({"id": rpc.id, "body": result}).to_string();
+                hisyocode_server::http::write_response(&mut stream, 200, "OK", "application/json", reply.as_bytes()).unwrap();
+            }
+        });
+
+        let result = LivePanel::send_existing_input(&agent, &thread, "続きの質問", &[], &Default::default(), Some(40), None);
+        assert_eq!(result, Ok(Some(format!("圧縮できませんでした（{CACHE_COMPACTION_HISTORY_CHANGED}）"))));
+        server.join().unwrap();
+    }
 
     #[test]
     fn remote_ssh_command_uses_alias_config_and_requires_forward_setup() {
@@ -2217,6 +2255,22 @@ impl AgentClient for RemoteAgent {
             self.call("agent.compactAfterCacheExpiry", json!({"threadId": id.0, "idleCutoffMs": idle_cutoff_ms}))?;
         Ok(start.cursor)
     }
+
+    fn wait_for_cache_compaction(&self, thread: &ThreadId, cursor: u64) -> Result<&'static str, String> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(300);
+        let mut progress = CacheCompactionProgress::new(cursor);
+        loop {
+            let window = self.events_since(thread, progress.cursor)?;
+            if window.truncated {
+                return Err(CACHE_COMPACTION_HISTORY_CHANGED.into());
+            }
+            if let Some(outcome) = window.events.into_iter().find_map(|event| progress.observe(event)) {
+                return outcome;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     fn revert(&self, id: &ThreadId, before_turn_id: &str) -> Result<(), String> {
         self.call::<Value>("agent.revert", json!({"threadId":id.0,"beforeTurnId":before_turn_id}))
             .map(|_| ())

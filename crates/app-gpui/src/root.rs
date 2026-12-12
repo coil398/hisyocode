@@ -717,6 +717,7 @@ pub struct RootView {
     turn_spinner: Option<TurnSpinner>,
     live_durations: Option<live_duration::LiveDurations>,
     window_regions: Option<WindowRegions>,
+    sidebar_inputs: Option<root_regions::SidebarInputs>,
     sidebar_layout_cache: Option<Rc<SidebarIndex>>,
     sidebar_order_saving: bool,
     sidebar_request: Option<Arc<SidebarRequest>>,
@@ -762,6 +763,7 @@ pub struct RootView {
     pub(crate) hermes: hermes::HermesPanel,
     pub(crate) plugins: plugins_ui::PluginsPanel,
     remote_job: Option<RemoteJob>,
+    send_job_context: Option<(gpui::WeakEntity<Self>, gpui::AsyncApp)>,
     pub(crate) archived_worktrees: BTreeMap<String, ArchivedWorktree>,
     archived_worktree_previews: BTreeMap<ThreadKey, std::path::PathBuf>,
     worktree_checks: (mpsc::Sender<WorktreeCheck>, mpsc::Receiver<WorktreeCheck>),
@@ -1205,6 +1207,7 @@ impl RootView {
             hermes: hermes::HermesPanel::new(),
             plugins: plugins_ui::PluginsPanel::new(),
             remote_job: None,
+            send_job_context: None,
             archived_worktrees: BTreeMap::new(),
             archived_worktree_previews: BTreeMap::new(),
             worktree_checks: mpsc::channel(),
@@ -1315,6 +1318,7 @@ impl RootView {
             detail_list_key: None,
             detail_list_drawn: None,
             window_regions: None,
+            sidebar_inputs: None,
             sidebar_layout_cache: None,
             sidebar_order_saving: false,
             sidebar_request: None,
@@ -4032,7 +4036,7 @@ impl RootView {
             let options = self.composer_turn_options();
             let selected = self.displayed_key();
             let cutoff = self.cache_compact_cutoff(remote.session(&thread), &text);
-            return self.queue_thread_remote(selected.clone(), move || {
+            self.queue_thread_remote(selected.clone(), move || {
                 let compact_error = LivePanel::send_existing_input(&agent, &thread, &text, &[], &options, cutoff, None)?;
                 Ok(Box::new(move |root| {
                     if let Some(key) = &selected {
@@ -4047,7 +4051,9 @@ impl RootView {
                     }
                     Ok(())
                 }))
-            });
+            })?;
+            self.wake_send_jobs(Self::drive_remote_job);
+            return Ok(());
         }
 
         let key = self.selected_key().ok_or("この会話には送信できません")?;
@@ -4305,7 +4311,9 @@ impl RootView {
                 root.fill.announce(hisyocode_core::announce::sent());
             }
             Ok(())
-        })
+        })?;
+        self.wake_send_jobs(Self::drive_manual_jobs);
+        Ok(())
     }
 
     fn schedule_local_send(
@@ -5633,8 +5641,10 @@ impl RootView {
         };
         if independent {
             self.local_jobs.push(("conversation.remote.send", Box::new(send)));
+            self.wake_send_jobs(Self::drive_local_jobs);
         } else {
             self.queue_remote(send)?;
+            self.wake_send_jobs(Self::drive_remote_job);
         }
         Ok(())
     }
@@ -5876,6 +5886,16 @@ impl RootView {
         }
     }
 
+    fn wake_send_jobs(&self, drive: fn(&mut Self, &mut Context<Self>)) {
+        let Some((root, cx)) = &self.send_job_context else { return };
+        let root = root.clone();
+        // Command handlers can enqueue without a Context. Drive after the
+        // current entity update so all of the command's UI state is in place.
+        cx.spawn(async move |cx| {
+            let _ = root.update(cx, drive);
+        }).detach();
+    }
+
     fn queue_remote(&mut self, job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static) -> Result<(), String> {
         if self.remote_busy {
             return Err("他の PC と通信中".into());
@@ -5896,7 +5916,7 @@ impl RootView {
         }))
     }
 
-    fn drive_remotes(&mut self, started: std::time::Instant, cx: &mut Context<Self>) {
+    fn drive_remote_job(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.remote_job.take() {
             cx.spawn(async move |this, cx| {
                 let result = cx.background_executor().spawn(async move { job() }).await;
@@ -5911,6 +5931,10 @@ impl RootView {
                 });
             }).detach();
         }
+    }
+
+    fn drive_remotes(&mut self, started: std::time::Instant, cx: &mut Context<Self>) {
+        self.drive_remote_job(cx);
         let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
         let model_remote = self.composer_model_remote_id()
             .or_else(|| self.fanout_model_remote_id()).map(str::to_string);
@@ -8375,6 +8399,7 @@ impl RootView {
         }, move |root, (detail, restored, files_requested)| {
             if let Some((detail, index)) = detail.zip(root.list.index_of(&key)) {
                 root.list.sessions[index] = detail.clone();
+                root.list.sidebar_revision += 1;
                 root.list.set_detail(detail);
             }
             if files_requested {
@@ -13455,14 +13480,14 @@ impl Render for RootView {
                     div().id("right-panel-more-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.right_panel.overflow_open = false;
-                            cx.notify();
+                            this.notify_right_panel(cx);
                         })),
                 ))
                 .when(self.sidebar_menu.is_some(), |root| root.child(
                     div().id("sidebar-menu-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.sidebar_menu = None;
-                            cx.notify();
+                            this.notify_sidebar(cx);
                         })),
                 ))
                 .when(self.project_git.picker && self.new_thread.open, |root| root.child(
@@ -13484,7 +13509,7 @@ impl Render for RootView {
                     div().id("composer-popup-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.focus_composer();
-                            cx.notify();
+                            this.notify_composer(cx);
                         })),
                 ))
             })

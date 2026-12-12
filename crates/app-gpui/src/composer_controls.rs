@@ -1585,7 +1585,9 @@ impl RootView {
                     if root.picker.model_source.as_ref() == Some(&source) {
                         root.picker.model_source = None;
                         root.picker.model_job = None;
-                        cx.notify();
+                            if root.composer_menu == Some(ComposerMenu::Model) {
+                                root.notify_composer(cx);
+                            }
                     }
                     return;
                 }
@@ -1609,7 +1611,7 @@ impl RootView {
                 if std::mem::take(&mut root.picker.focus_effort_pending) {
                     root.focus_model_effort(&rows);
                 }
-                cx.notify();
+                root.notify_composer(cx);
             });
         }));
     }
@@ -2716,6 +2718,7 @@ impl RootView {
             })?;
             self.fresh_starting = true;
             self.remember_fresh_folder();
+            self.wake_send_jobs(Self::drive_remote_job);
             return Ok(());
         }
         let worktree = if self.fresh_worktree() {
@@ -2890,6 +2893,7 @@ impl RootView {
         };
         if self.desktop_services {
             self.local_jobs.push(("supervisor.start", Box::new(job)));
+            self.wake_send_jobs(Self::drive_local_jobs);
             Ok(())
         } else {
             job()?(self)

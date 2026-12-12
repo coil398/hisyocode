@@ -1282,7 +1282,7 @@ impl RootView {
             busy || state.flow.agent_ran(&branches.root) || !state.flow.is_baselined(&branches.root)
         });
         let with_diff = diff_open || tracking;
-        let interval = if with_diff || state.picker { Duration::from_secs(3) } else { Duration::from_secs(10) };
+        let interval = if diff_open || state.picker { Duration::from_secs(3) } else { Duration::from_secs(10) };
         let timed = state.last_read.is_none_or(|last| last.elapsed() >= interval);
         let wanted = diff_open && state.files.is_none()
             && (state.last_read.is_none() || state.branches.is_some());
@@ -1345,15 +1345,15 @@ impl RootView {
                         (None, with_diff.then_some(Err(error)))
                     }
                 };
-                let flow = match &project {
-                    ProjectTarget::Local(project) if diff_open && branches.is_some() => git_flow::state(project)
-                        .inspect_err(|error| hisyocode_core::dlog::err("git_flow.state", error)).ok(),
-                    _ => None,
-                };
-                let staged_count = match &project {
-                    ProjectTarget::Local(project) if diff_open && branches.is_some() => project_git::staged_file_count(project)
-                        .inspect_err(|error| hisyocode_core::dlog::err("project_git.staged_count", error)).ok(),
-                    _ => None,
+                let (flow, staged_count) = match &project {
+                    ProjectTarget::Local(project) if diff_open && branches.is_some() => std::thread::scope(|scope| {
+                        let staged = scope.spawn(|| project_git::staged_file_count(project)
+                            .inspect_err(|error| hisyocode_core::dlog::err("project_git.staged_count", error)).ok());
+                        let flow = git_flow::state(project)
+                            .inspect_err(|error| hisyocode_core::dlog::err("git_flow.state", error)).ok();
+                        (flow, staged.join().unwrap())
+                    }),
+                    _ => (None, None),
                 };
                 // 閉じているパネルでは新規ファイルの本文を開くまで読まないので、記録のために読む。
                 let mut tracked = Vec::new();
@@ -1461,8 +1461,10 @@ impl RootView {
                     }
                     state.watcher = watcher;
                 }
-                if diff_open || branches_changed {
+                if branches_changed || watch_diff {
                     cx.notify();
+                } else if diff_open {
+                    root.notify_right_panel(cx);
                 }
             });
         }).detach();
@@ -2873,6 +2875,47 @@ mod tests {
         let mut session = super::super::tests::session(id, "差分", TurnStatus::Completed);
         session.cwd = Some(cwd.to_owned());
         session
+    }
+
+    #[gpui::test]
+    fn project_git_tracking_uses_closed_interval_and_honors_dirty(cx: &mut gpui::TestAppContext) {
+        let (_dir, cwd) = git_fixture();
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![fixture_session(&cwd, "poll-interval")]);
+            root.list.select(0);
+            root.sync_diff_project_target();
+            let project = ProjectDirectory::new(&cwd, Default::default()).unwrap();
+            let branches = project_git::branches(&project).unwrap().unwrap();
+            root.project_git.flow.mark_baselined(&branches.root);
+            root.project_git.flow.set_agent_prev(&branches.root, true);
+            root.project_git.branches = Some(branches);
+            root
+        });
+        for (open, picker, dirty, elapsed, expected) in [
+            (false, false, false, 4, false),
+            (false, false, false, 10, true),
+            (false, false, true, 0, true),
+            (false, true, false, 2, false),
+            (false, true, false, 3, true),
+            (true, false, false, 2, false),
+            (true, false, false, 3, true),
+        ] {
+            view.update(cx, |root, cx| {
+                if open {
+                    root.show_panel_tab(PanelTab::Diff);
+                    root.project_git.files = Some(Ok(Vec::new()));
+                }
+                let state = &mut root.project_git;
+                let branch = &state.branches.as_ref().unwrap().root;
+                state.flow.set_agent_prev(branch, true);
+                state.picker = picker;
+                state.dirty = dirty;
+                state.last_read = Some(Instant::now() - Duration::from_secs(elapsed));
+                root.sync_project_git(cx);
+                assert_eq!(root.project_git.reading, expected, "open={open} picker={picker} dirty={dirty} elapsed={elapsed}");
+            });
+            cx.run_until_parked();
+        }
     }
 
     fn click_diff(cx: &mut gpui::VisualTestContext, selector: &'static str) {

@@ -4,8 +4,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{SharedString, div, px};
@@ -13,39 +13,53 @@ use hisyocode_core::agent::location::{list_location_choices, HostOs, Location};
 use hisyocode_core::agent::{parse_slash, PromptPart, SlashOp,
     Adapter, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, AgyAdapter, ClaudeAdapter,
     CodexAdapter, EventWindow, FakeAdapter, GrokAdapter, FakeScript, OpenCodeAdapter, ProviderId, ProviderInfo,
-    McpServerStatus, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome, UsageState,
+    McpServerStatus, SessionStatus, StartParams, Supervisor, ThreadEvent, ThreadId, ThreadInfo, TurnOutcome, UsageState,
 };
 use hisyocode_core::session::{PermissionMode, SessionId};
 use hisyocode_core::session::{ContextWindow, TokenUsage};
 
-fn wait_for_cache_compaction(
-    client: &dyn AgentClient, thread: &ThreadId, idle_cutoff_ms: u64,
-) -> Result<&'static str, String> {
-    let Some(mut cursor) = client.compact_after_cache_expiry(thread, idle_cutoff_ms)? else {
-        return Ok("skipped or rejected");
-    };
-    let mut turn = None;
-    let mut error_reported = false;
-    loop {
-        for event in client.events_since(thread, cursor)?.events {
-            cursor = event.seq;
-            match event.event {
-                AgentEvent::TurnStarted { turn_id } if turn.is_none() => turn = Some(turn_id),
-                AgentEvent::TurnCompleted { turn_id, outcome } if turn.as_ref() == Some(&turn_id) => {
-                    return match outcome {
-                        TurnOutcome::Completed => Ok("completed"),
-                        // The provider's failure already appears in the transcript.
-                        TurnOutcome::Failed { .. } => Ok("failed"),
-                        TurnOutcome::Interrupted => Err("圧縮が中断されました".into()),
-                    };
-                }
-                AgentEvent::Error { .. } => error_reported = true,
-                AgentEvent::Exited { .. } if error_reported => return Ok("exited"),
-                AgentEvent::Exited { .. } => return Err("プロバイダーが終了しました".into()),
-                _ => {}
-            }
+pub(super) const CACHE_COMPACTION_HISTORY_CHANGED: &str = "履歴が更新されたため圧縮の完了を確認できませんでした";
+
+pub(super) struct CacheCompactionProgress {
+    pub(super) cursor: u64,
+    turn: Option<String>,
+    error_reported: bool,
+}
+
+impl CacheCompactionProgress {
+    pub(super) fn new(cursor: u64) -> Self {
+        Self { cursor, turn: None, error_reported: false }
+    }
+
+    pub(super) fn observe(&mut self, event: ThreadEvent) -> Option<Result<&'static str, String>> {
+        if event.seq <= self.cursor {
+            return None;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        self.cursor = event.seq;
+        match event.event {
+            AgentEvent::TurnStarted { turn_id } if self.turn.is_none() => {
+                self.turn = Some(turn_id);
+                None
+            }
+            AgentEvent::TurnCompleted { turn_id, outcome } if self.turn.as_ref() == Some(&turn_id) => {
+                Some(match outcome {
+                    TurnOutcome::Completed => Ok("completed"),
+                    TurnOutcome::Failed { message } => {
+                        // The transcript already shows the provider's failure.
+                        hisyocode_core::dlog::err("agent.cache_compact", &format!("thread={} {message}", event.thread_id.0));
+                        Ok("failed")
+                    }
+                    TurnOutcome::Interrupted => Err("圧縮が中断されました".into()),
+                })
+            }
+            AgentEvent::Error { .. } => {
+                self.error_reported = true;
+                None
+            }
+            AgentEvent::Exited { .. } if self.error_reported => Some(Ok("exited")),
+            AgentEvent::Exited { .. } => Some(Err("プロバイダーが終了しました".into())),
+            _ => None,
+        }
     }
 }
 
@@ -82,6 +96,7 @@ pub trait AgentClient: Send + Sync {
     }
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn compact_after_cache_expiry(&self, thread_id: &ThreadId, idle_cutoff_ms: u64) -> Result<Option<u64>, String>;
+    fn wait_for_cache_compaction(&self, thread: &ThreadId, cursor: u64) -> Result<&'static str, String>;
     fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String>;
     fn set_name(&self, thread_id: &ThreadId, name: &str) -> Result<(), String>;
     fn clear(&self, thread_id: &ThreadId) -> Result<(), String>;
@@ -213,6 +228,40 @@ impl AgentClient for LocalAgent {
 
     fn compact_after_cache_expiry(&self, thread_id: &ThreadId, idle_cutoff_ms: u64) -> Result<Option<u64>, String> {
         self.supervisor.compact_after_cache_expiry(thread_id, idle_cutoff_ms).map_err(|err| err.to_string())
+    }
+
+    fn wait_for_cache_compaction(&self, thread: &ThreadId, cursor: u64) -> Result<&'static str, String> {
+        let (tx, rx) = mpsc::channel();
+        let observed = thread.clone();
+        let subscription = self.supervisor.subscribe(Arc::new(move |event| {
+            if event.thread_id == observed && event.seq > cursor && matches!(event.event,
+                AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Error { .. } | AgentEvent::Exited { .. })
+            {
+                let _ = tx.send(event.clone());
+            }
+        }));
+        let result = (|| {
+            let mut progress = CacheCompactionProgress::new(cursor);
+            // Subscribe first to cover events arriving while the initial window is read.
+            let window = self.supervisor.events_for_replay(thread, cursor).map_err(|err| err.to_string())?;
+            if window.truncated {
+                return Err(CACHE_COMPACTION_HISTORY_CHANGED.into());
+            }
+            if let Some(result) = window.events.into_iter()
+                .find_map(|event| progress.observe(event))
+            {
+                return result;
+            }
+            loop {
+                let event = rx.recv().map_err(|_| "圧縮の結果を受け取れません".to_string())?;
+                if let Some(result) = progress.observe(event) {
+                    return result;
+                }
+            }
+        })();
+        self.supervisor.unsubscribe(subscription);
+        result
     }
 
     fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String> {
@@ -758,13 +807,20 @@ impl LivePanel {
     ) -> Result<Option<String>, String> {
         let compact_error = if let Some(cutoff) = idle_cutoff_ms {
             let started = Instant::now();
-            let result = wait_for_cache_compaction(client, thread_id, cutoff);
+            let result = match client.compact_after_cache_expiry(thread_id, cutoff) {
+                Ok(Some(cursor)) => client.wait_for_cache_compaction(thread_id, cursor),
+                Ok(None) => Ok("skipped or rejected"),
+                Err(error) => Err(error),
+            };
             hisyocode_core::dlog::kv("agent.cache_compact.done", &[
                 ("thread", &thread_id.0),
                 ("elapsed_ms", &started.elapsed().as_millis().to_string()),
-                ("result", result.as_ref().map_or("failed", |result| result)),
+                ("result", result.as_deref().unwrap_or("failed")),
             ]);
-            result.err().map(|error| format!("圧縮できませんでした（{error}）"))
+            result.err().map(|error| {
+                hisyocode_core::dlog::err("agent.cache_compact", &format!("thread={} {error}", thread_id.0));
+                format!("圧縮できませんでした（{error}）")
+            })
         } else {
             None
         };
@@ -792,8 +848,8 @@ impl LivePanel {
         let repos = folders.load(&params.cwd, &params.location);
         hisyocode_core::checkpoint::save_for_turn_repos_in(
             home, &repos, &params.location, &SessionId(thread.0.clone()), || {
-                let session = hisyocode_core::event_replay::replay_with_supervisor(home, &thread.0, Some(&supervisor))?;
-                Ok(session.turns.last().map_or(0, |turn| turn.index.saturating_add(1)))
+                hisyocode_core::event_replay::next_turn_number(home, &thread.0)
+                    .map(|turn| turn.saturating_sub(1))
             },
         );
     }
@@ -1246,7 +1302,7 @@ impl Render for LivePanel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use hisyocode_core::agent::{FakeRule, RateLimitSnapshot, RateWindow};
+    use hisyocode_core::agent::{AgentError, Availability, Capabilities, FakeRule, Live, RateLimitSnapshot, RateWindow};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -1309,6 +1365,198 @@ pub(crate) mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    struct CompactionStarted {
+        events: mpsc::Sender<AgentEvent>,
+        resume: mpsc::Sender<()>,
+    }
+
+    struct CompactionAdapter {
+        compacting: mpsc::Sender<CompactionStarted>,
+        calls: mpsc::Sender<String>,
+    }
+
+    impl Adapter for CompactionAdapter {
+        fn id(&self) -> ProviderId { ProviderId("claude".into()) }
+        fn capabilities(&self) -> Capabilities { Capabilities::all() }
+        fn probe(&self) -> Availability { Availability::Ready { version: "test".into() } }
+        fn start(&self, _: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+            Ok(Box::new(CompactionLive {
+                compacting: self.compacting.clone(),
+                calls: self.calls.clone(),
+                events,
+            }))
+        }
+    }
+
+    struct CompactionLive {
+        compacting: mpsc::Sender<CompactionStarted>,
+        calls: mpsc::Sender<String>,
+        events: mpsc::Sender<AgentEvent>,
+    }
+
+    impl Live for CompactionLive {
+        fn native_session_id(&self) -> Option<String> { Some("native-cache-compaction".into()) }
+        fn steer(&self, _: &str) -> Result<(), AgentError> { unreachable!() }
+        fn respond(&self, _: &str, _: ApprovalDecision) -> Result<(), AgentError> { unreachable!() }
+        fn stop(&self) -> Result<(), AgentError> {
+            let _ = self.events.send(AgentEvent::Exited { code: Some(0) });
+            Ok(())
+        }
+        fn send(&self, text: &str) -> Result<(), AgentError> {
+            self.calls.send(text.into()).unwrap();
+            Ok(())
+        }
+        fn compact(&self) -> Result<(), AgentError> {
+            self.events.send(AgentEvent::TurnStarted { turn_id: "compact".into() }).unwrap();
+            let (resume, resumed) = mpsc::channel();
+            self.compacting.send(CompactionStarted { events: self.events.clone(), resume }).unwrap();
+            resumed.recv_timeout(Duration::from_secs(5)).expect("test releases compaction");
+            Ok(())
+        }
+        fn interrupt(&self) -> Result<(), AgentError> {
+            self.calls.send("interrupt".into()).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cache_compaction_completion_releases_the_prompt_and_saves_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let repo = project.join("secondary");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = hisyocode_core::sys::cmd("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            output.stdout
+        };
+        git(&["init"]);
+        std::fs::write(repo.join("baseline.txt"), "before send").unwrap();
+        hisyocode_core::project_repos::save(&project, &hisyocode_core::project_repos::ProjectRepos {
+            roots: vec!["secondary".into()], exclude: Vec::new(),
+        }).unwrap();
+        let (result, calls, thread) = send_after_compaction(&project, Some(temp.path()), [
+            AgentEvent::TurnCompleted { turn_id: "compact".into(), outcome: TurnOutcome::Completed },
+        ]);
+        assert_eq!(result, Ok(None));
+        assert_eq!(calls, ["続きの質問"]);
+        let git_ref = hisyocode_core::checkpoint::ref_name(&SessionId(thread.0), 0);
+        assert_eq!(git(&["show", &format!("{git_ref}:baseline.txt")]), b"before send");
+    }
+
+    #[test]
+    fn interrupted_cache_compaction_still_sends_the_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        let (result, calls, _) = send_after_compaction(temp.path(), None, [
+            AgentEvent::TurnCompleted { turn_id: "compact".into(), outcome: TurnOutcome::Interrupted },
+        ]);
+        assert_eq!(result, Ok(Some("圧縮できませんでした（圧縮が中断されました）".into())));
+        assert_eq!(calls, ["続きの質問"]);
+    }
+
+    #[test]
+    fn cache_compaction_history_changed_before_subscription_reports_error_and_sends_the_prompt() {
+        for clear in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let (calls, captured) = mpsc::channel();
+            let (compacting, started) = mpsc::channel();
+            let adapter = CompactionAdapter { compacting, calls };
+            let mut panel = LivePanel::new(Box::new(LocalAgent::new(vec![Arc::new(adapter)])));
+            panel.cwd = temp.path().display().to_string();
+            let thread_id = panel.start().unwrap();
+            let client = panel.client();
+            client.set_name(&thread_id, "圧縮前の履歴").unwrap();
+            let cursor = client.events_since(&thread_id, 0).unwrap().events.last().unwrap().seq;
+            let target = thread_id.clone();
+            let (done, result) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let result = LivePanel::send_existing_input(
+                    client.as_ref(), &target, "続きの質問", &[], &Default::default(), Some(0), None,
+                );
+                done.send(result).unwrap();
+            });
+
+            let CompactionStarted { events, resume } = started.recv_timeout(Duration::from_secs(2)).expect("compaction started");
+            let client = panel.client();
+            if clear {
+                client.clear(&thread_id).unwrap();
+                let window = client.events_since(&thread_id, cursor).unwrap();
+                assert!(window.events.is_empty() && !window.truncated);
+            } else {
+                let supervisor = client.supervisor_handle().unwrap();
+                let (idle, received) = mpsc::channel();
+                let subscription = supervisor.subscribe(Arc::new(move |event| {
+                    if matches!(event.event, AgentEvent::Status { status: hisyocode_core::agent::RunStatus::Idle }) {
+                        let _ = idle.send(());
+                    }
+                }));
+                for _ in 0..hisyocode_core::agent::EVENT_RING {
+                    events.send(AgentEvent::Warning { message: "ring fixture".into() }).unwrap();
+                }
+                events.send(AgentEvent::Status { status: hisyocode_core::agent::RunStatus::Idle }).unwrap();
+                received.recv_timeout(Duration::from_secs(2)).unwrap();
+                supervisor.unsubscribe(subscription);
+                assert!(client.events_since(&thread_id, cursor).unwrap().truncated);
+            }
+            resume.send(()).unwrap();
+
+            let result = result.recv_timeout(Duration::from_secs(2));
+            if result.is_err() {
+                let _ = client.stop(&thread_id);
+            }
+            worker.join().unwrap();
+            assert_eq!(result.expect("send after history change"), Ok(Some(format!(
+                "圧縮できませんでした（{CACHE_COMPACTION_HISTORY_CHANGED}）",
+            ))));
+            assert_eq!(captured.try_iter().collect::<Vec<_>>(), ["続きの質問"]);
+        }
+    }
+
+    #[test]
+    fn cache_compaction_error_then_exit_returns_the_send_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let (result, calls, _) = send_after_compaction(temp.path(), None, [
+            AgentEvent::Error { message: "圧縮中のエラー".into(), fatal: false },
+            AgentEvent::Exited { code: Some(1) },
+        ]);
+        assert_eq!(result, Err(AgentError::NotRunning.to_string()));
+        assert!(calls.is_empty());
+    }
+
+    fn send_after_compaction(
+        cwd: &Path, home: Option<&Path>, completion: impl IntoIterator<Item = AgentEvent>,
+    ) -> (Result<Option<String>, String>, Vec<String>, ThreadId) {
+        let (calls, captured) = mpsc::channel();
+        let (compacting, started) = mpsc::channel();
+        let adapter = CompactionAdapter { compacting, calls };
+        let mut panel = LivePanel::new(Box::new(LocalAgent::new(vec![Arc::new(adapter)])));
+        panel.cwd = cwd.display().to_string();
+        let thread_id = panel.start().unwrap();
+        let client = panel.client();
+        let target = thread_id.clone();
+        let home = home.map(Path::to_path_buf);
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let folders = crate::root::project_terminal::CheckpointFolders::default();
+            let result = LivePanel::send_existing_input(
+                client.as_ref(), &target, "続きの質問", &[], &Default::default(),
+                Some(0), home.as_deref().map(|home| (home, &folders)),
+            );
+            done.send(result).unwrap();
+        });
+
+        let CompactionStarted { events, resume } = started.recv_timeout(Duration::from_secs(2)).expect("compaction started");
+        resume.send(()).unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout));
+        assert!(captured.try_recv().is_err(), "send or interrupt during compaction");
+        for event in completion {
+            events.send(event).unwrap();
+        }
+        let result = result.recv_timeout(Duration::from_secs(2)).expect("send after compaction");
+        worker.join().unwrap();
+        (result, captured.try_iter().collect(), thread_id)
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::*;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use hisyocode_core::event_replay::{History, TurnStub};
@@ -337,6 +338,60 @@ impl HistoryStamp {
     }
 }
 
+struct PendingOwnedReplay {
+    id: String,
+    stamp: HistoryStamp,
+    previous: Option<(u64, u64)>,
+    history: Option<History>,
+}
+
+enum OwnedReplayResult {
+    Loaded(OwnedEntry, Vec<crate::fill::TurnEvent>),
+    Failed(Option<History>),
+}
+
+impl PendingOwnedReplay {
+    fn replay(
+        self, home: &Path, supervisor: Option<&hisyocode_core::agent::Supervisor>,
+        notice_since: Option<u64>, started: Instant,
+    ) -> (String, OwnedReplayResult) {
+        let Self { id, stamp, previous, history } = self;
+        let had_history = history.is_some();
+        let mut history = history.unwrap_or_else(|| History::new(home, &id));
+        let mut last_event = previous;
+        let mut notices = Vec::new();
+        if let Err(error) = history.refresh_observing(|event| {
+            let marker = (event.at_ms, event.seq);
+            last_event = last_event.max(Some(marker));
+            if notice_since.is_some_and(|since| previous.map_or(event.at_ms >= since, |prior| marker > prior)) {
+                if let Some(notice) = hisyocode_core::announce::TurnNotice::from_event(&event.event) {
+                    notices.push((marker, notice));
+                }
+            }
+        }) {
+            hisyocode_core::dlog::err("app.owned.read", &error);
+            return (id, OwnedReplayResult::Failed(had_history.then_some(history)));
+        }
+
+        let (mut summary, reconnectable) = session_list::finish_owned_thread(home, &id, history.summary(supervisor));
+        let key = ThreadKey::of(&summary);
+        let notices = notices.into_iter().map(|(marker, notice)| (key.clone(), marker, notice)).collect();
+        if summary.turns.len() > 1 {
+            summary.turns = summary.turns.pop().into_iter().collect();
+        }
+        (id, OwnedReplayResult::Loaded(OwnedEntry {
+            last_event,
+            activity: history.activity(),
+            title_input: history.title_input().clone(),
+            history: Some(history),
+            stamp,
+            summary,
+            reconnectable,
+            used: started,
+        }, notices))
+    }
+}
+
 impl OwnedWatcher {
     fn start(home: PathBuf, supervisor: Option<hisyocode_core::agent::Supervisor>) -> std::io::Result<Self> {
         let (finished, wake) = mpsc::sync_channel(1);
@@ -347,63 +402,90 @@ impl OwnedWatcher {
         let mut first = true;
         let started_at = super::unread::now_ms();
         let watcher = hisyocode_core::watch::start_owned(home.clone(), move || {
-            let started = std::time::Instant::now();
-            let mut cache = watched.lock().unwrap();
+            let started = Instant::now();
             let ids = hisyocode_core::event_replay::list_thread_ids(&home);
-            let previous = cache.entries.len();
-            cache.entries.retain(|id, _| ids.binary_search(id).is_ok());
+            let stamps: Vec<_> = ids.iter().map(|id| HistoryStamp::read(&home, id, supervisor.as_ref())).collect();
+            let (pending, deleted, selected) = {
+                let mut cache = watched.lock().unwrap();
+                let before = cache.entries.len();
+                cache.entries.retain(|id, _| ids.binary_search(id).is_ok());
+                let deleted = before - cache.entries.len();
+                let pending: Vec<_> = ids.into_iter().zip(stamps).filter_map(|(id, stamp)| {
+                    let old = cache.entries.get_mut(&id);
+                    if old.as_ref().is_some_and(|entry| entry.stamp == stamp) {
+                        return None;
+                    }
+                    let previous = old.as_ref().and_then(|entry| entry.last_event);
+                    let history = old.and_then(|entry| entry.history.take());
+                    Some(PendingOwnedReplay { id, stamp, previous, history })
+                }).collect();
+                (pending, deleted, cache.selected.clone())
+            };
+            let first_pass = std::mem::take(&mut first);
+            if pending.is_empty() && !first_pass && deleted == 0 {
+                return true;
+            }
+
+            let pending_count = pending.len();
+            let notice_since = (!first_pass).then_some(started_at);
+            let replay = |work: PendingOwnedReplay| work.replay(&home, supervisor.as_ref(), notice_since, started);
+            let results: Vec<_> = if pending_count < 4 {
+                pending.into_iter().map(replay).collect()
+            } else {
+                let worker_count = std::thread::available_parallelism().map_or(4, |n| n.get())
+                    .clamp(2, 6).min(pending_count);
+                let work: Vec<_> = pending.into_iter().map(|item| Mutex::new(Some(item))).collect();
+                let next = AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..worker_count).map(|_| scope.spawn(|| {
+                        let mut results = Vec::new();
+                        while let Some(slot) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let item = slot.lock().unwrap().take().unwrap();
+                            results.push(replay(item));
+                        }
+                        results
+                    })).collect();
+                    workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
+                })
+            };
+
+            let mut cache = watched.lock().unwrap();
+            let mut replaced = Vec::new();
             let mut replayed = 0;
             let mut notices = Vec::new();
-            for id in ids {
-                let stamp = HistoryStamp::read(&home, &id, supervisor.as_ref());
+            for (id, result) in results {
+                let deselect = selected.as_ref() == Some(&id) && cache.selected.as_ref() != Some(&id);
                 let old = cache.entries.get_mut(&id);
-                if old.as_ref().is_some_and(|entry| entry.stamp == stamp) {
-                    continue;
-                }
-                let previous = old.as_ref().and_then(|old| old.last_event);
-                let mut last_event = previous;
-                let mut thread_notices = Vec::new();
-                let mut entry = old.and_then(|old| old.history.take()).unwrap_or_else(|| History::new(&home, &id));
-                if let Err(error) = entry.refresh_observing(|event| {
-                    let marker = (event.at_ms, event.seq);
-                    last_event = last_event.max(Some(marker));
-                    if !first && previous.map_or(event.at_ms >= started_at, |previous| marker > previous) {
-                        if let Some(notice) = hisyocode_core::announce::TurnNotice::from_event(&event.event) {
-                            thread_notices.push((marker, notice));
+                match result {
+                    OwnedReplayResult::Loaded(mut entry, thread_notices) => {
+                        replayed += 1;
+                        notices.extend(thread_notices);
+                        if deselect {
+                            entry.history.as_mut().unwrap().deselect();
+                        }
+                        if let Some(old) = old {
+                            // The detail loader may have rebuilt and selected a history during replay.
+                            if old.history.is_some() {
+                                std::mem::swap(&mut entry.history, &mut old.history);
+                            }
+                            entry.used = entry.used.max(old.used);
+                        }
+                        replaced.extend(cache.entries.insert(id, entry));
+                    }
+                    OwnedReplayResult::Failed(history) => {
+                        if let (Some(old), Some(mut history)) = (old, history) {
+                            if old.history.is_none() {
+                                if deselect {
+                                    history.deselect();
+                                }
+                                old.history = Some(history);
+                            }
                         }
                     }
-                }) {
-                    hisyocode_core::dlog::err("app.owned.read", &error);
-                    if let Some(old) = cache.entries.get_mut(&id) {
-                        old.history = Some(entry);
-                    }
-                    continue;
-                }
-                replayed += 1;
-                let summary = entry.summary(supervisor.as_ref());
-                let (mut summary, reconnectable) = session_list::finish_owned_thread(&home, &id, summary);
-                let key = ThreadKey::of(&summary);
-                notices.extend(thread_notices.into_iter().map(|(marker, notice)| (key.clone(), marker, notice)));
-                if summary.turns.len() > 1 {
-                    summary.turns = summary.turns.pop().into_iter().collect();
-                }
-                cache.entries.insert(id, OwnedEntry {
-                    last_event,
-                    activity: entry.activity(),
-                    title_input: entry.title_input().clone(),
-                    history: Some(entry),
-                    stamp,
-                    summary,
-                    reconnectable,
-                    used: started,
-                });
-                if replayed % OWNED_HISTORY_CACHE == 0 {
-                    cache.trim(OWNED_HISTORY_CACHE);
                 }
             }
             cache.trim(OWNED_HISTORY_CACHE);
-            let changed = std::mem::take(&mut first) || replayed != 0 || previous != cache.entries.len();
-            if !changed {
+            if !first_pass && replayed == 0 && deleted == 0 {
                 return true;
             }
             let mut list = SessionList::new(Vec::with_capacity(cache.entries.len()));
@@ -421,9 +503,13 @@ impl OwnedWatcher {
                 }
                 list.push(entry.summary.clone());
             }
+            drop(cache);
+            drop(replaced);
             hisyocode_core::dlog::kv("app.owned.load", &[
                 ("n", &list.sessions.len().to_string()),
+                ("pending", &pending_count.to_string()),
                 ("replayed", &replayed.to_string()),
+                ("deleted", &deleted.to_string()),
                 ("ms", &started.elapsed().as_millis().to_string()),
             ]);
             let replaced = {
@@ -432,6 +518,9 @@ impl OwnedWatcher {
                     list.turn_notices = std::mem::take(&mut previous.turn_notices);
                 }
                 list.turn_notices.extend(notices);
+                list.turn_notices.sort_by(|(key_a, marker_a, _), (key_b, marker_b, _)| {
+                    (marker_a, key_a).cmp(&(marker_b, key_b))
+                });
                 published.replace(list)
             };
             drop(replaced);
@@ -2467,8 +2556,19 @@ impl RootView {
         Some(succeeded)
     }
 
-    // The receiver reports completion even if a worker panics before sending a result.
     pub(super) fn poll_agent_jobs(&mut self) -> bool {
+        let jobs_finished = self.collect_agent_jobs();
+        let controls = self.thread_controls.len();
+        let controls_finished = self.finish_thread_controls() || self.thread_controls.len() != controls;
+        let changed = jobs_finished || controls_finished;
+        if changed {
+            self.drive_background_queue();
+        }
+        changed
+    }
+
+    // The receiver reports completion even if a worker panics before sending a result.
+    fn collect_agent_jobs(&mut self) -> bool {
         self.recent_sent_prompts.retain(|_, sent| sent.at.elapsed() < super::DUPLICATE_QUEUE_WINDOW);
         let mut keys = self.sending_threads.keys().cloned().collect::<Vec<_>>();
         keys.extend(self.refresh.queue_sending.keys().cloned());
@@ -2591,30 +2691,31 @@ impl RootView {
     }
 
     pub(super) fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
-        let _span = ui_diagnostics::span("queue.flush");
-        let jobs_changed = self.poll_agent_jobs();
-        if self.update_auto_resumes(self.sidebar.now_ms) || jobs_changed {
+        // A poll that finished a job already drove the queue.
+        if self.poll_agent_jobs() || self.drive_background_queue() {
             cx.notify();
         }
+    }
+
+    fn drive_background_queue(&mut self) -> bool {
+        let _span = ui_diagnostics::span("queue.flush");
+        let mut changed = self.update_auto_resumes(self.sidebar.now_ms);
         self.refresh.queue_flush_skips.retain(|key, (id, _)| {
             self.queue.threads.get(key).and_then(|queue| queue.items.first())
                 .is_some_and(|item| &item.id == id)
         });
         if self.queue.threads.is_empty() {
-            return;
+            return changed;
         }
         let selected = self.queue_key();
         let mut keys = selected.iter().cloned().collect::<Vec<_>>();
         keys.extend(self.queue.threads.keys().filter(|key| Some(*key) != selected.as_ref()).cloned());
-        let mut notify = false;
         for key in keys {
             if !matches!(self.try_start_queue_send(&key), Ok(false)) {
-                notify = true;
+                changed = true;
             }
         }
-        if notify {
-            cx.notify();
-        }
+        changed
     }
 
     #[cfg(test)]
@@ -2823,7 +2924,8 @@ pub(super) fn wait_agent_jobs(root: &mut RootView) {
     while !root.sending_threads.is_empty() || !root.refresh.reconnecting.is_empty()
         || !root.refresh.queue_sending.is_empty()
     {
-        root.poll_agent_jobs();
+        // Tests can inspect completed jobs before explicitly driving the next queue item.
+        root.collect_agent_jobs();
         assert!(Instant::now() < deadline, "agent job did not finish");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -3088,6 +3190,51 @@ mod queue_tests {
 
     fn queued_root(status: TurnStatus) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
         queued_root_with(status, false)
+    }
+
+    #[test]
+    fn poll_agent_jobs_drives_the_next_queued_send_on_completion() {
+        for job in ["reconnect", "interrupt", "queued send", "composer send"] {
+            let (mut root, key, events) = queued_root(TurnStatus::Completed);
+            let thread = resume(&root);
+            match job {
+                "reconnect" => {
+                    let (done, completed) = mpsc::channel();
+                    root.refresh.reconnecting.insert(key.clone(), ThreadJob(completed));
+                    done.send(Ok(thread)).unwrap();
+                }
+                "interrupt" => {
+                    let (done, completed) = mpsc::channel();
+                    root.thread_controls.insert((thread.0, false), (None, completed));
+                    done.send(Ok(())).unwrap();
+                }
+                "queued send" => {
+                    let first = root.queue.enqueue(key.clone(), "previous prompt", 1).unwrap();
+                    let (done, completed) = mpsc::channel();
+                    root.refresh.queue_sending.insert(key.clone(), PendingQueueSend {
+                        item: first, job: ThreadJob(completed), pending: None,
+                    });
+                    done.send(Ok(QueueDelivery::Sent(None))).unwrap();
+                }
+                "composer send" => {
+                    let (done, completed) = mpsc::channel();
+                    root.sending_threads.insert(key.clone(), ComposerSend {
+                        job: ThreadJob(completed), draft: None, pending: None, open_new: false, diff_prompt: None,
+                    });
+                    done.send(Ok((super::super::AcceptedPrompt {
+                        text: "previous prompt".into(), at: Instant::now(),
+                    }, None))).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let next = root.queue.enqueue(key.clone(), MESSAGE, 2).unwrap();
+
+            assert!(root.poll_agent_jobs(), "{job}");
+            assert!(root.refresh.queue_item_sending(&next.id), "{job}");
+            wait_agent_jobs(&mut root);
+            assert!(root.queue.list(&key).is_empty(), "{job}");
+            expect_prompt(&events);
+        }
     }
 
     #[gpui::test]
@@ -3562,9 +3709,13 @@ mod queue_tests {
         root.dispatch_with_queue_action("queue.sendNow", Some(busy)).unwrap();
         expect_event(&events, |event| matches!(event,
             AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
-        wait_agent_jobs(&mut root);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !root.poll_agent_jobs() {
+            assert!(Instant::now() < deadline, "interrupt job did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(!root.queue.list(&key)[0].front);
-        assert!(root.try_start_queue_send(&key).unwrap());
+        assert!(root.refresh.queue_item_sending(&item.id));
         wait_agent_jobs(&mut root);
         assert!(root.queue.list(&key).is_empty());
         expect_prompt(&events);
@@ -4613,6 +4764,63 @@ mod owned_watch_tests {
         });
         drop(view);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn owned_watcher_replays_parallel_batches_and_publishes_updates_and_deletions() {
+        use hisyocode_core::agent::TurnOutcome;
+        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+
+        let home = tempfile::tempdir().unwrap();
+        let ids: Vec<_> = (0..8).map(|index| ThreadId(format!("h-parallel-{index}"))).collect();
+        let append = |id: &ThreadId, seq, at_ms, event| event_replay::append(home.path(), &ThreadEvent {
+            thread_id: id.clone(), seq, at_ms, event,
+        }).unwrap();
+        let start = |turn: &str| AgentEvent::TurnStarted { turn_id: turn.into() };
+        let finish = |turn: &str| AgentEvent::TurnCompleted { turn_id: turn.into(), outcome: TurnOutcome::Completed };
+        for id in ids.iter().rev() {
+            append(id, 1, 1, AgentEvent::Title { title: id.0.clone() });
+            append(id, 2, 2, start("first"));
+            append(id, 3, 3, finish("first"));
+            append(id, 4, 4, start("second"));
+        }
+
+        let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        let expected_rows: Vec<_> = ids.iter().map(|id| (id.0.clone(), Some(id.0.clone()))).collect();
+        let rows = |list: &SessionList| list.sessions.iter().map(|row| (row.id.0.clone(), row.title.clone())).collect::<Vec<_>>();
+        let initial = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(rows(&initial), expected_rows);
+        assert!(initial.turn_notices.is_empty());
+        assert!(initial.sessions.iter().all(|row| row.turns.len() == 1 && row.turns[0].status == TurnStatus::Interrupted));
+        let keys: Vec<_> = initial.sessions.iter().map(ThreadKey::of).collect();
+        assert_eq!(watcher.histories.lock().unwrap().entries.len(), 8);
+
+        for id in ids.iter().rev() {
+            append(id, 5, 5, finish("second"));
+        }
+        let mut notices = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let updated = loop {
+            let list = watcher.results.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            assert!(list.turn_notices.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            notices.extend(list.turn_notices.iter().cloned());
+            if list.sessions.iter().all(|row| row.turns[0].status == TurnStatus::Completed) {
+                break list;
+            }
+        };
+        assert_eq!(rows(&updated), expected_rows);
+        notices.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(notices, keys.into_iter().map(|key| (
+            key, (5, 5), TurnNotice::new(TurnNoticeKind::Completed, Some("second".into())),
+        )).collect::<Vec<_>>());
+
+        std::fs::remove_file(hisyocode_core::events::log_path(home.path(), &ids[3].0).unwrap()).unwrap();
+        let deleted = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut expected_rows = expected_rows;
+        expected_rows.remove(3);
+        assert_eq!(rows(&deleted), expected_rows);
+        assert!(deleted.turn_notices.is_empty());
+        assert!(!watcher.histories.lock().unwrap().entries.contains_key(&ids[3].0));
     }
 
     #[test]
