@@ -3,11 +3,60 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use crate::session::{CommandEnd, ToolOperation as Operation, Turn, TurnItem};
+use crate::session::{CommandEnd, ItemTime, Timestamp, ToolOperation as Operation, Turn, TurnItem};
 
 pub fn is_tool(item: &TurnItem) -> bool {
     matches!(item, TurnItem::Command { .. } | TurnItem::FileChange { .. }
         | TurnItem::McpCall { .. } | TurnItem::OtherTool { .. })
+}
+
+pub fn is_work_item(item: &TurnItem) -> bool {
+    is_tool(item) || matches!(item, TurnItem::Reasoning { .. } | TurnItem::OutputImages { tool: true, .. })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkLogTiming { None, Elapsed(String), RunningSince(Timestamp) }
+
+pub fn work_log_timing(turn: &Turn, range: Range<usize>) -> WorkLogTiming {
+    let end = range.end.min(turn.items.len());
+    let start = range.start.min(end);
+    let after = &turn.items[end..];
+    let is_work_boundary = |item: &TurnItem| matches!(item,
+        TurnItem::UserMessage { .. } | TurnItem::AssistantMessage { .. } | TurnItem::Notice { .. }
+        | TurnItem::ApprovalReview(_) | TurnItem::OutputPreviews { .. }
+        | TurnItem::OutputImages { tool: false, .. } | TurnItem::Error { .. }
+    ) || matches!(item, TurnItem::Hook(run) if run.continuation().is_some());
+    let closed_by_following = after.iter().any(|item| is_work_boundary(item) || is_work_item(item));
+    let running = turn.status.is_active() && turn.completed_at.is_none() && !closed_by_following;
+    let item_time = |index: usize| turn.item_times.get(&index).copied().or_else(|| {
+        let TurnItem::Command { context, .. } = &turn.items[index] else { return None };
+        let at = context.started_at?;
+        Some(ItemTime { started_at: at, updated_at: at })
+    });
+    let times: Vec<_> = (start..end).filter_map(item_time).collect();
+    let block_start = times.iter().map(|time| time.started_at).min();
+    let block_end = times.iter().map(|time| time.updated_at).max();
+    if let Some(started_at) = block_start {
+        if running { return WorkLogTiming::RunningSince(started_at); }
+        let mut finished_at = block_end.unwrap_or(started_at);
+        if closed_by_following {
+            if let Some(next_start) = (end..turn.items.len())
+                .find(|&i| is_work_boundary(&turn.items[i]) || is_work_item(&turn.items[i]))
+                .and_then(|i| item_time(i).map(|time| time.started_at))
+            { finished_at = finished_at.max(next_start); }
+        } else if let Some(completed_at) = turn.completed_at {
+            finished_at = finished_at.max(completed_at);
+        }
+        return WorkLogTiming::Elapsed(elapsed_text(started_at, finished_at));
+    }
+    let single_work_block = !turn.items[..start].iter().any(is_work_item) && !after.iter().any(is_work_item);
+    if !single_work_block { return WorkLogTiming::None; }
+    if running { return turn.started_at.map_or(WorkLogTiming::None, WorkLogTiming::RunningSince); }
+    if !turn.status.is_active() {
+        return turn.started_at.zip(turn.completed_at).map_or(WorkLogTiming::None,
+            |(s, e)| WorkLogTiming::Elapsed(elapsed_text(s, e)));
+    }
+    WorkLogTiming::None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -522,6 +571,49 @@ pub fn item_is_command(item: &TurnItem) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn timed_turn(status: crate::session::TurnStatus, items: Vec<TurnItem>, times: &[(usize,u64,u64)]) -> Turn {
+        Turn { index: 0, status, started_at: Some(1_000), completed_at: None, items,
+            item_times: times.iter().map(|&(i,s,e)| (i, ItemTime { started_at:s, updated_at:e })).collect(),
+            user_message_sends: Default::default(), tool_updates: Default::default(), event_ids: Default::default(),
+            usage: None, reported_usage: Vec::new(), checkpoint: None }
+    }
+
+    #[test]
+    fn work_log_timing_is_per_block_and_falls_back_only_for_one_block() {
+        let work = || TurnItem::OtherTool { name: "tool".into() };
+        let reply = || TurnItem::AssistantMessage { text: "reply".into() };
+        let mut turn = timed_turn(crate::session::TurnStatus::Running,
+            vec![work(), reply(), work()], &[(0,1_000,2_000),(1,3_000,3_000),(2,7_000,8_000)]);
+        assert_eq!(work_log_timing(&turn, 0..1), WorkLogTiming::Elapsed("0:02".into()));
+        assert_eq!(work_log_timing(&turn, 2..3), WorkLogTiming::RunningSince(7_000));
+        turn.items.push(reply());
+        turn.item_times.insert(3, ItemTime { started_at: 9_000, updated_at: 9_000 });
+        assert_eq!(work_log_timing(&turn, 2..3), WorkLogTiming::Elapsed("0:02".into()));
+        let mut done = timed_turn(crate::session::TurnStatus::Completed,
+            vec![work(), reply(), work()], &[(0,1_000,2_000),(1,3_000,3_000),(2,4_000,7_000)]);
+        done.completed_at = Some(9_000);
+        assert_eq!(work_log_timing(&done, 0..1), WorkLogTiming::Elapsed("0:02".into()));
+        assert_eq!(work_log_timing(&done, 2..3), WorkLogTiming::Elapsed("0:05".into()));
+        let mut old = timed_turn(crate::session::TurnStatus::Completed, vec![work(),reply(),work()], &[]);
+        old.completed_at = Some(61_000);
+        assert_eq!(work_log_timing(&old, 0..1), WorkLogTiming::None);
+        assert_eq!(work_log_timing(&old, 2..3), WorkLogTiming::None);
+        old.items = vec![work()];
+        assert_eq!(work_log_timing(&old, 0..1), WorkLogTiming::Elapsed("1:00".into()));
+    }
+
+    #[test]
+    fn work_log_timing_stops_at_first_untimed_boundary() {
+        let turn = timed_turn(crate::session::TurnStatus::Completed,
+            vec![
+                TurnItem::OtherTool { name: "first".into() },
+                TurnItem::AssistantMessage { text: "reply".into() },
+                TurnItem::OtherTool { name: "later".into() },
+            ],
+            &[(0, 1_000, 2_000), (2, 9_000, 10_000)]);
+        assert_eq!(work_log_timing(&turn, 0..1), WorkLogTiming::Elapsed("0:01".into()));
+    }
 
     #[test]
     fn current_tool_prefers_running_then_latest_completion() {

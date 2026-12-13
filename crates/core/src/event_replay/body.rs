@@ -154,7 +154,7 @@ fn apply_change(
             if *slot > turn.items.len() {
                 return Err(unexpected_record());
             }
-            apply_approval_review(turn, *slot, review);
+            apply_approval_review(turn, *slot, review, event.at_ms);
         }
         Change::Delta(slot) => {
             if *slot > turn.items.len() {
@@ -163,7 +163,7 @@ fn apply_change(
             let AgentEvent::Delta { stream, text, .. } = &event.event else {
                 return Err(unexpected_record());
             };
-            apply_delta_content(turn, *slot, *stream, text, order);
+            apply_delta_content(turn, *slot, *stream, text, order, event.at_ms);
             record_work_item_id(turn, *slot, event.seq, 0);
         }
         Change::Push => push_event_item(turn, event, pushed_item(event).ok_or_else(unexpected_record)?),
@@ -177,13 +177,17 @@ fn apply_change(
                 return Err(unexpected_record());
             }
             turn.event_ids.shift_work_items(1);
+            turn.shift_item_times(*slot, 1);
             turn.items.insert(*slot, pushed_item(event).ok_or_else(unexpected_record)?);
+            turn.record_item_time(*slot, event.at_ms);
         }
         Change::Subagent(slot) => {
             update_subagent(turn.items.get_mut(*slot).ok_or_else(unexpected_record)?, event);
+            turn.record_item_time(*slot, event.at_ms);
         }
         Change::Hook { slot, started_at } => {
             update_hook(turn.items.get_mut(*slot).ok_or_else(unexpected_record)?, event, *started_at);
+            turn.record_item_time(*slot, event.at_ms);
         }
         Change::Reject(slot) => mark_command_rejected(turn.items.get_mut(*slot).ok_or_else(unexpected_record)?),
     }

@@ -184,6 +184,7 @@ mod tests {
             tool_updates: Default::default(),
             event_ids: Default::default(),
             reported_usage: Vec::new(),
+            item_times: Default::default(),
             checkpoint: None,
         });
         let mut backend = MemoryBackend::new();

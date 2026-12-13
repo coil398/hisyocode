@@ -755,6 +755,7 @@ impl Detail {
             .any(|item| matches!(item, TurnItem::UserMessage { .. }))
         {
             live.turn.prepend_user_message(text.into());
+            live.turn.record_item_time(0, now_ms());
             for index in live.tools.values_mut() {
                 *index += 1;
             }
@@ -766,6 +767,7 @@ impl Detail {
 
     fn delta(&mut self, text: &str, segment: u64, offset: Option<u64>) {
         let live = self.live();
+        let at = now_ms();
         if let Some((current, index)) = live.segment {
             if current == segment {
                 if let TurnItem::AssistantMessage { text: previous } = &mut live.turn.items[index] {
@@ -784,6 +786,7 @@ impl Detail {
                             })
                             .flatten(),
                     );
+                    live.turn.record_item_time(index, at);
                     return;
                 }
             }
@@ -792,6 +795,7 @@ impl Detail {
         live.turn
             .items
             .push(TurnItem::AssistantMessage { text: text.into() });
+        live.turn.record_item_time(live.turn.items.len() - 1, at);
     }
 
     pub(super) fn event(&mut self, kind: &str, payload: &Value) -> bool {
@@ -823,6 +827,7 @@ impl Detail {
                 if payload["already_streamed"] != true {
                     if let Some(text) = string(&payload["text"]) {
                         live.turn.items.push(TurnItem::AssistantMessage { text });
+                        live.turn.record_item_time(live.turn.items.len() - 1, now_ms());
                     }
                 }
                 live.segment = None;
@@ -838,26 +843,32 @@ impl Detail {
                 }
                 live.reasoning_streamed |= streamed;
                 live.segment = None;
+                let at = now_ms();
                 if let Some(TurnItem::Reasoning { text: previous }) = live.turn.items.last_mut() {
                     if !streamed {
                         previous.clear();
                     }
                     previous.push_str(text);
+                    live.turn.record_item_time(live.turn.items.len() - 1, at);
                 } else {
                     live.turn.items.push(TurnItem::Reasoning { text: text.into() });
+                    live.turn.record_item_time(live.turn.items.len() - 1, at);
                 }
             }
             "message.complete" => {
                 let live = self.live();
+                let at = now_ms();
                 if payload["response_reused"] != true {
                     if let Some(text) = string(&payload["text"]) {
-                        if let Some(TurnItem::AssistantMessage { text: previous }) = live
-                            .segment
-                            .and_then(|(_, index)| live.turn.items.get_mut(index))
-                        {
+                        let slot = live.segment.and_then(|(_, index)| live.turn.items.get_mut(index)
+                            .filter(|item| matches!(item, TurnItem::AssistantMessage { .. }))
+                            .map(|item| (index, item)));
+                        if let Some((index, TurnItem::AssistantMessage { text: previous })) = slot {
                             *previous = text;
+                            live.turn.record_item_time(index, at);
                         } else {
                             live.turn.items.push(TurnItem::AssistantMessage { text });
+                            live.turn.record_item_time(live.turn.items.len() - 1, at);
                         }
                     }
                 }
@@ -874,12 +885,13 @@ impl Detail {
                                 class: class.clone(),
                                 message: crate::agent::bound(message, crate::agent::ITEM_TEXT_MAX_BYTES),
                             });
+                            live.turn.record_item_time(live.turn.items.len() - 1, at);
                         }
                         TurnStatus::Failed(class)
                     }
                     _ => TurnStatus::Completed,
                 };
-                live.turn.completed_at = Some(now_ms());
+                live.turn.completed_at = Some(at);
                 self.prompts.clear();
                 self.refresh_history = true;
             }
@@ -890,6 +902,7 @@ impl Detail {
                     .or_else(|| string(&payload["summary"]))
                     .or_else(|| string(&payload["result"]));
                 let live = self.live();
+                let at = now_ms();
                 live.segment = None;
                 let end = if !finished { CommandEnd::Unspecified }
                     else if payload["error"] == true { CommandEnd::Failed }
@@ -901,12 +914,14 @@ impl Detail {
                         }
                         *previous_end = end;
                     }
+                    live.turn.record_item_time(index, at);
                     index
                 } else {
                     let (operation, target) = tool_operation(payload);
                     let index = live.turn.items.len();
                     live.tools.insert(tool_id, index);
                     live.turn.items.push(TurnItem::Command { command: target.into(), output, end, exit_code: None, context: Default::default() });
+                    live.turn.record_item_time(index, at);
                     let arguments = (operation != ToolOperation::Command)
                         .then(|| payload.get("args"))
                         .flatten()
@@ -1010,6 +1025,7 @@ fn turn(index: u32, status: TurnStatus) -> Turn {
         tool_updates: Default::default(),
         event_ids: Default::default(),
         reported_usage: Vec::new(),
+        item_times: Default::default(),
         checkpoint: None,
     }
 }
@@ -1088,6 +1104,18 @@ mod tests {
         assert_eq!(persisted.turns.len(), 1);
         assert_eq!(persisted.turns[0].status, TurnStatus::Completed);
         assert!(matches!(&persisted.turns[0].items[3], TurnItem::Reasoning { text } if text == "次の操作を考える。"));
+    }
+
+    #[test]
+    fn live_work_blocks_keep_individual_timing() {
+        let mut detail = Detail::new("session".into());
+        detail.event("reasoning.delta", &json!({"text":"最初の作業"}));
+        detail.event("message.interim", &json!({"text":"途中の返答"}));
+        detail.event("reasoning.delta", &json!({"text":"次の作業"}));
+        let session = detail.session(None);
+        let turn = &session.turns[0];
+        assert!(matches!(crate::tool_view::work_log_timing(turn, 0..1), crate::tool_view::WorkLogTiming::Elapsed(_)));
+        assert!(matches!(crate::tool_view::work_log_timing(turn, 2..3), crate::tool_view::WorkLogTiming::RunningSince(_)));
     }
 
     #[test]

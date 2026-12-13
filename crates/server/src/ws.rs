@@ -2231,7 +2231,7 @@ mod tests {
             session.turns.push(Turn {
                 index: 0, status: TurnStatus::Completed, started_at: None, completed_at: None,
                 items, user_message_sends: Default::default(), tool_updates: Default::default(),
-                event_ids: Default::default(), usage: None, reported_usage: Vec::new(), checkpoint: None,
+                event_ids: Default::default(), usage: None, reported_usage: Vec::new(), item_times: Default::default(), checkpoint: None,
             });
             session
         };
@@ -2573,7 +2573,7 @@ mod tests {
             index: 0, status: TurnStatus::Completed, started_at: None, completed_at: None,
             items: vec![TurnItem::AssistantMessage { text: r#"<img src=x onerror="alert(1)">"#.into() }],
             user_message_sends: Default::default(), tool_updates: Default::default(), event_ids: Default::default(),
-            usage: None, reported_usage: Vec::new(), checkpoint: None,
+            usage: None, reported_usage: Vec::new(), item_times: Default::default(), checkpoint: None,
         });
         backend.insert_session(row);
         let mut next = fixture_session("webkit-next", "Next guest conversation", AgentKind::Codex);
@@ -2581,7 +2581,7 @@ mod tests {
             index: 0, status: TurnStatus::Completed, started_at: None, completed_at: None,
             items: vec![TurnItem::AssistantMessage { text: "Next conversation message".into() }],
             user_message_sends: Default::default(), tool_updates: Default::default(), event_ids: Default::default(),
-            usage: None, reported_usage: Vec::new(), checkpoint: None,
+            usage: None, reported_usage: Vec::new(), item_times: Default::default(), checkpoint: None,
         });
         backend.insert_session(next);
         let (server, clock) = started_with(backend);
@@ -3292,6 +3292,7 @@ mod tests {
             event_ids: Default::default(),
             usage: None,
             reported_usage: Vec::new(),
+            item_times: Default::default(),
             checkpoint: None,
         });
         backend.insert_session(session);
@@ -3341,6 +3342,7 @@ mod tests {
                 event_ids: Default::default(),
                 usage: None,
                 reported_usage: Vec::new(),
+                item_times: Default::default(),
                 checkpoint: None,
             });
             backend.insert_session(session);

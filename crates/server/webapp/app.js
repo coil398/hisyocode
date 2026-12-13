@@ -1050,10 +1050,9 @@ function drawTurns() {
     const index = String(turn.index);
     const canDiff = turn !== turns.at(-1) || !isActive(state.detail.thread.status) || turn.items.some(item => item.kind === "file");
     const running = turn === turns.at(-1) && state.detail.thread.status === "running";
-    const runningSince = running && !turn.elapsed ? turn.startedAt : undefined;
     const finalMessage = turn === turns.at(-1) && state.detail.thread.status === "interrupted"
       ? turn.items.findLastIndex(item => (item.kind === "assistant" || item.kind === "user") && item.text) : -1;
-    const serialized = JSON.stringify([turn.items, turn.work_logs, turn.elapsed, running, runningSince, turn.activity, canDiff, finalMessage]);
+    const serialized = JSON.stringify([turn.items, turn.work_logs, turn.work_log_times, turn.elapsed, running, turn.activity, canDiff, finalMessage]);
     const prior = old.get(index);
     if (prior?.dataset.content === serialized) {
       result.push(prior);
@@ -1111,7 +1110,13 @@ function drawTurns() {
           chevron.classList.add("chevron");
           const label = element("span", turn.work_logs?.[groupStart] || "作業", "work-label");
           header.append(chevron, label);
-          if (turn.elapsed) header.append(element("time", turn.elapsed));
+          const timing = turn.work_log_times?.[groupStart];
+          if (timing?.elapsed) header.append(element("time", timing.elapsed));
+          if (timing?.startedAt != null) {
+            const time = element("time", clock(timing.startedAt));
+            time.dataset.started = String(timing.startedAt);
+            header.append(time);
+          }
           workDetails = element("div", null, "work-content");
           const clip = element("div", null, "disclosure-content");
           clip.append(workDetails);
@@ -1159,11 +1164,6 @@ function drawTurns() {
           if (label.textContent === activity) label.classList.add("shimmer");
         }
       } else summary.querySelector(".work-label").classList.add("shimmer");
-      if (runningSince != null) {
-        const time = element("time", clock(runningSince));
-        time.dataset.started = String(runningSince);
-        group.firstElementChild.append(time);
-      }
     }
     finishWork();
     if (canDiff && turn.items.some(item => ["user", "file", "command"].includes(item.kind))) {

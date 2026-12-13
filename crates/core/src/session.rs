@@ -176,6 +176,8 @@ pub struct Turn {
     pub started_at: Option<Timestamp>,
     pub completed_at: Option<Timestamp>,
     pub items: Vec<TurnItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_times: BTreeMap<usize, ItemTime>,
     #[serde(skip)]
     pub user_message_sends: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -186,6 +188,12 @@ pub struct Turn {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reported_usage: Vec<ReportedUsage>,
     pub checkpoint: Option<CheckpointRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemTime {
+    pub started_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Event sequence numbers identify the original turn and work items across projections.
@@ -233,8 +241,23 @@ pub(crate) enum ToolOperation {
 }
 
 impl Turn {
+    pub(crate) fn record_item_time(&mut self, slot: usize, at: Timestamp) {
+        if at == 0 { return; }
+        self.item_times.entry(slot).and_modify(|time| {
+            time.started_at = time.started_at.min(at);
+            time.updated_at = time.updated_at.max(at);
+        }).or_insert(ItemTime { started_at: at, updated_at: at });
+    }
+
+    pub(crate) fn shift_item_times(&mut self, from: usize, count: usize) {
+        if count == 0 { return; }
+        self.item_times = std::mem::take(&mut self.item_times).into_iter()
+            .map(|(index, time)| (if index >= from { index + count } else { index }, time)).collect();
+    }
+
     pub(crate) fn prepend_user_message(&mut self, text: String) {
         self.items.insert(0, TurnItem::UserMessage { text });
+        self.shift_item_times(0, 1);
         self.event_ids.shift_work_items(1);
         self.user_message_sends = std::mem::take(&mut self.user_message_sends).into_iter()
             .map(|(index, id)| (index + 1, id)).collect();
@@ -820,7 +843,8 @@ fn opencode_turns(agent: &Agent) -> Vec<Turn> {
         turn.status = last_status;
         let mut items = agent.opencode.items.clone();
         items.sort_by_key(|(at, _)| *at);
-        turn.items = items.into_iter().map(|(_, item)| item).collect();
+        turn.items = items.iter().map(|(_, item)| item.clone()).collect();
+        for (slot, (at, _)) in items.iter().enumerate() { turn.record_item_time(slot, *at); }
         if let Some((at, class)) = agent.opencode.failed.last() {
             turn.status = TurnStatus::Failed(class.clone());
             turn.completed_at = stamp(*at).or(turn.completed_at);
@@ -862,9 +886,12 @@ fn opencode_turns(agent: &Agent) -> Vec<Turn> {
                 .count();
             group.sort_by_key(|(at, _)| *at);
             let mut turn = turn_from_group(index as u32, group, index == last, &last_status);
-            drop_claude_tool_dupes(&mut turn.items, commands, opencode_shell_name);
-            drop_claude_tool_dupes(&mut turn.items, files, opencode_file_name);
-            drop_claude_tool_dupes(&mut turn.items, plans, opencode_plan_name);
+            let mut timed: Vec<_> = turn.items.iter().enumerate().map(|(slot, item)|
+                (turn.item_times.get(&slot).map_or(0, |time| time.started_at), item.clone())).collect();
+            drop_claude_tool_dupes(&mut timed, commands, opencode_shell_name);
+            drop_claude_tool_dupes(&mut timed, files, opencode_file_name);
+            drop_claude_tool_dupes(&mut timed, plans, opencode_plan_name);
+            set_timed_items_except(&mut turn, timed, None);
             let next = starts.get(index + 1).copied();
             if let Some(marker) = opencode_turn_marker(&agent.opencode.markers, index, starts[index], next) {
                 apply_opencode_marker(&mut turn, marker, index == last, &last_status);
@@ -975,25 +1002,27 @@ fn overlay_grok(
         let mut merged = group.to_vec();
         merged.extend(marker.items.iter().cloned());
         merged.sort_by_key(|(at, _)| *at);
-        turn.items = merged.into_iter().map(|(_, item)| item).collect();
         let commands = marker
             .items
             .iter()
             .filter(|(_, item)| matches!(item, TurnItem::Command { .. }))
             .count();
-        drop_claude_tool_dupes(&mut turn.items, commands, grok_exec_tool);
+        drop_claude_tool_dupes(&mut merged, commands, grok_exec_tool);
         let files = marker
             .items
             .iter()
             .filter(|(_, item)| matches!(item, TurnItem::FileChange { .. }))
             .count();
-        drop_claude_tool_dupes(&mut turn.items, files, grok_file_tool);
+        drop_claude_tool_dupes(&mut merged, files, grok_file_tool);
         let plans = marker
             .items
             .iter()
             .filter(|(_, item)| matches!(item, TurnItem::Plan { .. }))
             .count();
-        drop_claude_tool_dupes(&mut turn.items, plans, grok_plan_tool);
+        drop_claude_tool_dupes(&mut merged, plans, grok_plan_tool);
+        set_timed_items_except(turn, merged, Some(last_beat_at));
+    } else {
+        set_timed_items_except(turn, group.to_vec(), Some(last_beat_at));
     }
     turn.usage = marker.usage.clone();
     if matches!(marker.end, GrokEnd::Open) && is_last {
@@ -1057,30 +1086,34 @@ fn overlay_claude(
         let mut merged = timed.to_vec();
         merged.extend(marker.items.iter().cloned());
         merged.sort_by_key(|(at, _)| *at);
-        turn.items = merged.into_iter().map(|(_, item)| item).collect();
         // ツール名だけの複製を、足した本数だけ外す。
         let commands = marker
             .items
             .iter()
             .filter(|(_, item)| matches!(item, TurnItem::Command { .. }))
             .count();
-        drop_claude_tool_dupes(&mut turn.items, commands, |name| name == "Bash");
+        drop_claude_tool_dupes(&mut merged, commands, |name| name == "Bash");
         let files = marker
             .items
             .iter()
             .filter(|(_, item)| matches!(item, TurnItem::FileChange { .. }))
             .count();
-        drop_claude_tool_dupes(&mut turn.items, files, claude_edit_tool);
+        drop_claude_tool_dupes(&mut merged, files, claude_edit_tool);
         let plans = marker
             .items
             .iter()
             .filter(|(_, item)| matches!(item, TurnItem::Plan { .. }))
             .count();
-        drop_claude_tool_dupes(&mut turn.items, plans, |name| name == "TodoWrite");
+        drop_claude_tool_dupes(&mut merged, plans, |name| name == "TodoWrite");
+        set_timed_items_except(turn, merged, None);
     }
     turn.usage = marker.usage.clone();
     turn.reported_usage = marker.reported_usage.clone();
-    turn.items.extend(marker.errors.iter().cloned());
+    for error in &marker.errors {
+        let slot = turn.items.len();
+        turn.items.push(error.clone());
+        turn.record_item_time(slot, marker.completed_at);
+    }
     let live = is_last && matches!(last_status, TurnStatus::Running | TurnStatus::WaitingApproval);
     turn.status = match &marker.end {
         ClaudeEnd::Failed(class) => TurnStatus::Failed(class.clone()),
@@ -1112,23 +1145,28 @@ fn grok_plan_tool(name: &str) -> bool {
 }
 
 /// 同じツール名の OtherTool と、ツール名だけの AssistantMessage を `count` 件外す。
-fn drop_claude_tool_dupes(items: &mut Vec<TurnItem>, count: usize, is_name: impl Fn(&str) -> bool) {
+fn drop_claude_tool_dupes(items: &mut Vec<(u64, TurnItem)>, count: usize, is_name: impl Fn(&str) -> bool) {
     if count == 0 {
         return;
     }
     let mut tools = count;
     let mut names = count;
     items.retain(|item| {
-        if tools > 0 && matches!(item, TurnItem::OtherTool { name } if is_name(name)) {
+        if tools > 0 && matches!(&item.1, TurnItem::OtherTool { name } if is_name(name)) {
             tools -= 1;
             return false;
         }
-        if names > 0 && matches!(item, TurnItem::AssistantMessage { text } if is_name(text)) {
+        if names > 0 && matches!(&item.1, TurnItem::AssistantMessage { text } if is_name(text)) {
             names -= 1;
             return false;
         }
         true
     });
+}
+
+fn set_timed_items_except(turn: &mut Turn, timed: Vec<(u64, TurnItem)>, excluded: Option<u64>) {
+    turn.items.clear(); turn.item_times.clear();
+    for (at, item) in timed { let slot = turn.items.len(); turn.items.push(item); if excluded != Some(at) { turn.record_item_time(slot, at); } }
 }
 
 fn native_codex_turns(agent: &Agent) -> Vec<Turn> {
@@ -1153,7 +1191,9 @@ fn native_codex_turns(agent: &Agent) -> Vec<Turn> {
             timed.extend(agent.codex.extras.iter().filter(|(at, _)| in_span(*at)).cloned());
             timed.sort_by_key(|(at, _)| *at);
             let usage = sum_usage(&agent.codex.usages, in_span);
-            let items: Vec<TurnItem> = timed.into_iter().map(|(_, item)| item).collect();
+            let items: Vec<TurnItem> = timed.iter().map(|(_, item)| item.clone()).collect();
+            let item_times = timed.iter().enumerate().filter(|(_, (at, _))| *at > 0)
+                .map(|(slot, (at, _))| (slot, ItemTime { started_at: *at, updated_at: *at })).collect();
             let status = codex_status(
                 &marker.end,
                 &items,
@@ -1170,6 +1210,7 @@ fn native_codex_turns(agent: &Agent) -> Vec<Turn> {
                 started_at: stamp(starts[index]),
                 completed_at,
                 items,
+                item_times,
                 usage,
                 user_message_sends: Default::default(),
                 tool_updates: Default::default(),
@@ -1325,6 +1366,8 @@ fn turn_from_group(
         TurnStatus::Running => None,
         _ => group.last().and_then(|(at, _)| stamp(*at)),
     };
+    let item_times = group.iter().enumerate().filter(|(_, (at, _))| *at > 0)
+        .map(|(slot, (at, _))| (slot, ItemTime { started_at: *at, updated_at: *at })).collect();
     let items: Vec<TurnItem> = group.into_iter().map(|(_, item)| item).collect();
     // failed の Error 項目があるとき、Unknown をその種別に置き換える。
     if is_last && matches!(status, TurnStatus::Failed(_)) {
@@ -1341,6 +1384,7 @@ fn turn_from_group(
         started_at,
         completed_at,
         items,
+        item_times,
         usage: None,
         user_message_sends: Default::default(),
         tool_updates: Default::default(),
@@ -1419,6 +1463,7 @@ fn synthetic_turn(index: u32, at: u64, items: Vec<TurnItem>) -> Turn {
         tool_updates: Default::default(),
         event_ids: Default::default(),
         reported_usage: Vec::new(),
+        item_times: Default::default(),
         checkpoint: None,
     }
 }
@@ -2178,6 +2223,10 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(tools, ["Read", "Glob"]);
+        let times = &session.turns[0].item_times;
+        assert_eq!(times.len(), session.turns[0].items.len());
+        assert!(times.keys().all(|&index| index < session.turns[0].items.len()));
+        assert!(times.values().all(|time| time.started_at > 0 && time.updated_at >= time.started_at));
     }
 
     #[test]

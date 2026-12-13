@@ -195,6 +195,7 @@ fn session(id: &str, title: &str, cwd: PathBuf, limited: bool) -> Session {
         tool_updates: Default::default(),
         event_ids: Default::default(),
         reported_usage: Vec::new(),
+        item_times: Default::default(),
         checkpoint: None,
     };
     if limited {

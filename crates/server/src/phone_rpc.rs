@@ -231,8 +231,19 @@ struct PhoneTurn {
     elapsed: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     work_logs: BTreeMap<usize, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    work_log_times: BTreeMap<usize, WorkLogTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commands: Option<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkLogTime {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -1812,7 +1823,9 @@ fn turn(
         let name = image.filename();
         PhoneImage { id: registry.register(thread, context, image), label, name }
     };
-    let items: Vec<_> = turn.items.iter().enumerate().filter_map(|(index, item)| {
+    let mut raw_indices = Vec::new();
+    let mut items = Vec::new();
+    for (index, item) in turn.items.iter().enumerate() {
         let mut images = Vec::new();
         let (kind, text, detail) = match item {
             TurnItem::UserMessage { text } => ("user", text.clone(), None),
@@ -1829,9 +1842,9 @@ fn turn(
                 };
                 ("assistant", text, None)
             }
-            TurnItem::OutputPreviews { .. } => return None,
+            TurnItem::OutputPreviews { .. } => continue,
             TurnItem::OutputImages { images: output, tool } => {
-                if !web { return None; }
+                if !web { continue; }
                 images = output.iter().cloned().map(&register).collect();
                 (if *tool { "toolImages" } else { "images" }, String::new(), None)
             }
@@ -1899,9 +1912,11 @@ fn turn(
         } else {
             (text, None)
         };
-        Some(Item { kind, text, detail, tool, arguments, images })
-    }).collect();
+        raw_indices.push(index);
+        items.push(Item { kind, text, detail, tool, arguments, images });
+    }
     let mut work_logs = BTreeMap::new();
+    let mut work_log_times = BTreeMap::new();
     if web {
         let boundaries = items.iter().enumerate().filter_map(|(index, item)| {
             matches!(item.kind, "user" | "assistant" | "notice" | "error" | "images").then_some(index)
@@ -1913,6 +1928,18 @@ fn turn(
             let thoughts = group.iter().filter(|item| item.kind == "work" && !item.text.trim().is_empty()).count();
             if tools > 0 || thoughts > 0 || group.iter().any(|item| !item.text.is_empty() || item.detail.is_some()) {
                 work_logs.insert(start, tool_view::work_log_label(tools, thoughts));
+                let work_indices = raw_indices[start..end].iter().copied()
+                    .filter(|&raw| tool_view::is_work_item(&turn.items[raw]));
+                if let (Some(work_start), Some(work_end)) = (work_indices.clone().next(), work_indices.last()) {
+                    let (elapsed, started_at) = match tool_view::work_log_timing(turn, work_start..work_end + 1) {
+                        tool_view::WorkLogTiming::None => (None, None),
+                        tool_view::WorkLogTiming::Elapsed(text) => (Some(text), None),
+                        tool_view::WorkLogTiming::RunningSince(at) => (None, Some(at)),
+                    };
+                    if elapsed.is_some() || started_at.is_some() {
+                        work_log_times.insert(start, WorkLogTime { elapsed, started_at });
+                    }
+                }
             }
             start = end + 1;
         }
@@ -1925,6 +1952,7 @@ fn turn(
         elapsed: turn.started_at.zip(turn.completed_at).filter(|_| web)
             .map(|(start, end)| tool_view::elapsed_text(start, end)),
         work_logs,
+        work_log_times,
         commands: active.then(|| tool_view::activity_counts(turn).1).filter(|&count| count > 0),
         items,
     }
@@ -2383,6 +2411,39 @@ mod tests {
     use crate::backend::{fixture_session, MemoryBackend};
     use hisyocode_core::session::{AgentKind, ApprovalRequest, TurnStatus};
 
+    #[test]
+    fn phone_projection_uses_each_work_block_time() {
+        let mut session = session();
+        let context = hisyocode_core::conversation_image::ImageContext::from(&session);
+        let current = session.turns.last_mut().unwrap();
+        current.status = TurnStatus::Running;
+        current.items.extend([
+            TurnItem::Reasoning { text: "思考".into() },
+            TurnItem::AssistantMessage { text: "途中の返答".into() },
+            TurnItem::OtherTool { name: "Search".into() },
+        ]);
+        current.item_times.extend([
+            (3, hisyocode_core::session::ItemTime { started_at: 10_000, updated_at: 12_000 }),
+            (4, hisyocode_core::session::ItemTime { started_at: 25_000, updated_at: 25_000 }),
+            (5, hisyocode_core::session::ItemTime { started_at: 30_000, updated_at: 31_000 }),
+        ]);
+        let projection = turn(current, true, "thread", &context, &crate::phone_images::PhoneImages::default());
+        assert_eq!(projection.work_log_times[&2].elapsed.as_deref(), Some("0:15"));
+        assert_eq!(projection.work_log_times[&5].started_at, Some(30_000));
+    }
+
+    #[test]
+    fn phone_projection_omits_work_time_for_attachment_only_group() {
+        let mut session = session();
+        let context = hisyocode_core::conversation_image::ImageContext::from(&session);
+        let current = session.turns.last_mut().unwrap();
+        current.items = vec![TurnItem::Attachment { path: PathBuf::from("image.png") }];
+        current.item_times.clear();
+        current.item_times.insert(0, hisyocode_core::session::ItemTime { started_at: 10_000, updated_at: 10_000 });
+        let projection = turn(current, true, "thread", &context, &crate::phone_images::PhoneImages::default());
+        assert!(projection.work_log_times.is_empty());
+    }
+
     fn session() -> Session {
         let mut session = fixture_session("hisyocode/1", "日本語のスレッド", AgentKind::Codex);
         session.cwd = Some(PathBuf::from("project"));
@@ -2413,6 +2474,7 @@ mod tests {
             event_ids: Default::default(),
             usage: None,
             reported_usage: Vec::new(),
+            item_times: Default::default(),
             checkpoint: None,
         });
         session.pending_approvals.push(ApprovalRequest {

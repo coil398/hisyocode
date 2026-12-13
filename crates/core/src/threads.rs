@@ -1449,6 +1449,7 @@ mod tests {
             tool_updates: Default::default(),
             event_ids: Default::default(),
             reported_usage: Vec::new(),
+            item_times: Default::default(),
             checkpoint: None,
         });
         session

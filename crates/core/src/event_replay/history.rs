@@ -484,6 +484,7 @@ impl History {
                 },
             );
             turn.items = Vec::new();
+            turn.item_times.clear();
             turn.tool_updates.clear();
             turn.event_ids.work_items.clear();
         }
@@ -532,6 +533,7 @@ impl History {
                     tool_updates: Default::default(),
                     event_ids: Default::default(),
                     reported_usage: Vec::new(),
+                    item_times: Default::default(),
                     checkpoint: None,
                 }));
         }
@@ -607,6 +609,7 @@ impl History {
                 tool_updates,
                 event_ids,
                 reported_usage: Vec::new(),
+                item_times: Default::default(),
                 checkpoint: None,
             });
         }

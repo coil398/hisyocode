@@ -352,9 +352,9 @@ impl TranscriptPlan {
         let mut work_items = HashMap::new();
         let mut active_work_logs = BTreeSet::new();
         transcript_parts(session, stubs, |part| {
-            if let TranscriptPart::Work { key, turn, entries, .. } = &part {
+            if let TranscriptPart::Work { key, turn, range, entries } = &part {
                 let turn_data = &session.turns[*turn];
-                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, entries.iter().map(|&(item, _)| item)));
+                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, range.clone(), entries.iter().map(|&(item, _)| item)));
                 work_items.extend(entries.iter().map(|&(item, _)| ((*turn, item), WorkPresentation::new(turn_data, item, session.cwd.as_deref()))));
                 if turn_data.status.is_active() {
                     active_work_logs.insert(*key);
@@ -586,7 +586,7 @@ pub(crate) fn render_rows(
                 } else {
                     let turn = &session.turns[*turn];
                     let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index]));
-                    on_demand = WorkLogPresentation::from_turn(turn, entries);
+                    on_demand = WorkLogPresentation::from_turn(turn, range.clone(), entries);
                     &on_demand
                 };
                 div().child(work_log_header(*key, presentation, mode == TranscriptDetail::Thinking, *open, theme, live_durations, cx))
@@ -1343,7 +1343,7 @@ struct WorkLogPresentation {
 }
 
 impl WorkLogPresentation {
-    fn from_turn(turn: &Turn, entries: impl IntoIterator<Item = usize>) -> Self {
+    fn from_turn(turn: &Turn, range: Range<usize>, entries: impl IntoIterator<Item = usize>) -> Self {
         let (mut tools, mut thoughts) = (0, 0);
         for index in entries {
             if tool_view::is_tool(&turn.items[index]) {
@@ -1353,9 +1353,11 @@ impl WorkLogPresentation {
             }
         }
         let title = tool_view::work_log_label(tools, thoughts);
-        let elapsed = turn.started_at.zip(turn.completed_at)
-            .map_or_else(String::new, |(start, end)| tool_view::elapsed_text(start, end));
-        let running_since = turn.started_at.filter(|_| turn.status.is_active() && turn.completed_at.is_none());
+        let (elapsed, running_since) = match tool_view::work_log_timing(turn, range) {
+            tool_view::WorkLogTiming::None => (String::new(), None),
+            tool_view::WorkLogTiming::Elapsed(text) => (text, None),
+            tool_view::WorkLogTiming::RunningSince(at) => (String::new(), Some(at)),
+        };
         let tools_title = (thoughts > 0 && tools > 0).then(|| tool_view::work_log_label(tools, 0));
         Self { title, tools_title, elapsed, running_since }
     }
@@ -2723,6 +2725,7 @@ mod tool_filter_tests {
             tool_updates: Default::default(),
             event_ids: Default::default(),
             reported_usage: Vec::new(),
+            item_times: Default::default(),
             checkpoint: None,
         };
 
@@ -2800,16 +2803,37 @@ mod tool_filter_tests {
             },
         ];
         turn.started_at = Some(1000);
-        let active = WorkLogPresentation::from_turn(&turn, 0..3);
+        let active = WorkLogPresentation::from_turn(&turn, 0..3, 0..3);
         assert_eq!(active.title, "ツール 2 件");
         assert_eq!(active.running_since, Some(1000));
         assert_eq!(tool_view::turn_activity(&turn).text, "cargo test --workspace を実行中");
         turn.status = TurnStatus::Completed;
         turn.completed_at = Some(27000);
-        let done = WorkLogPresentation::from_turn(&turn, 0..3);
+        let done = WorkLogPresentation::from_turn(&turn, 0..3, 0..3);
         assert_eq!(done.title, "ツール 2 件");
         assert_eq!(done.elapsed, "0:26");
         assert_eq!(done.running_since, None);
+    }
+
+    #[test]
+    fn work_log_header_uses_the_range_time_for_each_work_block() {
+        let mut turn = crate::root::test_session("tools", "ツール", TurnStatus::Running).turns.remove(0);
+        turn.items = vec![
+            TurnItem::Reasoning { text: "前半".into() },
+            TurnItem::AssistantMessage { text: "途中の返答".into() },
+            TurnItem::OtherTool { name: "Search".into() },
+        ];
+        turn.item_times = [
+            (0, hisyocode_core::session::ItemTime { started_at: 1_000, updated_at: 2_000 }),
+            (1, hisyocode_core::session::ItemTime { started_at: 3_000, updated_at: 3_000 }),
+            (2, hisyocode_core::session::ItemTime { started_at: 7_000, updated_at: 8_000 }),
+        ].into();
+        let first = WorkLogPresentation::from_turn(&turn, 0..1, [0]);
+        let last = WorkLogPresentation::from_turn(&turn, 2..3, [2]);
+        assert_eq!(first.elapsed, "0:02");
+        assert_eq!(first.running_since, None);
+        assert_eq!(last.elapsed, "");
+        assert_eq!(last.running_since, Some(7_000));
     }
 
     #[test]

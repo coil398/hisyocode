@@ -630,7 +630,7 @@ pub(super) fn read_shell_session(agent: &crate::scan::Agent, session: &mut crate
     session.model.model = transcript.model;
     session.updated_at = session.updated_at.max(transcript.updated_at);
     if let Some(turn) = session.turns.last_mut() {
-        turn.items = transcript.items;
+        replace_turn_items(turn, transcript.items);
         let mut usage = TokenUsage::default();
         for step in &transcript.usage {
             usage.add(&step.tokens);
@@ -642,6 +642,11 @@ pub(super) fn read_shell_session(agent: &crate::scan::Agent, session: &mut crate
             }
         }
     }
+}
+
+fn replace_turn_items(turn: &mut crate::session::Turn, items: Vec<TurnItem>) {
+    turn.item_times.clear();
+    turn.items = items;
 }
 
 fn read_transcript(file: File, shell_session: bool) -> io::Result<Transcript> {
@@ -1137,6 +1142,27 @@ mod tests {
     const PARENT: &str = "11111111-1111-4111-8111-111111111111";
     const CHILD: &str = "22222222-2222-4222-8222-222222222222";
     const NEW_CHILD: &str = "33333333-3333-4333-8333-333333333333";
+
+    #[test]
+    fn replacing_shell_items_clears_old_item_times() {
+        let mut turn = crate::session::Turn {
+            index: 0,
+            status: crate::session::TurnStatus::Completed,
+            started_at: None,
+            completed_at: None,
+            items: vec![TurnItem::Reasoning { text: "old".into() }],
+            user_message_sends: Default::default(),
+            tool_updates: Default::default(),
+            event_ids: Default::default(),
+            item_times: [(0, crate::session::ItemTime { started_at: 1, updated_at: 2 })].into(),
+            usage: None,
+            reported_usage: Vec::new(),
+            checkpoint: None,
+        };
+        replace_turn_items(&mut turn, vec![TurnItem::AssistantMessage { text: "new".into() }]);
+        assert_eq!(turn.items, [TurnItem::AssistantMessage { text: "new".into() }]);
+        assert!(turn.item_times.is_empty());
+    }
 
     fn descriptor(id: &str, state: &str) -> serde_json::Value {
         serde_json::json!({
