@@ -693,11 +693,14 @@ impl RootView {
             self.new_thread.empty_initialized = false;
         }
         if self.new_thread.waiting_default_permission {
-            if let Some(permission) = &self.frame_data().default_permission {
-                self.composer.permission = permission.clone();
+            if let Some(permission) = self.frame_data().default_permission.clone() {
                 self.new_thread.waiting_default_permission = false;
-                if self.frame_data().defaults.permission.is_empty() {
-                    self.restore_last_permission();
+                if self.new_thread.remote.is_none()
+                    && !self.new_thread.permission_overridden
+                    && !self.restore_last_permission()
+                    && self.composer_permissions().contains(&permission)
+                {
+                    self.composer.permission = permission;
                 }
             }
         }
@@ -1276,11 +1279,32 @@ impl RootView {
     }
 
     /// 新規スレッドは、そのプロバイダーで最後に選んだ承認方法から始める。
-    fn restore_last_permission(&mut self) {
+    fn restore_last_permission(&mut self) -> bool {
         let provider = self.fresh_permission_provider();
-        if let Some(mode) = provider.and_then(|provider| self.fill.prefs.last_permission(provider.as_str())) {
+        if let Some(mode) = provider.and_then(|provider| self.fill.prefs.picked_permission(provider.as_str())) {
             self.composer.permission = mode;
+            true
+        } else {
+            false
         }
+    }
+
+    pub(super) fn sync_fresh_provider_permission(&mut self) {
+        if self.restore_last_permission() { return; }
+        let permissions = self.composer_permissions();
+        if self.new_thread.remote.is_some() {
+            if !permissions.contains(&self.composer.permission) {
+                self.composer.permission = permissions.first().cloned().unwrap_or(PermissionMode::Supervised);
+            }
+            return;
+        }
+        let defaults = self.frame_data().defaults.clone();
+        let default = (!defaults.permission.is_empty()).then(|| defaults.permission_mode())
+            .or_else(|| self.frame_data().default_permission.clone())
+            .filter(|mode| permissions.contains(mode));
+        self.composer.permission = default
+            .or_else(|| permissions.first().cloned())
+            .unwrap_or(PermissionMode::Supervised);
     }
 
     pub(super) fn saved_thread_permission(&self, key: &ThreadKey) -> Option<PermissionMode> {
@@ -1729,7 +1753,8 @@ impl RootView {
                 let model_id = row.model.id;
                 let recent = self.scoped_model(&row.provider, &model_id);
                 if self.new_composer() {
-                    if self.composer_provider().as_ref() != Some(&row.provider) {
+                    let provider_changed = self.composer_provider().as_ref() != Some(&row.provider);
+                    if provider_changed {
                         self.new_thread.permission_overridden = false;
                         if let Some(provider) = self.new_thread.provider.as_ref() {
                             self.new_thread.provider_accounts.insert(
@@ -1757,6 +1782,7 @@ impl RootView {
                         };
                     }
                     self.new_thread.provider = Some(row.provider.clone());
+                    if provider_changed { self.sync_fresh_provider_permission(); }
                     self.composer.set_model(Some(model_id));
                     self.new_thread.link_provider = false;
                     self.new_thread.link_model = false;
@@ -1764,8 +1790,8 @@ impl RootView {
                         self.composer.effort = effort.map(parse_reasoning_effort);
                     }
                     let permissions = self.composer_permissions();
-                    if !permissions.contains(&self.composer.permission) {
-                        self.composer.permission = self.fill.prefs.last_permission(row.provider.as_str())
+                    if !provider_changed && !permissions.contains(&self.composer.permission) {
+                        self.composer.permission = self.fill.prefs.picked_permission(row.provider.as_str())
                             .or_else(|| permissions.first().cloned())
                             .unwrap_or(PermissionMode::Supervised);
                     }
@@ -2242,7 +2268,7 @@ impl RootView {
             }
         }
         let default_permission = self.frame_data().default_permission.clone();
-        let waiting_default_permission = !use_saved_model && default_permission.is_none();
+        let waiting_default_permission = remote_id.is_none() && default_permission.is_none();
         let (model, effort, permission) = if let Some(saved) = saved.filter(|_| use_saved_model) {
             provider = saved.provider.clone();
             (saved.model.clone(), saved.effort.clone(), saved.permission.clone())
@@ -2279,15 +2305,18 @@ impl RootView {
     }
 
     fn apply_fresh_defaults(&mut self) {
-        // 設定で既定の承認方法を決めていればそちらを優先する。
-        self.restore_last_permission();
+        let restored = self.restore_last_permission();
         if self.new_thread.remote.is_some() { return; }
         let defaults = self.frame_data().defaults.clone();
-        let permission = (!defaults.permission.is_empty()).then(|| defaults.permission_mode());
+        let permission = (!defaults.permission.is_empty())
+            .then(|| defaults.permission_mode())
+            .or_else(|| self.frame_data().default_permission.clone());
         let provider = self.composer_provider();
         let choice = provider.as_ref().map(|provider| defaults.provider(provider.as_str(), &self.models));
-        if let Some(permission) = permission {
-            self.composer.permission = permission;
+        if !restored {
+            if let Some(permission) = permission.filter(|mode| self.composer_permissions().contains(mode)) {
+                self.composer.permission = permission;
+            }
         }
         if let Some(choice) = choice {
             if let Some(model) = choice.model {
@@ -2385,6 +2414,7 @@ impl RootView {
             };
             self.composer.set_model(None);
             self.composer.effort = None;
+            self.sync_fresh_provider_permission();
         }
     }
 
@@ -2750,6 +2780,7 @@ impl RootView {
         preview.started_at = Some(self.sidebar.now_ms);
         let key = ThreadKey::of(&preview);
         if planning { self.inherit_fresh_plan_mode(&key)?; }
+        self.save_thread_permission(key.clone(), params.permission_mode.clone());
         if let Some(speed) = params.service_tier { self.save_thread_speed(key.clone(), speed); }
         if let Some(on) = ultracode {
             self.save_thread_ultracode(key.clone(), on);
@@ -2778,7 +2809,12 @@ impl RootView {
             return Err("起動中のスレッドで使えます".into());
         }
         let FreshLaunchState::Failed { request, .. } = &self.fresh_launches[&key].state else { return Ok(()) };
-        let request = *request.clone();
+        let mut request = *request.clone();
+        if !request.started {
+            if let Some(mode) = self.saved_thread_permission(&key) {
+                request.params.permission_mode = mode;
+            }
+        }
         let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
         let text = self.composer.prompt_text();
         let images = self.composer_images()?;
@@ -2989,7 +3025,9 @@ impl RootView {
     ) -> Result<(), String> {
         self.live.cwd = params.cwd.display().to_string();
         self.live.model = params.model.clone().unwrap_or_default();
-        self.live.permission = params.permission_mode.clone();
+        let saved = self.saved_thread_permission(&key);
+        let effective = saved.clone().unwrap_or_else(|| params.permission_mode.clone());
+        self.live.permission = effective.clone();
         self.live.selected_location = self.live.locations.iter().position(|place| *place == params.location).unwrap_or(0);
         if let Some(index) = self
             .live
@@ -3003,7 +3041,20 @@ impl RootView {
             self.live.selected_thread = self.live.threads.iter().position(|thread| &thread.thread_id == id);
         }
         let meta = Self::fresh_thread_meta(id, &provider, &params);
-        self.save_thread_permission(key.clone(), params.permission_mode);
+        if saved.is_none() {
+            self.save_thread_permission(key.clone(), params.permission_mode.clone());
+        }
+        if let Some(changed) = saved.filter(|mode| *mode != params.permission_mode) {
+            let agent = self.live.client();
+            let thread = id.clone();
+            let owner = Some(key.clone());
+            if let Err(error) = self.queue_thread_remote(owner.clone(), move || {
+                agent.set_permission_mode(&thread, &changed)?;
+                Ok(Box::new(|_| Ok(())))
+            }) {
+                let _ = self.thread_failed(owner, error);
+            }
+        }
         if let Some(effort) = params.effort {
             self.save_thread_model_effort(key.clone(), None, Some(effort));
         }
@@ -4347,11 +4398,156 @@ mod tests {
         assert_eq!(reopened.current_permission(), PermissionMode::FullAccess);
         reopened.close_new_thread();
 
-        // 設定で既定を決めていればそちらが勝つ。
+        // プロバイダーの前回値が設定の既定より優先される。
         reopened.refresh.frame.defaults.set_permission_mode(PermissionMode::AutoEdits);
+        reopened.refresh.frame.default_permission = Some(PermissionMode::AutoEdits);
         reopened.open_new_thread().unwrap();
-        assert_eq!(reopened.current_permission(), PermissionMode::AutoEdits);
+        assert_eq!(reopened.current_permission(), PermissionMode::FullAccess);
+        let mut claude_default = RootView::with_sessions(Vec::new());
+        claude_default.refresh.frame.defaults.set_permission_mode(PermissionMode::AutoEdits);
+        claude_default.refresh.frame.default_permission = Some(PermissionMode::AutoEdits);
+        claude_default.new_thread.provider = Some(ProviderId("claude".into()));
+        catalog(&mut claude_default, "claude", Location::Native, vec![model("claude-model", "Claude", true)]);
+        claude_default.composer.set_model(Some("claude-model".into()));
+        claude_default.apply_fresh_defaults();
+        assert_eq!(claude_default.current_permission(), PermissionMode::AutoEdits);
+
+        let mut agy = RootView::with_sessions(Vec::new());
+        agy.fill.prefs.remember_permission("agy", PermissionMode::Auto);
+        agy.open_new_thread().unwrap();
+        agy.new_thread.provider = Some(ProviderId("codex".into()));
+        catalog(&mut agy, "codex", Location::Native, vec![model("codex-model", "Codex", true)]);
+        agy.composer.set_model(Some("codex-model".into()));
+        catalog(&mut agy, "agy", Location::Native, vec![model("agy-model", "Agy", true)]);
+        let row = PickerRow::Model(ModelRow {
+            provider: ProviderId("agy".into()),
+            model: model("agy-model", "Agy", true),
+            favorite: false,
+            recent_rank: None,
+            recent_order_rank: None,
+        });
+        assert!(agy.activate_model_row(0, row));
+        assert_eq!(agy.current_permission(), PermissionMode::Auto);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn unpicked_new_thread_permission_does_not_override_configured_default() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.fill.prefs.last_permissions.clear();
+        root.fill.prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
+            account_profile: None,
+            location: Location::Native,
+            remote: None,
+            provider: Some(ProviderId("codex".into())),
+            model: None,
+            effort: None,
+            permission: PermissionMode::Supervised,
+            service_tier: None,
+            ultracode: Default::default(),
+        });
+        root.refresh.frame.defaults.set_permission_mode(PermissionMode::AutoEdits);
+        root.refresh.frame.default_permission = Some(PermissionMode::AutoEdits);
+        root.new_thread.provider = Some(ProviderId("codex".into()));
+        catalog(&mut root, "codex", Location::Native, vec![model("codex-model", "Codex", true)]);
+        root.open_new_thread().unwrap();
+        assert_eq!(root.current_permission(), PermissionMode::AutoEdits);
+    }
+
+    #[test]
+    fn fresh_provider_switch_restores_picked_permission_and_applies_default() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.fill.prefs.last_permissions.clear();
+        root.fill.prefs.new_thread = None;
+        root.refresh.frame.defaults.set_permission_mode(PermissionMode::AutoEdits);
+        root.refresh.frame.default_permission = Some(PermissionMode::AutoEdits);
+        root.new_thread.provider = Some(ProviderId("codex".into()));
+        catalog(&mut root, "codex", Location::Native, vec![model("codex-model", "Codex", true)]);
+        catalog(&mut root, "claude", Location::Native, vec![
+            model("claude-model", "Claude", true), model("claude-model-2", "Claude 2", true),
+        ]);
+        root.open_new_thread().unwrap();
+        root.composer.set_model(Some("codex-model".into()));
+        let claude = |id: &str| PickerRow::Model(ModelRow {
+            provider: ProviderId("claude".into()), model: model(id, "Claude", true), favorite: false,
+            recent_rank: None, recent_order_rank: None,
+        });
+        assert!(root.activate_model_row(0, claude("claude-model")));
+        assert_eq!(root.current_permission(), PermissionMode::AutoEdits);
+        root.composer.permission = PermissionMode::Auto;
+        assert!(root.activate_model_row(0, claude("claude-model-2")));
+        assert_eq!(root.current_permission(), PermissionMode::Auto);
+
+        let mut remote = RootView::with_sessions(Vec::new());
+        remote.fill.prefs.last_permissions.clear();
+        remote.fill.prefs.new_thread = None;
+        remote.new_thread.remote = Some("remote-pc".into());
+        remote.new_thread.provider = Some(ProviderId("codex".into()));
+        catalog(&mut remote, "codex", Location::Native, vec![model("codex-model", "Codex", true)]);
+        catalog(&mut remote, "claude", Location::Native, vec![model("claude-model", "Claude", true)]);
+        remote.composer.permission = PermissionMode::AutoEdits;
+        let claude = PickerRow::Model(ModelRow {
+            provider: ProviderId("claude".into()), model: model("claude-model", "Claude", true), favorite: false,
+            recent_rank: None, recent_order_rank: None,
+        });
+        assert!(remote.activate_model_row(0, claude.clone()));
+        assert_eq!(remote.current_permission(), PermissionMode::AutoEdits);
+
+        let mut unsupported = RootView::with_sessions(Vec::new());
+        unsupported.fill.prefs.last_permissions.clear();
+        unsupported.fill.prefs.new_thread = None;
+        unsupported.new_thread.remote = Some("remote-pc".into());
+        unsupported.new_thread.provider = Some(ProviderId("codex".into()));
+        catalog(&mut unsupported, "codex", Location::Native, vec![model("codex-model", "Codex", true)]);
+        catalog(&mut unsupported, "claude", Location::Native, vec![model("claude-model", "Claude", true)]);
+        unsupported.composer.permission = PermissionMode::AutoReview;
+        assert!(unsupported.activate_model_row(0, claude.clone()));
+        assert_eq!(unsupported.current_permission(), PermissionMode::Supervised);
+
+        let mut unsupported_default = RootView::with_sessions(Vec::new());
+        unsupported_default.fill.prefs.last_permissions.clear();
+        unsupported_default.fill.prefs.new_thread = None;
+        unsupported_default.refresh.frame.defaults.set_permission_mode(PermissionMode::AutoReview);
+        unsupported_default.refresh.frame.default_permission = Some(PermissionMode::AutoReview);
+        unsupported_default.new_thread.provider = Some(ProviderId("codex".into()));
+        catalog(&mut unsupported_default, "codex", Location::Native, vec![model("codex-model", "Codex", true)]);
+        catalog(&mut unsupported_default, "claude", Location::Native, vec![model("claude-model", "Claude", true)]);
+        unsupported_default.composer.permission = PermissionMode::AutoReview;
+        assert!(unsupported_default.activate_model_row(0, claude));
+        assert_eq!(unsupported_default.current_permission(), PermissionMode::Supervised);
+    }
+
+    #[test]
+    fn empty_composer_applies_default_permission_after_frame_load() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.fill.prefs.last_permissions.clear();
+        root.fill.prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
+            account_profile: None,
+            location: Location::Native,
+            remote: None,
+            provider: Some(ProviderId("codex".into())),
+            model: None,
+            effort: None,
+            permission: PermissionMode::Supervised,
+            service_tier: None,
+            ultracode: Default::default(),
+        });
+        root.new_thread.provider = Some(ProviderId("codex".into()));
+        catalog(&mut root, "codex", Location::Native, vec![model("codex-model", "Codex", true)]);
+        root.composer.set_model(Some("codex-model".into()));
+        root.composer.permission = PermissionMode::Supervised;
+        root.refresh.frame.default_permission = None;
+        root.sync_empty_composer();
+        assert_eq!(root.current_permission(), PermissionMode::Supervised);
+        assert!(root.new_thread.waiting_default_permission);
+
+        root.refresh.frame.default_permission = Some(PermissionMode::AutoEdits);
+        root.refresh.frame.defaults.set_permission_mode(PermissionMode::AutoEdits);
+        assert_eq!(root.composer_provider(), Some(ProviderId("codex".into())));
+        assert!(root.composer_permissions().contains(&PermissionMode::AutoEdits));
+        root.sync_empty_composer();
+        assert!(!root.new_thread.waiting_default_permission);
+        assert_eq!(root.current_permission(), PermissionMode::AutoEdits);
     }
 
     #[test]
@@ -4728,6 +4924,181 @@ mod tests {
         assert_eq!(thread.prompt_title.as_deref(), Some("最初の質問"));
         assert!(root.composer.draft.is_empty());
         assert!(!root.new_thread.open);
+    }
+
+    #[gpui::test]
+    fn fresh_launch_keeps_the_selected_permission_while_starting(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        use std::sync::Arc;
+
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            let mut script = FakeScript::new("fresh-launch-permission");
+            script.provider_id = Some("codex".into());
+            root.live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![
+                Arc::new(FakeAdapter::new(script)),
+            ])));
+            root.term_base = Some(home.path().to_owned());
+            root.refresh.home = Some(home.path().to_owned());
+            root.open_new_thread().unwrap();
+            root.set_fresh_folder(home.path().display().to_string());
+            root.set_composer_permission(PermissionMode::FullAccess);
+            root.composer.set_draft("承認方法を維持");
+            root.desktop_services = true;
+            root
+        });
+        view.update(cx, |root, _| {
+            root.dispatch("composer.send").unwrap();
+            let key = root.displayed_key().unwrap();
+            assert!(matches!(&root.fresh_launches[&key].state, FreshLaunchState::Starting));
+            assert_eq!(root.local_jobs.len(), 1);
+            assert_eq!(root.current_permission(), PermissionMode::FullAccess);
+            root.set_composer_permission(PermissionMode::AutoReview);
+            assert_eq!(root.current_permission(), PermissionMode::AutoReview);
+            let job = root.local_jobs.pop().unwrap().1;
+            let finish = job().unwrap();
+            finish(root).unwrap();
+            assert_eq!(root.current_permission(), PermissionMode::AutoReview);
+            assert_eq!(root.saved_thread_permission(&key), Some(PermissionMode::AutoReview));
+        });
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            let mut script = FakeScript::new("fresh-launch-agy-permission");
+            script.provider_id = Some("agy".into());
+            root.live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![
+                Arc::new(FakeAdapter::new(script)),
+            ])));
+            root.term_base = Some(home.path().to_owned());
+            root.refresh.home = Some(home.path().to_owned());
+            root.open_new_thread().unwrap();
+            root.set_fresh_folder(home.path().display().to_string());
+            root.set_composer_permission(PermissionMode::Auto);
+            root.composer.set_draft("自動判定を維持");
+            root.desktop_services = true;
+            root
+        });
+        view.update(cx, |root, _| {
+            root.dispatch("composer.send").unwrap();
+            let key = root.displayed_key().unwrap();
+            assert!(matches!(&root.fresh_launches[&key].state, FreshLaunchState::Starting));
+            assert_eq!(root.current_permission(), PermissionMode::Auto);
+        });
+    }
+
+    #[gpui::test]
+    fn fresh_launch_permission_changes_reach_start_and_live(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{Adapter, AgentError, AgentEvent, Availability, Capabilities, FakeAdapter, FakeScript, Live, PromptPart};
+        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}, mpsc};
+
+        #[derive(Default)]
+        struct Calls {
+            starts: Vec<PermissionMode>,
+            changes: Vec<PermissionMode>,
+        }
+        struct RecordingAdapter {
+            inner: FakeAdapter,
+            calls: Arc<Mutex<Calls>>,
+            fail_first_start: bool,
+            start_count: AtomicUsize,
+        }
+        struct RecordingLive {
+            inner: Box<dyn Live>,
+            calls: Arc<Mutex<Calls>>,
+        }
+        impl Adapter for RecordingAdapter {
+            fn id(&self) -> ProviderId { self.inner.id() }
+            fn capabilities(&self) -> Capabilities { self.inner.capabilities() }
+            fn probe(&self) -> Availability { self.inner.probe() }
+            fn start(&self, params: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+                self.calls.lock().unwrap().starts.push(params.permission_mode.clone());
+                if self.fail_first_start && self.start_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(AgentError::Rejected { message: "first start fails".into() });
+                }
+                Ok(Box::new(RecordingLive { inner: self.inner.start(params, events)?, calls: self.calls.clone() }))
+            }
+        }
+        impl Live for RecordingLive {
+            fn native_session_id(&self) -> Option<String> { self.inner.native_session_id() }
+            fn supports_images(&self) -> bool { self.inner.supports_images() }
+            fn send(&self, text: &str) -> Result<(), AgentError> { self.inner.send(text) }
+            fn send_prompt_with_options(&self, parts: &[PromptPart], options: &TurnOptions) -> Result<(), AgentError> {
+                self.inner.send_prompt_with_options(parts, options)
+            }
+            fn steer(&self, text: &str) -> Result<(), AgentError> { self.inner.steer(text) }
+            fn interrupt(&self) -> Result<(), AgentError> { self.inner.interrupt() }
+            fn respond(&self, id: &str, decision: ApprovalDecision) -> Result<(), AgentError> { self.inner.respond(id, decision) }
+            fn stop(&self) -> Result<(), AgentError> { self.inner.stop() }
+            fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
+                self.calls.lock().unwrap().changes.push(mode.clone());
+                Ok(())
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            let mut script = FakeScript::new("recording-fresh-launch");
+            script.provider_id = Some("codex".into());
+            root.live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(RecordingAdapter {
+                inner: FakeAdapter::new(script), calls: calls.clone(), fail_first_start: false,
+                start_count: AtomicUsize::new(0),
+            })])));
+            root.term_base = Some(home.path().to_owned());
+            root.refresh.home = Some(home.path().to_owned());
+            root.open_new_thread().unwrap();
+            root.set_fresh_folder(home.path().display().to_string());
+            root.set_composer_permission(PermissionMode::FullAccess);
+            root.composer.set_draft("起動中に承認方法を変更");
+            root.desktop_services = true;
+            root
+        });
+        view.update(cx, |root, _| {
+            root.dispatch("composer.send").unwrap();
+            let key = root.displayed_key().unwrap();
+            assert!(matches!(&root.fresh_launches[&key].state, FreshLaunchState::Starting));
+            root.set_composer_permission(PermissionMode::AutoReview);
+            let job = root.local_jobs.pop().unwrap().1;
+            job().unwrap()(root).unwrap();
+            assert_eq!(calls.lock().unwrap().starts, [PermissionMode::FullAccess]);
+            assert!(calls.lock().unwrap().changes.is_empty());
+            let remote = root.take_remote_job().unwrap();
+            remote().unwrap()(root).unwrap();
+            assert_eq!(calls.lock().unwrap().changes, [PermissionMode::AutoReview]);
+        });
+
+        let calls_retry = Arc::new(Mutex::new(Calls::default()));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            let mut script = FakeScript::new("failed-fresh-launch");
+            script.provider_id = Some("codex".into());
+            root.live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(RecordingAdapter {
+                inner: FakeAdapter::new(script), calls: calls_retry.clone(), fail_first_start: true,
+                start_count: AtomicUsize::new(0),
+            })])));
+            root.term_base = Some(home.path().to_owned());
+            root.refresh.home = Some(home.path().to_owned());
+            root.open_new_thread().unwrap();
+            root.set_fresh_folder(home.path().display().to_string());
+            root.set_composer_permission(PermissionMode::FullAccess);
+            root.composer.set_draft("失敗後に承認方法を変更");
+            root.desktop_services = true;
+            root
+        });
+        view.update(cx, |root, _| {
+            root.dispatch("composer.send").unwrap();
+            let key = root.displayed_key().unwrap();
+            let job = root.local_jobs.pop().unwrap().1;
+            job().unwrap()(root).unwrap();
+            assert!(matches!(&root.fresh_launches[&key].state, FreshLaunchState::Failed { .. }));
+            root.set_composer_permission(PermissionMode::AutoReview);
+            root.retry_local_fresh(key.clone(), false).unwrap();
+            let job = root.local_jobs.pop().unwrap().1;
+            job().unwrap()(root).unwrap();
+            assert_eq!(calls_retry.lock().unwrap().starts, [PermissionMode::FullAccess, PermissionMode::AutoReview]);
+        });
     }
 
     #[gpui::test]

@@ -2867,6 +2867,7 @@ impl RootView {
             hisyocode_core::settings_catalog::update(|| hisyocode_core::settings_catalog::set_permission(&home, mode.clone()))?;
             Ok(mode)
         }, |root, mode| {
+            root.refresh.frame.defaults.set_permission_mode(mode.clone());
             root.refresh.frame.default_permission = Some(mode);
             root.settings.data_generation += 1;
             Ok(())

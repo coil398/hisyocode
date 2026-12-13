@@ -546,6 +546,13 @@ impl UiPrefs {
         allowed.contains(mode).then(|| mode.clone())
     }
 
+    /// そのプロバイダーで明示的に最後に選んだ承認方法。今は選べないものは返さない。
+    pub fn picked_permission(&self, provider: &str) -> Option<crate::session::PermissionMode> {
+        let mode = self.last_permissions.get(provider)?;
+        let allowed = crate::mode_filter::allowed(crate::mode_filter::declared_for(provider).as_deref());
+        allowed.contains(mode).then(|| mode.clone())
+    }
+
     /// 変わったら true。
     pub fn remember_permission(&mut self, provider: &str, mode: crate::session::PermissionMode) -> bool {
         self.last_permissions.insert(provider.to_owned(), mode.clone()) != Some(mode)
@@ -1028,6 +1035,26 @@ mod tests {
         assert_eq!(prefs.last_permission("codex"), None);
         prefs.remember_permission("claude", PermissionMode::AutoEdits);
         assert_eq!(prefs.last_permission("claude"), Some(PermissionMode::AutoEdits));
+    }
+
+    #[test]
+    fn picked_permission_ignores_unselected_new_thread_default() {
+        use crate::session::PermissionMode;
+        let mut prefs = UiPrefs::default();
+        prefs.new_thread = Some(NewThreadChoice {
+            account_profile: None,
+            location: crate::agent::location::Location::Native,
+            remote: None,
+            provider: Some(crate::agent::ProviderId("claude".into())),
+            model: None,
+            effort: None,
+            permission: PermissionMode::Auto,
+            service_tier: None,
+            ultracode: Default::default(),
+        });
+        assert_eq!(prefs.picked_permission("claude"), None);
+        prefs.remember_permission("claude", PermissionMode::AutoEdits);
+        assert_eq!(prefs.picked_permission("claude"), Some(PermissionMode::AutoEdits));
     }
 
     #[test]

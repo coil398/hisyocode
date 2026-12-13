@@ -79,7 +79,7 @@ pub(super) struct RefreshState {
     pub revision: u64,
     pub(super) reconnecting: BTreeMap<ThreadKey, ThreadJob<ThreadId>>,
     pub(super) last_connection_selection: Option<ThreadKey>,
-    home: Option<PathBuf>,
+    pub(super) home: Option<PathBuf>,
     pub(super) detail_busy: bool,
     pub(super) detail: Option<(ThreadKey, u64)>,
     detail_source_revision: u64,
@@ -2477,7 +2477,7 @@ impl RootView {
             }
             Ok(())
         } else {
-            hisyocode_core::ui_prefs::save(&hisyocode_core::sys::home_dir(), &self.fill.prefs)
+            hisyocode_core::ui_prefs::save(&self.refresh_home(), &self.fill.prefs)
         }
     }
 

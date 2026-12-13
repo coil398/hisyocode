@@ -842,8 +842,11 @@ impl RootView {
                                                         return;
                                                     }
                                                 }
-                                                if root.composer_provider().as_ref() != Some(&provider) {
+                                                let provider_changed = root.composer_provider().as_ref() != Some(&provider);
+                                                if provider_changed {
+                                                    root.new_thread.permission_overridden = false;
                                                     root.new_thread.provider = Some(provider.clone());
+                                                    root.sync_fresh_provider_permission();
                                                     root.composer.set_model(None);
                                                     root.composer.effort = None;
                                                 }

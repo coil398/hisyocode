@@ -1620,7 +1620,7 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
                 "permissions": permissions,
                 "permissionLabels": permission_labels,
             });
-            if let Some(mode) = prefs.last_permission(&row.id.0) {
+            if let Some(mode) = prefs.picked_permission(&row.id.0) {
                 option["lastPermission"] = json!(mode);
             }
             if let Some((_, defaults, models, _, recent)) = &launch {
