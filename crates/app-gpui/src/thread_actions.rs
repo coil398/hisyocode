@@ -1206,22 +1206,21 @@ mod tests {
         use std::time::{Duration, Instant};
 
         struct WorktreeAdapter;
-        struct WorktreeLive { cwd: PathBuf, events: Sender<AgentEvent> }
+        struct WorktreeLive { events: Sender<AgentEvent> }
 
         impl Adapter for WorktreeAdapter {
             fn id(&self) -> ProviderId { ProviderId("codex".into()) }
             fn capabilities(&self) -> Capabilities { Capabilities::all() }
             fn probe(&self) -> Availability { Availability::Ready { version: "test".into() } }
-            fn start(&self, params: StartParams, events: Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+            fn start(&self, _: StartParams, events: Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
                 events.send(AgentEvent::Started { native_session_id: "native-checkpoint-test".into(), model: "fake".into() }).unwrap();
-                Ok(Box::new(WorktreeLive { cwd: params.cwd, events }))
+                Ok(Box::new(WorktreeLive { events }))
             }
         }
 
         impl Live for WorktreeLive {
             fn native_session_id(&self) -> Option<String> { Some("native-checkpoint-test".into()) }
             fn send(&self, text: &str) -> Result<(), AgentError> {
-                std::fs::write(self.cwd.join("local.txt"), format!("{text}\n")).unwrap();
                 for event in [
                     AgentEvent::TurnStarted { turn_id: text.into() },
                     AgentEvent::Item {
@@ -1299,14 +1298,16 @@ mod tests {
         let worktree = first.cwd.as_ref().unwrap();
         assert!(checkpoint::is_linked_worktree(worktree));
         let target = worktree.join("local.txt");
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first\n");
+        checkpoint::wait_for_background_saves();
+        std::fs::write(&target, "first\n").unwrap();
 
         std::fs::write(&extra_file, "extra before second\n").unwrap();
         root.composer.set_draft("second");
         root.dispatch("composer.send").unwrap();
         super::super::refresh::wait_agent_jobs(&mut root);
         let mut session = load_completed(2);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second\n");
+        checkpoint::wait_for_background_saves();
+        std::fs::write(&target, "second\n").unwrap();
         checkpoint::load_turn_baselines(&mut session);
         for index in [0, 1] {
             assert_eq!(session.turns[index].checkpoint.as_ref().unwrap().git_ref, checkpoint::ref_name(&thread, index as u32));

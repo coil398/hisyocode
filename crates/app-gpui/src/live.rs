@@ -871,7 +871,7 @@ impl LivePanel {
         }
         let Some((_, params, _)) = supervisor.start_meta(thread) else { return };
         let repos = folders.load(&params.cwd, &params.location);
-        hisyocode_core::checkpoint::save_for_turn_repos_in(
+        hisyocode_core::checkpoint::save_for_turn_repos_background_in(
             home, &repos, &params.location, &SessionId(thread.0.clone()), || {
                 hisyocode_core::event_replay::next_turn_number(home, &thread.0)
                     .map(|turn| turn.saturating_sub(1))
@@ -1479,8 +1479,98 @@ pub(crate) mod tests {
         ]);
         assert_eq!(result, Ok(None));
         assert_eq!(calls, ["続きの質問"]);
+        hisyocode_core::checkpoint::wait_for_background_saves();
         let git_ref = hisyocode_core::checkpoint::ref_name(&SessionId(thread.0), 0);
         assert_eq!(git(&["show", &format!("{git_ref}:baseline.txt")]), b"before send");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_existing_input_uses_pre_send_turn_while_checkpoint_worker_is_busy() {
+        use hisyocode_core::{checkpoint, event_replay};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        let extra = project.join("secondary");
+        let git = |repo: &Path, args: &[&str]| {
+            hisyocode_core::sys::cmd("git").args(args).current_dir(repo).output().unwrap()
+        };
+        fs::create_dir_all(&extra).unwrap();
+        assert!(git(&extra, &["init", "-q"]).status.success());
+        fs::write(extra.join("baseline.txt"), "before send").unwrap();
+        hisyocode_core::project_repos::save(&project, &hisyocode_core::project_repos::ProjectRepos {
+            roots: vec!["secondary".into()], exclude: Vec::new(),
+        }).unwrap();
+
+        assert!(git(&extra, &["config", "core.hooksPath", ".git/hooks"]).status.success());
+        let hook = extra.join(".git/hooks/reference-transaction");
+        fs::write(&hook, r#"#!/bin/sh
+[ "$1" = prepared ] || exit 0
+touch .git/checkpoint-entered
+for i in $(seq 400); do
+    [ -f .git/checkpoint-release ] && exit 0
+    sleep 0.025
+done
+exit 1
+"#).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let (calls, captured) = mpsc::channel();
+        let (compacting, _) = mpsc::channel();
+        let adapter = CompactionAdapter { compacting, calls };
+        let mut panel = LivePanel::new(Box::new(LocalAgent::new(vec![Arc::new(adapter)])));
+        panel.cwd = project.display().to_string();
+        let thread = panel.start().unwrap();
+        assert_eq!(panel.client().supervisor_handle().unwrap().status(&thread), Some(SessionStatus::Idle));
+        let id = SessionId(thread.0.clone());
+        let reference = checkpoint::ref_name(&id, 0);
+        assert_eq!(event_replay::next_turn_number(home.path(), &thread.0), Ok(1));
+
+        // Keep this session's next save queued until after TurnStarted is persisted.
+        checkpoint::save_for_turn_repos_background_in(
+            home.path(), &[project.clone(), extra.clone()], &Location::Native, &id, || Ok(99),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !extra.join(".git/checkpoint-entered").exists() {
+            assert!(Instant::now() < deadline, "checkpoint worker did not reach the Git hook");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let (returned, done) = mpsc::channel();
+        let client = panel.client();
+        thread::scope(|scope| {
+            let home_path = home.path();
+            let target = &thread;
+            scope.spawn(move || {
+                let folders = crate::root::project_terminal::CheckpointFolders::default();
+                let result = LivePanel::send_existing_input(
+                    client.as_ref(), target, "send while saving", &[],
+                    &Default::default(), None, Some((home_path, &folders)),
+                );
+                returned.send(result).unwrap();
+            });
+            let result = done.recv_timeout(Duration::from_secs(5));
+            let prompt = captured.try_recv();
+            let ref_before_release = git(&extra, &["rev-parse", "--verify", &reference]);
+            let persisted = event_replay::persist(home.path(), &hisyocode_core::agent::ThreadEvent {
+                thread_id: thread.clone(), seq: 1, at_ms: 1,
+                event: AgentEvent::TurnStarted { turn_id: "prompt".into() },
+            }, None);
+            let next = event_replay::next_turn_number(home.path(), &thread.0);
+            fs::write(extra.join(".git/checkpoint-release"), "").unwrap();
+            assert_eq!(result, Ok(Ok(None)));
+            assert_eq!(prompt.as_deref(), Ok("send while saving"));
+            assert!(!ref_before_release.status.success());
+            persisted.unwrap();
+            assert_eq!(next, Ok(2));
+        });
+
+        checkpoint::wait_for_background_saves();
+        let saved = git(&extra, &["show", &format!("{reference}:baseline.txt")]);
+        assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+        assert_eq!(saved.stdout, b"before send");
+        assert!(!git(&extra, &["rev-parse", "--verify", &checkpoint::ref_name(&id, 1)]).status.success());
     }
 
     #[test]

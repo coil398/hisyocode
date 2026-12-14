@@ -1,10 +1,10 @@
 //! チェックポイントは hidden ref だけを書く。HEAD・ブランチ・index・worktree は動かさない。
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::agent::location::Location;
@@ -87,16 +87,167 @@ pub fn save_for_turn_repos(
     save_for_turn_repos_in(&crate::sys::home_dir(), repos, location, session, turn);
 }
 
+struct BackgroundSave {
+    home: PathBuf,
+    repos: Vec<PathBuf>,
+    location: Location,
+    session: SessionId,
+    turn: u32,
+}
+
+struct ActiveSave {
+    home: PathBuf,
+    session: SessionId,
+    turn: u32,
+    cancelled: bool,
+}
+
+struct BackgroundSaves {
+    pending: VecDeque<BackgroundSave>,
+    active: Vec<ActiveSave>,
+    // A cancelled save keeps its session slot until its refs have been deleted.
+    cleaning_up: Vec<(PathBuf, SessionId)>,
+}
+
+impl BackgroundSaves {
+    fn next_ready(&self) -> Option<usize> {
+        self.pending.iter().position(|job| {
+            !self.active.iter().any(|active| active.home == job.home && active.session == job.session)
+                && !self.cleaning_up.iter().any(|(home, session)| home == &job.home && session == &job.session)
+        })
+    }
+}
+
+static BACKGROUND_SAVES: (Mutex<BackgroundSaves>, Condvar) = (
+    Mutex::new(BackgroundSaves { pending: VecDeque::new(), active: Vec::new(), cleaning_up: Vec::new() }),
+    Condvar::new(),
+);
+
+pub fn save_for_turn_repos_background_in(
+    home: &Path, repos: &[PathBuf], location: &Location, session: &SessionId, turn: impl FnOnce() -> Result<u32, String>,
+) {
+    let Some(main) = repos.first() else { return };
+    if repos.len() == 1 && quick_has_no_linked_worktree(&filesystem_cwd(main, Some(location))) {
+        return;
+    }
+    let turn = match turn() {
+        Ok(turn) => turn,
+        Err(error) => {
+            crate::dlog::err("checkpoint.turn.save", &format!("thread={} {error}", session.0));
+            return;
+        }
+    };
+
+    const MAX_WORKERS: usize = 4;
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    let workers = WORKERS.get_or_init(|| {
+        let mut started = 0;
+        for index in 0..MAX_WORKERS {
+            match std::thread::Builder::new().name(format!("checkpoint-save-{index}")).spawn(run_background_saves) {
+                Ok(_) => started += 1,
+                Err(error) => crate::dlog::err("checkpoint.turn.save", &format!("worker={index} {error}")),
+            }
+        }
+        started
+    });
+    if *workers == 0 {
+        return;
+    }
+
+    let (queue, wake) = &BACKGROUND_SAVES;
+    let mut queue = queue.lock().unwrap();
+    if !queue.pending.iter().any(|job| job.home == home && &job.session == session && job.turn == turn) {
+        queue.pending.push_back(BackgroundSave {
+            home: home.to_owned(), repos: repos.to_vec(), location: location.clone(), session: session.clone(), turn,
+        });
+        wake.notify_all();
+    }
+}
+
+/// Wait until queued saves and their cancellation cleanup have finished.
+pub fn wait_for_background_saves() {
+    let (queue, wake) = &BACKGROUND_SAVES;
+    drop(wake.wait_while(queue.lock().unwrap(), |queue| {
+        !queue.active.is_empty() || !queue.cleaning_up.is_empty() || !queue.pending.is_empty()
+    }).unwrap());
+}
+
+fn run_background_saves() {
+    let (queue, wake) = &BACKGROUND_SAVES;
+    loop {
+        let job = {
+            let mut state = queue.lock().unwrap();
+            loop {
+                if let Some(index) = state.next_ready() {
+                    let job = state.pending.remove(index).unwrap();
+                    state.active.push(ActiveSave {
+                        home: job.home.clone(), session: job.session.clone(), turn: job.turn, cancelled: false,
+                    });
+                    break job;
+                }
+                state = wake.wait(state).unwrap();
+            }
+        };
+        let result = std::panic::catch_unwind(|| {
+            save_turn_repos(&job.home, &job.repos, &job.location, &job.session, || Ok(job.turn))
+        });
+        let cancelled = {
+            let mut state = queue.lock().unwrap();
+            let index = state.active.iter().position(|active| active.home == job.home && active.session == job.session).unwrap();
+            let active = state.active.swap_remove(index);
+            if active.cancelled {
+                state.cleaning_up.push((active.home, active.session));
+            }
+            active.cancelled
+        };
+        match result {
+            Ok(saved) if cancelled => {
+                for (root, checkpoint) in saved {
+                    // Delete only the ref value published by this save.
+                    if let Err(error) = git(&root, &["update-ref", "-d", &checkpoint.git_ref, &checkpoint.commit]) {
+                        crate::dlog::err("checkpoint.turn.save",
+                            &format!("thread={} turn={} repo={} {error}", job.session.0, job.turn, root.display()));
+                    }
+                }
+            }
+            Err(_) => crate::dlog::err("checkpoint.turn.save",
+                &format!("thread={} turn={} checkpoint worker panicked", job.session.0, job.turn)),
+            Ok(_) => {}
+        }
+        if cancelled {
+            queue.lock().unwrap().cleaning_up.retain(|(home, session)| home != &job.home || session != &job.session);
+        }
+        wake.notify_all();
+    }
+}
+
 pub fn save_for_turn_repos_in(
     home: &Path, repos: &[PathBuf], location: &Location, session: &SessionId, turn: impl FnOnce() -> Result<u32, String>,
 ) {
-    let Some(main) = repos.first() else { return; };
-    let main = filesystem_cwd(main, Some(location));
-    if repos.len() == 1 && quick_has_no_linked_worktree(&main) {
+    let Some(main) = repos.first() else { return };
+    if repos.len() == 1 && quick_has_no_linked_worktree(&filesystem_cwd(main, Some(location))) {
         return;
     }
-    let started = std::time::Instant::now();
-    let main_info = inspect_repo(&main).ok().flatten();
+    save_turn_repos(home, repos, location, session, turn);
+}
+
+fn save_turn_repos(
+    home: &Path, repos: &[PathBuf], location: &Location, session: &SessionId, turn: impl FnOnce() -> Result<u32, String>,
+) -> Vec<(PathBuf, CheckpointRef)> {
+    let started = Instant::now();
+    let inspect = |path: &PathBuf| {
+        let repo = filesystem_cwd(path, Some(location));
+        inspect_repo(&repo).unwrap_or_else(|error| {
+            crate::dlog::err("checkpoint.turn.save", &format!("thread={} repo={} {error}", session.0, repo.display()));
+            None
+        })
+    };
+    let mut infos = std::thread::scope(|scope| {
+        let handles: Vec<_> = repos.iter().skip(1).map(|path| scope.spawn(move || inspect(path))).collect();
+        let main = repos.first().and_then(inspect);
+        std::iter::once(main).chain(handles.into_iter().map(|handle| handle.join().unwrap())).collect::<Vec<_>>()
+    }).into_iter();
+    let main_info = infos.next().flatten();
     let main_common = main_info.as_ref().map(|info| info.common_dir.clone());
     let mut seen = std::collections::HashSet::new();
     let mut targets = Vec::new();
@@ -106,21 +257,19 @@ pub fn save_for_turn_repos_in(
             targets.push((info.root, info.git_dir, false));
         }
     }
-    for path in repos.iter().skip(1) {
-        let repo = filesystem_cwd(path, Some(location));
-        let Some(info) = inspect_repo(&repo).ok().flatten() else { continue; };
+    for info in infos.flatten() {
         if !seen.insert(info.root.clone()) {
             continue;
         }
         let private = info.linked || main_common.as_ref().is_some_and(|main| *main == info.common_dir);
         targets.push((info.root, info.git_dir, private));
     }
-    if targets.is_empty() { return; }
+    if targets.is_empty() { return Vec::new(); }
     let index = match turn() {
         Ok(index) => index,
         Err(error) => {
             crate::dlog::err("checkpoint.turn.save", &format!("thread={} {error}", session.0));
-            return;
+            return Vec::new();
         }
     };
     let results = std::thread::scope(|scope| {
@@ -128,7 +277,9 @@ pub fn save_for_turn_repos_in(
             scope.spawn(move || {
                 let started = Instant::now();
                 let git_ref = repo_ref_name(session, index, *private);
-                let result = save_turn_ref_for_turn(root, git_dir, git_ref, format!("hisyocode checkpoint {index}"));
+                let result = std::panic::catch_unwind(|| {
+                    save_turn_ref_for_turn(root, git_dir, git_ref, format!("hisyocode checkpoint {index}"))
+                }).unwrap_or_else(|_| Err("repository save panicked".into()));
                 (result, started.elapsed().as_millis())
             })
         }).collect();
@@ -140,15 +291,15 @@ pub fn save_for_turn_repos_in(
         .map(|((root, _, _), (_, ms))| (root.display().to_string(), *ms));
     for ((root, _, _), (result, _)) in targets.iter().zip(results) {
         match result {
-            Ok((_, was_reused)) => {
-                saved.push(root.clone());
+            Ok((checkpoint, was_reused)) => {
+                saved.push((root.clone(), checkpoint));
                 reused += usize::from(was_reused);
             }
             Err(error) => crate::dlog::err("checkpoint.turn.save",
                 &format!("thread={} turn={index} repo={} {error}", session.0, root.display())),
         }
     }
-    record_checkpoint_repos(home, session, saved.iter().cloned().map(Ok));
+    record_checkpoint_repos(home, session, saved.iter().map(|(root, _)| Ok(root.clone())));
     crate::dlog::kv("checkpoint.turn.repos", &[
         ("thread", &session.0), ("turn", &index.to_string()), ("candidates", &repos.len().to_string()),
         ("targets", &targets.len().to_string()), ("saved", &saved.len().to_string()),
@@ -157,6 +308,7 @@ pub fn save_for_turn_repos_in(
         ("slowest_ms", &slowest.as_ref().map_or(0, |(_, ms)| *ms).to_string()),
         ("ms", &started.elapsed().as_millis().to_string()),
     ]);
+    saved
 }
 
 fn quick_has_no_linked_worktree(path: &Path) -> bool {
@@ -410,6 +562,17 @@ fn save_turn_ref_for_turn(
         slots.entry(repo.to_path_buf()).or_default().clone()
     };
     let mut scan = slot.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((distro, cwd)) = cfg!(windows).then(|| crate::agent::location::unc_linux(&repo.to_string_lossy())).flatten() {
+        let started = Instant::now();
+        let cached = scan.as_ref().filter(|(started, _, _)| *started >= arrived);
+        let location = Location::Wsl { distro };
+        if let Some((commit, head, tree, reused)) = save_turn_ref_in_shell(repo, &location, &cwd, &git_ref, &message, cached)? {
+            if !reused {
+                *scan = Some((started, head, tree));
+            }
+            return Ok((CheckpointRef { git_ref, commit }, reused));
+        }
+    }
     let result = (|| {
         let head = head_commit(repo);
         let (tree, reused) = match scan.as_ref() {
@@ -430,6 +593,185 @@ fn save_turn_ref_for_turn(
     }
     result
 }
+
+// Run all Git commands in the same WSL process tree. The script receives paths
+// from Git as bytes and never passes a path list through the Windows bridge.
+fn save_turn_ref_in_shell(
+    repo: &Path,
+    location: &Location,
+    cwd: &str,
+    git_ref: &str,
+    message: &str,
+    cached: Option<&TurnScan>,
+) -> Result<Option<(String, Option<String>, String, bool)>, String> {
+    use crate::agent::location::{self, CommandSpec, HostOs};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut args = vec!["-s".into(), "--".into(), git_ref.into(), message.into()];
+    if let Some((_, head, tree)) = cached {
+        args.extend([head.clone().unwrap_or_default(), tree.clone()]);
+    }
+    let mut command = if matches!(location, Location::Wsl { .. }) {
+        let spec = CommandSpec { program: "sh".into(), args, cwd: Some(cwd.into()), env: Vec::new() };
+        let launch = location::build_launch(location, &spec, HostOs::Windows).map_err(|error| error.to_string())?;
+        let mut command = crate::sys::cmd(&launch.program);
+        location::apply_to_command(&launch, &mut command);
+        command
+    } else {
+        let mut command = crate::sys::cmd("sh");
+        command.args(args).current_dir(repo);
+        command
+    };
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|error| error.to_string())?;
+    let written = child.stdin.take().unwrap().write_all(TURN_CHECKPOINT_SCRIPT.as_bytes());
+    let output = git_output(&["checkpoint script"], child.wait_with_output())?;
+    written.map_err(|error| error.to_string())?;
+    let output = std::str::from_utf8(&output).map_err(|error| error.to_string())?;
+    let mut lines = output.lines();
+    match (lines.next(), lines.next(), lines.next(), lines.next()) {
+        (Some("no-python3"), None, None, None) => Ok(None),
+        (Some(commit), Some(head), Some(tree), Some(reused @ ("0" | "1"))) => {
+            let head = (head != "-").then(|| head.to_owned());
+            Ok(Some((commit.into(), head, tree.into(), reused == "1")))
+        }
+        _ => Err("git checkpoint script: unexpected output".into()),
+    }
+}
+
+const TURN_CHECKPOINT_SCRIPT: &str = r#"
+if ! command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' no-python3
+    exit 0
+fi
+export LC_ALL=C GIT_TERMINAL_PROMPT=0
+export GIT_AUTHOR_NAME=hisyocode GIT_AUTHOR_EMAIL=hisyocode@localhost
+export GIT_COMMITTER_NAME=hisyocode GIT_COMMITTER_EMAIL=hisyocode@localhost
+exec python3 - "$@" <<'PYTHON'
+import os
+import subprocess
+import sys
+import tempfile
+
+ref, message, *cache = sys.argv[1:]
+
+
+def git(*args, index=None, data=None, missing_ok=False):
+    env = None if index is None else dict(os.environ, GIT_INDEX_FILE=os.fsdecode(index))
+    result = subprocess.run(
+        ["git", "-c", "core.longpaths=true", "-c", "user.name=hisyocode",
+         "-c", "user.email=hisyocode@localhost", *args],
+        input=data, stdin=subprocess.DEVNULL if data is None else None,
+        stdout=subprocess.PIPE, env=env,
+    )
+    if missing_ok and result.returncode == 1:
+        return b""
+    result.check_returncode()
+    return result.stdout
+
+
+def paths(data):
+    return data.split(b"\0")[:-1]
+
+
+def nul(paths):
+    return b"".join(path + b"\0" for path in paths)
+
+
+def nested_head(path):
+    try:
+        top = git("-C", path, "rev-parse", "--show-toplevel")[:-1]
+        if os.path.realpath(top) == os.path.realpath(path):
+            return git("-C", path, "rev-parse", "--verify", "--quiet", "HEAD", missing_ok=True).strip()
+    except subprocess.CalledProcessError:
+        pass
+    return b""
+
+
+def worktree_tree(head, index, carry, real_index, destination):
+    if os.path.isfile(real_index):
+        subprocess.run(["cp", "-p", "--", real_index, index], check=True)
+        if head:
+            deleted = paths(git("diff-index", "--cached", "--diff-filter=D", "--no-renames",
+                                "--raw", "--no-abbrev", "-z", head, index=index))
+            entries = []
+            for metadata, path in zip(deleted[::2], deleted[1::2]):
+                mode, _, oid, *_ = metadata[1:].split()
+                entries.append(mode + b" " + oid + b"\t" + path)
+            if entries:
+                git("update-index", "-z", "--index-info", index=index, data=nul(entries))
+    elif head:
+        git("read-tree", head, index=index)
+
+    gitlinks = [entry.split(b"\t", 1)[1] for entry in paths(git("ls-files", "-s", "-z", index=index))
+                if entry.startswith(b"160000 ")]
+    if gitlinks:
+        git("add", "-u", "--pathspec-from-file=-", "--pathspec-file-nul", index=index,
+            data=nul(b":(exclude,literal)" + path for path in gitlinks))
+    else:
+        git("add", "-u", index=index)
+    missing = [path for path in gitlinks if not os.path.exists(path)]
+    if missing:
+        git("update-index", "-z", "--force-remove", "--stdin", index=index, data=nul(missing))
+
+    others = paths(git("ls-files", "-z", "--others", "--exclude-standard", index=index))
+    untracked = [path for path in others if not path.endswith(b"/")]
+    if os.path.exists(destination):
+        subprocess.run(["cp", "-p", "--", destination, carry], check=True)
+        live = set(untracked)
+        stale = [path for path in paths(git("ls-files", "-z", index=carry)) if path not in live]
+        if stale:
+            git("update-index", "-z", "--force-remove", "--stdin", index=carry, data=nul(stale))
+    if untracked:
+        git("update-index", "--add", "-z", "--stdin", index=carry, data=nul(untracked))
+    if os.path.exists(carry):
+        entries = git("ls-files", "-s", "-z", index=carry)
+        if entries:
+            git("update-index", "-z", "--index-info", index=index, data=entries)
+
+    nested = [path[:-1] for path in others if path.endswith(b"/")]
+    updates = []
+    for path in dict.fromkeys([*gitlinks, *nested]):
+        if os.path.exists(path):
+            oid = nested_head(path)
+            if oid:
+                updates.append(b"160000 " + oid + b"\t" + path)
+    if updates:
+        git("update-index", "-z", "--index-info", index=index, data=nul(updates))
+    return git("write-tree", index=index).strip()
+
+
+def publish(head, tree):
+    parent = ["-p", head] if head else []
+    commit = git("commit-tree", tree, *parent, "-m", message).strip()
+    git("update-ref", ref, commit)
+    return commit
+
+
+try:
+    head = git("rev-parse", "--verify", "--quiet", "HEAD", missing_ok=True).strip()
+    reused = bool(cache and os.fsencode(cache[0]) == head)
+    if reused:
+        tree = os.fsencode(cache[1])
+        commit = publish(head, tree)
+    else:
+        real_index = git("rev-parse", "--path-format=absolute", "--git-path", "index")[:-1]
+        destination = git("rev-parse", "--path-format=absolute", "--git-path",
+                          "hisyocode-untracked-index")[:-1]
+        with tempfile.TemporaryDirectory(prefix=b"hisyocode-checkpoint-", dir=os.path.dirname(destination)) as temp:
+            index = os.path.join(temp, b"index")
+            carry = os.path.join(temp, b"carry")
+            tree = worktree_tree(head, index, carry, real_index, destination)
+            commit = publish(head, tree)
+            if os.path.exists(carry):
+                subprocess.run(["mv", "-f", "--", carry, destination], check=True)
+    print(commit.decode("ascii"), (head or b"-").decode("ascii"), tree.decode("ascii"), int(reused), sep="\n")
+except Exception:
+    git("update-ref", "-d", ref)
+    raise
+PYTHON
+"#;
 
 fn checkpoint_repos_path(home: &Path, session: &SessionId) -> PathBuf {
     home.join(".hisyocode/checkpoint-repos").join(format!("{}.json", sanitize_segment(&session.0)))
@@ -476,6 +818,17 @@ pub fn discard_turn_checkpoints(session: &Session, repos: &[RepoTarget], from: u
 }
 
 pub fn discard_turn_checkpoints_in(home: &Path, session: &Session, repos: &[RepoTarget], from: u32) -> Result<(), String> {
+    {
+        let mut queue = BACKGROUND_SAVES.0.lock().unwrap();
+        let matches = |job_home: &Path, id: &SessionId, turn| job_home == home && id == &session.id && turn >= from;
+        queue.pending.retain(|job| !matches(&job.home, &job.session, job.turn));
+        for active in &mut queue.active {
+            if matches(&active.home, &active.session, active.turn) {
+                active.cancelled = true;
+            }
+        }
+    }
+    BACKGROUND_SAVES.1.notify_all();
     let recorded = load_checkpoint_repos(&checkpoint_repos_path(home, &session.id)).unwrap_or_else(|error| {
         crate::dlog::err("checkpoint.repos.load", &format!("thread={} {error}", session.id.0));
         Vec::new()
@@ -2020,6 +2373,273 @@ mod tests {
         let tree = assert_turn_tree_matches_worktree(repo.path());
 
         assert_eq!(sh(repo.path(), &["ls-tree", &tree, "nested"]), format!("160000 commit {nested_head}\tnested"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_turn_checkpoint_preserves_index_and_carry_semantics() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = repo_on_main("shell-checkpoint");
+        let root = repo.path();
+        let id = SessionId("shell".into());
+        let reference = ref_name(&id, 0);
+        let save = || save_turn_ref_in_shell(root, &Location::Native, "", &reference, "shell checkpoint", None);
+
+        let restored = "フォルダ/space [file]\tline\n.txt";
+        fs::create_dir(root.join("フォルダ")).unwrap();
+        fs::write(root.join(restored), "original").unwrap();
+        sh(root, &["add", "--", restored]);
+        sh(root, &["commit", "-qm", "track file"]);
+        sh(root, &["rm", "--cached", "--", restored]);
+        fs::write(root.join(".git/info/exclude"), "フォルダ/\n").unwrap();
+        fs::write(root.join(restored), "working copy").unwrap();
+
+        let nested = root.join("nested repo");
+        let missing = root.join("missing repo");
+        for child in [&nested, &missing] {
+            fs::create_dir(child).unwrap();
+            sh(child, &["init", "-q"]);
+            sh(child, &["commit", "--allow-empty", "-qm", "initial"]);
+        }
+        sh(root, &["add", "--", "missing repo"]);
+        fs::remove_dir_all(missing).unwrap();
+        let untracked = root.join("日本語 [file]\t\n.txt");
+        sh(root, &["config", "core.trustctime", "false"]);
+        fs::write(&untracked, "aaaa").unwrap();
+        let racy_mtime = fs::metadata(&untracked).unwrap().modified().unwrap();
+        fs::write(root.join("disappear.txt"), "removed").unwrap();
+        fs::write(root.join("ignore-later.txt"), "ignored later").unwrap();
+
+        let actual_index = root.join(".git/index");
+        let before_index = fs::read(&actual_index).unwrap();
+        let (commit, head, tree, reused) = save().unwrap().expect("python3 is required for this test");
+        assert!(!reused);
+        assert_eq!(head, head_commit(root));
+        assert_eq!(sh(root, &["rev-parse", &reference]), commit);
+        assert_eq!(sh(root, &["show", &format!("{commit}:{restored}")]), "working copy");
+        assert!(git(root, &["cat-file", "-e", &format!("{commit}:missing repo")]).is_err());
+        let nested_head = sh(&nested, &["rev-parse", "HEAD"]);
+        assert_eq!(sh(root, &["ls-tree", &tree, "nested repo"]), format!("160000 commit {nested_head}\tnested repo"));
+        assert_eq!(fs::read(&actual_index).unwrap(), before_index);
+
+        let carry = root.join(".git/hisyocode-untracked-index");
+        fs::File::options().write(true).open(&carry).unwrap().set_modified(racy_mtime).unwrap();
+        fs::write(&untracked, "bbbb").unwrap();
+        fs::File::options().write(true).open(&untracked).unwrap().set_modified(racy_mtime).unwrap();
+        fs::remove_file(root.join("disappear.txt")).unwrap();
+        fs::write(root.join(".gitignore"), "ignore-later.txt\n").unwrap();
+        sh(root, &["add", "--", "nested repo"]);
+        sh(&nested, &["commit", "--allow-empty", "-qm", "advanced"]);
+        let nested_head = sh(&nested, &["rev-parse", "HEAD"]);
+        let (commit, head, tree, _) = save().unwrap().unwrap();
+        assert_eq!(sh(root, &["show", &format!("{commit}:{}", untracked.file_name().unwrap().to_str().unwrap())]), "bbbb");
+        for path in ["ignore-later.txt", "disappear.txt"] {
+            assert!(git(root, &["cat-file", "-e", &format!("{commit}:{path}")]).is_err());
+        }
+        assert_eq!(sh(root, &["ls-tree", &tree, "nested repo"]), format!("160000 commit {nested_head}\tnested repo"));
+
+        let cache = (Instant::now(), head, tree);
+        let reused_ref = ref_name(&id, 1);
+        let (_, _, reused_tree, reused) = save_turn_ref_in_shell(
+            root, &Location::Native, "", &reused_ref, "cached", Some(&cache),
+        ).unwrap().unwrap();
+        assert!(reused);
+        assert_eq!(reused_tree, cache.2);
+
+        let carry_before_failure = fs::read(&carry).unwrap();
+        fs::write(&untracked, "changed before failure").unwrap();
+        sh(root, &["config", "core.hooksPath", ".git/hooks"]);
+        let hook = root.join(".git/hooks/reference-transaction");
+        fs::write(&hook, r#"#!/bin/sh
+if [ "$1" = prepared ]; then
+    read -r old new ref
+    case "$new" in *[!0]*) exit 1 ;; esac
+fi
+"#).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(save().is_err());
+        assert!(git(root, &["rev-parse", "--verify", &reference]).is_err());
+        assert_eq!(fs::read(&carry).unwrap(), carry_before_failure);
+        assert!(fs::read_dir(root.join(".git")).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with("hisyocode-checkpoint-")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_turn_checkpoint_supports_unborn_head() {
+        let repo = Tmp::new("shell-unborn");
+        sh(repo.path(), &["init", "-q"]);
+        let reference = ref_name(&SessionId("unborn".into()), 0);
+        let (_, head, _, _) = save_turn_ref_in_shell(
+            repo.path(), &Location::Native, "", &reference, "unborn", None,
+        ).unwrap().expect("python3 is required for this test");
+        assert!(head.is_none());
+        assert!(sh(repo.path(), &["ls-tree", &reference]).is_empty());
+        assert_eq!(sh(repo.path(), &["rev-list", "--count", &reference]), "1");
+    }
+
+    #[cfg(unix)]
+    fn install_checkpoint_gate(repo: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        sh(repo, &["config", "core.hooksPath", ".git/hooks"]);
+        let hook = repo.join(".git/hooks/reference-transaction");
+        fs::write(&hook, r#"#!/bin/sh
+[ "$1" = prepared ] || exit 0
+read -r old new ref
+case "$new" in
+    *[!0]*) phase=save ;;
+    *) phase=cleanup ;;
+esac
+touch ".git/checkpoint-entered-$phase"
+for i in $(seq 400); do
+    [ -f ".git/checkpoint-release-$phase" ] && exit 0
+    sleep 0.025
+done
+exit 1
+"#).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn checkpoint_gate_entered(repo: &Path, phase: &str) -> bool {
+        repo.join(format!(".git/checkpoint-entered-{phase}")).exists()
+    }
+
+    #[cfg(unix)]
+    fn release_checkpoint_gate(repo: &Path, phase: &str) {
+        fs::write(repo.join(format!(".git/checkpoint-release-{phase}")), "").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn wait_for_checkpoint_test(mut ready: impl FnMut() -> bool) -> bool {
+        use std::time::Duration;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_checkpoint_returns_and_discard_cancels_pending_saves() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let home = tempfile::tempdir().unwrap();
+        let main = repo_on_main("background-main");
+        let extra = repo_on_main("background-extra");
+        let mut session = test_session(None, Vec::new());
+        session.id = SessionId("background-cancel".into());
+        let reference = ref_name(&session.id, 0);
+        let repos = vec![main.path().to_owned(), extra.path().to_owned()];
+        save_for_turn_repos_background_in(home.path(), &repos[..1], &Location::Native, &session.id, || {
+            panic!("a lone main checkout does not evaluate the turn")
+        });
+
+        install_checkpoint_gate(extra.path());
+
+        std::thread::scope(|scope| {
+            let (returned, done) = mpsc::channel();
+            let home = home.path();
+            let repos = &repos;
+            let id = &session.id;
+            scope.spawn(move || {
+                save_for_turn_repos_background_in(home, repos, &Location::Native, id, || Ok(0));
+                returned.send(()).unwrap();
+            });
+            done.recv_timeout(Duration::from_secs(5)).expect("enqueue returned before Git was released");
+        });
+        assert!(wait_for_checkpoint_test(|| checkpoint_gate_entered(extra.path(), "save")));
+        assert!(git(extra.path(), &["rev-parse", "--verify", &reference]).is_err());
+
+        for _ in 0..2 {
+            save_for_turn_repos_background_in(home.path(), &repos, &Location::Native, &session.id, || Ok(1));
+        }
+        let count_pending = || BACKGROUND_SAVES.0.lock().unwrap().pending.iter()
+            .filter(|job| job.home == home.path() && job.session == session.id && job.turn == 1).count();
+        assert_eq!(count_pending(), 1);
+        discard_turn_checkpoints_in(home.path(), &session, &[], 1).unwrap();
+        assert_eq!(count_pending(), 0);
+
+        release_checkpoint_gate(extra.path(), "save");
+        wait_for_background_saves();
+        assert_eq!(sh(extra.path(), &["show", &format!("{reference}:a.txt")]), "one");
+        let cancelled_ref = ref_name(&session.id, 1);
+        assert!(git(extra.path(), &["rev-parse", "--verify", &cancelled_ref]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_checkpoint_waits_for_cancelled_active_save_cleanup() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let home = tempfile::tempdir().unwrap();
+        let main = repo_on_main("active-cancel-main");
+        let extra = repo_on_main("active-cancel-extra");
+        let mut session = test_session(None, Vec::new());
+        session.id = SessionId("active-cancel".into());
+        let repos = [main.path().to_owned(), extra.path().to_owned()];
+        let reference = ref_name(&session.id, 0);
+        install_checkpoint_gate(extra.path());
+
+        save_for_turn_repos_background_in(home.path(), &repos, &Location::Native, &session.id, || Ok(0));
+        assert!(wait_for_checkpoint_test(|| checkpoint_gate_entered(extra.path(), "save")));
+        discard_turn_checkpoints_in(home.path(), &session, &[], 0).unwrap();
+        release_checkpoint_gate(extra.path(), "save");
+        let cleanup_started = wait_for_checkpoint_test(|| checkpoint_gate_entered(extra.path(), "cleanup"));
+
+        std::thread::scope(|scope| {
+            let (finished, done) = mpsc::channel();
+            scope.spawn(move || {
+                wait_for_background_saves();
+                finished.send(()).unwrap();
+            });
+            let while_cleanup_is_blocked = done.recv_timeout(Duration::from_millis(100));
+            let ref_during_cleanup = git(extra.path(), &["rev-parse", "--verify", &reference]);
+            release_checkpoint_gate(extra.path(), "cleanup");
+            assert!(cleanup_started, "cancelled save never reached ref deletion");
+            assert_eq!(while_cleanup_is_blocked, Err(mpsc::RecvTimeoutError::Timeout));
+            assert!(ref_during_cleanup.is_ok());
+            done.recv_timeout(Duration::from_secs(5)).expect("wait returned after ref deletion");
+        });
+        assert!(git(extra.path(), &["rev-parse", "--verify", &reference]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_checkpoint_saves_another_session_while_first_is_blocked() {
+        let home = tempfile::tempdir().unwrap();
+        let main = repo_on_main("parallel-main");
+        let slow = repo_on_main("parallel-slow");
+        let fast = repo_on_main("parallel-fast");
+        let first = SessionId("parallel-first".into());
+        let second = SessionId("parallel-second".into());
+        install_checkpoint_gate(slow.path());
+
+        let first_repos = [main.path().to_owned(), slow.path().to_owned()];
+        save_for_turn_repos_background_in(home.path(), &first_repos, &Location::Native, &first, || Ok(0));
+        assert!(wait_for_checkpoint_test(|| checkpoint_gate_entered(slow.path(), "save")));
+
+        let second_repos = [main.path().to_owned(), fast.path().to_owned()];
+        save_for_turn_repos_background_in(home.path(), &second_repos, &Location::Native, &second, || Ok(0));
+        let first_ref = ref_name(&first, 0);
+        let second_ref = ref_name(&second, 0);
+        let second_finished = wait_for_checkpoint_test(|| git(fast.path(), &["rev-parse", "--verify", &second_ref]).is_ok());
+        let first_still_blocked = git(slow.path(), &["rev-parse", "--verify", &first_ref]).is_err();
+        release_checkpoint_gate(slow.path(), "save");
+        wait_for_background_saves();
+
+        assert!(second_finished && first_still_blocked, "the second session must save before releasing the first");
+        assert_eq!(sh(fast.path(), &["show", &format!("{second_ref}:a.txt")]), "one");
+        assert_eq!(sh(slow.path(), &["show", &format!("{first_ref}:a.txt")]), "one");
     }
 
     fn assert_same_worktree(ctx: &GitContext, root: &Path) {

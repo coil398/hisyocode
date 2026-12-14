@@ -4022,6 +4022,7 @@ mod queue_tests {
         expect_prompt(&events);
         assert!(root.queue.list(&key).is_empty());
 
+        checkpoint::wait_for_background_saves();
         let reference = checkpoint::ref_name(&hisyocode_core::session::SessionId(thread.0), 0);
         assert_eq!(git(&w2.join("extra"), &["show", &format!("{reference}:record.txt")]), "w2");
         assert!(git(&w1.join("extra"), &["for-each-ref", "refs/hisyocode"]).is_empty());

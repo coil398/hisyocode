@@ -2878,7 +2878,7 @@ impl RootView {
                     request.started = true;
                 }
                 let repos = request.checkpoint_folders.load(&request.params.cwd, &request.params.location);
-                hisyocode_core::checkpoint::save_for_turn_repos_in(
+                hisyocode_core::checkpoint::save_for_turn_repos_background_in(
                     &home, &repos, &request.params.location, &hisyocode_core::session::SessionId(id.0.clone()), || Ok(0),
                 );
                 LivePanel::send_input_with_options(client.as_ref(), &id, &text, &images, &options).map_err(|error| (error, None))
