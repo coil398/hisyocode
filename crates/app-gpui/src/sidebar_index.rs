@@ -665,8 +665,8 @@ impl RootView {
                     Ok(())
                 }
                 Edit::Archive => self.archive_keys_now(&[key]),
-                Edit::McpArchive => {
-                    self.begin_mcp_archive_check(key, reply);
+                Edit::McpArchive { own_thread } => {
+                    self.begin_mcp_archive_check(key, own_thread, reply);
                     Ok(())
                 }
                 Edit::Permission { provider, mode } => {
@@ -959,7 +959,7 @@ mod tests {
         root.settings.phone_sidebar = hisyocode_server::phone_sidebar::PhoneSidebar::default();
         let sidebar = root.settings.phone_sidebar.clone();
         let request_key = key.clone();
-        let request = std::thread::spawn(move || sidebar.edit_mcp_archive(request_key));
+        let request = std::thread::spawn(move || sidebar.edit_mcp_archive(request_key, false));
         while !request.is_finished() {
             root.apply_phone_sidebar_edits();
             std::thread::park_timeout(std::time::Duration::from_millis(1));
@@ -982,7 +982,7 @@ mod tests {
         root.settings.phone_sidebar = hisyocode_server::phone_sidebar::PhoneSidebar::default();
         let sidebar = root.settings.phone_sidebar.clone();
         let request_key = key.clone();
-        let request = std::thread::spawn(move || sidebar.edit_mcp_archive(request_key));
+        let request = std::thread::spawn(move || sidebar.edit_mcp_archive(request_key, false));
         while !request.is_finished() {
             root.apply_phone_sidebar_edits();
             std::thread::park_timeout(std::time::Duration::from_millis(1));
@@ -1220,6 +1220,49 @@ mod phone_tests {
                 hisyocode_core::agent::FakeAdapter::new(script),
             )]),
         }, Arc::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(NOW))).unwrap()
+    }
+
+    #[test]
+    fn mcp_can_archive_its_own_running_claude_thread() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript, Supervisor};
+        use hisyocode_server::mcp_auth::{Authorization, Scope};
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("claude-archive");
+        script.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let id = supervisor.start(&ProviderId("claude".into()), serde_json::from_value(json!({
+            "cwd": home.path(), "permission_mode": hisyocode_core::session::PermissionMode::Supervised, "initial_prompt": "archive"
+        })).unwrap()).unwrap();
+        let caller = supervisor.mcp_caller(&id).unwrap();
+        let mut session = crate::root::tests::session(&id.0, "自分の会話", TurnStatus::Running);
+        session.agent = AgentKind::Claude;
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.set_worktree_test_home(home.path());
+        root.sidebar = crate::sidebar::Sidebar::load_from(home.path().into());
+        root.sidebar.start_background_saves();
+        let auth = Authorization::memory();
+        let token = auth.issue_bearer("archive", Scope::Supervised, SystemTime::now()).unwrap();
+        let server = Server::bind_with_mcp("127.0.0.1:0".parse().unwrap(), OsIssuer, TestBackend {
+            home: home.path().into(), sidebar: root.settings.phone_sidebar.clone(), supervisor,
+        }, Arc::new(SystemTime::now), auth).unwrap();
+        let url = format!("http://{}/mcp", server.local_addr());
+        let request = std::thread::spawn(move || {
+            reqwest::blocking::Client::new().post(url).bearer_auth(format!("{token}.{caller}"))
+                .header("content-type", "application/json").body(json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":"hisyocode_thread_archive","arguments":{"thread_id":id.0}}
+                }).to_string()).send().unwrap().error_for_status().unwrap().text().unwrap()
+        });
+        while !request.is_finished() {
+            root.apply_phone_sidebar_edits();
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        let reply: Value = serde_json::from_str(&request.join().unwrap()).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert!(root.is_archived_thread(&key));
+        assert!(matches!(threads::MetaStore::load(home.path()).unwrap().threads[&key].placement,
+            threads::Placement::Archived { .. }));
     }
 
     #[test]

@@ -681,7 +681,7 @@ pub(crate) fn call_linked(
     }
     if tool.name == "thread_archive" {
         let id = request.arguments.get("thread_id").and_then(Value::as_str).ok_or("引数を確認")?;
-        return archive_on_desktop(supervisor, home, id, sidebar);
+        return archive_on_desktop(supervisor, home, id, None, sidebar);
     }
     call(supervisor, home, request.scope, tool.name, request.arguments, active, None)
 }
@@ -781,7 +781,7 @@ fn call_external(
     }
     let mut result = if name == "thread_archive" {
         archive_on_desktop(supervisor, home,
-            args.get("thread_id").and_then(Value::as_str).ok_or("引数を確認")?, sidebar)?
+            args.get("thread_id").and_then(Value::as_str).ok_or("引数を確認")?, caller, sidebar)?
     } else {
         call(supervisor, home, scope, name, args, active, caller)?
     };
@@ -970,10 +970,13 @@ fn archive_on_desktop(
     supervisor: &Supervisor,
     home: &Path,
     id: &str,
+    caller: Option<&str>,
     sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
     let key = work_split_parent(supervisor, home, id.to_owned())?;
-    sidebar.ok_or("デスクトップでアーカイブしてください")?.edit_mcp_archive(key)?;
+    let own_thread = caller.and_then(|key| supervisor.thread_for_mcp_caller(key))
+        .is_some_and(|(thread, _)| thread.0 == id);
+    sidebar.ok_or("デスクトップでアーカイブしてください")?.edit_mcp_archive(key, own_thread)?;
     Ok(json!({"ok":true}))
 }
 
@@ -1755,6 +1758,34 @@ mod archive_tests {
     }
 
     #[test]
+    fn local_archive_identifies_only_the_callers_own_thread() {
+        use crate::phone_sidebar::{Edit, PhoneSidebar};
+        let (home, supervisor) = fixture();
+        let target = launch_thread(&supervisor, home.path());
+        let other = launch_thread(&supervisor, home.path());
+        let caller = supervisor.mcp_caller(&ThreadId(target.clone())).unwrap();
+        let other_caller = supervisor.mcp_caller(&ThreadId(other)).unwrap();
+        let sidebar = PhoneSidebar::default();
+        for (caller, expected) in [(Some(caller.as_str()), true), (Some(other_caller.as_str()), false), (None, false)] {
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| call_external(&supervisor, home.path(), Scope::Supervised,
+                    "thread_archive", json!({"thread_id":target}), None, || true, caller, Some(&sidebar)));
+                while !request.is_finished() {
+                    sidebar.apply_edits(|key, edit, reply| {
+                        assert_eq!(key, ThreadKey(format!("codex/{target}")));
+                        assert!(matches!(edit, Edit::McpArchive { own_thread } if own_thread == expected));
+                        reply.complete(Ok(()));
+                        Ok(())
+                    });
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                assert_eq!(request.join().unwrap().unwrap(), json!({"ok":true}));
+            });
+        }
+        supervisor.shutdown();
+    }
+
+    #[test]
     fn archive_and_unarchive_round_trip() {
         use hisyocode_core::{agent::{FakeAdapter, FakeScript}, threads::Placement};
         use crate::phone_sidebar::{Edit, PhoneSidebar};
@@ -1776,7 +1807,7 @@ mod archive_tests {
             while !request.is_finished() {
                 sidebar.apply_edits(|received, edit, reply| {
                     assert_eq!(received, key);
-                    assert!(matches!(edit, Edit::McpArchive));
+                    assert!(matches!(edit, Edit::McpArchive { own_thread: false }));
                     reply.complete(Ok(()));
                     Ok(())
                 });
@@ -1859,7 +1890,7 @@ mod archive_tests {
             while !request.is_finished() {
                 sidebar.apply_edits(|received, edit, reply| {
                     assert_eq!(received, key);
-                    assert!(matches!(edit, Edit::McpArchive));
+                    assert!(matches!(edit, Edit::McpArchive { own_thread: false }));
                     hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {
                         let undo = store.archive(key.clone(), 1);
                         ((), store.threads.get(&key) != undo.previous.as_ref())

@@ -802,7 +802,7 @@ Serve が設定済みなら、アプリの起動後に Tailscale がつながっ
 
 「読み取り」はワークスペース、スレッド、会話、状態、プロバイダー情報を読む。「操作（承認は手動）」は開始・送信・停止・アーカイブ・アーカイブ解除もできる。開始・送信は承認に対応するプロバイダーの「毎回確認」で、承認にはアプリで答える。「すべて許可」は承認の返答や、対応プロバイダーの承認方法を選んだ起動にも使える。
 
-`hisyocode_thread_archive` に `hisyocode_thread_list` または `hisyocode_thread_read` と同じ `thread_id` を渡す。デスクトップの一覧と保存状態に反映され、紐づく worktree はデスクトップの設定に従って片づく。作業中や未コミットの変更があるなど、確認が必要と返されたときはデスクトップで対象を確認してアーカイブする。`hisyocode_thread_unarchive` で一覧に戻す。アーカイブしていないスレッドに使うとエラーになる。
+`hisyocode_thread_archive` に `hisyocode_thread_list` または `hisyocode_thread_read` と同じ `thread_id` を渡す。デスクトップの一覧と保存状態に反映され、紐づく worktree はデスクトップの設定に従って片づく。自分のスレッドは作業中でもアーカイブでき、現在のターンはそのまま続く。ほかのスレッドが作業中のときや、対象の worktree に未コミットの変更があるときなど、確認が必要と返されたときはデスクトップで対象を確認してアーカイブする。`hisyocode_thread_unarchive` で一覧に戻す。アーカイブしていないスレッドに使うとエラーになる。
 
 `hisyocode_thread_list` はアーカイブしたスレッドを含めない。`include_archived` を `true` にすると含める。一覧と読み取りは `pinned`、`archived`、サイドバーと同じタイトルを返す。
 

@@ -9052,6 +9052,7 @@ impl RootView {
     pub(super) fn begin_mcp_archive_check(
         &mut self,
         key: ThreadKey,
+        own_thread: bool,
         reply: hisyocode_server::phone_sidebar::EditReply,
     ) {
         if reply.is_expired() {
@@ -9062,13 +9063,13 @@ impl RootView {
             return;
         };
         if paths.is_empty() {
-            self.finish_mcp_archive_check(key, BTreeMap::new(), reply);
+            self.finish_mcp_archive_check(key, own_thread, BTreeMap::new(), reply);
             return;
         }
         self.local_jobs.push(("thread.archive.inspect", Box::new(move || {
             let changes = Self::inspect_archive_changes(vec![(key.clone(), paths)]);
             Ok(Box::new(move |root| {
-                root.finish_mcp_archive_check(key, changes, reply);
+                root.finish_mcp_archive_check(key, own_thread, changes, reply);
                 Ok(())
             }))
         })));
@@ -9077,13 +9078,14 @@ impl RootView {
     fn finish_mcp_archive_check(
         &mut self,
         key: ThreadKey,
+        own_thread: bool,
         changes: BTreeMap<ThreadKey, String>,
         reply: hisyocode_server::phone_sidebar::EditReply,
     ) {
         if reply.is_expired() {
             return;
         }
-        let warnings = self.archive_warning_details(std::slice::from_ref(&key), changes);
+        let warnings = self.archive_warning_details(std::slice::from_ref(&key), changes, own_thread);
         if !warnings.is_empty() {
             reply.complete(Err(format!("確認が必要です:\n{}", warnings.join("\n"))));
             return;
@@ -9134,7 +9136,7 @@ impl RootView {
             self.pending_archive_checks.push_back((keys.to_vec(), changes));
             return Ok(());
         }
-        let warnings = self.archive_warning_details(keys, changes);
+        let warnings = self.archive_warning_details(keys, changes, false);
         if warnings.is_empty() {
             return self.archive_keys_now(keys);
         }
@@ -9147,12 +9149,12 @@ impl RootView {
         Ok(())
     }
 
-    fn archive_warning_details(&self, keys: &[ThreadKey], mut changes: BTreeMap<ThreadKey, String>) -> Vec<String> {
+    fn archive_warning_details(&self, keys: &[ThreadKey], mut changes: BTreeMap<ThreadKey, String>, own_thread: bool) -> Vec<String> {
         keys.iter().filter_map(|key| {
             let session = self.sidebar_session(key)?;
             let mut states = Vec::new();
             match self.sidebar_row_status(key) {
-                RowStatus::Running => states.push("作業中".into()),
+                RowStatus::Running if !own_thread => states.push("作業中".into()),
                 RowStatus::Attention(session_list::AttentionReason::Pending { approvals, questions }) => {
                     if approvals > 0 { states.push("承認を待っています".into()); }
                     if questions > 0 { states.push("回答を待っています".into()); }

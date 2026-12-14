@@ -1160,7 +1160,7 @@ impl Phone {
                             Some((provider, mode))
                         }
                         Edit::LastPermission { .. } => unreachable!(),
-                        Edit::McpArchive => unreachable!(),
+                        Edit::McpArchive { .. } => unreachable!(),
                     };
                     backend.save_thread_edits(&meta, &updated).map_err(str::to_owned)?;
                     if let Some((provider, mode)) = remembered {

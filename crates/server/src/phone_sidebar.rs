@@ -20,7 +20,7 @@ struct State {
 pub enum Edit {
     Rename(String),
     Archive,
-    McpArchive,
+    McpArchive { own_thread: bool },
     Permission { provider: String, mode: PermissionMode },
     LastPermission { provider: String, mode: PermissionMode },
 }
@@ -120,12 +120,12 @@ impl PhoneSidebar {
             .map_err(|_| "PC が応答しませんでした".to_owned())?
     }
 
-    pub fn edit_mcp_archive(&self, key: ThreadKey) -> Result<(), String> {
+    pub fn edit_mcp_archive(&self, key: ThreadKey, own_thread: bool) -> Result<(), String> {
         let (reply, result) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_secs(30);
         self.0.edits.lock().unwrap().push(EditRequest {
             key,
-            edit: Edit::McpArchive,
+            edit: Edit::McpArchive { own_thread },
             reply,
             deadline,
         });
@@ -147,7 +147,7 @@ impl PhoneSidebar {
         } in edits
         {
             if Instant::now() < deadline {
-                let deferred = matches!(&edit, Edit::McpArchive);
+                let deferred = matches!(&edit, Edit::McpArchive { .. });
                 let result = apply(key, edit, EditReply { deadline, reply: reply.clone() });
                 changed |= result.is_ok();
                 if !deferred || result.is_err() {
