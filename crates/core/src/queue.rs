@@ -121,6 +121,17 @@ impl QueueStore {
         self.enqueue_item(thread, text, images, now, None)
     }
 
+    /// `front` を立て、先頭に並ぶ `front` の項目の後ろへ移す。作業中でも送った順に送る。
+    pub fn send_next(&mut self, id: &str) -> Result<(), &'static str> {
+        let (key, idx) = self.locate(id).ok_or("unknown item")?;
+        let queue = self.threads.get_mut(&key).ok_or("unknown item")?;
+        let mut item = queue.items.remove(idx);
+        item.front = true;
+        let index = queue.items.iter().take_while(|queued| queued.front).count();
+        queue.items.insert(index, item);
+        Ok(())
+    }
+
     pub fn enqueue_scheduled(
         &mut self, thread: ThreadKey, text: &str, now: u64, options: ScheduledPrompt,
     ) -> Result<QueueItem, &'static str> {
@@ -718,6 +729,22 @@ mod tests {
         assert!(items[0].front);
         assert!(items[1].front);
         assert!(!items[2].front);
+    }
+
+    #[test]
+    fn send_next_keeps_send_order_ahead_of_waiting_items() {
+        let mut store = QueueStore::default();
+        let thread = key("claude/a");
+        let waiting = store.enqueue(thread.clone(), "あとで", 1).unwrap();
+        let first = store.enqueue(thread.clone(), "一つ目", 2).unwrap();
+        store.send_next(&first.id).unwrap();
+        let second = store.enqueue(thread.clone(), "二つ目", 3).unwrap();
+        store.send_next(&second.id).unwrap();
+
+        assert_eq!(store.send_next("missing").unwrap_err(), "unknown item");
+        assert_eq!(ids(&store, &thread), vec![first.id.clone(), second.id, waiting.id]);
+        assert!(store.list(&thread)[..2].iter().all(|item| item.front));
+        assert_eq!(store.next_to_send(&thread, ThreadState::Busy).unwrap().id, first.id);
     }
 
     #[test]

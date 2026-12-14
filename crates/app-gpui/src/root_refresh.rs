@@ -4263,6 +4263,8 @@ mod queue_tests {
             } else {
                 let expected = match state {
                     "editing" | "sending" => vec![MESSAGE],
+                    // すぐ送るの文は、つなぎ直したら待っている文より先に作業中のターンへ送る。
+                    "reconnecting" => vec![MESSAGE, "earlier prompt"],
                     _ => vec!["earlier prompt", MESSAGE],
                 };
                 assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), expected);
@@ -4608,7 +4610,8 @@ mod queue_tests {
 
     #[gpui::test]
     fn composer_send_queues_while_an_existing_send_is_pending(cx: &mut gpui::TestAppContext) {
-        let (mut root, key, _) = queued_root(TurnStatus::Running);
+        let (mut root, key, _) = queued_root_with(TurnStatus::Running, true);
+        resume(&root);
         let (release, blocked) = mpsc::channel();
         root.sending_threads.insert(key.clone(), ComposerSend {
             job: ThreadJob::spawn("composer.send.blocked", move || {
@@ -4627,6 +4630,13 @@ mod queue_tests {
             root.dispatch("composer.send").unwrap();
             assert!(root.composer.draft.is_empty());
             assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["次の依頼"]);
+            assert!(root.queue.list(&key)[0].front, "すぐ送るの文は作業中でも送る");
+            root.composer.send_mode = "queue".into();
+            root.composer.set_draft("あとで");
+            root.dispatch("composer.send").unwrap();
+            let items = root.queue.list(&key);
+            assert_eq!(items.iter().map(|item| (item.text.as_str(), item.front)).collect::<Vec<_>>(),
+                [("次の依頼", true), ("あとで", false)]);
             root.flush_queue_background(cx);
             assert_eq!(root.refresh.queue_flush_skips.get(&key).map(|(_, reason)| *reason), Some("send_in_flight"));
 

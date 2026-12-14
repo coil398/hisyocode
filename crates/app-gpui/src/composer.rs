@@ -150,7 +150,7 @@ impl Default for Composer {
             service_tier: None,
             ultracode: false,
             permission: PermissionMode::Supervised,
-            send_mode: "queue".into(),
+            send_mode: "now".into(),
             history: Vec::new(),
             history_index: None,
             stash: None,
@@ -1064,12 +1064,12 @@ mod tests {
     #[test]
     fn cycle_send_mode_toggles_queue_and_now() {
         let mut composer = Composer::new();
-        assert_eq!(composer.send_mode, "queue");
-        assert_eq!(composer.send_mode_label(), "キュー");
-        composer.cycle_send_mode();
         assert_eq!(composer.send_mode, "now");
         assert_eq!(composer.send_mode_label(), "すぐ送る");
         composer.cycle_send_mode();
         assert_eq!(composer.send_mode, "queue");
+        assert_eq!(composer.send_mode_label(), "キュー");
+        composer.cycle_send_mode();
+        assert_eq!(composer.send_mode, "now");
     }
 }

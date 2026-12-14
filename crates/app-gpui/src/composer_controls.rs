@@ -5191,7 +5191,6 @@ mod tests {
             }
         }));
         let start = view.update(cx, |root, cx| {
-            root.composer.cycle_send_mode();
             assert_eq!(root.composer.send_mode, "now");
             root.composer.set_draft("続きの質問です");
             root.dispatch("composer.send").unwrap();

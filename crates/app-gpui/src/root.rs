@@ -4242,7 +4242,12 @@ impl RootView {
         });
         let busy = self.is_selected_busy();
         if waiting || ((switching || self.composer.send_mode == "queue") && busy) {
-            if !self.enqueue_draft(&text, images)? {
+            // 「すぐ送る」の文は、前の送信が届いたら作業中でもすぐ送る。
+            let front = waiting && !switching && !is_slash && self.composer.send_mode != "queue"
+                && self.selected_owned_thread().zip(self.live.supervisor_handle())
+                    .and_then(|(thread, supervisor)| supervisor.thread_capabilities(&thread))
+                    .is_some_and(|caps| caps.steer || caps.mid_turn_prompt);
+            if !self.enqueue_draft_at(&text, images, front)? {
                 return Ok(());
             }
         } else if switching {
@@ -4774,6 +4779,11 @@ impl RootView {
     }
 
     fn enqueue_draft(&mut self, text: &str, images: Vec<std::path::PathBuf>) -> Result<bool, String> {
+        self.enqueue_draft_at(text, images, false)
+    }
+
+    /// `front` は作業中でもキューの先頭から送る。
+    fn enqueue_draft_at(&mut self, text: &str, images: Vec<std::path::PathBuf>, front: bool) -> Result<bool, String> {
         let _span = ui_diagnostics::span("queue.enqueue");
         let key = self.queue_key().ok_or_else(|| "未選択".to_string())?;
         if !text.trim().is_empty() && self.recent_sent_prompts.get(&key).is_some_and(|sent| {
@@ -4787,6 +4797,10 @@ impl RootView {
         let now = self.sidebar.now_ms;
         let text = text.to_owned();
         let item = self.enqueue_queue_prompt(key, &text, images, now)?;
+        if front {
+            let id = item.id.clone();
+            self.update_queue(move |queue| queue.send_next(&id))?;
+        }
         self.composer.take_sent()?;
         self.queue_selected = Some(item.id);
         Ok(true)
