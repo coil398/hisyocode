@@ -400,6 +400,7 @@ enum ConnectionStatus {
 
 struct LiveState {
     native_id: Option<String>,
+    agy_stop_baseline: Option<(String, u64)>,
     pending: HashMap<String, PendingApproval>,
     /// 「このセッションで許可」を選んだ操作の `(session_id, key)`。ACP サーバーが allow_always を持たない場合だけ記録し、同一セッション中は再確認しない。
     session_allowed: HashSet<(String, String)>,
@@ -637,6 +638,178 @@ fn start_live(
     Ok(Box::new(live))
 }
 
+const AGY_TRANSCRIPT_READ_MAX: u64 = 1024 * 1024;
+const AGY_TRANSCRIPT_SYNC_MAX: u64 = 32 * 1024 * 1024;
+const AGY_TRANSCRIPT_LINE_MAX: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct AgyStopHookWatcher {
+    native_id: Option<String>,
+    path: Option<PathBuf>,
+    offset: u64,
+    read_offset: u64,
+    pending: Vec<u8>,
+    discarding_line: bool,
+    discarded_line_bytes: u64,
+    seen: HashSet<String>,
+}
+
+fn agy_transcript_path(location: &Location, native_id: &str) -> Option<PathBuf> {
+    if native_id.is_empty() || native_id.chars().any(|character| matches!(character, '/' | '\\' | '.')) {
+        return None;
+    }
+    let home = match location {
+        Location::Native => crate::sys::home_dir(),
+        Location::Wsl { distro } => {
+            let home = location::wsl_home(distro).ok()?;
+            PathBuf::from(location::wsl_unc(&home, distro).ok()?)
+        }
+    };
+    Some(home.join(".gemini/antigravity-cli/brain").join(native_id)
+        .join(".system_generated/logs/transcript.jsonl"))
+}
+
+fn agy_stop_hook_file_len(location: &Location, native_id: &str) -> Option<u64> {
+    match std::fs::metadata(agy_transcript_path(location, native_id)?) {
+        Ok(metadata) => Some(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
+        Err(_) => None,
+    }
+}
+
+fn extract_agy_stop_hook_reason(content: &str) -> Option<String> {
+    let content = if let Some(start) = content.rfind("<SYSTEM_MESSAGE>") {
+        let inner = &content[start + "<SYSTEM_MESSAGE>".len()..];
+        inner.find("</SYSTEM_MESSAGE>").map_or(inner, |end| &inner[..end])
+    } else {
+        content
+    };
+    let content = content.trim();
+    let reason = content.strip_prefix("Stop hook blocked termination:")?.trim();
+    Some(bound(reason, ITEM_TEXT_MAX_BYTES))
+}
+
+fn sync_agy_stop_hook(
+    watcher: &mut AgyStopHookWatcher,
+    location: &Location,
+    state: &Arc<Mutex<LiveState>>,
+    events: &Sender<AgentEvent>,
+) {
+    let (native_id, baseline) = {
+        let state = lock(state);
+        (state.native_id.clone(), state.agy_stop_baseline.clone())
+    };
+    let Some(native_id) = native_id else { return };
+    let native_id_changed = watcher.native_id.as_deref() != Some(&native_id);
+    if native_id_changed || watcher.path.is_none() {
+        let Some(path) = agy_transcript_path(location, &native_id) else { return };
+        watcher.path = Some(path);
+    }
+    if native_id_changed {
+        let path = watcher.path.as_ref().expect("transcript path was resolved");
+        watcher.offset = baseline.as_ref().filter(|(id, _)| id == &native_id).map_or_else(
+            || std::fs::metadata(&path).map_or(0, |metadata| metadata.len()),
+            |(_, offset)| *offset,
+        );
+        watcher.read_offset = watcher.offset;
+        watcher.native_id = Some(native_id);
+        watcher.pending.clear();
+        watcher.discarding_line = false;
+        watcher.discarded_line_bytes = 0;
+        watcher.seen.clear();
+    }
+    let Some(path) = watcher.path.as_ref() else { return };
+    let Ok(metadata) = std::fs::metadata(path) else { return };
+    let len = metadata.len();
+    if len == watcher.read_offset { return; }
+    if len < watcher.read_offset {
+        watcher.offset = 0;
+        watcher.read_offset = 0;
+        watcher.pending.clear();
+        watcher.discarding_line = false;
+        watcher.discarded_line_bytes = 0;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return };
+    if file.seek(SeekFrom::Start(watcher.read_offset)).is_err() { return; }
+    let mut records = Vec::new();
+    let mut synced_bytes = 0;
+    while watcher.read_offset < len && synced_bytes < AGY_TRANSCRIPT_SYNC_MAX {
+        let chunk_len = AGY_TRANSCRIPT_READ_MAX.min(AGY_TRANSCRIPT_SYNC_MAX - synced_bytes);
+        let mut bytes = Vec::with_capacity(chunk_len as usize);
+        if (&mut file).take(chunk_len).read_to_end(&mut bytes).is_err() { break; }
+        if bytes.is_empty() { break; }
+        let bytes_read = bytes.len() as u64;
+        watcher.read_offset = watcher.read_offset.saturating_add(bytes_read);
+        synced_bytes = synced_bytes.saturating_add(bytes_read);
+        watcher.pending.extend_from_slice(&bytes);
+        loop {
+            if watcher.discarding_line {
+                let Some(end) = watcher.pending.iter().position(|byte| *byte == b'\n') else {
+                    watcher.discarded_line_bytes = watcher.discarded_line_bytes.saturating_add(watcher.pending.len() as u64);
+                    watcher.pending.clear();
+                    break;
+                };
+                watcher.pending.drain(..=end);
+                watcher.offset = watcher.offset.saturating_add(watcher.discarded_line_bytes).saturating_add(end as u64 + 1);
+                watcher.discarded_line_bytes = 0;
+                watcher.discarding_line = false;
+                continue;
+            }
+            let Some(end) = watcher.pending.iter().position(|byte| *byte == b'\n') else {
+                if watcher.pending.len() > AGY_TRANSCRIPT_LINE_MAX {
+                    watcher.discarded_line_bytes = watcher.pending.len() as u64;
+                    watcher.pending.clear();
+                    watcher.discarding_line = true;
+                }
+                break;
+            };
+            let line: Vec<_> = watcher.pending.drain(..=end).collect();
+            let line_start = watcher.offset;
+            watcher.offset = watcher.offset.saturating_add(line.len() as u64);
+            if line.len() > AGY_TRANSCRIPT_LINE_MAX { continue; }
+            if let Ok(record) = serde_json::from_slice::<Value>(&line[..line.len().saturating_sub(1)]) {
+                if record.get("type").and_then(Value::as_str) == Some("SYSTEM_MESSAGE") {
+                    if let Some(reason) = record.get("content").and_then(Value::as_str).and_then(extract_agy_stop_hook_reason) {
+                        let key = record.get("step_index").and_then(Value::as_u64)
+                            .map(|step| format!("step:{step}"))
+                            .unwrap_or_else(|| format!("offset:{line_start}"));
+                        if watcher.seen.insert(key.clone()) {
+                            records.push((key, reason));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (key, reason) in records {
+        dlog::kv("agy.stop-hook.continuation", &[
+            ("session", watcher.native_id.as_deref().unwrap_or("")),
+            ("key", &key),
+            ("reason_bytes", &reason.len().to_string()),
+        ]);
+        let turn_id = {
+            let state = lock(state);
+            state.turn.as_ref().map(|turn| turn.id.clone())
+                .or_else(|| state.native_id.clone()).unwrap_or_default()
+        };
+        let _ = events.send(AgentEvent::Item {
+            turn_id,
+            item_id: format!("agy-stop-hook:{key}"),
+            phase: ItemPhase::Completed,
+            kind: ItemKind::Hook {
+                event: "Stop".into(),
+                label: "Stop".into(),
+                status: super::HookStatus::Blocked,
+                source: None,
+                duration_ms: None,
+            },
+            text: reason,
+            exit_code: None,
+            outcome: None,
+        });
+    }
+}
+
 impl AcpConnection {
     fn open(
         rpc: RpcClient,
@@ -657,6 +830,7 @@ impl AcpConnection {
         };
         let state = Arc::new(Mutex::new(LiveState {
             native_id: None,
+            agy_stop_baseline: None,
             pending: HashMap::new(),
             session_allowed: HashSet::new(),
             permission_mode: params.permission_mode.clone(),
@@ -808,9 +982,15 @@ fn handshake(
     }.map_err(map_rpc)?;
     let session_id = opened_session_id(&opened, resume.map(|(id, _)| id))?;
     rpc.bind_session(&session_id)?;
+    let agy_stop_baseline = if profile.id == "agy" {
+        agy_stop_hook_file_len(&params.location, &session_id).map(|len| (session_id.clone(), len))
+    } else {
+        None
+    };
     {
         let mut st = lock(state);
         st.native_id = Some(session_id.clone());
+        st.agy_stop_baseline = agy_stop_baseline;
         st.commands = st.commands.take().filter(|(id, _)| id == &session_id);
         st.config.update(&opened);
     }
@@ -1294,6 +1474,7 @@ fn pump(
     agy_location: Option<location::Location>,
     opencode_location: Option<location::Location>,
 ) {
+    let mut agy_stop_watcher = AgyStopHookWatcher::default();
     for item in incoming {
         if retired.load(Ordering::Acquire) {
             break;
@@ -1309,6 +1490,14 @@ fn pump(
                             | "tool_call" | "tool_call_update" | "plan")
                     );
                     if !history {
+                        let update_kind = params.pointer("/update/sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                        if matches!(update_kind,
+                            "agent_thought_chunk" | "agent_message_chunk" | "tool_call" | "tool_call_update" | "plan" | "usage_update")
+                        {
+                            if let Some(location) = agy_location.as_ref() {
+                                sync_agy_stop_hook(&mut agy_stop_watcher, location, &state, &events);
+                            }
+                        }
                         handle_update(params, &state, &events);
                     }
                 }
@@ -1373,6 +1562,15 @@ fn pump(
                         }
                         state.next_usage_baseline = next_baseline;
                         send_opencode_usage(records, &events);
+                    }
+                    let agy_sync = agy_location.as_ref().map(|location| (location.clone(), state.native_id.clone()));
+                    if let Some((location, Some(_))) = agy_sync {
+                        drop(state);
+                        sync_agy_stop_hook(&mut agy_stop_watcher, &location, &shared, &events);
+                        state = lock(shared);
+                        if state.turn.as_ref().is_none_or(|turn| !turn.requests.is_empty()) {
+                            continue;
+                        }
                     }
                     finish_turn(&mut state, &events, None);
                 }
@@ -2463,6 +2661,7 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
     let (tx, rx) = std::sync::mpsc::channel();
     let state = Arc::new(Mutex::new(LiveState {
         native_id: Some("sess-1".into()),
+        agy_stop_baseline: None,
         pending: HashMap::new(),
         session_allowed: HashSet::new(),
         permission_mode: PermissionMode::Supervised,
@@ -2551,6 +2750,264 @@ mod tests {
         let reason = agy_log_reason(dir.path(), 4242).unwrap();
         assert_eq!(reason, "no space left on device");
         assert_eq!(acp_exit_message(Some(2), Some(&reason)), "エージェントが終了（コード 2）：ディスクの空きがありません");
+    }
+
+    #[test]
+    fn extracts_agy_stop_hook_reason_from_system_messages() {
+        assert_eq!(extract_agy_stop_hook_reason(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: [jev-stop-guard] finish the check\n</SYSTEM_MESSAGE>"
+        ).as_deref(), Some("[jev-stop-guard] finish the check"));
+        assert_eq!(extract_agy_stop_hook_reason(
+            "<SYSTEM_MESSAGE>Stop hook blocked termination:</SYSTEM_MESSAGE>"
+        ).as_deref(), Some(""));
+        assert_eq!(extract_agy_stop_hook_reason("ordinary system message"), None);
+    }
+
+    #[test]
+    fn agy_transcript_path_rejects_invalid_native_ids() {
+        for native_id in ["", "a/b", "a\\b", "..", "session..id"] {
+            assert!(agy_transcript_path(&Location::Native, native_id).is_none(), "{native_id:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn agy_stop_test_state(native_id: &str) -> Arc<Mutex<LiveState>> {
+        Arc::new(Mutex::new(LiveState {
+            native_id: Some(native_id.into()),
+            agy_stop_baseline: Some((native_id.into(), 0)),
+            pending: HashMap::new(),
+            session_allowed: HashSet::new(),
+            permission_mode: PermissionMode::Supervised,
+            base_permission: PermissionMode::Supervised,
+            plan_mode: false,
+            work_mode_before_plan: None,
+            unknown: AtomicU64::new(0),
+            stopped: false,
+            status: ConnectionStatus::Open,
+            turn: None,
+            loading: None,
+            can_close: false,
+            config: SessionConfig::default(),
+            commands: None,
+            builtin_compact: false,
+            next_usage_baseline: None,
+        }))
+    }
+
+    #[cfg(unix)]
+    fn launch_agy_stop_mock(session_id: &str, mode: &str, log: &Path) -> LaunchSpec {
+        let script = r#"
+import json, os, sys
+sid = os.environ['MOCK_SESSION_ID']
+mode = os.environ['MOCK_STOP_MODE']
+log = os.environ['MOCK_LOG']
+ack = os.environ['MOCK_ACK']
+def read(): return json.loads(sys.stdin.readline())
+def send(value): sys.stdout.write(json.dumps({'jsonrpc':'2.0', **value}, separators=(',',':'))+'\n'); sys.stdout.flush()
+def ok(msg, result): send({'id':msg['id'], 'result':result})
+def note(update): send({'method':'session/update','params':{'sessionId':sid,'update':update}})
+while True:
+    msg = read()
+    if msg is None: break
+    with open(log, 'a') as f: f.write(json.dumps(msg)+'\n')
+    method = msg.get('method')
+    if method == 'initialize': ok(msg, {'protocolVersion':1,'agentCapabilities':{'loadSession':True,'sessionCapabilities':{'resume':{},'close':{}}},'authMethods':[]})
+    elif method == 'session/new': ok(msg, {'sessionId':sid})
+    elif method == 'session/resume': ok(msg, {})
+    elif method == 'session/prompt':
+        note({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'first'},'messageId':'same-message'})
+        if mode == 'new':
+            while not os.path.exists(ack): __import__('time').sleep(0.005)
+            path = os.path.join(os.environ['HOME'],'.gemini','antigravity-cli','brain',sid,'.system_generated','logs','transcript.jsonl')
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path,'a') as f: f.write(json.dumps({'step_index':2,'type':'SYSTEM_MESSAGE','content':'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: [jev-stop-guard] continue the task\n</SYSTEM_MESSAGE>'})+'\n')
+            note({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'second'},'messageId':'same-message'})
+        ok(msg, {'stopReason':'end_turn'})
+    elif method == 'session/close': ok(msg, {})
+    elif 'id' in msg: send({'id':msg['id'],'error':{'code':-32601,'message':'method not found'}})
+"#;
+        LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            cwd: None,
+            env: vec![
+                ("MOCK_SESSION_ID".into(), session_id.into()),
+                ("MOCK_STOP_MODE".into(), mode.into()),
+                ("MOCK_LOG".into(), log.to_string_lossy().into()),
+                ("MOCK_ACK".into(), log.with_extension("ack").to_string_lossy().into()),
+            ],
+        }
+    }
+
+    #[cfg(unix)]
+    struct AgyStopMockCleanup {
+        brain_session: PathBuf,
+        log: PathBuf,
+        ack: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Drop for AgyStopMockCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.brain_session);
+            let _ = fs::remove_file(&self.log);
+            let _ = fs::remove_file(&self.ack);
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_agy_stop_mock(resume: bool) -> Vec<AgentEvent> {
+        let home = crate::sys::home_dir();
+        let session_id = format!("agy-stop-{}-{}", std::process::id(), if resume { "resume" } else { "new" });
+        let brain_session = home.join(".gemini/antigravity-cli/brain").join(&session_id);
+        let log = home.join(format!("agy-stop-{}-{resume}.jsonl", std::process::id()));
+        let ack = log.with_extension("ack");
+        let _cleanup = AgyStopMockCleanup { brain_session: brain_session.clone(), log: log.clone(), ack: ack.clone() };
+        let transcript = home.join(".gemini/antigravity-cli/brain").join(&session_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        if resume {
+            fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            fs::write(&transcript, "{\"step_index\":1,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Stop hook blocked termination: old reason\"}\n").unwrap();
+        } else {
+            let _ = fs::remove_file(&transcript);
+        }
+        let _ = fs::remove_file(&ack);
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start("/tmp/example");
+        params.resume_native_id = resume.then(|| session_id.clone());
+        let live = start_live_for_test(
+            launch_agy_stop_mock(&session_id, if resume { "resume" } else { "new" }, &log),
+            params,
+            "/tmp/example".into(),
+            agy_profile(),
+            tx,
+        ).unwrap();
+        live.send("prompt").unwrap();
+        let mut events = vec![recv_until(&rx, Duration::from_secs(5), |event| matches!(
+            event, AgentEvent::Delta { text, .. } if text == "first"
+        ))];
+        if !resume { fs::write(&ack, "ack").unwrap(); }
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(5)).expect("ACP event");
+            let done = matches!(event, AgentEvent::TurnCompleted { .. });
+            events.push(event);
+            if done { break; }
+        }
+        live.stop().unwrap();
+        events
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_stop_hook_watcher_reads_past_a_large_transcript_line() {
+        let home = crate::sys::home_dir();
+        let session_id = format!("agy-stop-large-{}", std::process::id());
+        let brain_session = home.join(".gemini/antigravity-cli/brain").join(&session_id);
+        let log = home.join(format!("agy-stop-large-{}.jsonl", std::process::id()));
+        let _cleanup = AgyStopMockCleanup {
+            brain_session: brain_session.clone(),
+            ack: log.with_extension("ack"),
+            log,
+        };
+        let transcript = brain_session.join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let large_content = "x".repeat(2 * 1024 * 1024 + 2048);
+        let mut contents = format!("{{\"type\":\"OTHER\",\"content\":\"{large_content}\"}}\n");
+        contents.push_str("{\"step_index\":3,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Stop hook blocked termination: after large row\"}\n");
+        fs::write(&transcript, contents).unwrap();
+
+        let state = agy_stop_test_state(&session_id);
+        let (events, rx) = mpsc::channel();
+        sync_agy_stop_hook(&mut AgyStopHookWatcher::default(), &Location::Native, &state, &events);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Item {
+            kind: ItemKind::Hook { event, status: super::super::HookStatus::Blocked, .. },
+            text,
+            ..
+        }) if event == "Stop" && text == "after large row"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_stop_hook_is_emitted_when_a_pending_line_is_completed() {
+        let home = crate::sys::home_dir();
+        let session_id = format!("agy-stop-partial-{}", std::process::id());
+        let brain_session = home.join(".gemini/antigravity-cli/brain").join(&session_id);
+        let log = home.join(format!("agy-stop-partial-{}.jsonl", std::process::id()));
+        let _cleanup = AgyStopMockCleanup {
+            brain_session: brain_session.clone(),
+            ack: log.with_extension("ack"),
+            log,
+        };
+        let transcript = brain_session.join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "{\"step_index\":5,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Stop hook blocked termination: completed later\"").unwrap();
+
+        let state = agy_stop_test_state(&session_id);
+        let (events, rx) = mpsc::channel();
+        let mut watcher = AgyStopHookWatcher::default();
+        sync_agy_stop_hook(&mut watcher, &Location::Native, &state, &events);
+        assert!(rx.try_recv().is_err());
+
+        std::io::Write::write_all(
+            &mut fs::OpenOptions::new().append(true).open(&transcript).unwrap(),
+            b"}\n",
+        ).unwrap();
+        sync_agy_stop_hook(&mut watcher, &Location::Native, &state, &events);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Item {
+            kind: ItemKind::Hook { event, status: super::super::HookStatus::Blocked, .. },
+            text,
+            ..
+        }) if event == "Stop" && text == "completed later"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_stop_hook_truncate_keeps_seen_steps_but_reads_new_steps() {
+        let home = crate::sys::home_dir();
+        let session_id = format!("agy-stop-truncate-{}", std::process::id());
+        let brain_session = home.join(".gemini/antigravity-cli/brain").join(&session_id);
+        let log = home.join(format!("agy-stop-truncate-{}.jsonl", std::process::id()));
+        let _cleanup = AgyStopMockCleanup {
+            brain_session: brain_session.clone(),
+            ack: log.with_extension("ack"),
+            log,
+        };
+        let transcript = brain_session.join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "{\"step_index\":7,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Stop hook blocked termination: seen before truncate\"}\n").unwrap();
+
+        let state = agy_stop_test_state(&session_id);
+        let (events, rx) = mpsc::channel();
+        let mut watcher = AgyStopHookWatcher::default();
+        sync_agy_stop_hook(&mut watcher, &Location::Native, &state, &events);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Item { text, .. }) if text == "seen before truncate"));
+
+        fs::write(&transcript, "").unwrap();
+        sync_agy_stop_hook(&mut watcher, &Location::Native, &state, &events);
+        fs::write(&transcript, concat!(
+            "{\"step_index\":7,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Stop hook blocked termination: replayed step\"}\n",
+            "{\"step_index\":8,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Stop hook blocked termination: new step\"}\n"
+        )).unwrap();
+        sync_agy_stop_hook(&mut watcher, &Location::Native, &state, &events);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Item { text, .. }) if text == "new step"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_stop_hook_is_emitted_between_message_chunks_and_resume_skips_old_records() {
+        let events = run_agy_stop_mock(false);
+        let first = events.iter().position(|event| matches!(event, AgentEvent::Delta { text, .. } if text == "first")).unwrap();
+        let hook = events.iter().position(|event| matches!(event,
+            AgentEvent::Item { kind: ItemKind::Hook { event, status: super::super::HookStatus::Blocked, .. }, text, .. }
+                if event == "Stop" && text == "[jev-stop-guard] continue the task")).unwrap();
+        let second = events.iter().position(|event| matches!(event, AgentEvent::Delta { text, .. } if text == "second")).unwrap();
+        assert!(first < hook && hook < second, "{events:?}");
+
+        let resumed = run_agy_stop_mock(true);
+        assert!(!resumed.iter().any(|event| matches!(event,
+            AgentEvent::Item { kind: ItemKind::Hook { event, status: super::super::HookStatus::Blocked, .. }, .. } if event == "Stop"
+        )), "{resumed:?}");
     }
 
     #[test]

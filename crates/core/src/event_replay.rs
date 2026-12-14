@@ -1716,6 +1716,7 @@ fn separates_stream(stream: DeltaStream, entry: &TurnItem) -> bool {
             | TurnItem::Error { .. }
             | TurnItem::Attachment { .. }
             | TurnItem::OutputImages { .. } => true,
+            TurnItem::Hook(run) if run.continuation().is_some() => true,
             _ => false,
         }
 }
@@ -3923,6 +3924,37 @@ mod tests {
                     && run.output == r#"{"decision":"block","reason":"続けてください"}"#));
             assert!(matches!(&turn.items[3], TurnItem::AssistantMessage { text } if text == "次の返答"));
         }
+    }
+
+    #[test]
+    fn blocked_stop_hook_separates_same_id_message_streams() {
+        let meta = ThreadMeta {
+            side_session: false,
+            account_profile: None,
+            thread_id: "h-1".into(), agent: "agy".into(), cwd: Some("/tmp/hs-stop-hook".into()),
+            location: Some(Location::Native), title: None, native_session_id: Some("s-1".into()),
+            model: None, parent: None,
+        };
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "agy-1".into() }),
+            ev(2, AgentEvent::Delta { turn_id: "agy-1".into(), item_id: "same-message".into(), stream: DeltaStream::Message, text: "最初".into() }),
+            ev(3, AgentEvent::Item {
+                turn_id: "agy-1".into(), item_id: "agy-stop-hook:step:2".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::Hook { event: "Stop".into(), label: "Stop".into(), status: crate::agent::HookStatus::Blocked,
+                    source: None, duration_ms: None },
+                text: "続けてください".into(), exit_code: None, outcome: None,
+            }),
+            ev(4, AgentEvent::Delta { turn_id: "agy-1".into(), item_id: "same-message".into(), stream: DeltaStream::Message, text: "次の回答".into() }),
+            ev(5, AgentEvent::TurnCompleted { turn_id: "agy-1".into(), outcome: crate::agent::TurnOutcome::Completed }),
+        ];
+        let session = session_from_events("h-1", Some(&meta), &events);
+        assert_eq!(session.turns.len(), 1);
+        let items = &session.turns[0].items;
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert!(matches!(&items[0], TurnItem::AssistantMessage { text } if text == "最初"));
+        assert!(matches!(&items[1], TurnItem::Hook(run)
+            if run.event == "Stop" && run.status == crate::agent::HookStatus::Blocked));
+        assert!(matches!(&items[2], TurnItem::AssistantMessage { text } if text == "次の回答"));
     }
 
     #[test]
