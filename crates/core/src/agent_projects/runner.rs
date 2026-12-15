@@ -10,7 +10,7 @@ use super::tasks::{self, Report, ReportOutcome, Sending, Task, TaskState};
 use crate::agent::delegate::{FirstReply, FirstReplyResult};
 use crate::agent::{
     AgentError, AgentEvent, DeltaStream, ITEM_TEXT_MAX_BYTES, ItemKind, SessionStatus,
-    SubscriptionId, Supervisor, ThreadEvent, ThreadId, WeakSupervisor, bound,
+    SubscriptionId, Supervisor, ThreadEvent, ThreadId, TurnOutcome, WeakSupervisor, bound,
 };
 use crate::session::PermissionMode;
 use crate::threads::{self, MetaStore, ThreadKey};
@@ -245,6 +245,7 @@ fn collect_task(
     }
     let mut reply = FirstReply::after(task.seen);
     let mut has_turn = false;
+    let mut skipped_interruption = false;
     let mut gap = None;
     let last_turn_started = events.iter().rev().find_map(|event| {
         matches!(event.event, AgentEvent::TurnStarted { .. }).then_some(event.seq)
@@ -252,6 +253,9 @@ fn collect_task(
     let mut at_ms = task.updated_at;
     for event in events {
         at_ms = event.at_ms;
+        if matches!(event.event, AgentEvent::TurnStarted { .. }) {
+            skipped_interruption = false;
+        }
         has_turn |= matches!(
             event.event,
             AgentEvent::Item {
@@ -263,17 +267,24 @@ fn collect_task(
             }
         );
         let exited = matches!(event.event, AgentEvent::Exited { .. });
-        let continued = exited && has_turn && last_turn_started.is_some_and(|seq| seq > event.seq);
+        let interrupted = matches!(
+            event.event,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }
+        );
+        let continued = (interrupted || (exited && (has_turn || skipped_interruption)))
+            && last_turn_started.is_some_and(|seq| seq > event.seq);
         let exit_body = (exited && has_turn && !continued).then(|| reply.body().to_owned());
         match reply.read([event]) {
             Ok(Some(result)) => {
                 if continued {
                     reply = FirstReply::after(reply.cursor);
                     has_turn = false;
+                    skipped_interruption = interrupted;
                     continue;
                 }
-                if exited && has_turn && !inactive() {
-                    // Wait for the continuation without consuming the exit.
+                let interrupted_before_start =
+                    interrupted && at_ms < supervisor.created_at_ms();
+                if (interrupted_before_start || (exited && has_turn)) && !inactive() {
                     return Ok(());
                 }
                 task.seen = reply.cursor;
@@ -567,13 +578,18 @@ fn stage_delivery(
                 ReportOutcome::Failed => "失敗しました",
                 ReportOutcome::Interrupted => "途中で止まりました",
             };
+            let body = if report.body.trim().is_empty() {
+                "（返答の本文はありません）"
+            } else {
+                &report.body
+            };
             let _ = write!(
                 text,
                 "\n\n## {}\n仕事: {} / スレッド: {} / {outcome}\n\n{}",
                 task.title,
                 task.id,
                 thread.as_str(),
-                report.body
+                body
             );
             reports.push((task.id.clone(), report.seq));
         }
@@ -647,7 +663,7 @@ mod tests {
     use super::*;
     use crate::agent::{
         Adapter, ApprovalDecision, Availability, Capabilities, FakeAdapter, FakeRule, FakeScript,
-        ItemPhase, Live, ProviderId, StartParams, TurnOutcome, location::Location,
+        ItemPhase, Live, ProviderId, StartParams, location::Location,
     };
     use crate::session::PermissionMode;
     use std::sync::Barrier;
@@ -1020,6 +1036,95 @@ mod tests {
             assert_eq!(board.delivery_error, None);
             assert!(board.tasks[0].reports.is_empty());
         }
+    }
+
+    #[test]
+    fn grok_shutdown_interruption_waits_for_the_resumed_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let supervisor = fake(vec![rule("/continue", "続きの返答", Some(TurnOutcome::Completed))]);
+        let mut task = grok_shutdown_task(home, &supervisor);
+        let id = task.thread.clone().unwrap();
+        supervisor.resume_owned(&ProviderId("fake".into()), params(home), id.clone(), 5).unwrap();
+
+        let failed_sends = HashSet::new();
+        for startup in [Some(&failed_sends), None] {
+            collect_task(home, &supervisor, &mut task, startup).unwrap();
+            assert_eq!(task.seen, 0);
+            assert!(task.reports.is_empty());
+        }
+
+        supervisor.send(&id, "/continue").unwrap();
+        wait_for(|| supervisor.events_since(&id, 5).unwrap().events.iter().any(|event| {
+            matches!(event.event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. })
+        }));
+        collect_task(home, &supervisor, &mut task, None).unwrap();
+        collect_task(home, &supervisor, &mut task, None).unwrap();
+        assert!(matches!(&task.reports[..], [Report { outcome: ReportOutcome::Completed, body, .. }]
+            if body == "続きの返答"), "{:?}", task.reports);
+    }
+
+    #[test]
+    fn grok_shutdown_without_a_continuation_reports_one_interruption() {
+        for failed_send in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let supervisor = fake(vec![]);
+            let mut task = grok_shutdown_task(home, &supervisor);
+            let mut failed_sends = HashSet::new();
+            if failed_send {
+                let id = task.thread.clone().unwrap();
+                supervisor.resume_owned(&ProviderId("fake".into()), params(home), id.clone(), 5).unwrap();
+                failed_sends.insert(id);
+            }
+            collect_task(home, &supervisor, &mut task, Some(&failed_sends)).unwrap();
+            collect_task(home, &supervisor, &mut task, None).unwrap();
+            assert_eq!(task.seen, 5);
+            assert!(matches!(&task.reports[..], [Report { outcome: ReportOutcome::Interrupted, body, .. }]
+                if body == "途中の返答"), "{:?}", task.reports);
+        }
+    }
+
+    #[test]
+    fn grok_user_interruption_in_the_current_run_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let project = project(home);
+        let mut cancelled = rule("/cancel", "途中の返答", Some(TurnOutcome::Interrupted));
+        cancelled.events.push(AgentEvent::Status { status: crate::agent::RunStatus::Idle });
+        let supervisor = fake(vec![cancelled]);
+        let mut task = tasks::start(
+            &supervisor, home, &project, tasks::StartTask::New(request(home, "仕事", "/cancel")),
+        ).unwrap();
+        wait_for(|| supervisor.events_since(task.thread.as_ref().unwrap(), 0).unwrap().events.iter().any(|event| {
+            matches!(event.event, AgentEvent::Status { status: crate::agent::RunStatus::Idle })
+        }));
+        collect_task(home, &supervisor, &mut task, None).unwrap();
+        collect_task(home, &supervisor, &mut task, None).unwrap();
+        assert!(matches!(&task.reports[..], [Report { outcome: ReportOutcome::Interrupted, body, .. }]
+            if body == "途中の返答"), "{:?}", task.reports);
+    }
+
+    fn grok_shutdown_task(home: &Path, supervisor: &Supervisor) -> Task {
+        let project = project(home);
+        let mut task = tasks::propose(home, &project, request(home, "仕事", "/partial")).unwrap();
+        let id = ThreadId("grok-shutdown".into());
+        task.thread = Some(id.clone());
+        task.state = TaskState::Open;
+        let mut history = rule("/partial", "途中の返答", Some(TurnOutcome::Interrupted)).events;
+        history.extend([
+            AgentEvent::Status { status: crate::agent::RunStatus::Idle },
+            AgentEvent::Exited { code: Some(0) },
+        ]);
+        for (index, event) in history.into_iter().enumerate() {
+            crate::events::append(home, &ThreadEvent {
+                thread_id: id.clone(),
+                seq: index as u64 + 1,
+                at_ms: supervisor.created_at_ms() - 1,
+                event,
+            }).unwrap();
+        }
+        task
     }
 
     #[test]

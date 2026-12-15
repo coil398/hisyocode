@@ -1636,8 +1636,9 @@ fn handle_line(
         "user" => emit_mapped(map_user_tool_result(value, state), state, events),
         "stream_event" => handle_stream(value, state, events),
         "result" => {
-            handle_result(value, state, events);
-            request_usage(proc, state);
+            if handle_result(value, state, events) {
+                request_usage(proc, state);
+            }
         }
         "rate_limit_event" => emit_mapped(with_model_scoped(map_rate_limits(value), state), state, events),
         "command_lifecycle" => handle_command_lifecycle(value, state, events),
@@ -2003,7 +2004,12 @@ fn publish_commands(state: &mut LiveState, commands: Vec<SlashCommand>, events: 
     }
 }
 
-fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) -> bool {
+    if value.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification")
+        && value["num_turns"].as_u64() == Some(0)
+    {
+        return false;
+    }
     let (started, interrupt_requested) = {
         let mut state = lock(state);
         state.foreground_tools.clear();
@@ -2035,7 +2041,7 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
         finish_queued_turns(&mut state, events);
         state.auth_failed = false;
         if had_open_turn { let _ = events.send(AgentEvent::Status { status: RunStatus::Idle }); }
-        return;
+        return true;
     }
     let records = std::mem::take(&mut lock(state).reported_usage);
     if !records.is_empty() {
@@ -2097,6 +2103,7 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
         RunStatus::Idle
     };
     let _ = events.send(AgentEvent::Status { status });
+    true
 }
 
 fn auth_failure_message(state: &LiveState, message: &str) -> String {
@@ -2814,13 +2821,13 @@ fn handle_control_request(
         .and_then(Value::as_str)
         .map(str::to_string);
     let input = request.get("input").cloned().unwrap_or(Value::Null);
-    if let Some((server, project_tool)) = claude_preapproved_project_tool(tool) {
+    if let Some((server, name)) = claude_preapproved_hisyocode_tool(tool) {
         let pending = PendingApproval {
             request_id: request_id.clone(), input, suggestions: None, _tool_use_id: None,
             exit_plan: false, questions: None,
         };
         let _ = write_json(proc, &control_response(&pending, ApprovalDecision::Accept));
-        crate::dlog::kv("claude-auto-approval", &[("server", server), ("tool", project_tool)]);
+        crate::dlog::kv("claude-auto-approval", &[("server", server), ("tool", name)]);
         return;
     }
     let reason = ["decision_reason", "description"]
@@ -2887,9 +2894,9 @@ fn handle_control_request(
     });
 }
 
-fn claude_preapproved_project_tool(tool: &str) -> Option<(&str, &str)> {
+fn claude_preapproved_hisyocode_tool(tool: &str) -> Option<(&str, &str)> {
     let (server, name) = tool.strip_prefix("mcp__")?.split_once("__")?;
-    crate::mcp_selection::is_preapproved_project_tool(server, name).then_some((server, name))
+    crate::mcp_selection::is_preapproved_hisyocode_tool(server, name).then_some((server, name))
 }
 
 const ASK_USER_QUESTION: &str = "AskUserQuestion";
@@ -3224,7 +3231,9 @@ fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<Age
         "assistant" => handle_assistant(value, state, events),
         "user" => emit_mapped(map_user_tool_result(value, state), state, events),
         "stream_event" => handle_stream(value, state, events),
-        "result" => handle_result(value, state, events),
+        "result" => {
+            handle_result(value, state, events);
+        }
         "rate_limit_event" => emit_mapped(with_model_scoped(map_rate_limits(value), state), state, events),
         "command_lifecycle" => handle_command_lifecycle(value, state, events),
         "control_cancel_request" => {
@@ -3252,7 +3261,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_preapproved_project_tool_names_are_exact() {
+    fn claude_preapproved_hisyocode_tool_names_are_exact() {
         for tool in [
             "hisyocode_project_memory_read",
             "hisyocode_project_memory_save",
@@ -3260,16 +3269,17 @@ mod tests {
             "hisyocode_project_task_start",
             "hisyocode_project_task_send",
             "hisyocode_project_task_close",
+            "hisyocode_providers_list",
         ] {
             let name = format!("mcp__hisyocode__{tool}");
-            assert_eq!(claude_preapproved_project_tool(&name), Some(("hisyocode", tool)));
+            assert_eq!(claude_preapproved_hisyocode_tool(&name), Some(("hisyocode", tool)));
         }
         for name in [
             "mcp__hisyocode__hisyocode_project_memory_delete",
             "mcp__other__hisyocode_project_memory_read",
             "mcp__hisyocode__other_tool",
         ] {
-            assert_eq!(claude_preapproved_project_tool(name), None);
+            assert_eq!(claude_preapproved_hisyocode_tool(name), None);
         }
     }
     use crate::agent::location::{build_launch, CommandSpec, HostOs};
@@ -3500,6 +3510,55 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         let (tx, rx) = mpsc::channel();
         handle_system(&json!({"type":"system","subtype":"init","session_id":"session"}), &state, &tx);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn task_notification_on_resume_leaves_the_submitted_turn_open() {
+        let (_, state) = replay("");
+        lock(&state).turn = Some(SubmittedTurn {
+            id: "submitted-turn".into(),
+            text: "依頼".into(),
+            send_id: None,
+            images: Vec::new(),
+            uuid: "submitted-command".into(),
+        });
+        let lines = r#"{"type":"system","subtype":"task_notification","task_id":"background","status":"stopped","reason":"unfinished_at_resume"}
+{"type":"command_lifecycle","command_uuid":"submitted-command","state":"queued"}
+{"type":"system","subtype":"init","session_id":"session"}
+{"type":"result","subtype":"success","is_error":false,"duration_api_ms":0,"num_turns":0,"stop_reason":null,"origin":{"kind":"task-notification"}}
+{"type":"command_lifecycle","command_uuid":"submitted-command","state":"started"}
+{"type":"system","subtype":"init","session_id":"session"}
+{"type":"assistant","message":{"id":"answer","content":[{"type":"text","text":"依頼への返答"}]}}
+{"type":"result","subtype":"success","stop_reason":"end_turn","num_turns":1}"#;
+        let (tx, rx) = mpsc::channel();
+        for line in lines.lines() {
+            replay_line(&serde_json::from_str(line).unwrap(), &state, &tx);
+        }
+        let events: Vec<_> = rx.try_iter().filter(|event| matches!(
+            event,
+            AgentEvent::TurnStarted { .. }
+                | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Status { status: RunStatus::Idle }
+                | AgentEvent::Item { kind: ItemKind::AgentMessage, .. }
+        )).collect();
+        assert!(matches!(&events[..], [
+            AgentEvent::TurnStarted { turn_id: started },
+            AgentEvent::Item { turn_id: answered, text, .. },
+            AgentEvent::TurnCompleted { turn_id: completed, outcome: TurnOutcome::Completed },
+            AgentEvent::Status { status: RunStatus::Idle },
+        ] if started == "submitted-turn" && answered == started && completed == started && text == "依頼への返答"),
+            "{events:?}");
+    }
+
+    #[test]
+    fn task_notification_with_an_assistant_turn_still_completes() {
+        let (events, _) = replay(r#"{"type":"system","subtype":"init","session_id":"session"}
+{"type":"assistant","message":{"id":"answer","content":[{"type":"text","text":"完了しました"}]}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"stop_reason":"end_turn","origin":{"kind":"task-notification"}}"#);
+        assert!(matches!(&events[events.len() - 2..], [
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. },
+            AgentEvent::Status { status: RunStatus::Idle },
+        ]));
     }
 
     #[test]

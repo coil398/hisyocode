@@ -18,8 +18,8 @@ pub mod managed;
 pub(crate) const CLAUDE_CONNECTORS: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
 /// Name under which hisyocode's own MCP server is handed to agents it starts.
 pub const HISYOCODE_SERVER: &str = "hisyocode";
-/// Project status, task operations, and memory reads and saves are approved once.
-pub(crate) fn is_preapproved_project_tool(server: &str, tool: &str) -> bool {
+/// Approves project tools and provider discovery on hisyocode’s own MCP server.
+pub(crate) fn is_preapproved_hisyocode_tool(server: &str, tool: &str) -> bool {
     let server_matches = server == HISYOCODE_SERVER
         || server.strip_prefix(HISYOCODE_SERVER).is_some_and(|suffix| {
             suffix.strip_prefix('_').is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -32,6 +32,7 @@ pub(crate) fn is_preapproved_project_tool(server: &str, tool: &str) -> bool {
             | "hisyocode_project_task_start"
             | "hisyocode_project_task_send"
             | "hisyocode_project_task_close"
+            | "hisyocode_providers_list"
     )
 }
 pub(crate) const HISYOCODE_TOKEN_ENV: &str = "HISYOCODE_MCP_TOKEN";
@@ -1175,7 +1176,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_memory_tool_match_is_exact_and_accepts_antigravity_server_suffix() {
+    fn preapproved_hisyocode_tool_match_is_exact_and_accepts_antigravity_server_suffix() {
         for server in [HISYOCODE_SERVER, "hisyocode_d9f9d021"] {
             for tool in [
                 "hisyocode_project_memory_read",
@@ -1184,8 +1185,9 @@ mod tests {
                 "hisyocode_project_task_start",
                 "hisyocode_project_task_send",
                 "hisyocode_project_task_close",
+                "hisyocode_providers_list",
             ] {
-                assert!(is_preapproved_project_tool(server, tool), "{server} / {tool}");
+                assert!(is_preapproved_hisyocode_tool(server, tool), "{server} / {tool}");
             }
         }
         for (server, tool) in [
@@ -1195,7 +1197,7 @@ mod tests {
             ("hisyocode_d9f9d02z", "hisyocode_project_memory_read"),
             ("hisyocode_d9f9d021x", "hisyocode_project_memory_read"),
         ] {
-            assert!(!is_preapproved_project_tool(server, tool), "{server} / {tool}");
+            assert!(!is_preapproved_hisyocode_tool(server, tool), "{server} / {tool}");
         }
     }
 
