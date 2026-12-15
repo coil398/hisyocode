@@ -151,7 +151,7 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
                 .children(
                     [
                         (Source::User, "ユーザー"),
-                        (Source::Project, "プロジェクト"),
+                        (Source::Project, "フォルダ"),
                         (Source::Plugin, "プラグイン"),
                         (Source::ClaudeAi, "claude.ai"),
                     ]

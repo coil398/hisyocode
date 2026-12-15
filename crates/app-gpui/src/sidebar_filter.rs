@@ -429,7 +429,7 @@ impl RootView {
 
     fn sidebar_filter_menu(&self, choices: FilterChoices, theme: Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let filter = &self.sidebar_filter;
-        let group = |title: &'static str| ui::section_heading(title, theme).px(theme::SP_2).pt(theme::SP_2);
+        let group = |title: &'static str| ui::section_heading(self.label(title), theme).px(theme::SP_2).pt(theme::SP_2);
         let row = |id: String, label: String, selected: bool, apply: Box<dyn Fn(&mut SidebarFilter) + 'static>| {
             ui::menu_row(SharedString::from(id.clone()), None, label, selected, true, theme)
                 .debug_selector(move || id.clone())
@@ -443,7 +443,7 @@ impl RootView {
         let mut surface = ui::popover_surface(theme).id("sidebar-filter-popover")
             .w(theme::MENU_W_MIN).p(theme::SP_1).flex().flex_col().overflow_y_scroll();
         if !choices.projects.is_empty() {
-            surface = surface.child(group("プロジェクト")).children(choices.projects.into_iter().map(|name| {
+            surface = surface.child(group("フォルダ")).children(choices.projects.into_iter().map(|name| {
                 let selected = filter.project.as_deref() == Some(name.as_str());
                 let value = name.clone();
                 row(format!("filter-project-{name}"), name, selected,

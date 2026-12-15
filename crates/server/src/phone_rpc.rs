@@ -630,7 +630,7 @@ impl Phone {
         let selected = query.project.as_deref();
         let project = selected.and_then(|id| projects.get(id));
         if selected.is_some() && project.is_none() && change.is_some() {
-            return Err("プロジェクトが見つかりません".into());
+            return Err("フォルダが見つかりません".into());
         }
         model_catalog::request_refresh(false);
         let models = model_catalog::snapshot(None).unwrap_or_default();
@@ -800,12 +800,12 @@ impl Phone {
         let projects = project_meta::load(home);
         let known = self.is_known_project(home, sidebar, &incoming.cwd, &incoming.location);
         if !known || project_meta::get(&projects, &incoming.cwd).is_some_and(|meta| meta.archived) {
-            return Err("プロジェクトが見つかりません".into());
+            return Err("フォルダが見つかりません".into());
         }
         if sidebar.is_some() && incoming.cwd.file_name().and_then(|name| name.to_str()).is_some_and(|key| {
             !hisyocode_core::project_providers::ProjectProviders::load(home).is_enabled(key, &incoming.provider)
         }) {
-            return Err("このプロジェクトでは使えないプロバイダーです".into());
+            return Err("このフォルダでは使えないプロバイダーです".into());
         }
         if let Some(repository) = repository {
             let parent = ProjectDirectory::new(&incoming.cwd, incoming.location.clone())?;

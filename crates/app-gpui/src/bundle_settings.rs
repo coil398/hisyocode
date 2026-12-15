@@ -340,7 +340,7 @@ pub(crate) fn element(
                             !state.mutating,
                             theme,
                         )
-                        .child(t("すべてのプロジェクト"))
+                        .child(t("すべてのフォルダ"))
                         .on_click(cx.listener(
                             |root, _: &ClickEvent, _, cx| {
                                 root.settings.bundles.project = None;
@@ -356,7 +356,7 @@ pub(crate) fn element(
                             !state.mutating,
                             theme,
                         )
-                        .child(t("プロジェクトのみ"))
+                        .child(t("このフォルダのみ"))
                         .on_click(cx.listener(
                             move |root, _: &ClickEvent, _, cx| {
                                 if let Some(folder) = &folder {
@@ -483,7 +483,7 @@ pub(crate) fn element(
             let remove_id = bundle.id.clone();
             let enabled = bundle.enabled;
             let scope = match &bundle.scope {
-                Scope::Global => t("すべてのプロジェクト").into(),
+                Scope::Global => t("すべてのフォルダ").into(),
                 Scope::Project(path) => path.display().to_string(),
             };
             div()

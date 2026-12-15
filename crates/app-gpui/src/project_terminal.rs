@@ -1939,7 +1939,7 @@ impl RootView {
                 self.ask_action_permission(local, Some(ActionStart::TerminalTab(id)));
                 Ok(())
             }
-            Some(false) => Err("設定の「プロジェクト」でこのフォルダを許可してください".into()),
+            Some(false) => Err("設定の「フォルダ」でこのフォルダを許可してください".into()),
         }
     }
 

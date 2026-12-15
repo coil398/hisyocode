@@ -78,7 +78,7 @@ const settings = {
         ] },
       ] },
     ] },
-    ...[["providers", "プロバイダー"], ["plugins", "プラグイン"], ["permissions", "権限"], ["project", "プロジェクト"]]
+    ...[["providers", "プロバイダー"], ["plugins", "プラグイン"], ["permissions", "権限"], ["project", "フォルダ"]]
       .map(([id, name]) => ({ id, name, groups: [] })),
   ],
   projects: [project], computerName: "Studio", version: "0.9.7",

@@ -70,7 +70,7 @@ impl Page {
             Self::Connection => "スマホ・他の PC",
             Self::Sharing => "外部アプリ連携",
             Self::Data => "データと容量",
-            Self::Project => "プロジェクト",
+            Self::Project => "フォルダ",
             Self::About => "アプリ情報",
         }
     }

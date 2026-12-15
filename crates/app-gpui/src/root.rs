@@ -532,7 +532,7 @@ impl ListMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Status => "状態で並べる",
-            Self::Project => "プロジェクトで並べる",
+            Self::Project => "フォルダで並べる",
         }
     }
 }
@@ -9013,7 +9013,7 @@ impl RootView {
         Ok(())
     }
 
-    /// 自動圧縮を、ユーザー層とプロジェクト層の両方でオフ・既定の使用率へ戻す。
+    /// 自動圧縮を、ユーザー層とフォルダ層の両方でオフ・既定の使用率へ戻す。
     pub(crate) fn reset_compaction_features(&mut self) -> Result<(), String> {
         let home = self.refresh_home();
         let mut dirs: Vec<std::path::PathBuf> = self.active_cwd().into_iter().collect();
@@ -9883,7 +9883,7 @@ impl RootView {
         match project_actions::permission(&home, &project)? {
             Some(true) => self.launch_resident_action(&project, &id),
             None => { self.ask_action_permission(project, Some(ActionStart::Resident(id))); Ok(()) }
-            Some(false) => Err("設定の「プロジェクト」でこのフォルダを許可して".into()),
+            Some(false) => Err("設定の「フォルダ」でこのフォルダを許可してください".into()),
         }
     }
 
@@ -10231,7 +10231,7 @@ impl RootView {
         list.index_of(key).and_then(|index| list.sessions.get(index))
     }
 
-/// プロジェクトごとの見出し。名前・アイコン・ピン・アーカイブを反映する。
+/// フォルダごとの見出し。名前・アイコン・ピン・アーカイブを反映する。
     pub fn project_sections(&self) -> Vec<(String, String, Vec<ThreadKey>)> {
         sidebar_index::project_sections(&self.list.sessions, &self.sidebar.store, &self.refresh.frame.projects, self.fill.sidebar.sort)
     }

@@ -288,7 +288,7 @@ pub(crate) fn spawn_failure(error: &std::io::Error, program: &str, cwd: Option<&
             "フォルダが見つかりませんでした。別のフォルダを選んでください"
         }
         ErrorKind::NotFound if shell => "シェルが見つかりませんでした。別のシェルを選んでください",
-        ErrorKind::NotFound => "コマンドが見つかりませんでした。設定の「プロジェクト」でコマンドを確認してください",
+        ErrorKind::NotFound => "コマンドが見つかりませんでした。設定の「フォルダ」でコマンドを確認してください",
         ErrorKind::PermissionDenied if shell => "シェルを起動できませんでした。実行権限を確認してください",
         ErrorKind::PermissionDenied => "コマンドを起動できませんでした。実行権限を確認してください",
         _ if shell => "シェルを起動できませんでした。もう一度試してください",
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(detail, format!("{original}: {program} {}", missing.display()));
         let denied = spawn_failure(&std::io::ErrorKind::PermissionDenied.into(), "/bin/x", None, true);
         let command = spawn_failure(&std::io::ErrorKind::NotFound.into(), "pnpm", None, false);
-        assert!(command.starts_with("コマンドが見つかりませんでした。設定の「プロジェクト」でコマンドを確認してください\n"));
+        assert!(command.starts_with("コマンドが見つかりませんでした。設定の「フォルダ」でコマンドを確認してください\n"));
         assert!(denied.starts_with("シェルを起動できませんでした。実行権限を確認してください\n"));
     }
 

@@ -1,4 +1,4 @@
-//! プロジェクトの定期実行と実行履歴。
+//! フォルダでの定期実行と実行履歴。
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

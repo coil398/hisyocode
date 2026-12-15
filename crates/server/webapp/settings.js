@@ -109,7 +109,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       } else if (local) {
         appearance.set(row.id, value);
       } else {
-        if (row.kind === "action" && !await confirmAction("プロジェクト設定を戻しますか？", "戻す")) return;
+        if (row.kind === "action" && !await confirmAction("フォルダの設定を戻しますか？", "戻す")) return;
         const updated = await rpc("phone.setSetting", { id: row.id, value, project: project || null });
         if (current === session) snapshot = updated;
       }
@@ -250,8 +250,8 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
 
   function projectPicker(projects) {
     const select = element("select");
-    select.setAttribute("aria-label", "プロジェクト");
-    select.replaceChildren(new Option("プロジェクトを選ぶ", ""), ...projects.map(row => new Option(row.name, row.id)));
+    select.setAttribute("aria-label", "フォルダ");
+    select.replaceChildren(new Option("フォルダを選ぶ", ""), ...projects.map(row => new Option(row.name, row.id)));
     select.value = project;
     select.addEventListener("change", () => {
       project = select.value;

@@ -266,7 +266,7 @@ fn opens_settings_from_keystroke_and_toggles_feature_chips(cx: &mut TestAppConte
         model.dispatch("features.toggleAutoTitle").unwrap();
         let labels = model.feature_chip_labels();
         assert!(
-            labels.iter().any(|label| label.contains("自動タイトル: オフ") && label.contains("プロジェクト")),
+            labels.iter().any(|label| label.contains("自動タイトル: オフ") && label.contains("フォルダ")),
             "{labels:?}"
         );
         let saved = std::fs::read_to_string(folder.join(".hisyocode/settings.json")).unwrap();
@@ -1168,7 +1168,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         assert_eq!(presets[0].cwd, "/tmp/demo/notes");
         assert_eq!(presets[0].model, "model-a");
 
-        // プロジェクト表示は名前とピンを反映し、アーカイブは隠す。
+        // フォルダ表示は名前とピンを反映し、アーカイブは隠す。
         model.list_mode = hisyocode::root::ListMode::Project;
         model.list.select(pick(model, "demo-claude-1"));
         model.palette.query = "仕事".into();
@@ -1201,7 +1201,7 @@ fn round_two_results_are_visible_and_do_not_linger(cx: &mut TestAppContext) {
             .unwrap();
         model.list.select(at);
 
-        // プロジェクトのアクションの結果は画面の状態行に出る。
+        // フォルダのアクションの結果は画面の状態行に出る。
         model.palette.query = "hello echo ok-action".into();
         model.dispatch("action.add").unwrap();
         model.palette.query = "hello".into();

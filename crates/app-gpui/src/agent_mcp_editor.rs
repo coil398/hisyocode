@@ -251,7 +251,7 @@ pub(super) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
             |root, _| super::add(root))));
     }
     panel.children(state.managed.iter().map(|summary| {
-        let scope = if summary.server.project.is_some() { "プロジェクト" } else { "全体" };
+        let scope = if summary.server.project.is_some() { "フォルダ" } else { "全体" };
         let auth = match summary.auth {
             AuthState::Unauthenticated => "ログインしていません",
             AuthState::Authenticated => "ログイン中",
@@ -340,7 +340,7 @@ fn form(root: &RootView, editor: &Editor, theme: Theme, cx: &mut Context<RootVie
                 state.focused = None;
                 cx.notify();
             }))))
-        .child(option(label("プロジェクトのみ"), settings::toggle_switch("agent-mcp-project", label("プロジェクトのみ"), editor.project, theme)
+        .child(option(label("このフォルダのみ"), settings::toggle_switch("agent-mcp-project", label("このフォルダのみ"), editor.project, theme)
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                 if let Some(editor) = &mut root.settings.agent_mcp.editor { editor.project = !editor.project; }
                 cx.notify();

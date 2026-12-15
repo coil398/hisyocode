@@ -940,7 +940,7 @@ impl RootView {
                 trend(report, page.metric, page.hovered, page.chart_animation_revision, theme, cx).into_any_element()
             }
             (Tab::Breakdown, Some(report)) => {
-                breakdown(report, page.breakdown, page.hovered, theme, cx).into_any_element()
+                breakdown(report, page.breakdown, page.hovered, self.fill.prefs.language, theme, cx).into_any_element()
             }
         };
         div()
@@ -1702,6 +1702,7 @@ fn breakdown(
     report: &UsageReport,
     group: Breakdown,
     hovered: Option<UsageHover>,
+    lang: hisyocode_core::ui_prefs::UiLanguage,
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Div {
@@ -1783,12 +1784,12 @@ fn breakdown(
     let title = match group {
         Breakdown::Provider => "プロバイダー",
         Breakdown::Model => "モデル",
-        Breakdown::Project => "ワークスペース・プロジェクト",
+        Breakdown::Project => "ワークスペース・フォルダ",
         Breakdown::Thread => "コスト上位 10 スレッド",
     };
     let header = table_row()
         .text_color(rgb(theme.fg[1]))
-        .child(theme::single_line(title).flex_1().min_w_0())
+        .child(theme::single_line(hisyocode_core::i18n::ui_label(lang, title)).flex_1().min_w_0())
         .child(cell("入力", 58.))
         .child(cell("キャッシュ", 66.))
         .child(cell("出力", 58.))

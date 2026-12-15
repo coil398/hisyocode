@@ -1,4 +1,4 @@
-//! フォルダ（プロジェクト）ごとのプロバイダ ON/OFF。既定はすべてオン。
+//! フォルダごとのプロバイダ ON/OFF。既定はすべてオン。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,7 +10,7 @@ const FILE: &str = "project-providers.json";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectProviders {
-    /// プロジェクト名（cwd 末尾）→ プロバイダ id → 有効。
+    /// フォルダ名（cwd 末尾）→ プロバイダ id → 有効。
     #[serde(default)]
     pub projects: BTreeMap<String, BTreeMap<String, bool>>,
 }

@@ -465,12 +465,12 @@ impl RootView {
             let detail = server.map(|server| {
                 let source = match server.source {
                     Source::User => "ユーザー",
-                    Source::Project => "プロジェクト",
+                    Source::Project => "フォルダ",
                     Source::Plugin => "プラグイン",
                     Source::ClaudeAi => "claude.ai",
                     Source::Hisyocode => "hisyocode",
                 };
-                [Some(source), transport, target].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                [Some(self.label(source)), transport, target].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             });
             body = body.child(render_mcp_row(index, name.to_owned(), detail, dot, label,
                 runtime.and_then(|live| live.error.clone()), controls, theme));

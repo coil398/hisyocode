@@ -1,4 +1,4 @@
-//! プロジェクトに置いたユーザー定義コマンド。シェルは通さない。
+//! フォルダに登録したユーザー定義コマンド。シェルは通さない。
 
 use crate::agent::location::{self, CommandSpec, HostOs, Location};
 use crate::terminal::ProjectDirectory;
@@ -259,7 +259,7 @@ pub fn spawn_permitted(
     home: &Path, project: &ProjectDirectory, action: &ProjectAction,
 ) -> Result<std::process::Child, String> {
     if permission(home, project)? != Some(true) {
-        return Err("設定の「プロジェクト」でこのフォルダを許可して".into());
+        return Err("設定の「フォルダ」でこのフォルダを許可してください".into());
     }
     spawn(project, action)
 }

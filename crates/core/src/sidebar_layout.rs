@@ -1,4 +1,4 @@
-//! サイドバーの幅とプロジェクトの表示順を保存する。
+//! サイドバーの幅とフォルダの表示順を保存する。
 
 use serde::{Deserialize, Serialize};
 use std::fs;

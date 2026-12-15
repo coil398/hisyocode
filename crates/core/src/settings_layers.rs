@@ -1,4 +1,4 @@
-//! 設定の階層: 既定 → ユーザー → 環境 → プロジェクト。
+//! 設定の階層: 既定 → ユーザー → 環境 → フォルダ。
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -22,7 +22,7 @@ impl Layer {
             Self::Default => "既定",
             Self::User => "ユーザー",
             Self::Environment => "環境",
-            Self::Project => "プロジェクト",
+            Self::Project => "フォルダ",
         }
     }
 }
@@ -382,7 +382,7 @@ pub fn write_layer(
     }
 }
 
-/// 開いているフォルダがあればプロジェクト層、なければユーザー層へ書き込む。
+/// 開いているフォルダがあればフォルダ層、なければユーザー層へ書き込む。
 pub fn toggle(home: &Path, cwd: Option<&Path>, key: &str) -> Result<Resolved, String> {
     let resolved = resolve_in(home, cwd);
     let current = resolved.get(key).ok_or_else(|| "機能がありません".to_string())?;

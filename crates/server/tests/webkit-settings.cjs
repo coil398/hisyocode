@@ -48,7 +48,7 @@ async function main() {
     assert.equal(await settings.evaluate(node => node.getBoundingClientRect().width), 390);
     assert.equal(await tab("一般").evaluate(node => node.getBoundingClientRect().height >= 44), true);
     assert.deepEqual(await settings.getByRole("navigation").getByRole("button").allTextContents(),
-      ["一般", "プロジェクト", "プロバイダー", "プラグイン", "この端末", "接続"]);
+      ["一般", "フォルダ", "プロバイダー", "プラグイン", "この端末", "接続"]);
     await shot("general-dark");
 
     const pluginVisibility = row("サイドバーに表示");
@@ -93,15 +93,15 @@ async function main() {
     await row("Dot").waitFor();
     assert.equal(await pluginVisibility.isChecked(), false);
     await shot("plugins-dark");
-    await tab("プロジェクト").click();
-    const project = select("プロジェクト");
-    await project.selectOption({ label: "共有プロジェクト" });
+    await tab("フォルダ").click();
+    const project = select("フォルダ");
+    await project.selectOption({ label: "共有フォルダ" });
     await settings.getByLabel("名前を編集").waitFor();
     await row("Codex").waitFor();
     await shot("project-dark");
     await tab("プロバイダー").click();
     assert.equal(await project.count(), 0);
-    await tab("プロジェクト").click();
+    await tab("フォルダ").click();
     await project.selectOption("");
     await settings.getByLabel("名前を編集").waitFor({ state: "hidden" });
     await row("Codex").waitFor({ state: "hidden" });

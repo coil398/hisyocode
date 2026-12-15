@@ -23,7 +23,7 @@ pub const SAVE_ERROR: &str = "MCP 設定を保存できませんでした";
 pub const INVALID: &str = "MCP の名前、接続先、または入力形式を確認してください";
 pub const EXISTS: &str = "同じ名前の MCP サーバーがすでにあります";
 pub const MISSING: &str = "MCP サーバーが見つかりませんでした";
-pub const PROJECT: &str = "MCP を追加するプロジェクトを開いてください";
+pub const PROJECT: &str = "MCP を追加するフォルダを開いてください";
 pub(crate) const ENV_PREFIX: &str = "HISYOCODE_MCP_CREDENTIAL_";
 
 type Result<T> = std::result::Result<T, &'static str>;

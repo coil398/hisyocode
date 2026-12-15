@@ -138,7 +138,7 @@ impl Phone {
             self.refresh(backend);
         }
         if !self.is_known_project(home, sidebar, &place.cwd, &place.location) {
-            return Err("プロジェクトが見つかりません".into());
+            return Err("フォルダが見つかりません".into());
         }
         ProjectDirectory::new(&place.cwd, place.location)
     }

@@ -991,7 +991,7 @@ pub fn project_label(session: &Session) -> String {
         .unwrap_or_else(|| "その他".into())
 }
 
-/// プロジェクトごとの通常スレッドを、新しいものから並べる。
+/// 作業フォルダごとの通常スレッドを、新しいものから並べる。
 pub fn project_groups(sessions: &[Session], store: &MetaStore) -> Vec<(String, Vec<ThreadKey>)> {
     project_groups_sorted(sessions, store, crate::sidebar_layout::ThreadSort::Manual)
 }

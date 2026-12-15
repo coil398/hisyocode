@@ -1670,7 +1670,7 @@ fn parent_row(id: &str) -> Option<&'static str> {
     }
 }
 
-/// プロジェクトの上書きを含む、現在有効なトグルの値。
+/// フォルダの上書きを含む、現在有効なトグルの値。
 fn resolved_toggle_on(root: &RootView, command: &'static str) -> bool {
     let Some(key) = Row(command, "", "").layered() else {
         return false;
@@ -1722,8 +1722,8 @@ fn reset_compaction(root: &mut RootView) -> Result<(), String> {
     Ok(())
 }
 
-/// 自動圧縮をユーザー層・プロジェクト層ともにオフ、使用率を既定へ戻す。
-/// プロジェクト層は、上書きがあるときだけ消し、新たな上書きは作らない。
+/// 自動圧縮をユーザー層・フォルダ層ともにオフ、使用率を既定へ戻す。
+/// フォルダ層は、上書きがあるときだけ消し、新たな上書きは作らない。
 pub(crate) fn reset_compaction_features_in(home: &Path, dirs: &[PathBuf]) -> Result<(), String> {
     use hisyocode_core::settings_layers::{self, Layer};
     for dir in dirs {
@@ -1875,7 +1875,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                 .w(content_width)
                 .min_w_0()
                 .child(ui::empty_message(
-                    Some(label("スレッドやフォルダを選ぶと、プロジェクトごとの設定が表示されます").into()),
+                    Some(label("スレッドやフォルダを選ぶと、作業フォルダの設定が表示されます").into()),
                     theme,
                 ))
                 .debug_selector(|| "settings-project-empty".into()),

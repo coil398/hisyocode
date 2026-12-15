@@ -2782,7 +2782,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = home.path().join("shared-project");
         std::fs::create_dir(&project).unwrap();
-        project_meta::set_name(home.path(), &project, "共有プロジェクト").unwrap();
+        project_meta::set_name(home.path(), &project, "共有フォルダ").unwrap();
         let project_id = hisyocode_core::terminal::ProjectDirectory::new(&project, Default::default()).unwrap().key();
         let mut config = hisyocode_core::plugins::Config::default();
         config.cursor_api_key = Some("private-marker".into());
@@ -2819,7 +2819,7 @@ mod tests {
                 .find(|field| field["id"] == id).cloned()
         };
         let before = read();
-        assert_eq!(before["projects"][0]["name"], "共有プロジェクト");
+        assert_eq!(before["projects"][0]["name"], "共有フォルダ");
         assert!(!before.to_string().contains("private-marker"));
         let group = |page, name| {
             before["categories"].as_array().unwrap().iter()
@@ -2860,7 +2860,7 @@ mod tests {
         settings_layers::save_patch(&override_path, &settings_layers::LayerPatch { auto_title: Some(true), ..Default::default() }).unwrap();
         let title = field(&read(), "features.toggleAutoTitle").unwrap();
         assert_eq!(title["value"], false);
-        assert_eq!(title["layer"], "プロジェクト");
+        assert_eq!(title["layer"], "フォルダ");
         assert_eq!(title["conflict"], true);
         assert_eq!(title["description"], hisyocode_core::settings_catalog::PROJECT_ONLY);
 
@@ -2901,7 +2901,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = home.path().join("shared-project");
         std::fs::create_dir(&project).unwrap();
-        hisyocode_core::project_meta::set_name(home.path(), &project, "共有プロジェクト").unwrap();
+        hisyocode_core::project_meta::set_name(home.path(), &project, "共有フォルダ").unwrap();
         let mut backend = MemoryBackend::new();
         backend.phone_home = Some(home.path().to_owned());
         backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
