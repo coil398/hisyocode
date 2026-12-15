@@ -1189,9 +1189,26 @@ impl RootView {
             Target::Login(id) => {
                 let visible = self.active_login_terminal_ref().is_some_and(|terminal| terminal.id == id);
                 let pending = self.pending_login.as_ref().is_some_and(|pending| pending.terminal.id == id);
-                let account_finished = matches!(&message.event, Event::Exited | Event::Closed(_))
+                let account_finished = matches!(&message.event, Event::Exited(_) | Event::Closed(_))
                     && self.settings.account_login_finished(id);
                 match message.event {
+                    Event::Exited(0) => {
+                        if !self.login_terminals.values().any(|terminal| terminal.id == id) {
+                            return account_finished.into();
+                        }
+                        let was_active = self.active_login_terminal.as_ref().is_some_and(|key| {
+                            self.login_terminals.get(key).is_some_and(|terminal| terminal.id == id)
+                        });
+                        self.login_terminals.retain(|_, terminal| terminal.id != id);
+                        if was_active {
+                            self.active_login_terminal = None;
+                            if self.pending_login.is_none() && self.focus == Focus::LoginTerminal {
+                                self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
+                                self.settings.focus_nav = self.settings.open;
+                            }
+                        }
+                        return TerminalUpdate::Root;
+                    }
                     Event::Started(Started::Login { key, note, git }) if pending => {
                         let pending = self.pending_login.take().expect("matching login");
                         self.install_login_terminal(key.clone(), pending.terminal);
@@ -3893,6 +3910,45 @@ esac
         }
         assert!(root.last_error.is_none());
         assert_eq!(root.active_login_terminal.as_deref(), Some("login:replacement"));
+    }
+
+    #[test]
+    fn successful_login_exit_closes_only_its_terminal() {
+        let mut root = RootView::new();
+        for key in ["login:first", "login:second", "login:hidden"] {
+            let key = key.to_string();
+            let started_key = key.clone();
+            root.start_login_worker(move || {
+                Ok((Backend::Login(hisyocode_core::terminal::Terminal::new(&started_key, None)), Some(Started::Login {
+                    key: started_key,
+                    note: None,
+                    git: false,
+                })))
+            }).unwrap();
+            root.wait_for_terminal_test(|root| root.login_terminals.contains_key(&key));
+        }
+
+        let first_id = root.login_terminals["login:first"].id;
+        let hidden_id = root.login_terminals["login:hidden"].id;
+        root.active_login_terminal = Some("login:first".into());
+        root.focus = Focus::LoginTerminal;
+        assert_eq!(root.apply_terminal_update(Message { target: Target::Login(first_id), event: Event::Exited(1) }, drop), TerminalUpdate::None);
+        assert!(root.login_terminals.contains_key("login:first"));
+        assert_eq!(root.active_login_terminal.as_deref(), Some("login:first"));
+
+        assert_eq!(root.apply_terminal_update(Message { target: Target::Login(first_id), event: Event::Exited(0) }, drop), TerminalUpdate::Root);
+        assert!(!root.login_terminals.contains_key("login:first"));
+        assert_eq!(root.active_login_terminal, None);
+        assert_eq!(root.focus, Focus::Composer);
+
+        root.active_login_terminal = Some("login:second".into());
+        root.focus = Focus::LoginTerminal;
+        assert_eq!(root.apply_terminal_update(Message { target: Target::Login(hidden_id), event: Event::Exited(0) }, drop), TerminalUpdate::Root);
+        assert!(!root.login_terminals.contains_key("login:first"));
+        assert!(root.login_terminals.contains_key("login:second"));
+        assert!(!root.login_terminals.contains_key("login:hidden"));
+        assert_eq!(root.active_login_terminal.as_deref(), Some("login:second"));
+        assert_eq!(root.focus, Focus::LoginTerminal);
     }
 
     #[test]

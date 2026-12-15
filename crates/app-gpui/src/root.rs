@@ -18681,10 +18681,9 @@ mod tests {
         let mut root = RootView::new();
         root.start_provider_login("claude", Location::Native, false).unwrap();
         let key = "login:claude:native";
-        root.wait_for_terminal_test(|root| root.login_terminals.get(key).is_some_and(|terminal| {
-            terminal.lines.iter().any(|line| line.contains("login-output"))
-        }));
-        assert_eq!(root.active_login_terminal.as_deref(), Some(key));
+        root.wait_for_terminal_test(|root| root.pending_login.is_none() && !root.login_terminals.contains_key(key));
+        assert_eq!(root.active_login_terminal, None);
+        assert!(root.last_error.is_none());
     }
 
     use hisyocode_core::session::{

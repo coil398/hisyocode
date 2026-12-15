@@ -39,7 +39,7 @@ pub(super) enum Event {
     Frame(Frame),
     Error(String),
     Closed(Result<(), String>),
-    Exited,
+    Exited(i32),
     Selection(Option<String>),
     Excerpt((CitationDestination, Result<String, String>)),
     /// 検索の現在位置と一致の数。`invalid` は正規表現が正しくないとき。
@@ -272,9 +272,7 @@ impl Worker {
                 return;
             }
         };
-        let mut watch_account_login = matches!(
-            &started, Some(Started::Login { key, .. }) if key.starts_with("account-login:")
-        );
+        let mut watch_login = matches!(&started, Some(Started::Login { .. }));
         if let Some(started) = started {
             self.post(Event::Started(started));
         }
@@ -435,11 +433,11 @@ impl Worker {
                                 if let Err(error) = backend.close() {
                                     self.post(Event::Error(error));
                                 }
-                                if std::mem::take(&mut watch_account_login) {
-                                    self.post(Event::Exited);
+                                if std::mem::take(&mut watch_login) {
+                                    self.post(Event::Exited(code));
                                 }
                             }
-                            Err(error) if std::mem::take(&mut watch_account_login) => {
+                            Err(error) if std::mem::take(&mut watch_login) => {
                                 self.post(Event::Error(error));
                             }
                             _ => {}
