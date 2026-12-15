@@ -204,16 +204,7 @@ mod tests {
     use super::*;
 
     fn temp() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "hisyocode-dcomm-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
+        tempfile::Builder::new().prefix("hisyocode-dcomm-").tempdir().unwrap().keep()
     }
 
     #[test]

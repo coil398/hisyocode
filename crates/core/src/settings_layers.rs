@@ -427,14 +427,7 @@ mod tests {
 
     impl TempHome {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "hisyocode-layers-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
+            let path = tempfile::Builder::new().prefix("hisyocode-layers-").tempdir().unwrap().keep();
             fs::create_dir_all(path.join(".hisyocode")).unwrap();
             Self { path }
         }

@@ -1716,16 +1716,7 @@ printf '{"number":%s,"title":"PR","url":"","state":"%s","headRefOid":"%s","headR
     use std::fs;
 
     fn tmp() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hisyocode-pr-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        tempfile::Builder::new().prefix("hisyocode-pr-").tempdir().unwrap().keep()
     }
 
     #[test]

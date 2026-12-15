@@ -59,7 +59,7 @@ fn is_image_extension(ext: &str) -> bool {
 }
 
 pub fn load(path: &Path) -> Result<TextFile, String> {
-    let limit = if kind_for(path) == Kind::Pdf { u64::MAX } else { MAX_BYTES };
+    let limit = if matches!(kind_for(path), Kind::Pdf | Kind::Image) { u64::MAX } else { MAX_BYTES };
     load_limited(path, limit)
 }
 
@@ -566,6 +566,21 @@ mod tests {
         assert_eq!(load_limited(&huge, 1).unwrap_err(), "ファイルが大きすぎます");
         let _ = fs::remove_file(&bin);
         let _ = fs::remove_file(&huge);
+    }
+
+    #[test]
+    fn loads_images_larger_than_the_text_limit() {
+        let image = temp_file("large.png", b"");
+        let text = temp_file("large.txt", b"");
+        fs::OpenOptions::new().write(true).open(&image).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        fs::OpenOptions::new().write(true).open(&text).unwrap().set_len(MAX_BYTES + 1).unwrap();
+
+        let loaded = load(&image).unwrap();
+        assert_eq!(loaded.kind, Kind::Image);
+        assert_eq!(load(&text).unwrap_err(), "ファイルが大きすぎます");
+
+        let _ = fs::remove_file(&image);
+        let _ = fs::remove_file(&text);
     }
 
     #[test]

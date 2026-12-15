@@ -90,16 +90,11 @@ mod tests {
     use super::*;
 
     fn tmp() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "hisyocode-defaults-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
+        tempfile::Builder::new()
+            .prefix("hisyocode-defaults-")
+            .tempdir()
+            .unwrap()
+            .keep()
     }
 
     #[test]
