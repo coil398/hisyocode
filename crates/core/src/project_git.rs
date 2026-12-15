@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -1212,7 +1213,7 @@ fn untracked_read_limit(repo: &ProjectDirectory) -> u64 {
 fn diff_attributes(repo: &ProjectDirectory, paths: &[impl AsRef<Path>]) -> Vec<Option<bool>> {
     let result = project_command(repo, "git", &["check-attr", "-z", "diff", "--"])
         .and_then(|mut command| {
-            command.args(paths.iter().map(|path| Path::new(".").join(path)))
+            command.args(paths.iter().map(|path| git_untracked_path_arg(path.as_ref())))
                 .output().map_err(|error| error.to_string())
         }).and_then(|output| stdout(output, false));
     let Ok(bytes) = result else { return Vec::new() };
@@ -1223,11 +1224,16 @@ fn diff_attributes(repo: &ProjectDirectory, paths: &[impl AsRef<Path>]) -> Vec<O
     }).collect()
 }
 
+fn git_untracked_path_arg(path: &Path) -> OsString {
+    let mut arg = OsString::from("./");
+    arg.push(path);
+    arg
+}
+
 fn native_patch_with_attr(
     repo: &ProjectDirectory, path: &Path, force_text: Option<bool>, limit: &OnceCell<u64>,
 ) -> Result<FileDiff, String> {
-    let relative = Path::new(".").join(path);
-    let full_path = repo.cwd.join(&relative);
+    let full_path = repo.cwd.join(path);
     let meta = std::fs::symlink_metadata(&full_path).map_err(|error| error.to_string())?;
     if let Some(force_text) = force_text.filter(|_| meta.is_file() && meta.len() < FAST_UNTRACKED_MAX_BYTES) {
         let limit = *limit.get_or_init(|| untracked_read_limit(repo));
@@ -1257,7 +1263,7 @@ fn native_patch_with_attr(
     args.extend(PATCH_OPTIONS);
     args.extend(["--", "/dev/null"]);
     let patch = project_command(repo, "git", &args)?
-        .arg(relative).output().map_err(|err| err.to_string())?;
+        .arg(git_untracked_path_arg(path)).output().map_err(|err| err.to_string())?;
     Ok(parse_untracked(path.to_owned(), &stdout(patch, true)?))
 }
 
@@ -2115,7 +2121,7 @@ mod tests {
             args.extend(PATCH_OPTIONS);
             args.extend(["--", "/dev/null"]);
             let patch = project_command(&repo, "git", &args).unwrap()
-                .arg(Path::new(".").join(name)).output().unwrap();
+                .arg(format!("./{name}")).output().unwrap();
             parse_untracked(name.into(), &stdout(patch, true).unwrap())
         };
         let (patches, calls) = count_commands(|| load_untracked_diffs(&repo, names.map(str::as_bytes), &[]));
