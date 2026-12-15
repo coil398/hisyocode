@@ -990,6 +990,8 @@ mod tests {
         let _watcher = start_owned_changes(home.0.clone(), move |changes| published.send(changes).is_ok()).unwrap();
         let timeout = Duration::from_secs(5);
         assert_eq!(updates.recv_timeout(timeout).unwrap(), OwnedChanges { full: true, ids: BTreeSet::new() });
+        // macOS は監視を始める直前に作ったファイルの通知を遅れて届ける。
+        while updates.recv_timeout(Duration::from_secs(1)).is_ok() {}
 
         std::fs::OpenOptions::new().append(true).open(log).unwrap().write_all(b"{}\n").unwrap();
         assert_eq!(updates.recv_timeout(timeout).unwrap(), OwnedChanges {

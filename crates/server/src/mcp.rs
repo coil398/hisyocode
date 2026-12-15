@@ -112,6 +112,16 @@ const TOOLS: &[Tool] = &[
         scope: Scope::Supervised,
     },
     Tool {
+        name: "thread_rename",
+        description: "スレッドのタイトルを変える。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "thread_set_permission",
+        description: "スレッドの承認方法を変える。動作中のスレッドにもすぐ適用し、停止中は次に送ったときから使う。",
+        scope: Scope::Supervised,
+    },
+    Tool {
         name: "approval_respond",
         description: "承認リクエストへの判断、または質問への回答を送る。「すべて許可」権限が必要。",
         scope: Scope::Full,
@@ -199,6 +209,7 @@ fn call_app(
 fn schema(name: &str) -> Value {
     let thread = json!({"type":"string", "description":"thread_list / thread_launch の thread_id"});
     let limit = json!({"type":"integer","minimum":1,"maximum":200});
+    const PERMISSION_MODES: [&str; 5] = ["supervised", "auto_edits", "auto_review", "auto", "full_access"];
     let from = json!({"type":"string","description":"送り主の名前。受け手に依頼の送り主として伝わる"});
     let (properties, required) = match name {
         "app_observe" => (json!({
@@ -266,8 +277,10 @@ fn schema(name: &str) -> Value {
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
                 "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は親スレッド、なければ同じプロバイダーで前回使ったアカウント、なければ設定の既定"},
                 "parent_thread_id":{"type":"string","description":"このスレッドと同じアカウントで起動する。account を指定したときはそちらを使う"},
-                "permission_mode":{"enum":["supervised","auto_edits","auto_review","auto","full_access"],"description":"省略時は呼び出し元のスレッドと同じ（hisyocode から起動したエージェントのとき）。auto_review は Codex 専用"},
-                "prompt":{"type":"string","minLength":1}, "from":from
+                "permission_mode":{"enum":PERMISSION_MODES,"description":"省略時は呼び出し元のスレッドと同じ（hisyocode から起動したエージェントのとき）。auto_review は Codex 専用"},
+                "prompt":{"type":"string","minLength":1},
+                "title":{"type":"string","minLength":1,"maxLength":200,"description":"一覧に表示するタイトル。省略時は依頼文から付く"},
+                "from":from
             }),
             &["provider", "prompt"][..],
         ),
@@ -294,6 +307,14 @@ fn schema(name: &str) -> Value {
         ),
         "work_split_list" => (json!({"thread_id":thread}), &["thread_id"][..]),
         "thread_stop" | "thread_archive" | "thread_unarchive" => (json!({"thread_id":thread}), &["thread_id"][..]),
+        "thread_rename" => (
+            json!({"thread_id":thread, "title":{"type":"string","minLength":1,"maxLength":200}}),
+            &["thread_id", "title"][..],
+        ),
+        "thread_set_permission" => (
+            json!({"thread_id":thread, "permission_mode":{"type":"string","enum":PERMISSION_MODES,"description":"auto_review は Codex 専用"}}),
+            &["thread_id", "permission_mode"][..],
+        ),
         "approval_respond" => (
             json!({
                 "thread_id":thread, "approval_id":{"type":"string"},
@@ -585,12 +606,14 @@ struct Launch {
     permission_mode: Option<LaunchPermission>,
     prompt: String,
     #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
     from: Option<String>,
     #[serde(default)]
     additional_folders: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, serde::Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum LaunchPermission {
     Supervised,
@@ -598,6 +621,24 @@ enum LaunchPermission {
     AutoReview,
     Auto,
     FullAccess,
+}
+
+impl From<LaunchPermission> for PermissionMode {
+    fn from(permission: LaunchPermission) -> Self {
+        match permission {
+            LaunchPermission::Supervised => Self::Supervised,
+            LaunchPermission::AutoEdits => Self::AutoEdits,
+            LaunchPermission::AutoReview => Self::AutoReview,
+            LaunchPermission::Auto => Self::Auto,
+            LaunchPermission::FullAccess => Self::FullAccess,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SetThreadPermission {
+    thread_id: String,
+    permission_mode: LaunchPermission,
 }
 
 #[derive(Deserialize)]
@@ -829,6 +870,10 @@ fn call(
             let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
             launch(supervisor, home, scope, parse(args)?, caller_mode)
         }
+        "thread_set_permission" => {
+            let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
+            set_thread_permission(supervisor, home, scope, parse(args)?, caller_mode.as_ref())
+        }
         "thread_send" => {
             let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
             let SendPrompt { thread_id, prompt, from } = parse(args)?;
@@ -903,6 +948,21 @@ fn call(
                 (Ok(()), changed)
             }).map_err(str::to_owned)??;
             Ok(json!({"ok":true}))
+        }
+        "thread_rename" => {
+            let thread_id = args.get("thread_id").and_then(Value::as_str).ok_or("引数を確認")?.to_owned();
+            let title = args.get("title").and_then(Value::as_str).ok_or("引数を確認")?.trim();
+            if title.is_empty() {
+                return Err("タイトルを入力してください".into());
+            }
+            let key = work_split_parent(supervisor, home, thread_id.clone())?;
+            let now = hisyocode_core::storage::now_ms();
+            let saved_title = hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
+                let undo = store.set_title(key.clone(), title, now);
+                let changed = store.threads.get(&key) != undo.previous.as_ref();
+                (store.threads.get(&key).and_then(|meta| meta.title.clone()), changed)
+            }).map_err(str::to_owned)?;
+            Ok(json!({"thread_id":thread_id,"title":saved_title}))
         }
         "approval_respond" => {
             let Respond {
@@ -1186,6 +1246,57 @@ fn last_error(supervisor: &Supervisor, home: &Path, id: &str, info: Option<&Thre
     }
 }
 
+fn check_permission_scope(scope: Scope, mode: &PermissionMode, caller_mode: Option<&PermissionMode>) -> Result<(), String> {
+    if scope < Scope::Full && *mode != PermissionMode::Supervised && caller_mode != Some(mode) {
+        return Err("この承認方法には「すべて許可」権限が必要です".into());
+    }
+    Ok(())
+}
+
+fn set_thread_permission(
+    supervisor: &Supervisor,
+    home: &Path,
+    scope: Scope,
+    args: SetThreadPermission,
+    caller_mode: Option<&PermissionMode>,
+) -> Result<Value, String> {
+    let thread_id = ThreadId(args.thread_id.clone());
+    let key = work_split_parent(supervisor, home, args.thread_id.clone())?;
+    let info = live_thread(supervisor, &thread_id);
+    let live = info.as_ref().is_some_and(|info| !info.status.is_exited());
+    let provider = if live {
+        supervisor.start_meta(&thread_id).map(|(provider, _, _)| provider.0)
+    } else {
+        event_replay::load_meta(home, &thread_id.0).map(|meta| meta.agent)
+    }
+    .ok_or("プロバイダーが見つかりません")?;
+    let permission_mode = args.permission_mode;
+    let mode = PermissionMode::from(permission_mode);
+    check_permission_scope(scope, &mode, caller_mode)?;
+    let allowed = hisyocode_core::mode_filter::allowed(hisyocode_core::mode_filter::declared_for(&provider).as_deref());
+    if !allowed.contains(&mode) {
+        return Err("このスレッドでは選べない承認方法です".into());
+    }
+    let now = hisyocode_core::storage::now_ms();
+    hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
+        let meta = store.threads.entry(key.clone()).or_default();
+        let changed = meta.permission_mode.as_ref() != Some(&mode);
+        if changed {
+            meta.permission_mode = Some(mode.clone());
+            meta.changed_at = now;
+        }
+        ((), changed)
+    })
+    .map_err(str::to_owned)?;
+    if live {
+        supervisor.set_permission_mode(&thread_id, &mode).map_err(|error| error.to_string())?;
+    }
+    hisyocode_core::dlog::kv("mcp.thread_set_permission", &[
+        ("thread", &thread_id.0), ("mode", &format!("{mode:?}")), ("live", if live { "true" } else { "false" }),
+    ]);
+    Ok(json!({"thread_id":thread_id,"permission_mode":permission_mode,"applied_live":live}))
+}
+
 fn launch(
     supervisor: &Supervisor,
     home: &Path,
@@ -1194,23 +1305,14 @@ fn launch(
     caller_mode: Option<PermissionMode>,
 ) -> Result<Value, String> {
     let provider = ProviderId(args.provider.clone());
-    let requested_permission = match args.permission_mode {
-        Some(LaunchPermission::Supervised) => Some(PermissionMode::Supervised),
-        Some(LaunchPermission::AutoEdits) => Some(PermissionMode::AutoEdits),
-        Some(LaunchPermission::AutoReview) => Some(PermissionMode::AutoReview),
-        Some(LaunchPermission::Auto) => Some(PermissionMode::Auto),
-        Some(LaunchPermission::FullAccess) => Some(PermissionMode::FullAccess),
-        None => caller_mode.clone(),
-    };
+    let requested_permission = args.permission_mode.map(PermissionMode::from).or_else(|| caller_mode.clone());
     let allowed_permissions = hisyocode_core::mode_filter::allowed(
         hisyocode_core::mode_filter::declared_for(&provider.0).as_deref(),
     );
     let permission = requested_permission
         .filter(|mode| allowed_permissions.contains(mode))
         .unwrap_or(PermissionMode::Supervised);
-    if scope < Scope::Full && permission != PermissionMode::Supervised && caller_mode.as_ref() != Some(&permission) {
-        return Err("この承認方法には「すべて許可」権限が必要です".into());
-    }
+    check_permission_scope(scope, &permission, caller_mode.as_ref())?;
     let (cwd, location, additional_folders) = match (args.workspace, args.folder) {
         (Some(id), None) => {
             let workspaces = Workspaces::load(home)?;
@@ -1292,6 +1394,16 @@ fn launch(
         home, &id, provider.as_str(), permission, hisyocode_core::storage::now_ms(),
     ) {
         hisyocode_core::dlog::err("thread.permission", &format!("thread={} {error}", id.0));
+    }
+    if let Some(title) = args.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
+        let key = ThreadKey::for_runtime(provider.as_str(), &id.0);
+        if let Err(error) = hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
+            let undo = store.set_title(key.clone(), title, hisyocode_core::storage::now_ms());
+            let changed = store.threads.get(&key) != undo.previous.as_ref();
+            ((), changed)
+        }) {
+            hisyocode_core::dlog::err("thread.title", &format!("thread={} {error}", id.0));
+        }
     }
     hisyocode_core::account_profiles::remember_launch(
         home, &provider.0, &location_used, account_profile.as_deref(),
@@ -1930,6 +2042,245 @@ mod archive_tests {
             let result = call(&supervisor, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
             assert_eq!(result["title"], expected);
         }
+        supervisor.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod thread_rename_tests {
+    use super::*;
+
+    struct PermissionAdapter {
+        provider: ProviderId,
+        inner: hisyocode_core::agent::FakeAdapter,
+    }
+
+    impl PermissionAdapter {
+        fn new(script: hisyocode_core::agent::FakeScript) -> Self {
+            Self {
+                provider: ProviderId(script.provider_id.clone().unwrap_or_else(|| "fake".into())),
+                inner: hisyocode_core::agent::FakeAdapter::new(script),
+            }
+        }
+    }
+
+    impl hisyocode_core::agent::Adapter for PermissionAdapter {
+        fn id(&self) -> ProviderId { self.provider.clone() }
+        fn capabilities(&self) -> hisyocode_core::agent::Capabilities { self.inner.capabilities() }
+        fn probe(&self) -> hisyocode_core::agent::Availability { self.inner.probe() }
+        fn start(
+            &self,
+            params: hisyocode_core::agent::StartParams,
+            events: std::sync::mpsc::Sender<AgentEvent>,
+        ) -> Result<Box<dyn hisyocode_core::agent::Live>, hisyocode_core::agent::AgentError> {
+            self.inner.start(params, events).map(|live| Box::new(PermissionLive(live)) as _)
+        }
+    }
+
+    struct PermissionLive(Box<dyn hisyocode_core::agent::Live>);
+
+    impl hisyocode_core::agent::Live for PermissionLive {
+        fn native_session_id(&self) -> Option<String> { self.0.native_session_id() }
+        fn send(&self, text: &str) -> Result<(), hisyocode_core::agent::AgentError> { self.0.send(text) }
+        fn steer(&self, text: &str) -> Result<(), hisyocode_core::agent::AgentError> { self.0.steer(text) }
+        fn interrupt(&self) -> Result<(), hisyocode_core::agent::AgentError> { self.0.interrupt() }
+        fn respond(&self, id: &str, decision: hisyocode_core::agent::ApprovalDecision) -> Result<(), hisyocode_core::agent::AgentError> {
+            self.0.respond(id, decision)
+        }
+        fn stop(&self) -> Result<(), hisyocode_core::agent::AgentError> { self.0.stop() }
+        fn set_permission_mode(&self, _mode: &PermissionMode) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+    }
+
+    fn fixture() -> (tempfile::TempDir, Supervisor) {
+        use hisyocode_core::agent::FakeScript;
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("codex".into());
+        let supervisor = Supervisor::new(vec![Arc::new(PermissionAdapter::new(script))]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        (home, supervisor)
+    }
+
+    fn launch_thread(supervisor: &Supervisor, home: &Path, title: Option<&str>) -> String {
+        let mut args = json!({"folder":home, "provider":"codex", "permission_mode":"supervised", "prompt":"hello"});
+        if let Some(title) = title { args["title"] = json!(title); }
+        call(supervisor, home, Scope::Full, "thread_launch", args, || true, None).unwrap()["thread_id"]
+            .as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn mcp_thread_rename_tool_is_supervised_and_requires_thread_id_and_title() {
+        assert_eq!(TOOLS.iter().find(|tool| tool.name == "thread_rename").unwrap().scope, Scope::Supervised);
+        assert_eq!(schema("thread_rename")["required"], json!(["thread_id", "title"]));
+        assert_eq!(schema("thread_rename")["properties"]["title"]["maxLength"], 200);
+    }
+
+    #[test]
+    fn mcp_thread_set_permission_is_registered_and_checks_scope_and_arguments() {
+        assert_eq!(TOOLS.iter().find(|tool| tool.name == "thread_set_permission").unwrap().scope, Scope::Supervised);
+        assert_eq!(schema("thread_set_permission")["required"], json!(["thread_id", "permission_mode"]));
+        let (home, supervisor) = fixture();
+        let id = launch_thread(&supervisor, home.path(), None);
+        let args = json!({"thread_id":id,"permission_mode":"supervised"});
+        assert_eq!(call_linked(&supervisor, home.path(), json!({"scope":"read","tool":"thread_set_permission","arguments":args.clone()}), || true, None).unwrap_err(), "権限がありません");
+        assert_eq!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", json!({"thread_id":id}), || true, None).unwrap_err(), "引数を確認");
+        let result = call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", args, || true, None).unwrap();
+        assert_eq!(result["permission_mode"], "supervised");
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn mcp_thread_set_permission_applies_to_live_claude_even_when_saved_mode_matches() {
+        use hisyocode_core::agent::FakeScript;
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![Arc::new(PermissionAdapter::new(script))]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let id = call(&supervisor, home.path(), Scope::Full, "thread_launch", json!({
+            "folder":home.path(), "provider":"claude", "permission_mode":"auto", "prompt":"hello"
+        }), || true, None).unwrap()["thread_id"].as_str().unwrap().to_owned();
+        let key = ThreadKey(format!("claude/{id}"));
+        let set_full_access = || call(&supervisor, home.path(), Scope::Full, "thread_set_permission", json!({
+            "thread_id":id, "permission_mode":"full_access"
+        }), || true, None).unwrap();
+
+        let result = set_full_access();
+        let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(store.threads[&key].permission_mode, Some(PermissionMode::FullAccess));
+        assert_eq!(supervisor.start_meta(&ThreadId(id.clone())).unwrap().1.permission_mode, PermissionMode::FullAccess);
+        assert_eq!(result["permission_mode"], "full_access");
+        assert_eq!(result["applied_live"], true);
+
+        supervisor.set_permission_mode(&ThreadId(id.clone()), &PermissionMode::Auto).unwrap();
+        assert_eq!(supervisor.start_meta(&ThreadId(id.clone())).unwrap().1.permission_mode, PermissionMode::Auto);
+        let result = set_full_access();
+        assert_eq!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads[&key].permission_mode, Some(PermissionMode::FullAccess));
+        assert_eq!(supervisor.start_meta(&ThreadId(id)).unwrap().1.permission_mode, PermissionMode::FullAccess);
+        assert_eq!(result["permission_mode"], "full_access");
+        assert_eq!(result["applied_live"], true);
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn mcp_thread_set_permission_saves_while_stopped_and_full_send_resumes_with_selection() {
+        use hisyocode_core::agent::FakeScript;
+        let home = tempfile::tempdir().unwrap();
+        let make_supervisor = || {
+            let mut script = FakeScript::new("native");
+            script.provider_id = Some("claude".into());
+            let supervisor = Supervisor::new(vec![Arc::new(PermissionAdapter::new(script))]);
+            event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+            supervisor
+        };
+        let first = make_supervisor();
+        let id = call(&first, home.path(), Scope::Full, "thread_launch", json!({
+            "folder":home.path(), "provider":"claude", "permission_mode":"auto", "prompt":"before"
+        }), || true, None).unwrap()["thread_id"].as_str().unwrap().to_owned();
+        first.shutdown();
+        let mut meta = event_replay::load_meta(home.path(), &id).unwrap();
+        meta.native_session_id = Some("resume-fixture".into());
+        event_replay::save_meta(home.path(), &meta).unwrap();
+
+        let supervisor = make_supervisor();
+        let result = call(&supervisor, home.path(), Scope::Full, "thread_set_permission", json!({
+            "thread_id":id, "permission_mode":"full_access"
+        }), || true, None).unwrap();
+        let key = ThreadKey(format!("claude/{id}"));
+        assert_eq!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads[&key].permission_mode, Some(PermissionMode::FullAccess));
+        assert_eq!(result["permission_mode"], "full_access");
+        assert_eq!(result["applied_live"], false);
+        call(&supervisor, home.path(), Scope::Full, "thread_send", json!({"thread_id":id,"prompt":"after"}), || true, None).unwrap();
+        assert_eq!(supervisor.start_meta(&ThreadId(id)).unwrap().1.permission_mode, PermissionMode::FullAccess);
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn mcp_thread_set_permission_enforces_modes_and_provider_support() {
+        let (home, supervisor) = fixture();
+        let target = launch_thread(&supervisor, home.path(), None);
+        let caller = launch_thread(&supervisor, home.path(), None);
+        let caller_key = supervisor.mcp_caller(&ThreadId(caller)).unwrap();
+        let target_key = ThreadKey(format!("codex/{target}"));
+        let full = json!({"thread_id":target,"permission_mode":"full_access"});
+        assert_eq!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", full.clone(), || true, None).unwrap_err(), "この承認方法には「すべて許可」権限が必要です");
+        assert_eq!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads[&target_key].permission_mode, Some(PermissionMode::Supervised));
+        assert_eq!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", full.clone(), || true, Some(&caller_key)).unwrap_err(), "この承認方法には「すべて許可」権限が必要です");
+        let same = json!({"thread_id":target,"permission_mode":"supervised"});
+        assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", same, || true, Some(&caller_key)).is_ok());
+        let mut claude_script = hisyocode_core::agent::FakeScript::new("native");
+        claude_script.provider_id = Some("claude".into());
+        let claude = Supervisor::new(vec![Arc::new(PermissionAdapter::new(claude_script))]);
+        let claude_id = call(&claude, home.path(), Scope::Full, "thread_launch", json!({"folder":home.path(),"provider":"claude","permission_mode":"supervised","prompt":"hello"}), || true, None).unwrap()["thread_id"].as_str().unwrap().to_owned();
+        let bad = json!({"thread_id":claude_id,"permission_mode":"auto_review"});
+        assert_eq!(call(&claude, home.path(), Scope::Full, "thread_set_permission", bad, || true, None).unwrap_err(), "このスレッドでは選べない承認方法です");
+        assert!(call(&supervisor, home.path(), Scope::Full, "thread_set_permission", json!({"thread_id":"h-missing","permission_mode":"supervised"}), || true, None).is_err());
+        supervisor.shutdown();
+        claude.shutdown();
+    }
+
+    #[test]
+    fn mcp_thread_set_permission_allows_callers_auto_mode_and_rejects_full_access() {
+        use hisyocode_core::agent::FakeScript;
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![Arc::new(PermissionAdapter::new(script))]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let launch_auto = || call(&supervisor, home.path(), Scope::Full, "thread_launch", json!({
+            "folder":home.path(), "provider":"claude", "permission_mode":"auto", "prompt":"hello"
+        }), || true, None).unwrap()["thread_id"].as_str().unwrap().to_owned();
+        let caller = launch_auto();
+        let target = launch_auto();
+        let caller_key = supervisor.mcp_caller(&ThreadId(caller)).unwrap();
+        let args = json!({"thread_id":target,"permission_mode":"auto"});
+        let result = call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", args, || true, Some(&caller_key)).unwrap();
+        assert_eq!(result["permission_mode"], "auto");
+        assert_eq!(result["applied_live"], true);
+        let denied = call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", json!({
+            "thread_id":target,"permission_mode":"full_access"
+        }), || true, Some(&caller_key)).unwrap_err();
+        assert_eq!(denied, "この承認方法には「すべて許可」権限が必要です");
+        assert_eq!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads[&ThreadKey(format!("claude/{target}"))].permission_mode, Some(PermissionMode::Auto));
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn mcp_thread_rename_updates_list_read_and_saved_title_and_validates_input() {
+        let (home, supervisor) = fixture();
+        let id = launch_thread(&supervisor, home.path(), None);
+        let key = ThreadKey(format!("codex/{id}"));
+        let args = json!({"thread_id":id,"title":"  新しい題  "});
+        assert_eq!(call_linked(&supervisor, home.path(), json!({"scope":"read","tool":"thread_rename","arguments":args}), || true, None).unwrap_err(), "権限がありません");
+        let result = call(&supervisor, home.path(), Scope::Supervised, "thread_rename", args, || true, None).unwrap();
+        assert_eq!(result, json!({"thread_id":id,"title":"新しい題"}));
+        let listed = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({}), || true, None).unwrap();
+        assert!(listed["threads"].as_array().unwrap().iter().any(|row| row["thread_id"] == id && row["title"] == "新しい題"));
+        let read = call(&supervisor, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+        assert_eq!(read["title"], "新しい題");
+        assert_eq!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads[&key].title.as_deref(), Some("新しい題"));
+        assert_eq!(call(&supervisor, home.path(), Scope::Supervised, "thread_rename", json!({"thread_id":id,"title":"  "}), || true, None).unwrap_err(), "タイトルを入力してください");
+        assert_eq!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads[&key].title.as_deref(), Some("新しい題"));
+        assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_rename", json!({"thread_id":"h-missing","title":"題"}), || true, None).is_err());
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn mcp_launch_title_is_saved_and_blank_or_missing_title_is_ignored() {
+        let (home, supervisor) = fixture();
+        let titled = launch_thread(&supervisor, home.path(), Some("指定タイトル"));
+        let blank = launch_thread(&supervisor, home.path(), Some("  \n "));
+        let omitted = launch_thread(&supervisor, home.path(), None);
+        let listed = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({}), || true, None).unwrap();
+        assert!(listed["threads"].as_array().unwrap().iter().any(|row| row["thread_id"] == titled && row["title"] == "指定タイトル"));
+        let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(store.threads[&ThreadKey(format!("codex/{titled}"))].title.as_deref(), Some("指定タイトル"));
+        for id in [blank, omitted] {
+            let meta = &store.threads[&ThreadKey(format!("codex/{id}"))];
+            assert_eq!(meta.title, None);
+            assert_eq!(meta.permission_mode, Some(PermissionMode::Supervised));
+        }
+        assert_eq!(store.threads[&ThreadKey(format!("codex/{titled}"))].permission_mode, Some(PermissionMode::Supervised));
         supervisor.shutdown();
     }
 }

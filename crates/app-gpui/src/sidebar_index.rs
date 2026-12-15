@@ -1266,6 +1266,55 @@ mod phone_tests {
     }
 
     #[test]
+    fn mcp_thread_rename_updates_the_sidebar_from_saved_meta() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript, Supervisor};
+        use hisyocode_server::mcp_auth::{Authorization, Scope};
+        let home = hisyocode_core::sys::home_dir();
+        let mut script = FakeScript::new("claude-rename");
+        script.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let id = supervisor.start(&ProviderId("claude".into()), serde_json::from_value(json!({
+            "cwd": home.clone(), "permission_mode": hisyocode_core::session::PermissionMode::Supervised, "initial_prompt": "rename"
+        })).unwrap()).unwrap();
+        let caller = supervisor.mcp_caller(&id).unwrap();
+        let mut session = crate::root::tests::session(&id.0, "元のタイトル", TurnStatus::Running);
+        session.agent = AgentKind::Claude;
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session.clone()]);
+        root.set_worktree_test_home(&home);
+        root.sidebar = crate::sidebar::Sidebar::load_from(home.clone());
+        let auth = Authorization::memory();
+        let token = auth.issue_bearer("rename", Scope::Supervised, SystemTime::now()).unwrap();
+        let server = Server::bind_with_mcp("127.0.0.1:0".parse().unwrap(), OsIssuer, TestBackend {
+            home: home.clone(), sidebar: root.settings.phone_sidebar.clone(), supervisor,
+        }, Arc::new(SystemTime::now), auth).unwrap();
+        let url = format!("http://{}/mcp", server.local_addr());
+        let request = std::thread::spawn(move || {
+            reqwest::blocking::Client::new().post(url).bearer_auth(format!("{token}.{caller}"))
+                .header("content-type", "application/json").body(json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":"hisyocode_thread_rename","arguments":{"thread_id":id.0,"title":"変更後のタイトル"}}
+                }).to_string()).send().unwrap().error_for_status().unwrap().text().unwrap()
+        });
+        let reply: Value = serde_json::from_str(&request.join().unwrap()).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let stored = threads::MetaStore::load(&home).unwrap();
+        assert_eq!(stored.threads.get(&key).and_then(|meta| meta.title.as_deref()), Some("変更後のタイトル"), "reply: {reply}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while root.sidebar.store.threads.get(&key).and_then(|meta| meta.title.as_deref()) != Some("変更後のタイトル")
+            && std::time::Instant::now() < deadline
+        {
+            root.sidebar.absorb_disk();
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        assert_eq!(root.sidebar.store.threads.get(&key).and_then(|meta| meta.title.as_deref()), Some("変更後のタイトル"));
+        assert_eq!(root.presented_title(&session), "変更後のタイトル");
+        root.sidebar = crate::sidebar::Sidebar::load_from(home);
+        assert_eq!(root.sidebar.store.threads[&key].title.as_deref(), Some("変更後のタイトル"));
+        assert_eq!(root.presented_title(&session), "変更後のタイトル");
+    }
+
+    #[test]
     fn sidebar_phone_archive_automatically_archives_managed_worktree() {
         let home = tempfile::tempdir().unwrap();
         let repo = home.path().join("repo");
