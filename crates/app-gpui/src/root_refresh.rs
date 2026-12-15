@@ -5347,6 +5347,8 @@ mod owned_watch_tests {
         let receive = || watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
         let initial = receive();
         assert_eq!(initial.sessions.len(), 2);
+        // macOS は監視を始める直前に作ったファイルの通知を遅れて届ける。
+        while watcher.results.recv_timeout(Duration::from_secs(1)).is_ok() {}
         let kept = initial.sessions.iter().find(|session| session.id.0 == "h-kept").unwrap();
 
         // A stat of the unchanged thread would see a mismatch and replace the entry.
