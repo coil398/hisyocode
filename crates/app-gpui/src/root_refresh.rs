@@ -3148,6 +3148,31 @@ impl RootView {
         changed
     }
 
+    pub(super) fn finish_auto_resume_after_fallback(&mut self, key: &ThreadKey, completed_at_ms: u64) {
+        if self.queue.auto_resume.get(key)
+            .is_some_and(|entry| entry.completed_at_ms == completed_at_ms)
+        {
+            self.queue.auto_resume.remove(key);
+        }
+        self.auto_resume_finished.insert((key.clone(), completed_at_ms));
+        if let Some(writer) = &self.state_writer {
+            let key = key.clone();
+            if let Err(error) = writer.persist_queue_async(move |queue| {
+                if queue.auto_resume.get(&key)
+                    .is_some_and(|entry| entry.completed_at_ms == completed_at_ms)
+                {
+                    queue.auto_resume.remove(&key);
+                }
+                Ok(())
+            }, self.refresh.agent_job_wakeup()) {
+                hisyocode_core::dlog::err("queue.update", error);
+            }
+        }
+        hisyocode_core::dlog::kv("queue.auto_resume", &[
+            ("thread", &key.0), ("completed_at_ms", &completed_at_ms.to_string()), ("result", "switched"),
+        ]);
+    }
+
     pub(super) fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
         // A poll that finished a job already drove the queue.
         if self.poll_agent_jobs() || self.drive_background_queue() {
@@ -3649,6 +3674,62 @@ mod queue_tests {
         expect_prompt(&events);
     }
 
+    #[gpui::test]
+    fn fallback_model_switch_sends_before_reset_and_finishes_matching_reservation(cx: &mut gpui::TestAppContext) {
+        let (mut root, _key, events) = queued_root(TurnStatus::Failed(ErrorClass::UsageLimit));
+        let thread = resume(&root);
+        root.list.sessions[0].agent = AgentKind::Claude;
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        root.list.sessions[0].turns[0].completed_at = Some(200);
+        root.sidebar.now_ms = 300;
+        root.started_at_ms = 100;
+        set_usage_windows(&mut root, &[(100.0, Some(50_000))]);
+        assert!(root.update_auto_resumes(300));
+        assert_eq!(root.queue.auto_resume[&key].completed_at_ms, 200);
+        let session = root.list.sessions[0].clone();
+
+        root.continue_after_fallback(&key, &session, &thread, "モデル sonnet".into()).unwrap();
+        assert!(!root.queue.auto_resume.contains_key(&key));
+        assert!(root.auto_resume_finished.contains(&(key.clone(), 200)));
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.flush_queue_background(cx);
+            assert!(root.refresh.queue_sending.contains_key(&key));
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+            assert!(!root.update_auto_resumes(301));
+            assert!(!root.queue.auto_resume.contains_key(&key));
+        });
+        expect_event(&events, |event| matches!(event,
+            AgentEvent::Item { kind: ItemKind::UserMessage, text, .. }
+                if text == "上限に達したためモデル sonnetに切り替えました。続けてください。"));
+    }
+
+    #[gpui::test]
+    fn fallback_account_switch_sends_after_existing_reservation_is_finished(cx: &mut gpui::TestAppContext) {
+        let (mut root, key, events) = queued_root(TurnStatus::Failed(ErrorClass::UsageLimit));
+        let thread = resume(&root);
+        root.list.sessions[0].turns[0].completed_at = Some(200);
+        root.sidebar.now_ms = 300;
+        root.queue.auto_resume.insert(key.clone(), AutoResume {
+            completed_at_ms: 200, reset_at_ms: 50_000, cancelled: false, estimated: false,
+        });
+        let session = root.list.sessions[0].clone();
+
+        root.continue_after_fallback(&key, &session, &thread, "アカウント「予備」".into()).unwrap();
+        assert!(!root.queue.auto_resume.contains_key(&key));
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.flush_queue_background(cx);
+            assert!(root.refresh.queue_sending.contains_key(&key));
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+        });
+        expect_event(&events, |event| matches!(event,
+            AgentEvent::Item { kind: ItemKind::UserMessage, text, .. }
+                if text == "上限に達したためアカウント「予備」に切り替えました。続けてください。"));
+    }
+
     fn queued_root(status: TurnStatus) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
         queued_root_with(status, false)
     }
@@ -3764,6 +3845,20 @@ mod queue_tests {
             text: MESSAGE.into(),
             events: vec![AgentEvent::TurnCompleted {
                 turn_id: "queued".into(),
+                outcome: TurnOutcome::Completed,
+            }],
+        });
+        script.rules.push(FakeRule {
+            text: "上限に達したためモデル sonnetに切り替えました。続けてください。".into(),
+            events: vec![AgentEvent::TurnCompleted {
+                turn_id: "fallback".into(),
+                outcome: TurnOutcome::Completed,
+            }],
+        });
+        script.rules.push(FakeRule {
+            text: "上限に達したためアカウント「予備」に切り替えました。続けてください。".into(),
+            events: vec![AgentEvent::TurnCompleted {
+                turn_id: "fallback-account".into(),
                 outcome: TurnOutcome::Completed,
             }],
         });

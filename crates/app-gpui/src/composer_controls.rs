@@ -3700,8 +3700,7 @@ mod tests {
 
         // The next send resumes with the new account. Switching back stops that process first.
         view.update(cx, |root, _| {
-            let client = root.live.client();
-            LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), PermissionMode::Supervised).unwrap();
+            root.live.resume_session_with_options(&home, &session, &Default::default(), PermissionMode::Supervised).unwrap();
             let supervisor = root.live.supervisor_handle().unwrap();
             assert_eq!(supervisor.start_meta(&thread).unwrap().1.account_profile.as_deref(), Some("work"));
             assert_eq!(root.picker.thread_account.as_ref().unwrap().current.as_deref(), Some("work"));
@@ -3713,7 +3712,14 @@ mod tests {
             let supervisor = root.live.supervisor_handle().unwrap();
             assert!(supervisor.status(&thread).unwrap().is_exited());
             assert!(supervisor.start_meta(&thread).unwrap().1.account_profile.is_none());
+            assert!(root.live.thread_info(&thread.0).is_some_and(|row| !row.status.is_exited()));
             assert!(root.last_error.is_none());
+        });
+        view.update(cx, |root, _| {
+            assert_eq!(root.live.resume_session_with_options(
+                &home, &session, &Default::default(), PermissionMode::Supervised,
+            ).unwrap(), thread);
+            assert!(!root.live.supervisor_handle().unwrap().status(&thread).unwrap().is_exited());
         });
         assert!(hisyocode_core::event_replay::load_meta(&home, &thread.0).unwrap().account_profile.is_none());
 

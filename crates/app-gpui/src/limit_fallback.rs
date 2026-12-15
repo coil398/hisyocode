@@ -11,8 +11,28 @@ use hisyocode_core::{
 /// 切り替え済みの印。成功したターンが続いたら消す。
 #[derive(Default)]
 pub(crate) struct FallbackState {
-    turns: usize,
+    turn_index: Option<u32>,
     tried: Vec<String>,
+}
+
+impl FallbackState {
+    fn should_process(&self, session: &Session) -> bool {
+        session.turns.last().is_some_and(|turn| self.turn_index.is_none_or(|index| turn.index > index))
+    }
+
+    fn should_reset_after(&self, session: &Session) -> bool {
+        session.turns.last().is_some_and(|turn| {
+            self.turn_index.is_some_and(|index| turn.index > index)
+                && turn.status == TurnStatus::Completed
+                && turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. }))
+        })
+    }
+
+    fn mark_processed(&mut self, session: &Session) {
+        if let Some(turn) = session.turns.last() {
+            self.turn_index = Some(turn.index);
+        }
+    }
 }
 
 /// 直近のターンが上限で終わってから、この時間内の会話だけ切り替える。
@@ -56,11 +76,11 @@ impl RootView {
             let key = ThreadKey::of(session);
             let limited = limited_last_turn(session, now);
             if let Some(state) = self.limit_fallback.get(&key) {
-                if !limited && session.turns.len() > state.turns {
+                if state.should_reset_after(session) {
                     self.limit_fallback.remove(&key);
                 }
             }
-            if !limited || self.limit_fallback.get(&key).is_some_and(|state| state.turns >= session.turns.len()) {
+            if !limited || self.limit_fallback.get(&key).is_some_and(|state| !state.should_process(session)) {
                 continue;
             }
             let thread = ThreadId(session.id.0.clone());
@@ -74,7 +94,7 @@ impl RootView {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let provider = session_list::runtime_name(&session.agent).to_owned();
         let state = self.limit_fallback.entry(key.clone()).or_default();
-        state.turns = session.turns.len();
+        state.mark_processed(&session);
         let mut rule = limit_fallback::list(&home).into_iter().find(|rule| rule.provider == provider)
             .unwrap_or_else(|| Rule { provider: provider.clone(), ..Rule::default() });
         let account = self.thread_account_profile(&session).map(str::to_owned);
@@ -169,7 +189,7 @@ impl RootView {
     }
 
     /// 切り替えた先で会話を開き直し、続きの依頼を待ち行列へ入れる。
-    fn continue_after_fallback(
+    pub(super) fn continue_after_fallback(
         &mut self, key: &ThreadKey, session: &Session, thread: &ThreadId, label: String,
     ) -> Result<(), String> {
         let exited = self.live.supervisor_handle()
@@ -181,7 +201,10 @@ impl RootView {
         let text = format!("上限に達したため{label}に切り替えました。続けてください。");
         let key = key.clone();
         let now = self.sidebar.now_ms;
-        self.enqueue_queue_prompt(key, &text, Vec::new(), now)?;
+        self.enqueue_queue_prompt(key.clone(), &text, Vec::new(), now)?;
+        if let Some(completed_at_ms) = session_list::usage_limit_completed_at(session) {
+            self.finish_auto_resume_after_fallback(&key, completed_at_ms);
+        }
         self.fill.note(format!("{label}に切り替えました"));
         Ok(())
     }
@@ -228,5 +251,63 @@ mod tests {
         assert_eq!(next(rule.clone(), Some("work"), &tried), None);
         let rule = Rule { models: vec!["sonnet".into()], ..rule };
         assert_eq!(next(rule, Some("work"), &tried), Some(Step::Model("sonnet".into())));
+    }
+
+    #[test]
+    fn summarized_turn_indices_advance_fallbacks_until_success_resets_them() {
+        let rule = Rule {
+            provider: "claude".into(),
+            accounts: Vec::new(),
+            models: ["backup-1", "backup-2"].map(str::to_owned).to_vec(),
+        };
+        let mut session = super::super::test_session(
+            "fallback-sequence", "usage limit", TurnStatus::Failed(ErrorClass::UsageLimit),
+        );
+        session.agent = AgentKind::Claude;
+        session.turns.truncate(1);
+        session.turns[0].index = 0;
+        let mut state = FallbackState::default();
+
+        assert_eq!(session.turns.len(), 1, "history summaries contain only the last turn");
+        assert!(state.should_process(&session));
+        let first = limit_fallback::next_step(&rule, None, session.model.model.as_deref(), &state.tried).unwrap();
+        assert_eq!(first, Step::Model("backup-1".into()));
+        state.tried.push(first.key());
+        state.mark_processed(&session);
+
+        session.turns[0].index = 1;
+        session.model.model = Some("backup-1".into());
+        assert_eq!(session.turns.len(), 1);
+        assert!(state.should_process(&session));
+        let second = limit_fallback::next_step(&rule, None, session.model.model.as_deref(), &state.tried).unwrap();
+        assert_eq!(second, Step::Model("backup-2".into()));
+        state.tried.push(second.key());
+        state.mark_processed(&session);
+
+        session.turns[0].index = 2;
+        session.model.model = Some("backup-2".into());
+        assert!(state.should_process(&session));
+        assert_eq!(limit_fallback::next_step(&rule, None, session.model.model.as_deref(), &state.tried), None);
+        state.mark_processed(&session);
+        assert!(!state.should_process(&session), "an exhausted turn is handled once");
+
+        session.turns[0].index = 3;
+        session.turns[0].status = TurnStatus::Running;
+        assert!(!state.should_reset_after(&session));
+        session.turns[0].status = TurnStatus::Interrupted;
+        assert!(!state.should_reset_after(&session));
+        assert_eq!(state.tried.len(), 2);
+        session.turns[0].status = TurnStatus::Completed;
+        assert!(!state.should_reset_after(&session), "a resume hook without a user request is not success");
+        session.turns[0].items.push(TurnItem::UserMessage { text: String::new() });
+        assert!(state.should_reset_after(&session));
+
+        state = FallbackState::default();
+        session.turns[0].index = 4;
+        session.turns[0].status = TurnStatus::Failed(ErrorClass::UsageLimit);
+        session.model.model = Some("backup-2".into());
+        assert!(state.should_process(&session));
+        assert_eq!(limit_fallback::next_step(&rule, None, session.model.model.as_deref(), &state.tried),
+            Some(Step::Model("backup-1".into())));
     }
 }

@@ -710,7 +710,9 @@ impl LivePanel {
         permission: PermissionMode,
     ) -> Result<ThreadId, String> {
         let id = ThreadId(session.id.0.clone());
-        if self.thread_info(&id.0).is_some_and(|thread| !thread.status.is_exited()) {
+        if self.client.supervisor_handle().and_then(|supervisor| supervisor.status(&id))
+            .is_some_and(|status| !status.is_exited())
+        {
             return self.fail("すでに起動しています");
         }
         let id = Self::resume_session_in(self.client.as_ref(), home, session, options, permission)?;
@@ -1883,6 +1885,53 @@ exit 1
     fn resume_without_id_is_invalid() {
         let mut panel = ready_panel();
         assert_eq!(panel.resume(), Err("再開 ID を入力してください".into()));
+    }
+
+    #[test]
+    fn resume_saved_uses_supervisor_status_when_live_thread_row_is_stale() {
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native-resume");
+        script.provider_id = Some("claude".into());
+        let mut panel = LivePanel::fake(script);
+        panel.cwd = home.path().display().to_string();
+        let id = panel.start().unwrap();
+        wait_native(&mut panel);
+
+        let mut session = crate::root::test_session(
+            &id.0, "usage limit", hisyocode_core::session::TurnStatus::Failed(
+                hisyocode_core::session::ErrorClass::UsageLimit,
+            ),
+        );
+        session.agent = hisyocode_core::session::AgentKind::Claude;
+        session.cwd = Some(home.path().to_path_buf());
+        hisyocode_core::event_replay::persist(home.path(), &ThreadEvent {
+            thread_id: id.clone(),
+            seq: 1,
+            at_ms: 1,
+            event: AgentEvent::Started { native_session_id: "native-resume".into(), model: "test".into() },
+        }, Some(&hisyocode_core::event_replay::MetaHint {
+            agent: "claude".into(),
+            cwd: Some(home.path().display().to_string()),
+            native_session_id: Some("native-resume".into()),
+            ..Default::default()
+        })).unwrap();
+
+        let supervisor = panel.supervisor_handle().unwrap();
+        supervisor.stop(&id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !supervisor.status(&id).is_some_and(|status| status.is_exited()) {
+            assert!(Instant::now() < deadline, "supervisor did not stop the fake conversation");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(panel.thread_info(&id.0).is_some_and(|row| !row.status.is_exited()),
+            "the display copy should still say the conversation is running");
+
+        assert_eq!(panel.resume_session(&home.path(), &session).unwrap(), id);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while supervisor.status(&id).is_none_or(|status| status.is_exited()) {
+            assert!(Instant::now() < deadline, "supervisor did not reopen the fake conversation");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
