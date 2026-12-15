@@ -136,6 +136,47 @@ pub fn load(base: &Path, thread_id: &str) -> Result<Vec<ThreadEvent>, &'static s
     read_log(&path)
 }
 
+/// 記録の末尾から、`seq` より新しい行を読む。
+pub(crate) fn load_after(
+    base: &Path, thread_id: &str, seq: u64,
+) -> Result<Vec<ThreadEvent>, &'static str> {
+    let _timer = crate::dlog::slow("events.read_tail");
+    let mut file = match File::open(log_path(base, thread_id)?) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(io(err)),
+    };
+    let mut offset = file.metadata().map_err(io)?.len();
+    let mut block = [0; 16 * 1024];
+    let mut line = Vec::new();
+    let mut events = Vec::new();
+    'blocks: while offset > 0 {
+        let size = offset.min(block.len() as u64) as usize;
+        offset -= size as u64;
+        file.seek(SeekFrom::Start(offset)).map_err(io)?;
+        file.read_exact(&mut block[..size]).map_err(io)?;
+        let mut fragments = block[..size].rsplit(|byte| *byte == b'\n').peekable();
+        while let Some(fragment) = fragments.next() {
+            // A line can span several blocks. Keep its fragments in reverse byte order.
+            line.extend(fragment.iter().rev());
+            if offset > 0 && fragments.peek().is_none() {
+                break;
+            }
+            line.reverse();
+            if let Ok(event) = serde_json::from_slice::<ThreadEvent>(&line) {
+                if event.seq <= seq {
+                    break 'blocks;
+                }
+                events.push(event);
+            }
+            line.clear();
+        }
+    }
+    events.reverse();
+    events.sort_by_key(|event| event.seq);
+    Ok(events)
+}
+
 /// 保存済み会話の最後のターン失敗を、イベントログ末尾だけから調べる。
 pub fn last_turn_error(base: &Path, thread_id: &str) -> Option<String> {
     const TAIL_BYTES: u64 = 256 * 1024;
@@ -610,6 +651,26 @@ mod tests {
             at_ms: seq,
             event: AgentEvent::TurnCompleted { turn_id: seq.to_string(), outcome },
         }
+    }
+
+    #[test]
+    fn load_after_stops_at_cursor_and_joins_long_lines() {
+        let tmp = Tmp::new("read-after");
+        let path = log_path(&tmp.0, "tail").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = File::create(path).unwrap();
+        // An older event beyond the scan boundary would otherwise be returned.
+        writeln!(file, "{}", serde_json::to_string(&ev("tail", 99, 0, "old")).unwrap()).unwrap();
+        file.write_all(&vec![b'x'; 4 * 1024 * 1024]).unwrap();
+        writeln!(file).unwrap();
+        writeln!(file, "{}", serde_json::to_string(&ev("tail", 5, 5, "cursor")).unwrap()).unwrap();
+        let long = ev("tail", 6, 6, &"長い行".repeat(8000));
+        writeln!(file, "{}", serde_json::to_string(&long).unwrap()).unwrap();
+        let last = ev("tail", 7, 7, "end");
+        write!(file, "{}", serde_json::to_string(&last).unwrap()).unwrap();
+        drop(file);
+        assert_eq!(load_after(&tmp.0, "tail", 5).unwrap(), vec![long, last]);
+        assert!(load_after(&tmp.0, "tail", 7).unwrap().is_empty());
     }
 
     #[test]

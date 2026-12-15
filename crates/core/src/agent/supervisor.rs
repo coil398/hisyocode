@@ -147,6 +147,7 @@ struct SessionRec {
 
 struct Inner {
     closed: bool,
+    created_at_ms: Timestamp,
     history_home: Option<std::path::PathBuf>,
     next_thread: u64,
     next_generation: u64,
@@ -160,6 +161,21 @@ pub struct Supervisor {
     registered: Vec<Registered>,
     inner: Arc<Mutex<Inner>>,
     owner: bool,
+}
+
+pub(crate) struct WeakSupervisor {
+    registered: Vec<Registered>,
+    inner: Weak<Mutex<Inner>>,
+}
+
+impl WeakSupervisor {
+    pub(crate) fn upgrade(&self) -> Option<Supervisor> {
+        Some(Supervisor {
+            registered: self.registered.clone(),
+            inner: self.inner.upgrade()?,
+            owner: false,
+        })
+    }
 }
 
 impl Supervisor {
@@ -180,6 +196,7 @@ impl Supervisor {
             registered,
             inner: Arc::new(Mutex::new(Inner {
                 closed: false,
+                created_at_ms: now_ms(),
                 history_home: None,
                 next_thread: 0,
                 next_generation: 1,
@@ -199,6 +216,17 @@ impl Supervisor {
             inner: Arc::clone(&self.inner),
             owner: false,
         }
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakSupervisor {
+        WeakSupervisor {
+            registered: self.registered.clone(),
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
+    pub(crate) fn created_at_ms(&self) -> Timestamp {
+        self.lock().created_at_ms
     }
 
     pub fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, AgentError> {
@@ -1241,6 +1269,10 @@ impl Supervisor {
         find(&self.lock().sessions, thread_id).map(|session| session.status)
     }
 
+    pub(crate) fn last_event_seq(&self, thread_id: &ThreadId) -> Option<u64> {
+        find(&self.lock().sessions, thread_id).map(|session| session.seq)
+    }
+
     pub fn session_generation(&self, thread_id: &ThreadId) -> Option<u64> {
         find(&self.lock().sessions, thread_id).map(|session| session.generation)
     }
@@ -1386,6 +1418,10 @@ impl Supervisor {
                 Some(ProviderLogin::Codex | ProviderLogin::Agy | ProviderLogin::OpenCode | ProviderLogin::Cursor | ProviderLogin::Grok)
             )
         }).map(|reg| reg.id.clone()).collect()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
     pub fn shutdown(&self) {

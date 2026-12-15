@@ -44,6 +44,7 @@ pub(crate) use fake::FakeOp;
 pub use fake::{FakeAdapter, FakeRule, FakeScript};
 pub use prompt::{mime_of, parse_slash, PromptPart, SlashOp, IMAGE_UNSUPPORTED};
 pub use supervisor::{probe_limit_at, EventWindow, LimitEvent, LimitEvents, LocatedLimit, ProviderInfo, SubscriptionId, Supervisor, ThreadInfo};
+pub(crate) use supervisor::WeakSupervisor;
 
 use std::sync::mpsc::Sender;
 

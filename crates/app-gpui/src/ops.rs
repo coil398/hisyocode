@@ -1,10 +1,12 @@
 //! 作業の継続と PC の資源まわり。スリープ抑止、閉じても続ける、止まった作業の再開、待機中の休止など、画面を持たない常時の処理。
 
 use std::collections::BTreeSet;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::Context;
 use hisyocode_core::agent::{SessionStatus, ThreadId, TurnOptions};
+use hisyocode_core::agent_projects::runner::Runner;
 use hisyocode_core::sys::KeepAwake;
 use hisyocode_core::threads::ThreadKey;
 
@@ -26,9 +28,16 @@ pub(super) struct Ops {
     pub(super) hibernated: BTreeSet<ThreadKey>,
     /// 前回の終了時に作業中だった会話。再開を処理するまで Some。
     resume: Option<Vec<String>>,
+    project_runner_after: Option<WorkResumeJobs>,
+    project_runner: Option<Runner>,
     /// 最初の一覧読み込みで再開を処理し終えたら true。保存はそれ以後に始める。
     loaded: bool,
     saved_working: Vec<String>,
+}
+
+struct WorkResumeJobs {
+    pending: BTreeSet<ThreadKey>,
+    failed_sends: mpsc::Receiver<ThreadId>,
 }
 
 impl Ops {
@@ -175,6 +184,20 @@ impl RootView {
     pub(super) fn resume_interrupted_work(&mut self, cx: &mut Context<Self>) {
         let ids = self.ops.resume.take();
         self.ops.loaded = true;
+        let mut resuming = BTreeSet::new();
+        let (failed_send, failed_sends) = mpsc::channel();
+        self.start_work_resume_jobs(ids, &mut resuming, failed_send, cx);
+        self.ops.project_runner_after = Some(WorkResumeJobs { pending: resuming, failed_sends });
+        self.start_project_runner_after_resume();
+    }
+
+    fn start_work_resume_jobs(
+        &mut self,
+        ids: Option<Vec<String>>,
+        resuming: &mut BTreeSet<ThreadKey>,
+        failed_send: mpsc::Sender<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ids) = ids.filter(|_| self.fill.prefs.resume_work) else { return };
         let Some(home) = self.term_base.clone() else { return };
         let mut resumed = 0;
@@ -193,18 +216,23 @@ impl RootView {
             let folders = session.cwd.as_deref().map(|cwd| self.checkpoint_folders(Some(&key), cwd)).unwrap_or_default();
             let session = crate::session_list::session_metadata(&session);
             let home = home.clone();
+            let failed_send = failed_send.clone();
             let job = ThreadJob::spawn("agent.resume.work", move || {
                 let thread = crate::live::LivePanel::resume_session_in(client.as_ref(), &home, &session, &options, permission)?;
-                crate::live::LivePanel::send_existing_input(
+                if let Err(error) = crate::live::LivePanel::send_existing_input(
                     client.as_ref(), &thread, RESUME_PROMPT, &[], &TurnOptions {
                         plan_mode: options.plan_mode,
                         permission_mode: options.plan_mode.and(options.permission_mode.clone()),
                         ..TurnOptions::default()
                     }, None, Some((&home, &folders)),
-                )?;
+                ) {
+                    let _ = failed_send.send(thread);
+                    return Err(error);
+                }
                 Ok(thread)
             });
             if let Ok(job) = job {
+                resuming.insert(key.clone());
                 self.refresh.reconnecting.insert(key, job);
                 resumed += 1;
             }
@@ -212,6 +240,29 @@ impl RootView {
         if resumed > 0 {
             self.fill.note(format!("作業中だった会話を {resumed} 件再開しました"));
             cx.notify();
+        }
+    }
+
+    pub(super) fn start_project_runner_after_resume(&mut self) {
+        if self.ops.project_runner.is_some() {
+            return;
+        }
+        let Some(resuming) = &mut self.ops.project_runner_after else {
+            return;
+        };
+        resuming.pending.retain(|key| self.refresh.reconnecting.contains_key(key));
+        if !resuming.pending.is_empty() {
+            return;
+        }
+        let failed_sends = resuming.failed_sends.try_iter().collect();
+        self.ops.project_runner_after = None;
+        if let (Some(home), Some(supervisor)) =
+            (self.term_base.clone(), self.live.supervisor_handle())
+        {
+            match Runner::start(home, &supervisor, failed_sends) {
+                Ok(runner) => self.ops.project_runner = Some(runner),
+                Err(error) => hisyocode_core::dlog::err("agent_projects.worker_start", &error.to_string()),
+            }
         }
     }
 }
@@ -271,6 +322,33 @@ mod tests {
         root.live.threads = vec![thread(SessionStatus::Running)];
         root.save_working_threads();
         assert_eq!(hisyocode_core::resume_work::load(dir.path()), vec!["h-1".to_string()]);
+    }
+
+    #[test]
+    fn project_runner_starts_after_the_startup_resume_job_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let mut root = RootView::new();
+        root.live = crate::live::LivePanel::new(Box::new(crate::live::LocalAgent::fake(
+            hisyocode_core::agent::FakeScript::new("native"),
+        )));
+        root.term_base = Some(home.path().to_owned());
+        let key = ThreadKey::for_runtime("fake", "thread");
+        let (done, result) = std::sync::mpsc::channel();
+        root.refresh
+            .reconnecting
+            .insert(key.clone(), ThreadJob(result));
+        let (_failed_send, failed_sends) = mpsc::channel();
+        root.ops.project_runner_after = Some(WorkResumeJobs {
+            pending: BTreeSet::from([key]),
+            failed_sends,
+        });
+        root.start_project_runner_after_resume();
+        assert!(root.ops.project_runner.is_none());
+
+        done.send(Err("再開できませんでした".into())).unwrap();
+        assert!(root.poll_agent_jobs());
+        assert!(root.ops.project_runner.is_some());
+        assert!(root.ops.project_runner_after.is_none());
     }
 
     #[gpui::test]

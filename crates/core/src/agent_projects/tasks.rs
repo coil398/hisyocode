@@ -21,6 +21,34 @@ const TASK_NOT_FOUND: &str = "仕事が見つかりません";
 pub struct Board {
     pub coordinator: Option<ThreadKey>,
     pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub sending: Option<Sending>,
+    #[serde(default)]
+    pub delivery_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sending {
+    pub coordinator: ThreadId,
+    pub after_seq: u64,
+    pub text: String,
+    pub reports: Vec<(UuidString, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub seq: u64,
+    #[serde(default)]
+    pub at_ms: Timestamp,
+    pub outcome: ReportOutcome,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportOutcome {
+    Completed,
+    Failed,
+    Interrupted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +59,12 @@ pub struct Task {
     pub launch: TaskLaunch,
     pub thread: Option<ThreadId>,
     pub state: TaskState,
+    #[serde(default)]
+    pub seen: u64,
+    #[serde(default)]
+    pub reports: Vec<Report>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) reported_before_start: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -78,6 +112,9 @@ impl TaskRequest {
             launch: self.launch,
             thread: None,
             state: TaskState::Proposed,
+            seen: 0,
+            reports: Vec::new(),
+            reported_before_start: false,
             created_at: now,
             updated_at: now,
         }
@@ -96,11 +133,23 @@ fn edit<T>(
     project: &UuidString,
     change: impl FnOnce(&mut Board) -> Result<T, String>,
 ) -> Result<T, String> {
+    edit_if_changed(home, project, |board| {
+        change(board).map(|result| (result, true))
+    })
+}
+
+pub(super) fn edit_if_changed<T>(
+    home: &Path,
+    project: &UuidString,
+    change: impl FnOnce(&mut Board) -> Result<(T, bool), String>,
+) -> Result<T, String> {
     transact(home, |dir| {
         super::load(home, project)?.ok_or("プロジェクトが見つかりません")?;
         let mut board = load(home, project)?;
-        let result = change(&mut board)?;
-        save_json(&dir.join(project.to_string()), FILE, &board)?;
+        let (result, changed) = change(&mut board)?;
+        if changed {
+            save_json(&dir.join(project.to_string()), FILE, &board)?;
+        }
         Ok(result)
     })
 }

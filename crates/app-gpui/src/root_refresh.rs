@@ -3016,6 +3016,7 @@ impl RootView {
             changed = true;
             false
         });
+        self.start_project_runner_after_resume();
 
         changed
     }

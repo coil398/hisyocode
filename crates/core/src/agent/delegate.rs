@@ -672,6 +672,14 @@ pub struct FirstReply {
 }
 
 impl FirstReply {
+    pub(crate) fn after(cursor: u64) -> Self {
+        Self { cursor, ..Self::default() }
+    }
+
+    pub(crate) fn body(&self) -> &str {
+        if self.message.is_empty() { &self.deltas } else { &self.message }
+    }
+
     pub fn read(
         &mut self,
         events: impl IntoIterator<Item = ThreadEvent>,
