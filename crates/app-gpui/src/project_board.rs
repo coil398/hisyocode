@@ -390,6 +390,20 @@ impl RootView {
             self.label(if coordinator.is_some() { "開く" } else { "調整役を開始" }),
             Target::Coordinator, if coordinator.is_some() { ui::ButtonVariant::Secondary } else { ui::ButtonVariant::Primary }, cx,
         );
+        let coordinator_section = if let Some(session) = coordinator {
+            let status = match self.local_row_status(session) {
+                RowStatus::Attention(_) => Status::Attention,
+                RowStatus::Running => Status::Running,
+                RowStatus::Completed => Status::Idle,
+            };
+            div().flex().items_center().gap_2().min_w_0()
+                .child(div().flex_shrink_0().text_size(theme::TEXT_SM).child(self.label("調整役")))
+                .child(theme::single_line(self.presented_title(session).to_owned()).flex_1().min_w_0())
+                .child(status.render(self, theme, cx))
+                .child(coordinator_button)
+        } else {
+            div().flex().items_center().child(coordinator_button.justify_start())
+        };
         let retry = board.delivery_error.as_ref().map(|error| {
             ui::error_banner_shell(theme)
                 .child(div().flex_1().min_w_0().child(self.label("報告を届けられませんでした"))
@@ -397,13 +411,15 @@ impl RootView {
                 .child(self.board_button("board-retry", "board-retry".into(), self.label("もう一度送る"),
                     Target::Retry, ui::ButtonVariant::Secondary, cx))
         });
-        let content = div().id("board-rows").flex().flex_col().gap_1().overflow_y_scroll()
+        let content = div().id("board-rows").flex().flex_col().gap_3().overflow_y_scroll()
             .max_h(viewport.height * 0.55).track_scroll(&dialog.scroll)
             .children(open.iter().map(|row| self.render_board_row(row, dialog, theme, cx)).collect::<Vec<_>>())
             .when(!closed.is_empty(), |list| {
                 let label = format!("{} ({})", self.label("終わった仕事"), closed.len());
-                list.child(div().flex_shrink_0().child(self.board_button("board-finished", "board-finished".into(),
-                    label, Target::Finished, ui::ButtonVariant::Ghost, cx)))
+                list.child(self.board_button("board-finished", "board-finished".into(),
+                    label, Target::Finished, ui::ButtonVariant::Ghost, cx)
+                    .w_full().justify_start().gap_1()
+                    .child(ui::animated_disclosure_icon(dialog.finished, theme::SP_3, theme.fg[1])))
                     .when(dialog.finished, |list| list.children(closed.iter().map(|row| self.render_board_row(row, dialog, theme, cx))))
             });
         Some(div().id("project-board").absolute().inset_0().occlude().flex().items_center().justify_center()
@@ -421,18 +437,7 @@ impl RootView {
                         .child(theme::single_line(format!("{} · {}", project.name, self.label("状況")))))
                     .when(!project.goal.trim().is_empty(), |panel| panel.child(
                         theme::single_line(project.goal.clone()).text_size(theme::TEXT_SM).text_color(rgb(theme.fg[1]))))
-                    .child(div().flex().items_center().gap_2().min_w_0()
-                        .child(div().flex_shrink_0().text_size(theme::TEXT_SM).child(self.label("調整役")))
-                        .when_some(coordinator, |row, session| {
-                            let status = match self.local_row_status(session) {
-                                RowStatus::Attention(_) => Status::Attention,
-                                RowStatus::Running => Status::Running,
-                                RowStatus::Completed => Status::Idle,
-                            };
-                            row.child(theme::single_line(self.presented_title(session).to_owned()).flex_1().min_w_0())
-                                .child(status.render(self, theme, cx))
-                        })
-                        .child(coordinator_button))
+                    .child(coordinator_section)
                     .children(retry)
                     .when_some(dialog.error.as_ref(), |panel, (label, error)| panel.child(
                         ui::error_banner_shell(theme).child(div().min_w_0().child(self.label(label))
@@ -452,6 +457,7 @@ impl RootView {
         let row = data;
         let id = &row.task.id;
         let key = id.to_string();
+        let status_id = id.to_string();
         let provider = row.task.launch.provider.as_str();
         let mut agent = crate::live::provider_label(provider).to_owned();
         if let Some(account) = row.task.launch.account.as_deref() {
@@ -478,31 +484,35 @@ impl RootView {
                     root.ensure_focus(cx).focus(window);
                     cx.notify();
                 })))
-            .child(div().flex().items_center().gap_2().min_h(theme::CONTROL_H).min_w_0()
-                .child(if openable {
-                    self.board_button(
-                        SharedString::from(format!("board-task-{id}")), format!("board-task-{id}"),
-                        row.task.title.clone(), task_target, ui::ButtonVariant::Ghost, cx,
-                    ).flex_1().min_w_0().overflow_hidden().justify_start().into_any_element()
-                } else {
-                    title.flex_1().into_any_element()
-                })
-                .child(theme::single_line(agent).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-                    .max_w(theme::MENU_W_MIN))
-                .child(row.status.render(self, theme, cx))
-                .child(div().id("board-last-active").text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2]))
-                    .flex_shrink_0().tooltip(theme::tooltip(time_detail)).child(time_label))
-                .children(row.targets().into_iter().filter_map(|target| {
-                    let (name, label) = match &target {
-                        Target::Start(_) => ("start", "開始"),
-                        Target::Cancel(_) => ("cancel", "取り消し"),
-                        Target::End(_) => ("end", "終わりにする"),
-                        _ => return None,
-                    };
-                    let selector = format!("board-{name}-{id}");
-                    Some(self.board_button(SharedString::from(selector.clone()), selector, self.label(label),
-                        target, ui::ButtonVariant::Ghost, cx).flex_shrink_0())
-                })))
+            .child(div().flex().items_center().gap_2().min_w_0()
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(if openable {
+                        self.board_button(
+                            SharedString::from(format!("board-task-{id}")), format!("board-task-{id}"),
+                            row.task.title.clone(), task_target, ui::ButtonVariant::Ghost, cx,
+                        ).flex_1().min_w_0().overflow_hidden().justify_start().into_any_element()
+                    } else {
+                        title.flex_1().min_w_0().pl(theme::SP_2).into_any_element()
+                    })
+                    .child(div().flex().items_center().gap_2().min_w_0().pl(theme::SP_2)
+                        .child(div().id(SharedString::from(format!("board-status-{id}")))
+                            .debug_selector(move || format!("board-status-{status_id}"))
+                            .flex_shrink_0().child(row.status.render(self, theme, cx)))
+                        .child(theme::single_line(agent).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).min_w_0())
+                        .child(div().id("board-last-active").text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2]))
+                            .flex_shrink_0().tooltip(theme::tooltip(time_detail)).child(time_label))))
+                .child(div().flex_shrink_0().flex().items_center().gap_1()
+                    .children(row.targets().into_iter().filter_map(|target| {
+                        let (name, label) = match &target {
+                            Target::Start(_) => ("start", "開始"),
+                            Target::Cancel(_) => ("cancel", "取り消し"),
+                            Target::End(_) => ("end", "終わりにする"),
+                            _ => return None,
+                        };
+                        let selector = format!("board-{name}-{id}");
+                        Some(self.board_button(SharedString::from(selector.clone()), selector, self.label(label),
+                            target, ui::ButtonVariant::Ghost, cx).flex_shrink_0())
+                    }))))
             .when(matches!(row.status, Status::Proposed | Status::Starting) && dialog.prompt.as_ref() == Some(id), |item| {
                 item.child(div().px(theme::SP_2).text_size(theme::TEXT_SM).whitespace_normal()
                     .text_color(rgb(theme.fg[1])).child(row.task.prompt.clone()))
@@ -639,6 +649,10 @@ mod tests {
         assert!(cx.debug_bounds(format!("board-row-{}", closed.id).leak()).is_none());
         click(cx, "board-finished");
         above(cx, &idle, &closed);
+        assert_eq!(
+            bounds(cx, format!("board-status-{}", pending.id)).left(),
+            bounds(cx, format!("board-status-{}", closed.id)).left(),
+        );
         click(cx, format!("board-task-{}", running.id));
         view.read_with(cx, |root, _| {
             assert!(root.project_board.is_none());
