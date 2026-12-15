@@ -11,7 +11,7 @@ use hisyocode_core::{
     },
     agent_projects::{self, memory},
     app_control::{self, Action},
-    event_replay::{self, ThreadMeta},
+    event_replay::{self, ThreadMeta, live_meta},
     session::{PermissionMode, Session},
     threads::ThreadKey,
     work_split::UuidString,
@@ -1073,22 +1073,6 @@ fn archive_on_desktop(
     Ok(json!({"ok":true}))
 }
 
-fn live_meta(supervisor: &Supervisor, info: &ThreadInfo) -> Option<ThreadMeta> {
-    let (provider, params, _) = supervisor.start_meta(&info.thread_id)?;
-    Some(ThreadMeta {
-        side_session: params.side_session,
-        account_profile: params.account_profile,
-        thread_id: info.thread_id.0.clone(),
-        agent: provider.0,
-        cwd: Some(params.cwd.to_string_lossy().into_owned()),
-        location: Some(params.location),
-        title: info.prompt_title.clone(),
-        native_session_id: info.native_session_id.clone(),
-        model: params.model,
-        parent: None,
-    })
-}
-
 struct ThreadHistory {
     session: Session,
     pending: Vec<ApprovalRequest>,
@@ -1466,7 +1450,6 @@ fn launch(
     } else {
         Vec::new()
     };
-    let supervised = permission == PermissionMode::Supervised;
     let account_profile = if let Some(name) = args.account {
         (!name.trim().is_empty()).then_some(name)
     } else if let Some(parent_thread_id) = args.parent_thread_id.as_deref() {
@@ -1479,77 +1462,35 @@ fn launch(
     } else {
         hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
     };
-    let location_used = location.clone();
-    let id = supervisor
-        .start(
-            &provider,
-            StartParams {
-                project,
-                side_session: false,
-                account_profile: account_profile.clone(),
-                cwd,
-                location,
-                additional_folders,
-                model: args.model,
-                effort: args.effort,
-                permission_mode: permission.clone(),
-                initial_prompt: (!supervised).then(|| args.prompt.clone()),
-                resume_native_id: None,
-                service_tier: None,
-                fork_from_native_id: None,
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    if supervised {
-        // 起動したばかりの会話は承認ありで始めているので、承認方法を送り直さず本文だけを渡す。
-        // Claude は SessionStart フックが終わるまで制御要求に答えず、先に送ると待ち切れずに本文が届かない。
-        if let Err(error) = supervisor.send(&id, &args.prompt).map_err(|error| error.to_string()) {
-            if supervisor.stop(&id).is_err() {
-                hisyocode_core::dlog::kv("mcp.launch_cleanup", &[("status", "stop_failed")]);
-            }
-            hide_if_empty(supervisor, home, &id);
-            return Err(error);
-        }
-    }
-    if let Err(error) = hisyocode_core::threads::remember_launch_permission(
-        home, &id, provider.as_str(), permission, hisyocode_core::storage::now_ms(),
-    ) {
-        hisyocode_core::dlog::err("thread.permission", &format!("thread={} {error}", id.0));
-    }
-    if let Some(title) = args.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
-        let key = ThreadKey::for_runtime(provider.as_str(), &id.0);
-        if let Err(error) = hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
-            let undo = store.set_title(key.clone(), title, hisyocode_core::storage::now_ms());
-            let changed = store.threads.get(&key) != undo.previous.as_ref();
-            ((), changed)
-        }) {
-            hisyocode_core::dlog::err("thread.title", &format!("thread={} {error}", id.0));
-        }
-    }
-    hisyocode_core::account_profiles::remember_launch(
-        home, &provider.0, &location_used, account_profile.as_deref(),
-    );
+    let id = hisyocode_core::agent::launch::start_thread(
+        supervisor,
+        home,
+        &provider,
+        StartParams {
+            project,
+            side_session: false,
+            account_profile: account_profile.clone(),
+            cwd,
+            location,
+            additional_folders,
+            model: args.model,
+            effort: args.effort,
+            permission_mode: permission,
+            initial_prompt: None,
+            resume_native_id: None,
+            service_tier: None,
+            fork_from_native_id: None,
+        },
+        args.prompt,
+        args.title.as_deref(),
+        None,
+    )?;
     Ok(json!({"thread_id":id,"after_seq":0,"account":account_profile}))
 }
 
 #[cfg(test)]
 pub(crate) fn thread_session(supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>) -> Result<Session, String> {
     session(supervisor, home, id, info).map(|history| history.session)
-}
-
-/// 最初の送信に失敗した起動で、本文が1つも入っていないスレッドを一覧から隠す。
-/// 本文が入った会話は残す。イベントファイルとエージェントのログは消さない。
-pub(crate) fn hide_if_empty(supervisor: &Supervisor, home: &Path, id: &ThreadId) {
-    let info = live_thread(supervisor, id);
-    let Ok(history) = session(supervisor, home, id, info.as_ref()) else { return };
-    if history.session.turns.iter().flat_map(|turn| &turn.items).any(|item| matches!(
-        item,
-        hisyocode_core::session::TurnItem::UserMessage { .. }
-            | hisyocode_core::session::TurnItem::Attachment { .. }
-    )) {
-        return;
-    }
-    event_replay::hide_if_no_prompt(home, &id.0);
 }
 
 fn send_prompt(
@@ -1684,7 +1625,7 @@ mod project_memory_tests {
         let project = agent_projects::create(home, "課題".into(), String::new(), String::new(), vec![]).unwrap();
         let start = |provider: &str, member: bool| {
             let id = supervisor.start(&ProviderId(provider.into()), StartParams {
-                project: member.then(|| hisyocode_core::agent::ProjectLaunch { id: project.id.to_string(), instructions: None }),
+                project: member.then(|| hisyocode_core::agent::ProjectLaunch { id: project.id.to_string(), instructions: None, coordinator: false }),
                 side_session: false, account_profile: None, cwd: home.to_owned(), location: Location::Native,
                 additional_folders: Vec::new(), model: None, effort: None,
                 permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,

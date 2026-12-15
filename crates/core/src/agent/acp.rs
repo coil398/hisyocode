@@ -4235,7 +4235,7 @@ while True:
             let cwd = dir.path().to_str().unwrap();
             let mut params = sample_start(cwd);
             params.resume_native_id = resume.map(str::to_owned);
-            params.project = Some(super::super::ProjectLaunch { id: "project".into(), instructions: Some("共通の指示".into()) });
+            params.project = Some(super::super::ProjectLaunch { id: "project".into(), instructions: Some("共通の指示".into()), coordinator: false });
             let (tx, _rx) = mpsc::channel();
             let live = start_live_for_test(launch_mock(false, Some(&log)), params, cwd.into(), profile, tx).unwrap();
             live.stop().unwrap();

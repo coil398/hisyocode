@@ -77,6 +77,22 @@ pub fn load_meta(base: &Path, thread_id: &str) -> Option<ThreadMeta> {
     serde_json::from_str(&raw).ok()
 }
 
+pub fn live_meta(supervisor: &crate::agent::Supervisor, info: &crate::agent::ThreadInfo) -> Option<ThreadMeta> {
+    let (provider, params, _) = supervisor.start_meta(&info.thread_id)?;
+    Some(ThreadMeta {
+        side_session: params.side_session,
+        account_profile: params.account_profile,
+        thread_id: info.thread_id.0.clone(),
+        agent: provider.0,
+        cwd: Some(params.cwd.to_string_lossy().into_owned()),
+        location: Some(params.location),
+        title: info.prompt_title.clone(),
+        native_session_id: info.native_session_id.clone(),
+        model: params.model,
+        parent: None,
+    })
+}
+
 /// 本文が届かなかったスレッドを一覧から隠す。履歴と入力待ちの内容は保持する。
 pub fn hide_if_no_prompt(base: &Path, thread_id: &str) -> bool {
     let Ok(records) = events::load(base, thread_id) else { return false };

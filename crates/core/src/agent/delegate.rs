@@ -82,22 +82,8 @@ fn delegate_with_wait(
         let (tree, _) = match prepare_worktree_with_setup(home, &req.location, &req.cwd, &req.task, choice.branch, None, false) {
             Ok(prepared) => prepared,
             Err(WorktreePrepareError::Create(message)) => return Err(DelegateError::Message(message)),
-            Err(WorktreePrepareError::Setup(mut failure)) => {
-                let cleanup = if matches!((HostOs::current(), &req.location), (HostOs::Windows, Location::Wsl { .. })) {
-                    ProjectDirectory::new(&failure.worktree_path, req.location.clone())
-                        .and_then(|project| worktree_base(&req.location).and_then(|base| {
-                            let (_, common, top) = read_child_worktree(&project, &base)?.ok_or("worktree が見つかりません")?;
-                            let repo = ProjectDirectory::new(&common, req.location.clone())?;
-                            let top = top.to_str().ok_or("worktree のパスを読めません")?;
-                            git(&repo, &["worktree", "remove", "--force", "--", top]).map(drop)
-                        }))
-                } else {
-                    crate::worktrees::remove_managed(&home.join(".hisyocode"), &failure.worktree_path).map_err(|err| err.to_string())
-                };
-                if let Err(cleanup) = cleanup {
-                    failure.summary = format!("{}（worktree の後始末にも失敗しました: {cleanup}）", failure.summary);
-                }
-                return Err(DelegateError::WorktreeSetup(failure));
+            Err(WorktreePrepareError::Setup(failure)) => {
+                return Err(DelegateError::WorktreeSetup(cleanup_failed_worktree_setup(home, &req.location, failure)));
             }
         };
         (tree.worktree_root, Some(tree.branch), tree.created, tree.branch_created)
@@ -215,9 +201,40 @@ impl std::fmt::Display for WorktreePrepareError {
 }
 impl From<String> for WorktreePrepareError { fn from(value: String) -> Self { Self::Create(value) } }
 
-pub fn prepare_worktree_with_setup_in(home: &Path, location: &Location, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>) -> Result<(PathBuf, String, bool, Option<crate::worktrees::WorktreeSetupReport>), WorktreePrepareError> {
+#[derive(Debug)]
+pub struct WorktreePreparation {
+    pub branch_created: bool,
+    pub setup: Option<crate::worktrees::WorktreeSetupReport>,
+}
+
+pub fn prepare_worktree_with_setup_in(home: &Path, location: &Location, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>) -> Result<(PathBuf, String, bool, WorktreePreparation), WorktreePrepareError> {
     prepare_worktree_with_setup(home, location, cwd, task, branch, base, false)
-        .map(|(tree, report)| (tree.worktree_root, tree.branch, tree.created, report))
+        .map(|(tree, setup)| (tree.worktree_root, tree.branch, tree.created, WorktreePreparation {
+            branch_created: tree.branch_created,
+            setup,
+        }))
+}
+
+pub(crate) fn cleanup_failed_worktree_setup(
+    home: &Path,
+    location: &Location,
+    mut failure: crate::worktrees::WorktreeSetupFailure,
+) -> crate::worktrees::WorktreeSetupFailure {
+    let cleanup = if matches!((HostOs::current(), location), (HostOs::Windows, Location::Wsl { .. })) {
+        ProjectDirectory::new(&failure.worktree_path, location.clone())
+            .and_then(|project| worktree_base(location).and_then(|base| {
+                let (_, common, top) = read_child_worktree(&project, &base)?.ok_or("worktree が見つかりません")?;
+                let repo = ProjectDirectory::new(&common, location.clone())?;
+                let top = top.to_str().ok_or("worktree のパスを読めません")?;
+                git(&repo, &["worktree", "remove", "--force", "--", top]).map(drop)
+            }))
+    } else {
+        crate::worktrees::remove_managed(&home.join(".hisyocode"), &failure.worktree_path).map_err(|error| error.to_string())
+    };
+    if let Err(cleanup) = cleanup {
+        failure.summary = format!("{}（worktree の後始末にも失敗しました: {cleanup}）", failure.summary);
+    }
+    failure
 }
 
 pub fn prepare_transfer_worktree(
@@ -1055,14 +1072,14 @@ mod tests {
 
         let (worktree, _, created, report) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &repo, "task", Some("issue-61-test".into()), None).unwrap();
         assert!(created);
-        assert_eq!(report.unwrap().copied_files, vec![PathBuf::from("included.txt")]);
+        assert_eq!(report.setup.unwrap().copied_files, vec![PathBuf::from("included.txt")]);
         assert!(worktree.join("action-ran").exists());
         std::fs::remove_file(worktree.join("action-ran")).unwrap();
         std::fs::remove_file(worktree.join("included.txt")).unwrap();
 
         let (reused, _, created, report) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &repo, "task", Some("issue-61-test".into()), None).unwrap();
         assert!(!created);
-        assert!(report.is_none());
+        assert!(report.setup.is_none());
         assert!(!reused.join("action-ran").exists());
         assert!(!reused.join("included.txt").exists());
     }
@@ -1081,7 +1098,7 @@ mod tests {
         let source = ProjectDirectory::new(&repo, Location::Native).unwrap(); crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
         let linked = crate::worktrees::create_worktree(&repo, "linked", &tmp.path().join(".hisyocode")).unwrap();
         let (new, _, _, report) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &linked, "task", Some("from-linked".into()), None).unwrap();
-        assert!(report.unwrap().copied_files.contains(&PathBuf::from("included.txt")));
+        assert!(report.setup.unwrap().copied_files.contains(&PathBuf::from("included.txt")));
         assert_eq!(std::fs::read_to_string(new.join("included.txt")).unwrap(), "included");
         assert!(new.join("main-action-ran").exists());
     }
@@ -1143,7 +1160,7 @@ mod tests {
                 tmp.path(), &Location::Native, &cwd, "task", Some(branch.into()), None,
             ).unwrap();
             assert!(created);
-            assert_eq!(report.unwrap().ran_actions.len(), 1);
+            assert_eq!(report.setup.unwrap().ran_actions.len(), 1);
             assert_eq!(std::fs::read_to_string(worktree.join("root-only.txt")).unwrap(), "root");
             let target = worktree.join("packages/app");
             assert_eq!(std::fs::read_to_string(target.join("sub-only.txt")).unwrap(), "subfolder");

@@ -6,6 +6,7 @@
 
 mod fake;
 pub mod delegate;
+pub mod launch;
 pub mod location;
 pub mod proc;
 mod session_lease;
@@ -150,6 +151,8 @@ pub enum Availability {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectLaunch {
     pub id: String,
+    #[serde(default)]
+    pub coordinator: bool,
     #[serde(skip)]
     pub instructions: Option<String>,
 }

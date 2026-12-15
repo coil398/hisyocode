@@ -13,6 +13,7 @@ use crate::threads::ThreadKey;
 use crate::work_split::UuidString;
 
 pub mod memory;
+pub mod tasks;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProject {
@@ -21,6 +22,8 @@ pub struct AgentProject {
     pub goal: String,
     pub instructions: String,
     pub folders: Vec<ProjectFolder>,
+    #[serde(default)]
+    pub confirm_tasks: bool,
     pub revision: u64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -37,6 +40,8 @@ pub struct ProjectFolder {
 pub struct Member {
     pub project: Option<UuidString>,
     pub delivered: Option<Delivered>,
+    #[serde(default)]
+    pub coordinator: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +113,7 @@ pub fn create(
             goal,
             instructions,
             folders,
+            confirm_tasks: false,
             revision: 1,
             created_at: now,
             updated_at: now,
@@ -133,6 +139,7 @@ pub fn update(
         if project.name != previous.name
             || project.goal != previous.goal
             || project.instructions != previous.instructions
+            || project.confirm_tasks != previous.confirm_tasks
         {
             project.revision += 1;
         }
@@ -182,8 +189,11 @@ pub fn set_projects(
         let mut changed = false;
         for thread in threads {
             let member = members.entry(thread.clone()).or_default();
-            changed |= member.project != project;
-            member.project.clone_from(&project);
+            if member.project != project {
+                changed = true;
+                member.project.clone_from(&project);
+                member.coordinator = false;
+            }
             if *member == Member::default() {
                 members.remove(thread);
             }
@@ -200,6 +210,7 @@ pub fn launch_for_thread(home: &Path, thread: &ThreadKey) -> Option<ProjectLaunc
         Ok(project) => project.map(|id| ProjectLaunch {
             id: id.to_string(),
             instructions: None,
+            coordinator: false,
         }),
         Err(error) => {
             crate::dlog::err(
@@ -284,6 +295,30 @@ pub fn instructions_text(project: &AgentProject) -> String {
     )
 }
 
+pub(crate) fn instructions_for(
+    project: &AgentProject,
+    memory: &memory::Memory,
+    coordinator: bool,
+) -> String {
+    let mut text = memory::instructions(project, memory);
+    if coordinator {
+        text.push_str(concat!(
+            "\n\n# 調整役\n",
+            "あなたはこのプロジェクトの調整役です。利用者の依頼を仕事に分け、`hisyocode_project_task_start` で別のスレッドに始めさせてください。調べ物や実装は任せ、すぐ答えられる質問や簡単な確認は自分で答えてください。\n",
+            "- 始める前に `hisyocode_project_status` で、いまの仕事と使えるフォルダを確かめてください。\n",
+            "- 仕事のスレッドはこの会話を見られません。依頼文には目的・対象・守ること・終わりの条件・報告してほしいことを書いてください。\n",
+            "- 互いに待たなくてよい仕事は並べて始めてください。同じファイルを触る仕事を並べるときは `worktree` を true にしてください。\n",
+            "- 始めたら待たずに返答を終えてください。仕事のスレッドが返答を終えると、その内容がこの会話に届きます。\n",
+            "- 報告を読み、足りなければ `hisyocode_thread_send` で同じスレッドに続きを頼んでください。済んだら `hisyocode_project_task_close` で終わりにしてください。\n",
+            "- 利用者には、何を始めたか、何が終わったか、判断してほしいことだけを短く伝えてください。",
+        ));
+        if project.confirm_tasks {
+            text.push_str("\n- 仕事を始めると提案として残り、利用者が画面で始めるまで動きません。提案したことを利用者に伝えてください。");
+        }
+    }
+    text
+}
+
 pub fn wrap_prompt(body: &str, user_text: &str) -> String {
     let body = body.replace("</hisyocode_project>", "&lt;/hisyocode_project&gt;");
     format!("<hisyocode_project>\n{body}\n</hisyocode_project>\n\n{user_text}")
@@ -336,6 +371,9 @@ mod tests {
         .unwrap();
         assert_eq!(saved.revision, revision + 3);
         assert_eq!(load(home, &id).unwrap(), Some(saved));
+        let saved = update(home, &id, |project| project.confirm_tasks = true).unwrap();
+        assert_eq!(saved.revision, revision + 4);
+        assert!(load(home, &id).unwrap().unwrap().confirm_tasks);
 
         remove(home, &id).unwrap();
         assert!(list(home).unwrap().is_empty());

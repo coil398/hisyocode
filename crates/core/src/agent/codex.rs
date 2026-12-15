@@ -2199,7 +2199,7 @@ mod tests {
     #[test]
     fn project_instructions_are_in_each_thread_open_request() {
         let mut params = sample_start("/project");
-        params.project = Some(super::super::ProjectLaunch { id: "project".into(), instructions: Some("共通の指示".into()) });
+        params.project = Some(super::super::ProjectLaunch { id: "project".into(), instructions: Some("共通の指示".into()), coordinator: false });
         for (method, resume, fork) in [
             ("thread/start", None, None),
             ("thread/resume", Some("resume"), None),
@@ -2212,7 +2212,9 @@ mod tests {
             assert_eq!(body["developerInstructions"], "共通の指示");
         }
         let serialized = serde_json::to_value(&params).unwrap();
-        assert_eq!(serialized["project"], json!({"id": "project"}));
+        assert_eq!(serialized["project"], json!({"id": "project", "coordinator": false}));
+        let saved: super::super::ProjectLaunch = serde_json::from_value(json!({"id": "project"})).unwrap();
+        assert!(!saved.coordinator);
     }
 
     fn sample_start(cwd: &str) -> StartParams {

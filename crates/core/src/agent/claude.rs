@@ -3507,7 +3507,7 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
     #[test]
     fn cli_args_append_project_instructions_once() {
         let mut params = sample_start("/tmp/example");
-        params.project = Some(super::super::ProjectLaunch { id: "project".into(), instructions: Some("共通の指示".into()) });
+        params.project = Some(super::super::ProjectLaunch { id: "project".into(), instructions: Some("共通の指示".into()), coordinator: false });
         let args = cli_args(&params);
         let instructions: Vec<_> = args.windows(2)
             .filter(|pair| pair[0] == "--append-system-prompt")

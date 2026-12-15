@@ -249,7 +249,7 @@ impl RootView {
     pub(super) fn fresh_project_launch(&self) -> Option<ProjectLaunch> {
         if self.new_thread.remote.is_some() { return None; }
         let project = self.agent_projects.get(self.new_thread.project.as_ref()?)?;
-        Some(ProjectLaunch { id: project.id.to_string(), instructions: None })
+        Some(ProjectLaunch { id: project.id.to_string(), instructions: None, coordinator: false })
     }
 
     pub(super) fn thread_project_keys(&self, key: &ThreadKey) -> Vec<ThreadKey> {

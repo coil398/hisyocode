@@ -1935,13 +1935,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         with_prompt.stop(&sent).unwrap();
-        crate::mcp::hide_if_empty(&with_prompt, &home, &sent);
+        hisyocode_core::agent::launch::hide_if_empty(&with_prompt, &home, &sent);
         assert!(!hidden(&with_prompt, &sent));
 
         let without_prompt = supervisor_for("native-empty");
         let empty = start(&without_prompt);
         without_prompt.stop(&empty).unwrap();
-        crate::mcp::hide_if_empty(&without_prompt, &home, &empty);
+        hisyocode_core::agent::launch::hide_if_empty(&without_prompt, &home, &empty);
         assert!(hidden(&without_prompt, &empty));
         assert!(!hidden(&with_prompt, &sent));
     }
