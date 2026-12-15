@@ -52,6 +52,12 @@ pub struct ProjectFolder {
     pub path: String,
 }
 
+impl AgentProject {
+    pub fn local_folders(&self) -> impl Iterator<Item = &ProjectFolder> {
+        self.folders.iter().filter(|folder| folder.remote.is_none())
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub project: Option<UuidString>,

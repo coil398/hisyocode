@@ -796,7 +796,7 @@ impl Phone {
         let mut project_folder = None;
         if let Some(id) = project {
             let project = agent_projects::load(home, &id)?.ok_or("プロジェクトが見つかりません")?;
-            project_folder = project.folders.into_iter().next();
+            project_folder = project.local_folders().next().cloned();
             if let Some(folder) = &project_folder {
                 body["cwd"] = json!(folder.path);
                 body["location"] = json!(folder.location);
@@ -1639,7 +1639,7 @@ pub(crate) fn project_board(
     });
     Ok(json!({
         "id": id, "name": project.name, "goal": project.goal, "coordinator": coordinator,
-        "folder": project.folders.first().map(|folder| json!({ "cwd": folder.path, "location": folder.location })),
+        "folder": project.local_folders().next().map(|folder| json!({ "cwd": folder.path, "location": folder.location })),
         "tasks": rows.into_iter().map(|row| {
             let task = row.task;
             let mut value = json!({
@@ -3095,6 +3095,9 @@ mod tests {
                 location: Location::Native, remote: None, path: folder.path().to_str().unwrap().into(),
             }).collect(),
         ).unwrap();
+        agent_projects::update(home, &project.id, |project| project.folders.insert(0, agent_projects::ProjectFolder {
+            location: Location::Native, remote: Some("other-pc".into()), path: "/other-pc/project".into(),
+        })).unwrap();
         let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("phone-project-test")))]);
         hisyocode_core::event_replay::persist_supervised(home.to_owned(), &supervisor);
         let mut backend = Loopback::new(MemoryBackend::with_supervisor(supervisor.handle()));

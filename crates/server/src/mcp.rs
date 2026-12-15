@@ -1228,7 +1228,7 @@ fn call_project_task(
                 .filter(|provider| matches!(provider.availability, Availability::Ready { .. }))
                 .map(|provider| provider.id)
                 .collect::<Vec<_>>();
-            let location = project.folders.first().map_or(&params.location, |folder| &folder.location);
+            let location = project.local_folders().next().map_or(&params.location, |folder| &folder.location);
             let limits = LimitCache::load(home);
             let now = hisyocode_core::storage::now_ms();
             let limited = providers.iter().filter_map(|target| {
@@ -1249,7 +1249,7 @@ fn call_project_task(
                     .filter(|selection| selection.all_limited)
                     .map(|selection| json!({"provider":target,"resets_at_ms":selection.resets_at_ms}))
             }).collect::<Vec<_>>();
-            let folders = project.folders.iter().map(|folder| {
+            let folders = project.local_folders().map(|folder| {
                 json!({"path":folder.path,"location":folder.location})
             }).collect::<Vec<_>>();
             let live = supervisor.list();
@@ -1311,14 +1311,14 @@ fn call_project_task(
             }
             let auto_account = allowed.is_some() && start.account.is_none();
             let folder = start.folder
-                .or_else(|| project.folders.first().map(|folder| PathBuf::from(&folder.path)))
+                .or_else(|| project.local_folders().next().map(|folder| PathBuf::from(&folder.path)))
                 .unwrap_or(params.cwd);
             let location = start.location.unwrap_or_else(|| {
-                project.folders.iter().find(|entry| Path::new(&entry.path) == folder)
+                project.local_folders().find(|entry| Path::new(&entry.path) == folder)
                     .map_or(params.location, |entry| entry.location.clone())
             });
-            let additional_folders = project.folders.iter()
-                .filter(|entry| entry.remote.is_none() && entry.location == location
+            let additional_folders = project.local_folders()
+                .filter(|entry| entry.location == location
                     && !hisyocode_core::workspaces::same_folder(
                         &entry.path, &folder.to_string_lossy(), &location,
                     ))
@@ -2263,6 +2263,13 @@ mod project_task_tests {
     #[test]
     fn coordinator_starts_sends_and_closes_tasks_through_mcp() {
         let fixture = Fixture::new(true);
+        agent_projects::update(fixture.home.path(), &fixture.project.id, |project| project.folders.insert(0,
+            ProjectFolder {
+                path: "/other-pc/project".into(),
+                location: Location::Native,
+                remote: Some("other-pc".into()),
+            },
+        )).unwrap();
         let _runner = fixture.runner();
         let one = fixture.call("task_start", json!({"title":"一件目","prompt":"/one","remote":"other"}));
         let two = fixture.call("task_start", json!({"title":"二件目","prompt":"/two","account":""}));

@@ -197,8 +197,8 @@ impl RootView {
             return;
         };
         let location = project
-            .folders
-            .first()
+            .local_folders()
+            .next()
             .map_or(Location::Native, |folder| folder.location.clone());
         let mut dialog = Dialog {
             project: id,

@@ -2374,7 +2374,7 @@ impl RootView {
     }
 
     pub(super) fn open_project_thread(&mut self, id: hisyocode_core::work_split::UuidString) -> Result<(), String> {
-        let folder = self.agent_projects.get(&id).and_then(|project| project.folders.first()).cloned();
+        let folder = self.agent_projects.get(&id).and_then(|project| project.local_folders().next()).cloned();
         self.open_new_thread()?;
         if let Some(folder) = folder {
             self.set_fresh_target(None, folder.location);
