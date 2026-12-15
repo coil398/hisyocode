@@ -271,6 +271,7 @@ fn schema(name: &str) -> Value {
         "project_task_start" => (json!({
             "title":{"type":"string"},
             "prompt":{"type":"string","minLength":1},
+            "role":{"type":"string","description":"担当の名前"},
             "provider":{"type":"string","description":"省略時は調整役と同じ"},
             "model":{"type":"string"}, "effort":{"type":"string"},
             "account":{"type":"string","description":"アカウント名。空文字で既定アカウント"},
@@ -1262,7 +1263,8 @@ fn call_project_task(
             ]);
             return Ok(json!({
                 "name":project.name,"goal":project.goal,"folders":folders,
-                "confirm_tasks":project.confirm_tasks,"providers":providers,"tasks":rows,"limited":limited
+                "confirm_tasks":project.confirm_tasks,"providers":providers,"tasks":rows,"limited":limited,
+                "roles":project.roles
             }));
         }
         "project_task_start" => {
@@ -1270,6 +1272,7 @@ fn call_project_task(
             struct Start {
                 title: String,
                 prompt: String,
+                role: Option<String>,
                 provider: Option<String>,
                 model: Option<String>,
                 effort: Option<String>,
@@ -1281,7 +1284,22 @@ fn call_project_task(
                 worktree: bool,
             }
             let start: Start = parse(args)?;
-            let target_provider = start.provider.unwrap_or_else(|| provider.0.clone());
+            let role = start.role.as_deref().map(|name| {
+                project.roles.iter().find(|role| role.name == name).ok_or_else(|| {
+                    format!("担当が見つかりません。使える担当: {}", project.roles.iter()
+                        .map(|role| role.name.as_str()).collect::<Vec<_>>().join("、"))
+                })
+            }).transpose()?;
+            let target_provider = start.provider.clone().unwrap_or_else(|| {
+                role.map_or_else(|| provider.0.clone(), |role| role.provider.0.clone())
+            });
+            let use_role_settings = role.is_some_and(|role| role.provider.as_str() == target_provider);
+            let model = start.model.clone().or_else(|| {
+                use_role_settings.then(|| role.and_then(|role| role.model.clone())).flatten()
+            });
+            let effort = start.effort.clone().or_else(|| {
+                use_role_settings.then(|| role.and_then(|role| role.effort.clone())).flatten()
+            });
             let allowed = project.accounts.get(&target_provider).filter(|names| !names.is_empty());
             if let (Some(names), Some(account)) = (allowed, start.account.as_ref()) {
                 if !names.contains(account) {
@@ -1313,8 +1331,8 @@ fn call_project_task(
                 parent_thread_id: (target_provider == provider.0).then_some(coordinator.0.clone()),
                 provider: target_provider,
                 account: start.account,
-                model: start.model,
-                effort: start.effort,
+                model,
+                effort,
                 permission_mode: start.permission_mode,
                 prompt: start.prompt,
                 title: None,
@@ -2147,13 +2165,22 @@ mod project_task_tests {
         let home = fixture.home.path();
         let config = agent_projects::update(home, &fixture.project.id, |project| {
             project.accounts.insert("codex".into(), vec![String::new(), "work".into()]);
+            project.roles.push(hisyocode_core::agent_projects::ProjectRole {
+                name: "実装".into(),
+                provider: ProviderId("codex".into()),
+                model: Some("role-model".into()),
+                effort: Some("high".into()),
+            });
         }).unwrap();
-        assert_eq!(config.revision, fixture.project.revision);
+        assert_eq!(config.revision, fixture.project.revision + 1);
+        assert_eq!(fixture.call("status", json!({}))["roles"][0], json!({
+            "name":"実装","provider":"codex","model":"role-model","effort":"high"
+        }));
         let reset = hisyocode_core::storage::now_ms() + 60_000;
         fixture.save_limits(100.0, 10.0, reset);
         assert_eq!(fixture.call("status", json!({}))["limited"], json!([]));
 
-        let args = json!({"title":"仕事","prompt":"/hold"});
+        let args = json!({"title":"仕事","prompt":"/hold","role":"実装"});
         let mut rejected = args.clone();
         rejected["account"] = json!("project-account");
         let error = fixture.invoke("task_start", &fixture.coordinator, rejected).unwrap_err();
@@ -2162,13 +2189,31 @@ mod project_task_tests {
         let result = fixture.call("task_start", args.clone());
         let thread = ThreadId(result["thread_id"].as_str().unwrap().into());
         assert_eq!(fixture.supervisor.start_meta(&thread).unwrap().1.account_profile.as_deref(), Some("work"));
+        let params = &fixture.supervisor.start_meta(&thread).unwrap().1;
+        assert_eq!(params.model.as_deref(), Some("role-model"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+        assert_eq!(fixture.board().tasks[0].launch.provider.as_str(), "codex");
         assert_eq!(fixture.board().tasks[0].launch.account.as_deref(), Some("work"));
+
+        let mut explicit = args.clone();
+        explicit["model"] = json!("requested-model");
+        explicit["effort"] = json!("low");
+        let result = fixture.call("task_start", explicit);
+        let thread = ThreadId(result["thread_id"].as_str().unwrap().into());
+        let params = &fixture.supervisor.start_meta(&thread).unwrap().1;
+        assert_eq!(params.model.as_deref(), Some("requested-model"));
+        assert_eq!(params.effort.as_deref(), Some("low"));
+
+        let missing_role = fixture.invoke("task_start", &fixture.coordinator, json!({
+            "title":"不明な担当","prompt":"/hold","role":"未登録"
+        })).unwrap_err();
+        assert!(missing_role.contains("実装"), "{missing_role}");
 
         let mut explicit_default = args.clone();
         explicit_default["account"] = json!("");
         fixture.call("task_start", explicit_default);
-        assert_eq!(fixture.board().tasks[1].launch.account, None);
-        assert!(!fixture.board().tasks[1].launch.auto_account);
+        assert_eq!(fixture.board().tasks[2].launch.account, None);
+        assert!(!fixture.board().tasks[2].launch.auto_account);
 
         fixture.save_limits(100.0, 100.0, reset);
         assert_eq!(fixture.call("status", json!({}))["limited"], json!([
@@ -2176,7 +2221,7 @@ mod project_task_tests {
         ]));
         let result = fixture.call("task_start", args);
         assert_eq!(result["state"], "Open");
-        assert_eq!(fixture.board().tasks[2].launch.account, None);
+        assert_eq!(fixture.board().tasks[3].launch.account, None);
 
         agent_projects::update(home, &fixture.project.id, |project| project.accounts.clear()).unwrap();
         assert_eq!(fixture.call("status", json!({}))["limited"], json!([]));
@@ -2186,6 +2231,7 @@ mod project_task_tests {
     fn mcp_proposal_chooses_account_when_started() {
         let fixture = Fixture::new(false);
         let home = fixture.home.path();
+        assert_eq!(fixture.call("status", json!({}))["roles"], json!([]));
         agent_projects::update(home, &fixture.project.id, |project| {
             project.confirm_tasks = true;
             project.accounts.insert("codex".into(), vec![String::new(), "work".into()]);

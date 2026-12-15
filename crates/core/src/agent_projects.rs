@@ -28,9 +28,21 @@ pub struct AgentProject {
     pub confirm_tasks: bool,
     #[serde(default)]
     pub accounts: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub roles: Vec<ProjectRole>,
     pub revision: u64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRole {
+    pub name: String,
+    pub provider: crate::agent::ProviderId,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +131,7 @@ pub fn create(
             folders,
             confirm_tasks: false,
             accounts: BTreeMap::new(),
+            roles: Vec::new(),
             revision: 1,
             created_at: now,
             updated_at: now,
@@ -145,6 +158,7 @@ pub fn update(
             || project.goal != previous.goal
             || project.instructions != previous.instructions
             || project.confirm_tasks != previous.confirm_tasks
+            || project.roles != previous.roles
         {
             project.revision += 1;
         }
@@ -321,6 +335,19 @@ pub(crate) fn instructions_for(
         if project.confirm_tasks {
             text.push_str("\n- 仕事を始めると提案として残り、利用者が画面で始めるまで動きません。提案したことを利用者に伝えてください。");
         }
+        if !project.roles.is_empty() {
+            text.push_str("\n\n# 担当\n");
+            for role in &project.roles {
+                text.push_str(&format!(
+                    "- {}: {} / {} / {}\n",
+                    role.name,
+                    role.provider.as_str(),
+                    role.model.as_deref().unwrap_or("指定なし"),
+                    role.effort.as_deref().unwrap_or("指定なし"),
+                ));
+            }
+            text.push_str("合う担当があれば `role` に名前を渡してください。利用者が AI を指定したときはそちらを優先してください。");
+        }
     }
     text
 }
@@ -347,6 +374,7 @@ mod tests {
         let project = create(home, "名前".into(), String::new(), String::new(), vec![]).unwrap();
         let id = project.id.clone();
         let revision = project.revision;
+        assert!(!instructions_for(&project, &memory::Memory::default(), true).contains("# 担当"));
         assert_eq!(list(home).unwrap(), [project]);
 
         assert_eq!(
@@ -380,6 +408,19 @@ mod tests {
         let saved = update(home, &id, |project| project.confirm_tasks = true).unwrap();
         assert_eq!(saved.revision, revision + 4);
         assert!(load(home, &id).unwrap().unwrap().confirm_tasks);
+
+        let saved = update(home, &id, |project| project.roles.push(ProjectRole {
+            name: "実装".into(),
+            provider: crate::agent::ProviderId("codex".into()),
+            model: Some("gpt-x".into()),
+            effort: Some("high".into()),
+        })).unwrap();
+        assert_eq!(saved.revision, revision + 5);
+        let instructions = instructions_for(&saved, &memory::Memory::default(), true);
+        assert!(instructions.contains("# 担当\n- 実装: codex / gpt-x / high"));
+        assert!(instructions.contains("合う担当があれば `role` に名前を渡してください。利用者が AI を指定したときはそちらを優先してください。"));
+        assert!(!instructions_for(&saved, &memory::Memory::default(), false).contains("# 担当"));
+        assert!(wrap_prompt(&instructions, "次の依頼").contains("# 担当\n- 実装: codex / gpt-x / high"));
 
         remove(home, &id).unwrap();
         assert!(list(home).unwrap().is_empty());
