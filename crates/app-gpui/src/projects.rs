@@ -19,6 +19,10 @@ pub(super) fn is_group(section: &str) -> bool {
     section.starts_with(GROUP_PREFIX)
 }
 
+pub(super) fn group_project_id(section: &str) -> Option<UuidString> {
+    UuidString::try_from(section.strip_prefix(GROUP_PREFIX)?.to_owned()).ok()
+}
+
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Projects {
     pub(super) entries: Vec<AgentProject>,
@@ -55,6 +59,7 @@ pub(crate) enum Field {
 pub(super) struct ProjectEditor {
     pub(super) field: Field,
     id: Option<UuidString>,
+    memory_count: usize,
     name: String,
     goal: String,
     instructions: String,
@@ -98,9 +103,13 @@ impl RootView {
         self.close_overlays();
         self.reset_agent_project_input();
         let project = id.as_ref().and_then(|id| self.agent_projects.get(id));
+        let memory_count = id.as_ref()
+            .and_then(|id| agent_projects::memory::load(&self.refresh_home(), id).ok())
+            .map_or(0, |memory| memory.notes.len());
         self.project_editor = Some(ProjectEditor {
             field: Field::Name,
             id,
+            memory_count,
             name: project.map_or_else(String::new, |project| project.name.clone()),
             goal: project.map_or_else(String::new, |project| project.goal.clone()),
             instructions: project.map_or_else(String::new, |project| project.instructions.clone()),
@@ -109,6 +118,12 @@ impl RootView {
             error: None,
         });
         self.focus = Focus::Composer;
+    }
+
+    pub(super) fn set_project_memory_count(&mut self, project: &UuidString, count: usize) {
+        if let Some(editor) = self.project_editor.as_mut().filter(|editor| editor.id.as_ref() == Some(project)) {
+            editor.memory_count = count;
+        }
     }
 
     fn save_agent_project(&mut self) -> Result<(), String> {
@@ -154,7 +169,7 @@ impl RootView {
         self.pending_confirm = Some(PendingConfirm {
             command: REMOVE_CONFIRM.into(),
             title: self.label("プロジェクトを削除").into(),
-            detail: self.label("プロジェクトの指示と設定を消します。スレッドは残ります。").into(),
+            detail: self.label("プロジェクトの指示・記憶・設定を消します。スレッドは残ります。").into(),
             thread_keys: Vec::new(),
         });
     }
@@ -350,6 +365,18 @@ impl RootView {
                 .when(browsing, |panel| panel.child(self.render_folder_browser("project-folder-browser", Some(height * 0.55), theme, cx)))
                 .when_some(editor.error.as_ref(), |panel, error| panel.child(ui::error_banner_shell(theme).child(error.clone())))
                 .child(div().flex().flex_shrink_0().items_center().gap_2().justify_end()
+                    .when_some(editor.id.clone(), |row, id| {
+                        let label = self.label("記憶");
+                        let caption = if editor.memory_count == 0 { label.to_owned() } else {
+                            format!("{label} ({})", editor.memory_count)
+                        };
+                        row.child(control_button("project-memory-open", caption, false, theme)
+                            .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                root.open_project_memory(id.clone());
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            })))
+                    })
                     .when(editor.id.is_some(), |row| row.child(control_button("project-remove", self.label("削除"), false, theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| { root.request_project_remove(); cx.notify(); }))))
                     .child(control_button("project-cancel", self.label("キャンセル"), false, theme)

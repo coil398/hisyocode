@@ -18,7 +18,7 @@ use hisyocode_core::thread_details::{EnvEdit, ShellSyntax};
 use hisyocode_core::threads::{AutoSettle, Placement, ThreadKey};
 use hisyocode_core::tool_view;
 
-use super::{PendingConfirm, RootView, SidebarContext, Theme, keys};
+use super::{PendingConfirm, RootView, SidebarContext, Theme, keys, projects};
 
 type MenuAction = (&'static str, &'static str);
 
@@ -450,7 +450,17 @@ impl RootView {
                             .child(thread_menu_surface(theme).p_1()
                                 .child(self.mark_all_read_row(keys.clone(), web.clone(), theme, cx))
                                 .when_some(*workspace, |menu, id| menu.child(self.workspace_mute_row(id, theme, cx)))
-                                .when_some(group.clone(), |menu, group| menu.child(self.group_mute_row(group, theme, cx)))),
+                                .when_some(group.clone(), |menu, group| menu.child(self.group_mute_row(group, theme, cx)))
+                                .when_some(group.as_deref().and_then(projects::group_project_id), |menu, id| {
+                                    menu.child(crate::ui::compact_button(
+                                        "project-memory-menu", self.label("記憶"), crate::ui::ButtonVariant::Ghost, false, true, theme,
+                                    ).debug_selector(|| "project-memory-menu".into())
+                                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                            root.open_project_memory(id.clone());
+                                            root.ensure_focus(cx).focus(window);
+                                            cx.notify();
+                                        })))
+                                })),
                     ),
                     SidebarContext::Folder(group) => div().absolute().child(
                         gpui::anchored()

@@ -338,6 +338,8 @@ use refresh::RefreshState;
 pub mod bench;
 #[path = "app_update.rs"]
 mod app_update;
+#[path = "project_memory.rs"]
+mod project_memory;
 #[path = "projects.rs"]
 mod projects;
 #[path = "workspaces.rs"]
@@ -841,6 +843,8 @@ pub struct RootView {
     recent_folders: hisyocode_core::workspaces::RecentFolders,
     workspace_editor: Option<workspaces::WorkspaceEditor>,
     project_editor: Option<projects::ProjectEditor>,
+    project_memory: Option<project_memory::Dialog>,
+    project_memory_revision: u64,
     agent_projects: Arc<projects::Projects>,
     agent_projects_revision: u64,
     workspace_error: Option<String>,
@@ -1288,6 +1292,8 @@ impl RootView {
             recent_folders: Default::default(),
             workspace_editor: None,
             project_editor: None,
+            project_memory: None,
+            project_memory_revision: 0,
             agent_projects: Default::default(),
             agent_projects_revision: 0,
             workspace_error: None,
@@ -2890,6 +2896,7 @@ impl RootView {
         self.close_schedule_dialog();
         self.workspace_editor = None;
         self.project_editor = None;
+        self.project_memory = None;
         self.composer_menu = None;
         self.plugins.bookmarks_open = false;
         self.plugins.page_editing = None;
@@ -8375,6 +8382,7 @@ impl RootView {
         }
         if pending.command == project_git::DISCARD_CONFIRM { return self.confirm_diff_discard(); }
         if pending.command == projects::REMOVE_CONFIRM { return self.confirm_project_remove(); }
+        if pending.command == project_memory::REMOVE_CONFIRM { return self.confirm_project_memory_remove(); }
         if pending.command == "worktree.inspect" {
             return Ok(());
         }
@@ -13543,6 +13551,21 @@ impl Render for RootView {
                     this.notify_text_input(input, cx);
                     return;
                 }
+                if this.project_memory.is_some() && this.pending_confirm.is_none() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if this.project_memory_key(&stroke) {
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    } else if this.on_text_edit_key(&stroke, window, cx) {
+                        this.notify_text_input(input, cx);
+                    } else if input.is_some() && event.keystroke.key_char.as_deref()
+                        .is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.provider_config.is_some() {
                     let stroke = keystroke_label(&event.keystroke);
                     if (!event.is_held || matches!(stroke.as_str(), "tab" | "shift-tab"))
@@ -13934,6 +13957,7 @@ impl Render for RootView {
             })
             .child(self.render_workspace_editor(window, cx))
             .children(self.render_project_editor(window, cx))
+            .children(self.render_project_memory(window, cx))
             .child(self.render_sidebar_context(cx))
             .child(self.render_confirm(cx))
             .children(self.render_guest_dialog(theme, cx))
@@ -14162,7 +14186,7 @@ impl RootView {
                 .items_center()
                 .justify_center()
                 .child(crate::ui::scrim("confirm-scrim-motion", theme).absolute().inset_0()
-                    .when(matches!(pending.command.as_str(), projects::REMOVE_CONFIRM | project_git::DISCARD_CONFIRM | "thread.archive" | github_panel::AUTO_MERGE_CONFIRM
+                    .when(matches!(pending.command.as_str(), projects::REMOVE_CONFIRM | project_memory::REMOVE_CONFIRM | project_git::DISCARD_CONFIRM | "thread.archive" | github_panel::AUTO_MERGE_CONFIRM
                         | github_panel::STACK_REBASE_CONFIRM | github_panel::STACK_MERGE_CONFIRM), |scrim| scrim.occlude()))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     let _ = this.dispatch("palette.close");
@@ -14231,7 +14255,7 @@ impl RootView {
                                         "thread.rollback" => "巻き戻す",
                                         "thread.archive" => "アーカイブ",
                                         project_git::DISCARD_CONFIRM => "破棄",
-                                        "worktree.remove" | projects::REMOVE_CONFIRM => "削除",
+                                        "worktree.remove" | projects::REMOVE_CONFIRM | project_memory::REMOVE_CONFIRM => "削除",
                                         github_panel::AUTO_MERGE_CONFIRM => "設定",
                                         _ => "実行",
                                     }))

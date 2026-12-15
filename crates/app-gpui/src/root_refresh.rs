@@ -1607,11 +1607,12 @@ impl RootView {
         let history_files = request.as_ref().and_then(|request| self.refresh.frame.settings.cached_history_count(request));
         let project_revision = self.refresh.project_revision;
         let agent_projects_revision = self.agent_projects_revision;
+        let memory_request = self.project_memory_request();
         let selection_revision = self.selection_revision;
         let writes = self.state_writer.as_ref().map(StateWriter::file_revision);
         let saved = self.state_writer.as_ref().and_then(StateWriter::after_pending_files);
         cx.spawn(async move |this, cx| {
-            let (mut frame, compact_projects, agent_projects) = cx
+            let (mut frame, compact_projects, agent_projects, project_memory) = cx
                 .background_executor()
                 .spawn(async move {
                     if let Some(saved) = saved {
@@ -1670,6 +1671,10 @@ impl RootView {
                         });
                         crate::settings::PanelData::load(&home, request, prefs.clone(), summary, qr, history_files)
                     });
+                    let project_memory = memory_request.map(|(project, revision)| {
+                        let memory = hisyocode_core::agent_projects::memory::load(&home, &project);
+                        (project, revision, memory)
+                    });
                     (FrameData {
                         features,
                         resolved: Some(resolved),
@@ -1689,7 +1694,7 @@ impl RootView {
                         accounts,
                         phone_settings_revision,
                         shared_settings,
-                    }, compact_projects, projects::Projects::load(&home))
+                    }, compact_projects, projects::Projects::load(&home), project_memory)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
@@ -1786,6 +1791,9 @@ impl RootView {
                     frame.model_prefs = previous.model_prefs.clone();
                 }
                 let changed = agent_projects_changed || shared_changed || *previous != frame;
+                let memory_changed = project_memory.is_some_and(|(project, revision, loaded)| {
+                    root.apply_project_memory(&project, revision, loaded)
+                });
                 root.refresh.frame = frame;
                 let features = &root.refresh.frame.features;
                 root.sidebar.auto_settle_enabled = features.auto_settle;
@@ -1799,6 +1807,8 @@ impl RootView {
                 }
                 if changed {
                     root.refresh_suggestions();
+                }
+                if changed || memory_changed {
                     cx.notify();
                 }
             });

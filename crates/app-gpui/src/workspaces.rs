@@ -455,9 +455,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = workspace_section_id(&group);
-        let project = group.strip_prefix("agent-project:").and_then(|id| {
-            hisyocode_core::work_split::UuidString::try_from(id.to_owned()).ok()
-        });
+        let project = projects::group_project_id(&group);
         let project_group = project.is_some();
         let open = self.section_open(&group);
         let hover_group = SharedString::from(group.clone());
