@@ -1703,7 +1703,7 @@ mod project_memory_tests {
                 "name":format!("hisyocode_project_memory_{name}"),"arguments":args
             }});
             let (status, value) = rpc(Some(&supervisor), home, scope, request.to_string().as_bytes(),
-                Some(&remote), crate::mcp_settings::Context {auth: &auth, sidebar: None}, None, || true, caller).unwrap();
+                Some(&remote), crate::mcp_settings::Context {auth: &auth, sidebar: None, now: std::time::SystemTime::now()}, None, || true, caller).unwrap();
             assert_eq!(status, 200);
             value["result"].clone()
         };

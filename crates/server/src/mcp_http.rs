@@ -167,7 +167,7 @@ fn route(
             scope,
             &req.body,
             remotes,
-            crate::mcp_settings::Context { auth, sidebar },
+            crate::mcp_settings::Context { auth, sidebar, now },
             Some((
                 req.header("mcp-protocol-version"),
                 req.header("mcp-method"),

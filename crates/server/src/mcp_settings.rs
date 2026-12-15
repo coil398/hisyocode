@@ -20,6 +20,7 @@ use crate::{
 
 pub(crate) struct Context<'a> {
     pub auth: &'a Authorization,
+    pub now: SystemTime,
     pub sidebar: Option<&'a PhoneSidebar>,
 }
 
@@ -98,7 +99,7 @@ fn enrich(
                     "outbound":outbound.into_iter().map(|r| r.name).collect::<Vec<_>>(),
                 }))
             }
-            "mcp" => context.auth.grants(SystemTime::now()).ok().map(|grants| {
+            "mcp" => context.auth.grants(context.now).ok().map(|grants| {
                 if scope == Scope::Full {
                     row.access = McpAccess::Writable;
                 }
@@ -199,7 +200,7 @@ pub(crate) fn call(
             }
             let value = match (update.scope, update.revoke) {
                 (Some(scope), false) => {
-                    if !context.auth.set_grant_scope(&update.grant_id, scope, SystemTime::now())
+                    if !context.auth.set_grant_scope(&update.grant_id, scope, context.now)
                         .map_err(|_| "接続の権限を保存できませんでした".to_owned())?
                     {
                         return Err("接続が見つかりません".into());
