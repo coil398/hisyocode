@@ -97,7 +97,7 @@ pub(crate) fn copy_between(
             }
             let history = source.join("file-history").join(native_id);
             if history.is_dir() {
-                plan_copy(&history, &target.join("file-history").join(native_id), &mut plan)?;
+                plan_file_history(&history, &target.join("file-history").join(native_id), &mut plan)?;
             }
         }
         "codex" => {
@@ -177,6 +177,20 @@ fn head(path: &Path) -> io::Result<String> {
 /// Check every file before writing anything.
 fn plan_copy(source: &Path, target: &Path, plan: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
     plan_copy_with_conflict(source, target, plan, "写し先のアカウントに別の会話の記録があります")
+}
+
+fn plan_file_history(source: &Path, target: &Path, plan: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
+    let unreadable = |err: io::Error| format!("会話の記録を読めません ({err})");
+    for entry in fs::read_dir(source).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let name = entry.file_name();
+        let is_backup = name.to_str().and_then(|name| name.rsplit_once("@v"))
+            .is_some_and(|(_, version)| !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit()));
+        if is_backup && entry.file_type().map_err(unreadable)?.is_file() {
+            plan_copy(&entry.path(), &target.join(name), plan)?;
+        }
+    }
+    Ok(())
 }
 
 fn plan_copy_with_conflict(source: &Path, target: &Path, plan: &mut Vec<(PathBuf, PathBuf)>, conflict: &str) -> Result<(), String> {
@@ -260,6 +274,8 @@ mod tests {
         write(&project.join(ID).join("subagents/agent-1.jsonl"), "sub\n");
         write(&project.join(ID).join("tool-results/out.txt"), "out\n");
         write(&home.join(".claude/file-history").join(ID).join("a@v1"), "v1");
+        write(&home.join(".claude/file-history").join(ID).join("b@v2"), "v2");
+        write(&home.join(".claude/file-history").join(ID).join("starter.json"), "default starter");
         write(&project.join("other.jsonl"), "other\n");
         AccountHome::for_location(home, &Location::Native).unwrap().create("claude", "work").unwrap();
         let conversation = Conversation {
@@ -272,8 +288,17 @@ mod tests {
         assert_eq!(fs::read_to_string(copied.join(ID).join("subagents/agent-1.jsonl")).unwrap(), "sub\n");
         assert!(copied.join(ID).join("tool-results/out.txt").is_file());
         assert!(account.join("file-history").join(ID).join("a@v1").is_file());
+        assert_eq!(fs::read_to_string(account.join("file-history").join(ID).join("b@v2")).unwrap(), "v2");
+        assert!(!account.join("file-history").join(ID).join("starter.json").exists());
         assert!(!copied.join("other.jsonl").exists());
         assert!(project.join(format!("{ID}.jsonl")).is_file());
+
+        // A starter is process-specific. Keep different copies while moving back and forth.
+        write(&account.join("file-history").join(ID).join("starter.json"), "work starter");
+        copy_conversation(home, &conversation, Some("work"), None).unwrap();
+        copy_conversation(home, &conversation, None, Some("work")).unwrap();
+        assert_eq!(fs::read_to_string(home.join(".claude/file-history").join(ID).join("starter.json")).unwrap(), "default starter");
+        assert_eq!(fs::read_to_string(account.join("file-history").join(ID).join("starter.json")).unwrap(), "work starter");
 
         // Coming back replaces the older, shorter copy with the continued conversation.
         write(&copied.join(format!("{ID}.jsonl")), "one\ntwo\n");
