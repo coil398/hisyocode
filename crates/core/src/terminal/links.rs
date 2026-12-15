@@ -25,7 +25,7 @@ pub struct LinkMatch {
     pub link: TerminalLink,
 }
 
-fn separator(ch: char) -> bool {
+pub(super) fn separator(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '|')
 }
 
@@ -45,12 +45,29 @@ pub fn find_link(chars: &[char], at: usize) -> Option<LinkMatch> {
     url_in(chars, start, end, at).or_else(|| path_in(chars, start, end, at))
 }
 
+pub(super) fn starts_url(chars: &[char]) -> bool {
+    chars.starts_with(&['h', 't', 't', 'p', ':', '/', '/'])
+        || chars.starts_with(&['h', 't', 't', 'p', 's', ':', '/', '/'])
+}
+
+/// スライスに含まれる最後の HTTP(S) URL。
+pub fn find_last_url(chars: &[char]) -> Option<String> {
+    let mut end = chars.len();
+    for token in chars.rsplit(|ch| separator(*ch)) {
+        let start = end - token.len();
+        if let Some(at) = (start..end).find(|&at| starts_url(&chars[at..end])) {
+            if let Some(LinkMatch { link: TerminalLink::Url(url), .. }) = url_in(chars, start, end, at) {
+                return Some(url);
+            }
+        }
+        end = start.saturating_sub(1);
+    }
+    None
+}
+
 fn url_in(chars: &[char], start: usize, end: usize, at: usize) -> Option<LinkMatch> {
-    let starts_here = |index: usize| {
-        let rest: String = chars[index..end.min(index + 8)].iter().collect();
-        rest.starts_with("http://") || rest.starts_with("https://")
-    };
-    let first = (start..=at).rev().find(|index| starts_here(*index))?;
+    let starts_here = |index| starts_url(&chars[index..end]);
+    let first = (start..=at).find(|index| starts_here(*index))?;
     let end = trim_end(chars, first, end);
     (at < end).then(|| LinkMatch {
         range: first..end,
@@ -163,6 +180,29 @@ mod tests {
         let hit = at("Local: http://localhost:5173/, press", "5173").unwrap();
         assert_eq!(hit.link, TerminalLink::Url("http://localhost:5173/".into()));
         assert!(at("see https://example.com now", "see").is_none());
+    }
+
+    #[test]
+    fn oauth_url_keeps_an_unencoded_redirect_uri() {
+        let url = "https://auth.example/authorize?redirect_uri=http://localhost:8080/callback&state=abc";
+        let chars: Vec<char> = url.chars().collect();
+        assert_eq!(find_last_url(&chars).as_deref(), Some(url));
+        for needle in ["https://", "redirect_uri", "http://localhost"] {
+            let hit = at(url, needle).unwrap();
+            assert_eq!(hit.range, 0..chars.len());
+            assert_eq!(hit.link, TerminalLink::Url(url.into()));
+        }
+    }
+
+    #[test]
+    fn last_url_accepts_a_prefix_and_prefers_the_last_token() {
+        let prefixed = "url=https://example.com/a";
+        let chars: Vec<char> = prefixed.chars().collect();
+        assert_eq!(find_last_url(&chars).as_deref(), Some("https://example.com/a"));
+        assert_eq!(at(prefixed, "https://").unwrap().link, TerminalLink::Url("https://example.com/a".into()));
+
+        let chars: Vec<char> = format!("{prefixed} https://example.com/b").chars().collect();
+        assert_eq!(find_last_url(&chars).as_deref(), Some("https://example.com/b"));
     }
 
     #[test]

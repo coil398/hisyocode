@@ -3,7 +3,7 @@ use hisyocode_core::agent::location::{LaunchSpec, Location};
 use hisyocode_core::provider_login::{self, ProviderLogin};
 use hisyocode_core::provider_status::ProviderStatus;
 use hisyocode_core::provider_update::PackageManager;
-use hisyocode_core::{dlog, provider_status, provider_update, sys, terminal::Terminal};
+use hisyocode_core::{dlog, provider_status, provider_update, sys, terminal::ProjectTerminal};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -194,7 +194,7 @@ struct UpdateOutcome {
     status: ProviderStatus,
     latest: Option<String>,
     error: Option<String>,
-    terminal: Option<Terminal>,
+    terminal: Option<ProjectTerminal>,
 }
 
 fn run_update(
@@ -212,14 +212,12 @@ fn run_update(
         let output = command
             .output()
             .map_err(|error| format!("更新コマンドを起動できません（{error}）"))?;
-        let mut console = Terminal::new(&job.key, None);
-        console.feed(&output.stdout);
-        if !output.stdout.is_empty() && !output.stderr.is_empty() && !output.stdout.ends_with(b"\n")
-        {
-            console.feed(b"\n");
+        let mut bytes = output.stdout;
+        if !bytes.is_empty() && !output.stderr.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
         }
-        console.feed(&output.stderr);
-        terminal = Some(console);
+        bytes.extend(output.stderr);
+        terminal = Some(ProjectTerminal::from_output(&bytes));
         if output.status.success() {
             Ok(())
         } else {
@@ -395,10 +393,13 @@ impl RootView {
             terminal,
         } = outcome;
         let (has_terminal, terminal_error) = match terminal {
-            Some(terminal) => match self.attach_update_terminal(job.key.clone(), terminal) {
-                Ok(()) => (true, None),
-                Err(error) => (false, Some(error)),
-            },
+            Some(terminal) => {
+                let title = format!("{} · {} · {}", status.provider, crate::live::location_label(&job.place), self.label("更新"));
+                match self.attach_update_terminal(job.key.clone(), terminal, title) {
+                    Ok(()) => (true, None),
+                    Err(error) => (false, Some(error)),
+                }
+            }
             None => (false, None),
         };
         let row = self.settings.provider_updates.get_mut(&job.key).unwrap();
@@ -601,9 +602,15 @@ esac
             grok.error.as_deref(),
             Some("更新できません（バージョンが変わりません）")
         );
+        root.open_settings();
+        root.settings.select_page(crate::settings::Page::Providers);
         root.show_update_terminal(&key);
-        root.wait_for_terminal_test(|root| root.login_terminals[&key]
-            .lines.iter().any(|line| line.contains("fake grok update stderr")));
+        root.wait_for_terminal_test(|root| {
+            let rows = &root.login_terminals[&key].grid.rows;
+            ["fake grok update stdout", "fake grok update stderr"].iter().all(|expected| {
+                rows.iter().any(|row| row.iter().map(|cell| cell.text).collect::<String>().contains(expected))
+            })
+        });
         assert_eq!(
             root.settings
                 .provider_update_batch

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use gpui::TestAppContext;
-use hisyocode::root::RootView;
+use hisyocode::root::{Focus, RootView};
 use hisyocode_core::session::{
     AgentKind, ErrorClass, ModelSelection, Session, SessionId, TokenUsage, Turn, TurnItem, TurnStatus,
 };
@@ -912,10 +912,12 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
         model.palette.query = "github".into();
         model.dispatch("git.login").unwrap();
         assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "gh がありません");
+        assert_ne!(model.focus, Focus::Terminal);
         model.palette.query = "bitbucket".into();
         model.dispatch("git.login").unwrap();
         let err = wait_for_login_outcome(model, cx).unwrap_err();
         assert!(err.contains("公式のログイン手順がありません"), "{err}");
+        assert_ne!(model.focus, Focus::Terminal);
     });
 }
 
@@ -1529,10 +1531,13 @@ esac"#,
         model.dispatch("file.openEditor").unwrap();
         assert!(model.fill.status.clone().unwrap().starts_with("エディタで開きました: "));
 
-        // 42 Git ホストのログイン: 公式 CLI の引数だけ
+        // 42 Git ホストのログイン: 公式 CLI を下部ターミナルのタブで起動する。
+        model.dispatch("settings.open").unwrap();
         model.palette.query = "github".into();
         model.dispatch("git.login").unwrap();
         assert_eq!(wait_for_login_outcome(model, cx).unwrap(), "gh auth login を起動しました");
+        assert!(!model.settings.open);
+        assert_eq!(model.focus, Focus::Terminal);
 
         // プロバイダーのログインは対話端末を開くため、コマンド構築だけを確認する。
         let claude = hisyocode_core::provider_login::login_cmd(hisyocode_core::provider_login::ProviderLogin::Claude);

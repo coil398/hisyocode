@@ -14,8 +14,9 @@ use alacritty_terminal::Term;
 
 use crate::agent::location::{location_cwd, unc_linux, HostOs, Location};
 
+use super::links::{separator as is_url_separator, starts_url};
 use super::{
-    find_link, list_shells_on, render::palette, ShellChoice, ShellIo, TerminalFlags, TerminalLink, MAX_LINES,
+    find_last_url, find_link, list_shells_on, render::palette, ShellChoice, ShellIo, TerminalFlags, TerminalLink, MAX_LINES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +167,26 @@ pub struct ProjectTerminal {
 
 impl ProjectTerminal {
     pub fn new(io: Box<dyn ShellIo + Send>) -> Self {
+        Self::with_io(Some(io))
+    }
+
+    pub fn from_output(bytes: &[u8]) -> Self {
+        let mut terminal = Self::with_io(None);
+        let mut start = 0;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r') {
+                terminal.parser.advance(&mut terminal.term, &bytes[start..index]);
+                terminal.parser.advance(&mut terminal.term, b"\r");
+                start = index;
+            }
+        }
+        terminal.parser.advance(&mut terminal.term, &bytes[start..]);
+        terminal.parser.stop_sync(&mut terminal.term);
+        terminal.promote_conpty_url_wraps();
+        terminal
+    }
+
+    fn with_io(io: Option<Box<dyn ShellIo + Send>>) -> Self {
         let (sender, events) = mpsc::channel();
         let size = GridSize(WindowSize {
             num_cols: 80,
@@ -192,7 +213,7 @@ impl ProjectTerminal {
             search: None,
             search_stale: false,
             searched_at: Instant::now(),
-            io: Some(io),
+            io,
         }
     }
 
@@ -261,8 +282,11 @@ impl ProjectTerminal {
             self.parser.advance(&mut self.term, &bytes);
         }
         let mut changed = read > 0;
-        if changed && self.search.is_some() {
-            self.search_stale = true;
+        if changed {
+            self.promote_conpty_url_wraps();
+            if self.search.is_some() {
+                self.search_stale = true;
+            }
         }
         if self.search_stale && self.searched_at.elapsed() >= SEARCH_INTERVAL {
             self.refresh_search();
@@ -509,19 +533,76 @@ impl ProjectTerminal {
         self.term.scroll_display(Scroll::Delta(target - offset));
     }
 
+    fn wrapped(&self, line: i32) -> bool {
+        self.term.grid()[Line(line)][Column(self.size.columns() - 1)]
+            .flags.contains(TerminalFlags::WRAPLINE)
+    }
+
+    fn promote_conpty_url_wraps(&mut self) {
+        let last_column = Column(self.size.columns() - 1);
+        for line in self.term.topmost_line().0..self.term.bottommost_line().0 {
+            if !self.wrapped(line) && self.continues_wrapped_url(line) {
+                self.term.grid_mut()[Line(line)][last_column].flags.insert(TerminalFlags::WRAPLINE);
+            }
+        }
+    }
+
+    /// ConPTY can move to the next row with CUP without setting WRAPLINE.
+    fn continues_wrapped_url(&self, line: i32) -> bool {
+        let grid = self.term.grid();
+        let columns = self.size.columns();
+        if line >= self.term.bottommost_line().0
+            || is_url_separator(grid[Line(line)][Column(columns - 1)].c)
+            || is_url_separator(grid[Line(line + 1)][Column(0)].c)
+        {
+            return false;
+        }
+
+        // Retain the first eight characters of the trailing token, even when
+        // it spans multiple rows. A separator on a row ends the backward scan.
+        let mut prefix = [' '; 8];
+        for current in (self.term.topmost_line().0..=line).rev() {
+            let row = &grid[Line(current)];
+            for col in (0..columns).rev() {
+                let ch = row[Column(col)].c;
+                if is_url_separator(ch) {
+                    return starts_url(&prefix);
+                }
+                prefix.rotate_right(1);
+                prefix[0] = ch;
+            }
+        }
+        starts_url(&prefix)
+    }
+
+    pub fn latest_url(&self) -> Option<String> {
+        let mut latest = None;
+        let mut chars = Vec::new();
+        let bottom = self.term.bottommost_line().0;
+        for line in self.term.topmost_line().0..=bottom {
+            chars.extend(self.line_chars(line).into_iter().map(|(ch, _, _)| ch));
+            if line == bottom || !self.wrapped(line) {
+                if let Some(url) = find_last_url(&chars) {
+                    latest = Some(url);
+                }
+                chars.clear();
+            }
+        }
+        latest
+    }
+
     /// 表示中の (`row`, `col`) にある URL かパス。折り返した行は一続きとして読む。
     pub fn link_at(&self, row: usize, col: usize) -> Option<LinkHit> {
         let columns = self.size.columns();
         let offset = self.term.grid().display_offset() as i32;
         let line = row.min(self.size.screen_lines() - 1) as i32 - offset;
-        let wrapped = |line: i32| self.term.grid()[Line(line)][Column(columns - 1)].flags.contains(TerminalFlags::WRAPLINE);
         let (top, bottom) = (self.term.topmost_line().0, self.term.bottommost_line().0);
         let mut first = line;
-        while first > top && line - first < 20 && wrapped(first - 1) {
+        while first > top && self.wrapped(first - 1) {
             first -= 1;
         }
         let mut last = line;
-        while last < bottom && last - line < 20 && wrapped(last) {
+        while last < bottom && self.wrapped(last) {
             last += 1;
         }
         let mut chars = Vec::new();
@@ -537,7 +618,11 @@ impl ProjectTerminal {
         let hit = find_link(&chars, at)?;
         let mut spans: Vec<(usize, usize, usize)> = Vec::new();
         for (current, column, width) in &cells[hit.range] {
-            let row = (current + offset) as usize;
+            let row = current + offset;
+            if !(0..self.size.screen_lines() as i32).contains(&row) {
+                continue;
+            }
+            let row = row as usize;
             match spans.last_mut() {
                 Some(span) if span.0 == row => span.2 = column + width,
                 _ => spans.push((row, *column, column + width)),
@@ -888,6 +973,82 @@ mod tests {
         assert!(terminal.link_at(1, 14).is_none());
         let hit = terminal.link_at(2, 4).unwrap();
         assert_eq!(hit.link, TerminalLink::Path { path: "src/lib.rs".into(), line: Some(3) });
+    }
+
+    #[test]
+    fn long_oauth_url_survives_automatic_and_conpty_wraps() {
+        let url = format!("https://example.com/oauth?state={}&redirect_uri=app%3A%2F%2Fcallback", "a".repeat(190));
+        let line = format!("Open {url}");
+        let conpty = line.as_bytes().chunks(80).enumerate().map(|(row, chunk)| {
+            format!("\x1b[{};1H{}", row + 2, std::str::from_utf8(chunk).unwrap())
+        }).collect::<String>();
+        for output in [
+            format!("http://old.example\n{line}\nDone"),
+            format!("http://old.example{conpty}\nDone"),
+        ] {
+            let terminal = ProjectTerminal::from_output(output.as_bytes());
+            assert!(!terminal.running());
+            assert!(terminal.wrapped(1));
+            assert_eq!(terminal.latest_url().as_deref(), Some(url.as_str()));
+            for (row, col) in [(1, 5), (2, 0), (3, 0)] {
+                assert_eq!(terminal.link_at(row, col).unwrap().link, TerminalLink::Url(url.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn conpty_wrapped_oauth_url_survives_widening_and_narrowing() {
+        let url = format!("https://example.com/oauth?state={}&redirect_uri=app%3A%2F%2Fcallback", "a".repeat(190));
+        let output = format!("Open {url}").as_bytes().chunks(80).enumerate().map(|(row, chunk)| {
+            format!("\x1b[{};1H{}", row + 1, std::str::from_utf8(chunk).unwrap())
+        }).collect::<String>();
+
+        for cols in [100, 60] {
+            let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell {
+                incoming: output.as_bytes().to_vec(),
+                ..Default::default()
+            }));
+            assert!(terminal.poll_changed().unwrap());
+            assert!(terminal.wrapped(0));
+            assert!(terminal.wrapped(1));
+            terminal.resize(cols, 24, 7, 18).unwrap();
+            assert_eq!(terminal.latest_url().as_deref(), Some(url.as_str()), "{cols} columns");
+            for (row, col) in [(0, 5), (1, 0), (2, 0)] {
+                assert_eq!(terminal.link_at(row, col).unwrap().link, TerminalLink::Url(url.clone()), "{cols} columns");
+            }
+        }
+    }
+
+    #[test]
+    fn conpty_wrapped_url_at_resized_right_edge_keeps_next_line_separate() {
+        for (cols, state_len) in [(100, 63), (60, 83)] {
+            let url = format!("https://example.com/oauth?state={}", "a".repeat(state_len));
+            let line = format!("Open {url}");
+            assert_eq!(line.len() % usize::from(cols), 0);
+            let (first, rest) = line.split_at(80);
+            let output = format!("{first}\x1b[2;1H{rest}\x1b[3;1HDone");
+            let mut terminal = ProjectTerminal::from_output(output.as_bytes());
+
+            terminal.resize(cols, 24, 7, 18).unwrap();
+
+            assert_eq!(terminal.latest_url().as_deref(), Some(url.as_str()), "{cols} columns");
+            let last_row = line.len() / usize::from(cols) - 1;
+            for (row, col) in [(0, 5), (last_row, usize::from(cols) - 1)] {
+                assert_eq!(terminal.link_at(row, col).unwrap().link, TerminalLink::Url(url.clone()), "{cols} columns");
+            }
+            assert!(terminal.link_at(last_row + 1, 0).is_none(), "{cols} columns");
+        }
+    }
+
+    #[test]
+    fn cursor_positioned_prose_does_not_join_an_earlier_url() {
+        let prose = "x".repeat(80);
+        let terminal = ProjectTerminal::from_output(
+            format!("https://example.com\r\n{prose}\x1b[3;1Hordinary text").as_bytes(),
+        );
+        assert!(!terminal.wrapped(1));
+        assert_eq!(terminal.latest_url().as_deref(), Some("https://example.com"));
+        assert!(terminal.link_at(2, 0).is_none());
     }
 
     #[test]

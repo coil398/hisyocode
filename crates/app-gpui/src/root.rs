@@ -22,7 +22,7 @@ use hisyocode_core::edit::{RollbackEntry, RollbackScope, available_scopes, rollb
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
-use hisyocode_core::terminal::{ProjectDirectory, Terminal};
+use hisyocode_core::terminal::{ProjectDirectory, ProjectTerminal};
 use hisyocode_core::project_actions;
 use project_terminal::{is_terminal_only, ActionStart, CheckpointFolders, repo_targets};
 use hisyocode_core::threads::{self, ThreadKey};
@@ -392,7 +392,7 @@ pub(crate) mod project_terminal;
 use project_terminal::{LoginTerminal, PendingLogin, ProjectTerminals};
 #[path = "terminal_worker.rs"]
 mod terminal_worker;
-use terminal_worker::{Backend as TerminalBackend, Started as TerminalStarted, Workers as TerminalWorkers};
+use terminal_worker::{Started as TerminalStarted, Workers as TerminalWorkers};
 
 #[path = "right_panel.rs"]
 mod right_panel;
@@ -1109,7 +1109,7 @@ impl RootView {
         });
         self.start_login_worker(move || {
             let launch = hisyocode_core::provider_install::launch(kind, &place, &cwd)?;
-            Self::open_login_terminal(key, &label, launch, &[], false, false)
+            Self::open_login_terminal(key, &label, launch, &[], false)
         })?;
         self.poll_provider_auth(kind, location, 120, cx);
         Ok(())
@@ -1182,7 +1182,7 @@ impl RootView {
                     (hisyocode_core::provider_login::wsl_launch(distro, &cwd, &cmd)?, distro.clone())
                 }
             };
-            Self::open_login_terminal(format!("{prefix}:{name}:{loc}"), cmd.label, launch, &[], announce, false)
+            Self::open_login_terminal(format!("{prefix}:{name}:{loc}"), cmd.label, launch, &[], announce)
         })
     }
 
@@ -1251,12 +1251,10 @@ impl RootView {
         launch: hisyocode_core::agent::location::LaunchSpec,
         remove_env: &[&str],
         announce: bool,
-        git: bool,
-    ) -> Result<(TerminalBackend, Option<TerminalStarted>), String> {
-        let mut terminal = Terminal::new(key.clone(), launch.cwd.clone());
-        terminal.start_command(&key, &launch, remove_env)?;
+    ) -> Result<(ProjectTerminal, Option<TerminalStarted>), String> {
+        let io = hisyocode_core::terminal::spawn_command_with_env(&launch, remove_env)?;
         let note = announce.then(|| format!("{label} を起動しました"));
-        Ok((TerminalBackend::Login(terminal), Some(TerminalStarted::Login { key, note, git })))
+        Ok((ProjectTerminal::new(io), Some(TerminalStarted::Login { key, title: label.to_owned(), note })))
     }
 
     pub fn new() -> Self {
@@ -2918,6 +2916,9 @@ impl RootView {
         self.hermes.editing = None;
         if self.settings.page() != crate::settings::Page::Providers {
             self.settings.account_form = None;
+            if self.focus == Focus::LoginTerminal {
+                self.focus = Focus::Settings;
+            }
         }
         self.plugins.settings_editing = None;
         let id = self.settings.page().id();
@@ -2936,7 +2937,11 @@ impl RootView {
             self.settings.open = false;
             self.settings.select_page(self.settings.page());
             self.settings.focus_nav = true;
-            self.focus = self.settings.return_focus;
+            self.focus = if self.settings.return_focus == Focus::LoginTerminal {
+                Focus::Composer
+            } else {
+                self.settings.return_focus
+            };
         } else {
             self.focus = Focus::Composer;
         }
@@ -3477,13 +3482,25 @@ impl RootView {
                 _ => {}
             }
         }
-        if self.focus == Focus::LoginTerminal && self.terminal_input_focused()
-            && matches!(stroke, "ctrl-v" | "cmd-v")
-        {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.type_text(&text);
+        if self.focus == Focus::LoginTerminal && self.terminal_input_focused() {
+            use terminal_worker::Command;
+            match stroke {
+                "ctrl-shift-c" | "cmd-c" => {
+                    if let Some(terminal) = self.active_login_terminal_ref() {
+                        terminal.worker.send(Command::Copy);
+                    }
+                    return (true, false);
+                }
+                "ctrl-v" | "ctrl-shift-v" | "cmd-v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        if let Some(terminal) = self.active_login_terminal_ref() {
+                            terminal.worker.send(Command::Paste(text));
+                        }
+                    }
+                    return (true, false);
+                }
+                _ => {}
             }
-            return (true, true);
         }
         if self.composer_menu.is_some() && self.composer_menu_key(stroke) {
             return (true, true);
@@ -8403,36 +8420,7 @@ impl RootView {
     }
 
     fn login_git_host(&mut self) -> Result<(), String> {
-        use hisyocode_core::githost;
-        let named = githost::host_from_name(&self.palette_query());
-        let cwd = self.active_cwd();
-        self.start_login_worker(move || {
-            let host = if let Some(named) = named {
-                named
-            } else if let Some(cwd) = &cwd {
-                let remotes = githost::remotes(cwd)?;
-                remotes.iter().find(|item| item.name == "origin")
-                    .or_else(|| remotes.first())
-                    .map(|item| item.host.clone())
-                    .ok_or("リモートがありません")?
-            } else {
-                return Err("フォルダがありません".into());
-            };
-            let cmd = githost::login_cmd(&host)?;
-            if !githost::login_available(&cmd) {
-                let name = match host {
-                    githost::GitHost::GitHub => "gh",
-                    githost::GitHost::GitLab => "glab",
-                    _ => cmd.program.rsplit('/').next().unwrap_or(cmd.program.as_str()),
-                };
-                return Err(format!("{name} がありません"));
-            }
-            let key = format!("git-login:{}", githost::host_label(&host));
-            let launch = hisyocode_core::agent::location::LaunchSpec {
-                program: cmd.program, args: cmd.args, cwd, env: Vec::new(),
-            };
-            Self::open_login_terminal(key, &cmd.label, launch, &[], true, true)
-        })
+        self.start_git_login_tab(self.palette_query(), self.active_cwd())
     }
 
     fn review_pull_request(&mut self) -> Result<(), String> {
@@ -12254,12 +12242,10 @@ impl RootView {
                 );
             }
             body = body.child(session_list::session_detail_header(session, &self.list.sessions, cx));
-        } else if self.active_login_terminal_ref().is_none() && !self.initial_list_pending() {
+        } else if !self.initial_list_pending() {
             body = body.child(self.empty_conversation(theme, cx));
         }
-        body.when(self.active_login_terminal_ref().is_some(), |body| {
-            body.child(self.render_login_terminal(cx))
-        })
+        body
     }
 
     fn empty_conversation(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -12295,50 +12281,6 @@ impl RootView {
         }
         self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
         self.settings.focus_nav = self.settings.open;
-    }
-
-    pub(crate) fn render_login_terminal(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = Theme::current();
-        if let Some(terminal) = self.active_login_terminal_ref() {
-            let id = terminal.id;
-            let title = self.active_login_terminal.as_ref().filter(|_| self.pending_login.is_none())
-                .and_then(|key| self.settings.provider_status.iter().find_map(|(name, place, _)| {
-                    (provider_updates::terminal_key(name, place) == *key)
-                        .then(|| format!("{name} · {} · 更新", crate::live::location_label(place)))
-                })).unwrap_or_else(|| "端末".into());
-            return div().id("login-terminal-pane").mt_4().px(crate::theme::SP_3).py(crate::theme::SP_2).rounded(crate::theme::R_SM).bg(rgb(theme.log)).text_color(rgb(theme.fg[0])).font_family(crate::theme::font_mono()).text_size(crate::theme::TEXT_XS).w_full().min_w(px(0.))
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                    if this.active_login_terminal_ref().is_some_and(|terminal| terminal.id == id) {
-                        this.focus = Focus::LoginTerminal;
-                        this.ensure_focus(cx).focus(window);
-                        cx.notify();
-                    }
-                }))
-                .child(div().flex().justify_between().child(SharedString::from(title))
-                    .child(div().id("login-terminal-close").child(SharedString::from("閉じる")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if this.active_login_terminal_ref().is_some_and(|terminal| terminal.id == id) {
-                            this.close_provider_terminal();
-                            cx.notify();
-                        }
-                    }))))
-                .children(terminal.lines.iter().cloned()
-                    .map(|line| div().w_full().min_w(px(0.)).whitespace_normal().child(line)))
-                .when(self.focus == Focus::LoginTerminal, |pane| {
-                    pane.child(
-                        div()
-                            .when(self.is_composing(), |overlay| {
-                                overlay
-                                    .px_1()
-                                    .rounded(px(4.))
-                                    .bg(rgb(theme.card))
-                                    .border_1()
-                                    .border_color(rgb(theme.ring))
-                            })
-                            .child(text_input::terminal_input_field(&self.text_input, "login", cx)),
-                    )
-                }).into_any_element();
-        }
-        div().into_any_element()
     }
 
     fn localized_approval_button_label(&self, label: &str) -> String {
@@ -13900,7 +13842,7 @@ impl Render for RootView {
                 .when(self.app_control.open && self.palette.open, |body| body.child(self.render_palette_layer(window, cx)));
             return ui_diagnostics::TimedElement(self.wrap_app_control(body.into_any_element(), theme, window, cx));
         }
-        let body = body.when(self.settings.open, |view| view.child(crate::settings::element(self, widths.available, cx)))
+        let body = body.when(self.settings.open, |view| view.child(crate::settings::element(self, widths.available, window, cx)))
             .when(!self.settings.open, |view| {
                 view.child(gpui::AnyView::from(views.sidebar.clone()).cached(
                     div().w(px(widths.sidebar)).h_full().flex_shrink_0().style().clone(),
@@ -18847,7 +18789,7 @@ mod tests {
                 std::fs::write(path, body).unwrap();
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
             };
-            write_script(&script, "#!/bin/sh\n[ \"$*\" = 'auth login' ] || exit 2\nprintf 'login-output\\n'\n");
+            write_script(&script, "#!/bin/sh\n[ \"$*\" = 'auth login' ] || exit 2\nprintf 'login-output\\n'\nread -r answer\n[ \"$answer\" = done ]\n");
             for name in ["wt.exe", "powershell.exe", "cmd.exe"] {
                 write_script(&dir.join(name), "#!/bin/sh\nprintf '%s\\n' \"$0\" >> \"$HISYOCODE_LOGIN_SPY_LOG\"\nexit 1\n");
             }
@@ -18868,9 +18810,17 @@ mod tests {
             return;
         }
         let mut root = RootView::new();
-        root.start_provider_login("claude", Location::Native, false).unwrap();
+        root.dispatch("palette.open").unwrap();
+        root.palette.argument = crate::palette::argument_prompt("provider.login");
+        root.palette.edit_query("claude".into());
+        root.submit_palette().unwrap();
         let key = "login:claude:native";
-        root.wait_for_terminal_test(|root| root.pending_login.is_none() && !root.login_terminals.contains_key(key));
+        root.wait_for_terminal_test(|root| root.login_terminals.contains_key(key));
+        assert!(root.settings.open);
+        assert_eq!(root.settings.page(), crate::settings::Page::Providers);
+        assert_eq!(root.focus, Focus::LoginTerminal);
+        root.write_terminal_input(b"done\n");
+        root.wait_for_terminal_test(|root| !root.login_terminals.contains_key(key));
         assert_eq!(root.active_login_terminal, None);
         assert!(root.last_error.is_none());
     }
