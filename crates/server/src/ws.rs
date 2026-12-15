@@ -801,7 +801,9 @@ fn phone_response<I, B: Backend + 'static>(
         "phone.webPushStatus" if secure_web => crate::web_push::status(home, &device_id),
         "phone.webPush" if secure_web => crate::web_push::register(home, &device_id, &request.body),
         "phone.webPushStatus" | "phone.webPush" => return crate::fail(request.id, UNAUTHORIZED),
-        "phone.projectTask" => crate::phone_rpc::project_task(home, request.body, shared.supervisor.as_ref()),
+        "phone.projectTask" => crate::phone_rpc::project_task(
+            home, request.body, shared.supervisor.as_ref(), shared.phone_sidebar.as_ref(),
+        ),
         "phone.list" => {
             if let (DeviceKind::Web, Some(sidebar)) = (kind, &shared.phone_sidebar) {
                 return match sidebar.snapshot() {
@@ -3927,6 +3929,128 @@ mod tests {
         let delegated = read_response(&mut socket);
         assert_eq!(delegated.id, "delegate");
         assert!(delegated.error.is_none(), "{:?}", delegated.error);
+    }
+
+    #[test]
+    fn phone_project_task_retries_failed_delivery_through_desktop_runner() {
+        use crate::{backend::{CoreBackend, IsolatedHome}, phone_sidebar::{PhoneSidebar, SidebarSnapshot}};
+        use hisyocode_core::agent::{
+            location::Location, AgentEvent, FakeAdapter, FakeRule, FakeScript, ItemKind, ItemPhase,
+            ProjectLaunch, ProviderId, StartParams, Supervisor, TurnOutcome,
+        };
+        use hisyocode_core::agent_projects::{self, runner::Runner, tasks};
+        use hisyocode_core::{session::PermissionMode, threads::ThreadKey};
+        use serde_json::{json, Value};
+
+        let _isolated = IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let project = agent_projects::create(&home, "開発".into(), String::new(), String::new(), vec![]).unwrap();
+        let provider = ProviderId("codex".into());
+        let mut script = FakeScript::new("phone-project-retry");
+        script.provider_id = Some(provider.0.clone());
+        script.rules.push(FakeRule {
+            text: "/reply".into(),
+            events: vec![
+                AgentEvent::TurnStarted { turn_id: "reply".into() },
+                AgentEvent::Item {
+                    turn_id: "reply".into(), item_id: "answer".into(), kind: ItemKind::AgentMessage,
+                    phase: ItemPhase::Completed, text: "報告の本文".into(), exit_code: None, outcome: None,
+                },
+                AgentEvent::TurnCompleted { turn_id: "reply".into(), outcome: TurnOutcome::Completed },
+            ],
+        });
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        hisyocode_core::event_replay::persist_supervised(home.clone(), &supervisor);
+        let coordinator = || supervisor.start(&provider, StartParams {
+            project: Some(ProjectLaunch { id: project.id.to_string(), instructions: None, coordinator: true }),
+            cwd: home.clone(), side_session: false, account_profile: None, additional_folders: vec![],
+            model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None,
+            resume_native_id: None, fork_from_native_id: None, effort: None, service_tier: None,
+            location: Location::Native,
+        }).unwrap();
+        let broken = coordinator();
+        supervisor.send(&broken, "/reply").unwrap();
+        let (exited, stopped) = mpsc::channel();
+        let broken_thread = broken.clone();
+        let subscription = supervisor.subscribe(Arc::new(move |event| {
+            if event.thread_id == broken_thread && matches!(event.event, AgentEvent::Exited { .. }) {
+                let _ = exited.send(());
+            }
+        }));
+        supervisor.stop(&broken).unwrap();
+        stopped.recv_timeout(IO_TIMEOUT).unwrap();
+        supervisor.unsubscribe(subscription);
+        let log = hisyocode_core::events::log_path(&home, broken.as_str()).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let ready = coordinator();
+
+        tasks::set_coordinator(&home, &project.id, ThreadKey::for_runtime("codex", broken.as_str())).unwrap();
+        let request = || tasks::TaskRequest {
+            title: "仕事".into(), prompt: "/reply".into(),
+            launch: tasks::TaskLaunch {
+                provider: provider.clone(), account: None, auto_account: false, model: None, effort: None,
+                permission: PermissionMode::Supervised, location: Location::Native,
+                folder: home.clone(), additional_folders: vec![], worktree: false,
+            },
+        };
+        let task = tasks::propose(&home, &project.id, request()).unwrap();
+        let canceled = tasks::propose(&home, &project.id, request()).unwrap();
+
+        let sidebar = PhoneSidebar::default();
+        sidebar.publish(SidebarSnapshot {
+            host_pins: false, collapsed_sections: Default::default(), groups: vec![], sections: vec![],
+            projects: vec![], sessions: Arc::new(vec![]), thread_keys: Default::default(),
+            project_boards: Default::default(), history: None,
+        });
+        let backend = CoreBackend::with_supervisor(supervisor.handle()).with_phone_sidebar(sidebar.clone());
+        let (server, _) = started_with(backend);
+        let web = crate::phone_auth::issue(&home, "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let rpc = |method, body| phone_response(
+            &server.shared, &web.token, frame("phone", method, body).as_bytes(), DeviceKind::Web, false,
+        );
+        let task_action = |action, id: &_| rpc("phone.projectTask", json!({ "project": project.id, "action": action, "id": id }));
+        for action in ["start", "cancel", "close"] {
+            let reply = rpc("phone.projectTask", json!({ "project": project.id, "action": action }));
+            assert_eq!(reply.error.as_deref(), Some("invalid request"));
+        }
+        assert_eq!(task_action("start", &task.id).error, None);
+        assert_eq!(task_action("cancel", &canceled.id).error, None);
+        let board = tasks::load(&home, &project.id).unwrap();
+        assert_eq!(board.tasks.len(), 1);
+        assert_eq!(board.tasks[0].state, tasks::TaskState::Open);
+        assert!(board.tasks[0].thread.is_some());
+
+        let runner = Arc::new(Runner::start(home.clone(), &supervisor, Default::default()).unwrap());
+        sidebar.set_project_runner(&runner);
+        let wait_for_board = |condition: &dyn Fn(&tasks::Board) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let board = tasks::load(&home, &project.id).unwrap();
+                if condition(&board) {
+                    break board;
+                }
+                assert!(Instant::now() < deadline, "{board:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let delivery_error = || {
+            let reply = rpc("phone.list", json!({ "project": project.id }));
+            assert_eq!(reply.error, None);
+            reply.body.unwrap()["projectBoard"]["deliveryError"].clone()
+        };
+        let failed = wait_for_board(&|board| board.delivery_error.is_some());
+        assert_eq!(delivery_error(), json!(failed.delivery_error));
+        tasks::set_coordinator(&home, &project.id, ThreadKey::for_runtime("codex", ready.as_str())).unwrap();
+        assert_eq!(delivery_error(), json!(failed.delivery_error));
+
+        let reply = rpc("phone.projectTask", json!({ "project": project.id, "action": "retry" }));
+        assert_eq!(reply.error, None);
+        assert_eq!(reply.body, Some(json!({ "ok": true })));
+        wait_for_board(&|board| board.delivery_error.is_none() && board.tasks[0].reports.is_empty());
+        assert_eq!(delivery_error(), Value::Null);
+        assert_eq!(task_action("close", &task.id).error, None);
+        assert_eq!(tasks::load(&home, &project.id).unwrap().tasks[0].state, tasks::TaskState::Closed);
     }
 
     #[test]

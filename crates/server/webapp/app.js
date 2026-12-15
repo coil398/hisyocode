@@ -853,7 +853,8 @@ function renderProjectBoard(board) {
       const error = element("div", null, "error");
       const message = element("span");
       message.append(element("p", "報告を届けられませんでした"), element("p", board.deliveryError));
-      error.append(icon("circle-alert"), message);
+      const retry = button("もう一度送る", () => act(retry, "phone.projectTask", { project: board.id, action: "retry" }), "quiet");
+      error.append(icon("circle-alert"), message, retry);
       content.append(error);
     }
     if (!board.tasks.length) {

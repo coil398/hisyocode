@@ -23,7 +23,7 @@ use crate::agent_rpc::{deliver_prompt, AgentPromptBody, AgentPromptPart, AgentSt
 use crate::backend::Backend;
 use crate::phone_auth::DeviceKind;
 use crate::phone_push::{ActivityStates, Progress};
-use crate::phone_sidebar::{Edit, SidebarSnapshot};
+use crate::phone_sidebar::{Edit, PhoneSidebar, SidebarSnapshot};
 use crate::{fail, json_ok, Loopback, RpcRequest, RpcResponse};
 
 mod workspace;
@@ -584,7 +584,7 @@ impl Phone {
                 if sidebar.is_none() { self.refresh(backend); }
                 project_board(home, &body, sidebar.as_deref(), &self.sessions, backend.supervisor())
             }
-            "phone.projectTask" => project_task(home, body, backend.supervisor()),
+            "phone.projectTask" => project_task(home, body, backend.supervisor(), desktop.as_ref()),
             "phone.start" => self.start(backend, home, body, sidebar.as_deref(), kind == DeviceKind::Web),
             "phone.options" => phone_options(backend, home, &body),
             "phone.settings" | "phone.setSetting" => {
@@ -1691,27 +1691,37 @@ fn project_task_activity(task: &Task, sessions: &[Session], live: &[ThreadInfo])
     }
 }
 
-pub(crate) fn project_task(home: &Path, body: Value, supervisor: Option<&Supervisor>) -> Result<Value, String> {
+pub(crate) fn project_task(
+    home: &Path, body: Value, supervisor: Option<&Supervisor>, desktop: Option<&PhoneSidebar>,
+) -> Result<Value, String> {
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct Change {
         project: UuidString,
-        id: UuidString,
+        #[serde(flatten)]
         action: Action,
     }
 
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    enum Action { Start, Cancel, Close }
+    #[serde(tag = "action", rename_all = "camelCase")]
+    enum Action {
+        Start { id: UuidString },
+        Cancel { id: UuidString },
+        Close { id: UuidString },
+        Retry,
+    }
 
     let _span = hisyocode_core::dlog::slow("phone.projectTask");
-    let Change { project, id, action } = decode(body)?;
+    let Change { project, action } = decode(body)?;
     match action {
-        Action::Start => tasks::start(
+        Action::Start { id } => tasks::start(
             supervisor.ok_or("起動できません")?, home, &project, tasks::StartTask::Proposed(id),
         ).map(drop),
-        Action::Cancel => tasks::cancel(home, &project, &id),
-        Action::Close => tasks::close(home, &project, &id).map(drop),
+        Action::Cancel { id } => tasks::cancel(home, &project, &id),
+        Action::Close { id } => tasks::close(home, &project, &id).map(drop),
+        Action::Retry => {
+            agent_projects::load(home, &project)?.ok_or("プロジェクトが見つかりません")?;
+            desktop.ok_or("報告の再送を開始できませんでした")?.wake_project_runner()
+        }
     }?;
     Ok(ok())
 }

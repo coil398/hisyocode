@@ -1,7 +1,7 @@
 //! 作業の継続と PC の資源まわり。スリープ抑止、閉じても続ける、止まった作業の再開、待機中の休止など、画面を持たない常時の処理。
 
 use std::collections::BTreeSet;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::Context;
@@ -29,7 +29,7 @@ pub(super) struct Ops {
     /// 前回の終了時に作業中だった会話。再開を処理するまで Some。
     resume: Option<Vec<String>>,
     project_runner_after: Option<WorkResumeJobs>,
-    project_runner: Option<Runner>,
+    project_runner: Option<Arc<Runner>>,
     /// 最初の一覧読み込みで再開を処理し終えたら true。保存はそれ以後に始める。
     loaded: bool,
     saved_working: Vec<String>,
@@ -266,7 +266,11 @@ impl RootView {
             (self.term_base.clone(), self.live.supervisor_handle())
         {
             match Runner::start(home, &supervisor, failed_sends) {
-                Ok(runner) => self.ops.project_runner = Some(runner),
+                Ok(runner) => {
+                    let runner = Arc::new(runner);
+                    self.settings.phone_sidebar.set_project_runner(&runner);
+                    self.ops.project_runner = Some(runner);
+                }
                 Err(error) => hisyocode_core::dlog::err("agent_projects.worker_start", &error.to_string()),
             }
         }

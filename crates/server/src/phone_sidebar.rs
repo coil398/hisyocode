@@ -1,10 +1,10 @@
 //! The desktop sidebar supplies the order and presentation. The server publishes it to Safari.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use hisyocode_core::{agent::location::Location, session::{PermissionMode, Session}, threads::{self, MetaStore, Placement, ThreadKey}};
+use hisyocode_core::{agent::location::Location, agent_projects::runner::Runner, session::{PermissionMode, Session}, threads::{self, MetaStore, Placement, ThreadKey}};
 use serde::Serialize;
 
 #[derive(Clone, Default)]
@@ -15,6 +15,7 @@ struct State {
     snapshot: RwLock<Option<Arc<SidebarSnapshot>>>,
     settings: RwLock<Option<Arc<DesktopSettings>>>,
     edits: Mutex<Vec<EditRequest>>,
+    project_runner: RwLock<Weak<Runner>>,
 }
 
 pub enum Edit {
@@ -85,6 +86,17 @@ pub struct ResourceSettingStatus {
 }
 
 impl PhoneSidebar {
+    pub fn set_project_runner(&self, runner: &Arc<Runner>) {
+        *self.0.project_runner.write().unwrap() = Arc::downgrade(runner);
+    }
+
+    pub(crate) fn wake_project_runner(&self) -> Result<(), String> {
+        let runner = self.0.project_runner.read().unwrap().upgrade()
+            .ok_or("報告の再送を開始できませんでした")?;
+        runner.wake();
+        Ok(())
+    }
+
     pub fn publish_settings(&self, settings: DesktopSettings) {
         *self.0.settings.write().unwrap() = Some(Arc::new(settings));
     }
