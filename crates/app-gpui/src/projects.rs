@@ -4,7 +4,7 @@ use gpui::AnyElement;
 use crate::settings::control_button;
 use hisyocode_core::{
     agent::ProjectLaunch,
-    agent_projects::{self, AgentProject, Member, ProjectFolder},
+    agent_projects::{self, AgentProject, Member, ProjectFolder, tasks::{self, Board}},
     work_split::UuidString,
 };
 
@@ -27,13 +27,25 @@ pub(super) fn group_project_id(section: &str) -> Option<UuidString> {
 pub(super) struct Projects {
     pub(super) entries: Vec<AgentProject>,
     members: BTreeMap<ThreadKey, Member>,
+    boards: BTreeMap<UuidString, Board>,
 }
 
 impl Projects {
     pub(super) fn load(home: &Path) -> Result<Self, String> {
         let mut entries = agent_projects::list(home)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-        Ok(Self { entries, members: agent_projects::members(home)? })
+        let boards = entries.iter().map(|project| {
+            tasks::load(home, &project.id).map(|board| (project.id.clone(), board))
+        }).collect::<Result<_, _>>()?;
+        Ok(Self { entries, members: agent_projects::members(home)?, boards })
+    }
+
+    pub(super) fn board(&self, id: &UuidString) -> Option<&Board> {
+        self.boards.get(id)
+    }
+
+    pub(super) fn coordinator_project(&self, key: &ThreadKey) -> Option<&UuidString> {
+        self.boards.iter().find_map(|(id, board)| (board.coordinator.as_ref() == Some(key)).then_some(id))
     }
 
     pub(super) fn get(&self, id: &UuidString) -> Option<&AgentProject> {
@@ -60,6 +72,8 @@ pub(super) struct ProjectEditor {
     pub(super) field: Field,
     id: Option<UuidString>,
     memory_count: usize,
+    confirm_tasks: bool,
+    pub(super) confirm_tasks_focused: bool,
     name: String,
     goal: String,
     instructions: String,
@@ -89,12 +103,17 @@ impl ProjectEditor {
 impl RootView {
     pub(super) fn apply_agent_projects(&mut self, projects: Result<Projects, String>) {
         match projects {
-            Ok(projects) => self.agent_projects = Arc::new(projects),
+            Ok(projects) => {
+                if self.project_board.as_ref().is_some_and(|dialog| projects.get(&dialog.project).is_none()) {
+                    self.project_board = None;
+                }
+                self.agent_projects = Arc::new(projects);
+            }
             Err(error) => hisyocode_core::dlog::err("agent_projects.load_ui", &error),
         }
     }
 
-    fn reload_agent_projects(&mut self) {
+    pub(super) fn reload_agent_projects(&mut self) {
         self.agent_projects_revision += 1;
         self.apply_agent_projects(Projects::load(&self.refresh_home()));
     }
@@ -110,6 +129,8 @@ impl RootView {
             field: Field::Name,
             id,
             memory_count,
+            confirm_tasks: project.is_some_and(|project| project.confirm_tasks),
+            confirm_tasks_focused: false,
             name: project.map_or_else(String::new, |project| project.name.clone()),
             goal: project.map_or_else(String::new, |project| project.goal.clone()),
             instructions: project.map_or_else(String::new, |project| project.instructions.clone()),
@@ -137,12 +158,14 @@ impl RootView {
         let goal = editor.goal.clone();
         let instructions = editor.instructions.clone();
         let folders = editor.folders.clone();
+        let confirm_tasks = editor.confirm_tasks;
         let saved = match &editor.id {
             Some(id) => agent_projects::update(&home, id, |project| {
                 project.name = name;
                 project.goal = goal;
                 project.instructions = instructions;
                 project.folders = folders;
+                project.confirm_tasks = confirm_tasks;
             }),
             None => agent_projects::create(&home, name, goal, instructions, folders),
         }?;
@@ -199,11 +222,34 @@ impl RootView {
             "escape" => self.close_project_editor(),
             "tab" | "shift-tab" => {
                 let editor = self.project_editor.as_mut().unwrap();
+                match (editor.confirm_tasks_focused, editor.field, stroke) {
+                    (true, _, "tab") => {
+                        editor.field = Field::Name;
+                        editor.confirm_tasks_focused = false;
+                        return true;
+                    }
+                    (true, _, _) => {
+                        editor.field = Field::Instructions;
+                        editor.confirm_tasks_focused = false;
+                        return true;
+                    }
+                    (false, Field::Instructions, "tab") | (false, Field::Name, "shift-tab")
+                        if editor.id.is_some() =>
+                    {
+                        editor.confirm_tasks_focused = true;
+                        return true;
+                    }
+                    _ => {}
+                }
                 editor.field = match (editor.field, stroke) {
                     (Field::Name, "tab") | (Field::Instructions, "shift-tab") => Field::Goal,
                     (Field::Goal, "tab") | (Field::Name, "shift-tab") => Field::Instructions,
                     _ => Field::Name,
                 };
+            }
+            "enter" | "space" if self.project_editor.as_ref().is_some_and(|editor| editor.confirm_tasks_focused) => {
+                let editor = self.project_editor.as_mut().unwrap();
+                editor.confirm_tasks = !editor.confirm_tasks;
             }
             "enter" if self.input_target() != Some(InputField::AgentProject(Field::Instructions)) => {
                 self.submit_project_editor();
@@ -249,7 +295,7 @@ impl RootView {
     pub(super) fn fresh_project_launch(&self) -> Option<ProjectLaunch> {
         if self.new_thread.remote.is_some() { return None; }
         let project = self.agent_projects.get(self.new_thread.project.as_ref()?)?;
-        Some(ProjectLaunch { id: project.id.to_string(), instructions: None, coordinator: false })
+        Some(ProjectLaunch { id: project.id.to_string(), instructions: None, coordinator: self.new_thread.coordinator })
     }
 
     pub(super) fn thread_project_keys(&self, key: &ThreadKey) -> Vec<ThreadKey> {
@@ -362,6 +408,20 @@ impl RootView {
                         .when(self.composer_menu == Some(ComposerMenu::Location), |row| {
                             row.child(self.render_location_picker(gpui::Corner::TopLeft, cx))
                         })))
+                .when(editor.id.is_some(), |panel| panel.child(
+                    div().flex().items_center().gap_2().flex_shrink_0()
+                        .child(div().flex_1().min_w_0()
+                            .child(div().text_size(theme::TEXT_SM).child(self.label("仕事を始める前に確認")))
+                            .child(div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                                .child(self.label("調整役が分けた仕事を、状況の画面で開始するまで待たせます"))))
+                        .child(ui::toggle_switch("project-confirm-tasks", self.label("仕事を始める前に確認"), editor.confirm_tasks, theme)
+                            .when(editor.confirm_tasks_focused, |toggle| toggle.border_color(rgb(theme.ring)))
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                if let Some(editor) = &mut root.project_editor {
+                                    editor.confirm_tasks = !editor.confirm_tasks;
+                                }
+                                cx.notify();
+                            })))))
                 .when(browsing, |panel| panel.child(self.render_folder_browser("project-folder-browser", Some(height * 0.55), theme, cx)))
                 .when_some(editor.error.as_ref(), |panel, error| panel.child(ui::error_banner_shell(theme).child(error.clone())))
                 .child(div().flex().flex_shrink_0().items_center().gap_2().justify_end()

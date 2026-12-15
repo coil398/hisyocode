@@ -244,6 +244,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
     &[
         ("thread.new", "新規スレッド"),
         ("agentProject.add", "プロジェクトを追加"),
+        ("agentProject.status", "プロジェクトの状況"),
         ("thread.importTerminal", "端末の会話を探して続ける"),
         ("browser.takeover", "ブラウザ操作を引き取る"),
         ("browser.resume", "ブラウザの AI 操作を再開"),
@@ -643,6 +644,7 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
 fn command_icon(command: &str) -> Option<Icon> {
     let id = command.split(':').next().unwrap_or(command);
     Some(match id {
+        "agentProject.status" => Icon::Activity,
         "agentProject.add" | "thread.new" | "repo.init" | "project.addRepo" | "action.add" | "composer.sendAndNew" => Icon::Plus,
         "composer.interruptAndSend" | "queue.interruptAndSend" => Icon::Square,
         "thread.importTerminal" => Icon::Terminal,

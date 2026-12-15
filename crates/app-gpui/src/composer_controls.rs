@@ -51,6 +51,7 @@ pub(super) struct FreshThread {
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
     pub(super) project: Option<hisyocode_core::work_split::UuidString>,
+    pub(super) coordinator: bool,
     pub(super) provider: Option<ProviderId>,
     pub(super) location: Location,
     pub(super) remote: Option<String>,
@@ -2375,6 +2376,7 @@ impl RootView {
 
     pub(super) fn select_fresh_project(&mut self, project: Option<hisyocode_core::work_split::UuidString>) {
         self.new_thread.project = project;
+        self.new_thread.coordinator = false;
         self.remember_fresh_choice();
         self.focus_composer();
     }
@@ -2405,6 +2407,7 @@ impl RootView {
         }
         self.new_thread.workspace = Some(id);
         self.new_thread.project = None;
+        self.new_thread.coordinator = false;
         self.apply_fresh_defaults();
         self.remember_fresh_folder();
         Ok(())
@@ -2424,6 +2427,7 @@ impl RootView {
             self.composer = previous;
         }
         self.new_thread.open = false;
+        self.new_thread.coordinator = false;
         self.new_thread.waiting_default_permission = false;
         self.sync_thread_draft();
         if let Some(key) = self.displayed_key() {
@@ -2599,7 +2603,10 @@ impl RootView {
             self.new_thread.workspace = None;
             self.new_thread.account_profile = None;
             self.new_thread.provider_accounts.clear();
-            if remote.is_some() { self.new_thread.project = None; }
+            if remote.is_some() {
+                self.new_thread.project = None;
+                self.new_thread.coordinator = false;
+            }
             self.new_thread.remote = remote;
             self.new_thread.location = location;
             self.new_thread.provider = provider;
@@ -2932,6 +2939,9 @@ impl RootView {
                 ("result", if result.is_ok() { "sent" } else { "failed" }),
             ]);
             Ok(Box::new(move |root| {
+                if request.started && request.params.project.as_ref().is_some_and(|project| project.coordinator) {
+                    root.reload_agent_projects();
+                }
                 let selected = root.displayed_key().as_ref() == Some(&key);
                 let launch = root.fresh_launches.get_mut(&key).unwrap();
                 if let Err((error, setup_failure)) = result {

@@ -243,6 +243,12 @@ impl RootView {
         }
     }
 
+    pub(super) fn wake_project_runner(&self) {
+        if let Some(runner) = &self.ops.project_runner {
+            runner.wake();
+        }
+    }
+
     pub(super) fn start_project_runner_after_resume(&mut self) {
         if self.ops.project_runner.is_some() {
             return;

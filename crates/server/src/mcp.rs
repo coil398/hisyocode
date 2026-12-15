@@ -1232,7 +1232,7 @@ fn call_project_task(
             let live = supervisor.list();
             let rows = tasks::load(home, project_id)?.tasks.iter().map(|task| {
                 project_task_row(supervisor, home, &live, task)
-            }).collect::<Result<Vec<_>, _>>()?;
+            }).collect::<Vec<_>>();
             hisyocode_core::dlog::kv("mcp.project_status", &[
                 ("project", &project_id.to_string()),
                 ("thread", coordinator.as_str()),
@@ -1352,7 +1352,10 @@ fn project_task_row(
     home: &Path,
     live: &[ThreadInfo],
     task: &tasks::Task,
-) -> Result<Value, String> {
+) -> Value {
+    if task.state == tasks::TaskState::Closed {
+        return json!({"id":task.id,"title":task.title,"state":task.state,"thread_id":task.thread});
+    }
     let mut state = None;
     let mut waiting_approval = false;
     let mut waiting_question = false;
@@ -1369,21 +1372,28 @@ fn project_task_row(
             }
         }
         if info.is_some() || event_replay::load_meta(home, thread.as_str()).is_some() {
-            let history = session(supervisor, home, thread, info)?;
-            last_reply = history.session.turns.iter().rev().flat_map(|turn| turn.items.iter().rev())
-                .find_map(|item| match item {
-                    TurnItem::AssistantMessage { text } if !text.trim().is_empty() => {
-                        Some(text.trim_start().chars().take(240).collect::<String>())
-                    }
-                    _ => None,
-                });
+            match session(supervisor, home, thread, info) {
+                Ok(history) => {
+                    last_reply = history.session.turns.iter().rev().flat_map(|turn| turn.items.iter().rev())
+                        .find_map(|item| match item {
+                            TurnItem::AssistantMessage { text } if !text.trim().is_empty() => {
+                                Some(text.trim_start().chars().take(240).collect::<String>())
+                            }
+                            _ => None,
+                        });
+                }
+                Err(error) => hisyocode_core::dlog::err(
+                    "mcp.project_status_reply",
+                    &format!("task={} thread={} {error}", task.id, thread.as_str()),
+                ),
+            }
         }
     }
-    Ok(json!({
+    json!({
         "id":task.id,"title":task.title,"state":task.state,"provider":task.launch.provider,
         "account":task.launch.account,"thread_id":task.thread,"thread_state":state,
         "waiting_approval":waiting_approval,"waiting_question":waiting_question,"last_reply":last_reply
-    }))
+    })
 }
 
 fn live_thread(supervisor: &Supervisor, id: &ThreadId) -> Option<ThreadInfo> {
@@ -2110,11 +2120,44 @@ mod project_task_tests {
                 "waiting_approval":false,"waiting_question":false,"last_reply":"続きの返答"
             },
             {
-                "id":two["id"],"title":"二件目","state":"Closed","provider":"codex",
-                "account":null,"thread_id":two["thread_id"],"thread_state":"完了",
-                "waiting_approval":false,"waiting_question":false,"last_reply":"別の仕事の返答"
+                "id":two["id"],"title":"二件目","state":"Closed","thread_id":two["thread_id"]
             }
         ]));
+    }
+
+    #[test]
+    fn project_status_keeps_other_rows_when_a_task_history_cannot_be_read() {
+        let fixture = Fixture::new(false);
+        let broken = fixture.call("task_start", json!({"title":"読めない仕事","prompt":"/hold"}));
+        let other = fixture.call("task_start", json!({"title":"別の仕事","prompt":"/two"}));
+        let other_thread = ThreadId(other["thread_id"].as_str().unwrap().into());
+        let reply = wait(
+            &fixture.supervisor, fixture.home.path(),
+            Wait { thread_id: other_thread.0, after_seq: Some(0), timeout_ms: Some(5000) },
+            || true,
+        ).unwrap();
+        assert_eq!(reply["reason"], "turn_end");
+
+        let broken_id = broken["thread_id"].as_str().unwrap();
+        let log = hisyocode_core::events::log_path(fixture.home.path(), broken_id).unwrap();
+        if log.exists() {
+            std::fs::remove_file(&log).unwrap();
+        }
+        std::fs::create_dir(&log).unwrap();
+        let rows = fixture.call("status", json!({}))["tasks"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], broken["id"]);
+        assert_eq!(rows[0]["title"], "読めない仕事");
+        assert_eq!(rows[0]["provider"], "codex");
+        assert_eq!(rows[0]["thread_id"], broken_id);
+        assert_eq!(rows[0]["last_reply"], Value::Null);
+        assert_eq!(rows[1]["id"], other["id"]);
+        assert_eq!(rows[1]["last_reply"], "別の仕事の返答");
+
+        fixture.call("task_close", json!({"id":broken["id"]}));
+        assert_eq!(fixture.call("status", json!({}))["tasks"][0], json!({
+            "id":broken["id"],"title":"読めない仕事","state":"Closed","thread_id":broken_id
+        }));
     }
 
     #[test]

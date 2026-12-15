@@ -452,6 +452,7 @@ impl RootView {
                                 .when_some(*workspace, |menu, id| menu.child(self.workspace_mute_row(id, theme, cx)))
                                 .when_some(group.clone(), |menu, group| menu.child(self.group_mute_row(group, theme, cx)))
                                 .when_some(group.as_deref().and_then(projects::group_project_id), |menu, id| {
+                                    let board = self.project_board_button("project-board-menu", id.clone(), theme, cx);
                                     menu.child(crate::ui::compact_button(
                                         "project-memory-menu", self.label("記憶"), crate::ui::ButtonVariant::Ghost, false, true, theme,
                                     ).debug_selector(|| "project-memory-menu".into())
@@ -459,7 +460,7 @@ impl RootView {
                                             root.open_project_memory(id.clone());
                                             root.ensure_focus(cx).focus(window);
                                             cx.notify();
-                                        })))
+                                        }))).child(board)
                                 })),
                     ),
                     SidebarContext::Folder(group) => div().absolute().child(

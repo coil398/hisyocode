@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::path::Path;
 
@@ -223,9 +223,10 @@ impl RootView {
         parents: &mut BTreeMap<ThreadKey, ThreadKey>,
         children: &mut BTreeMap<ThreadKey, Vec<ThreadKey>>,
         own: &BTreeMap<ThreadKey, RowStatus>,
+        coordinators: &BTreeSet<ThreadKey>,
         group_order: impl Fn(&str) -> (bool, usize),
     ) -> (Sections, super::sidebar_index::SidebarStatuses) {
-        parents.retain(|child, parent| membership[child].0 == membership[parent].0);
+        parents.retain(|child, parent| !coordinators.contains(child) && membership[child].0 == membership[parent].0);
         children.retain(|parent, keys| {
             keys.retain(|child| parents.get(child) == Some(parent));
             !keys.is_empty()
@@ -260,6 +261,7 @@ impl RootView {
                 });
                 let status = match (group.starts_with("workspace:") || projects::is_group(group), section.as_str()) {
                     (_, "pinned") => "pinned",
+                    (true, _) if coordinators.contains(&key) => "coordinator",
                     (_, "settled") => "settled",
                     (false, "snoozed") => "snoozed",
                     _ => match statuses.get(&key) {
@@ -276,7 +278,7 @@ impl RootView {
         for (group, label, mut buckets) in groups {
             result.push((group.clone(), label, Vec::new()));
             let order: &[&str] = if group.starts_with("workspace:") || projects::is_group(&group) {
-                &["pinned", "working", "active", "settled"]
+                &["pinned", "coordinator", "working", "active", "settled"]
             } else {
                 &["pinned", "active", "working", "settled", "snoozed"]
             };
@@ -508,6 +510,7 @@ impl RootView {
                 let edit_selector = id.map_or_else(|| format!("project-edit-{}", project.as_ref().unwrap()), |id| format!("workspace-edit-{id}"));
                 let edit_label = self.label(if project_group { "プロジェクトを編集" } else { "ワークスペースを編集" });
                 let new_project = project.clone();
+                let board_project = project.clone();
                 row.child(div().id("workspace-actions").flex().flex_shrink_0().gap_1()
                     .child(reveal_workspace_action(workspace_button(
                         SharedString::from(new_selector.clone()), Icon::Plus, self.label("ここで新規スレッド"), theme,
@@ -529,7 +532,18 @@ impl RootView {
                             else { root.edit_workspace(id); }
                             root.ensure_focus(cx).focus(window);
                             cx.notify();
-                        }))))
+                        })))
+                    .when_some(board_project, |actions, project| {
+                        let selector = format!("project-board-{project}");
+                        actions.child(reveal_workspace_action(
+                            workspace_button(SharedString::from(selector.clone()), Icon::Activity, self.label("状況"), theme),
+                            selected, &hover_group, theme,
+                        ).debug_selector(move || selector).on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.open_project_board(project.clone());
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })))
+                    }))
             })
             .when(id.is_none() && !project_group, |row| row.child(
                 reveal_workspace_action(

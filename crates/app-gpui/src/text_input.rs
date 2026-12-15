@@ -1542,6 +1542,8 @@ impl RootView {
             } else {
                 self.hermes.editing
             }
+        } else if self.project_board.is_some() {
+            None
         } else if let Some(dialog) = &self.project_memory {
             dialog.field().filter(|_| self.pending_confirm.is_none()).map(InputField::ProjectMemory)
         } else if self.usage_page.open {
@@ -1549,7 +1551,7 @@ impl RootView {
         } else if self.composer_menu.is_some() {
             self.picker_input_field()
         } else if let Some(editor) = &self.project_editor {
-            self.pending_confirm.is_none().then_some(InputField::AgentProject(editor.field))
+            (self.pending_confirm.is_none() && !editor.confirm_tasks_focused).then_some(InputField::AgentProject(editor.field))
         } else if self.workspace_editor.is_some() {
             Some(InputField::WorkspaceName)
         } else if self.side.open && self.focus == Focus::Side {
@@ -2416,7 +2418,10 @@ impl RootView {
                 if let Some(dialog) = self.transfer_dialog.as_mut() { dialog.field = field; }
             }
             InputField::AgentProject(field) => {
-                if let Some(editor) = &mut self.project_editor { editor.field = field; }
+                if let Some(editor) = &mut self.project_editor {
+                    editor.field = field;
+                    editor.confirm_tasks_focused = false;
+                }
             }
             InputField::ProjectMemory(field) => {
                 if let Some(dialog) = &mut self.project_memory { dialog.focus_field(field); }

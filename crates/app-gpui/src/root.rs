@@ -338,6 +338,8 @@ use refresh::RefreshState;
 pub mod bench;
 #[path = "app_update.rs"]
 mod app_update;
+#[path = "project_board.rs"]
+mod project_board;
 #[path = "project_memory.rs"]
 mod project_memory;
 #[path = "projects.rs"]
@@ -844,6 +846,8 @@ pub struct RootView {
     workspace_editor: Option<workspaces::WorkspaceEditor>,
     project_editor: Option<projects::ProjectEditor>,
     project_memory: Option<project_memory::Dialog>,
+    project_board: Option<project_board::Dialog>,
+    project_board_starts: BTreeSet<(hisyocode_core::work_split::UuidString, hisyocode_core::work_split::UuidString)>,
     project_memory_revision: u64,
     agent_projects: Arc<projects::Projects>,
     agent_projects_revision: u64,
@@ -1293,6 +1297,8 @@ impl RootView {
             workspace_editor: None,
             project_editor: None,
             project_memory: None,
+            project_board: None,
+            project_board_starts: BTreeSet::new(),
             project_memory_revision: 0,
             agent_projects: Default::default(),
             agent_projects_revision: 0,
@@ -2670,6 +2676,12 @@ impl RootView {
                 self.open_terminal_history();
                 Ok(())
             }
+            "agentProject.status" => {
+                let id = self.displayed_project().cloned()
+                    .ok_or_else(|| self.label("プロジェクトを選んでください").to_owned())?;
+                self.open_project_board(id);
+                Ok(())
+            }
             "agentProject.add" => {
                 self.edit_agent_project(None);
                 Ok(())
@@ -2897,6 +2909,7 @@ impl RootView {
         self.workspace_editor = None;
         self.project_editor = None;
         self.project_memory = None;
+        self.project_board = None;
         self.composer_menu = None;
         self.plugins.bookmarks_open = false;
         self.plugins.page_editing = None;
@@ -7125,7 +7138,8 @@ impl RootView {
 
     fn sidebar_section_heading(&self, name: &str, open: bool) -> bool {
         let status = name.rsplit_once('/').map_or(name, |(_, status)| status);
-        name.starts_with("workspace:") || projects::is_group(name) || status != "working" || self.fill.prefs.show_working || !open
+        status != "coordinator" && (name.starts_with("workspace:") || projects::is_group(name)
+            || status != "working" || self.fill.prefs.show_working || !open)
     }
 
     fn sidebar_thread_subtitle(
@@ -7306,6 +7320,10 @@ impl RootView {
                                 else { gpui::FontWeight::NORMAL })
                             .into_any_element(),
                     })
+                    .when(self.coordinated_project(key).is_some(), |line| line.child(
+                        div().id("thread-coordinator").debug_selector(|| format!("thread-coordinator-{}", key.0))
+                            .flex_shrink_0().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1]))
+                            .child(self.label("調整役"))))
                     .when(pinned, |line| line.child(div().id("thread-pinned").flex_shrink_0()
                         .debug_selector(|| format!("thread-pinned-{}", key.0))
                         .tooltip(crate::theme::tooltip("ピン留め"))
@@ -11341,6 +11359,9 @@ impl RootView {
                                     root.last_error = root.inspect_child_worktree(project.clone()).err();
                                     cx.notify();
                                 }))))
+                        .when_some(session.and_then(|session| self.coordinated_project(&ThreadKey::of(session))).cloned(), |controls, project| {
+                                controls.child(self.project_board_button("thread-project-board", project, theme, cx))
+                            })
                         .child(self.render_terminal_toggle(cx))
                         .child(self.render_right_panel_toggle(cx))
                         .when(can_interrupt || can_stop, |controls| controls.child(
@@ -13551,6 +13572,16 @@ impl Render for RootView {
                     this.notify_text_input(input, cx);
                     return;
                 }
+                if this.project_board.is_some() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if !event.is_held || matches!(stroke.as_str(), "tab" | "shift-tab" | "up" | "down" | "left" | "right") {
+                        this.project_board_key(&stroke, cx);
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.project_memory.is_some() && this.pending_confirm.is_none() {
                     let stroke = keystroke_label(&event.keystroke);
                     if this.project_memory_key(&stroke) {
@@ -13958,6 +13989,7 @@ impl Render for RootView {
             .child(self.render_workspace_editor(window, cx))
             .children(self.render_project_editor(window, cx))
             .children(self.render_project_memory(window, cx))
+            .children(self.render_project_board_dialog(window, cx))
             .child(self.render_sidebar_context(cx))
             .child(self.render_confirm(cx))
             .children(self.render_guest_dialog(theme, cx))

@@ -1138,7 +1138,7 @@ impl RootView {
         self.palette.cancelled = Some(cancelled.clone());
         self.palette.job = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
-            let Ok(Some((query, threads_only, sessions, now_ms, store, unread, home, shortcut_focus, lang, remote_threads))) = this.update(cx, |root, _| {
+            let Ok(Some((query, threads_only, sessions, now_ms, store, unread, home, shortcut_focus, lang, remote_threads, project_selected))) = this.update(cx, |root, _| {
                 if !root.palette.open || root.palette.generation != generation || root.refresh.revision != revision || root.unread.revision != unread_revision {
                     return None;
                 }
@@ -1148,6 +1148,7 @@ impl RootView {
                     root.owned_history_home().filter(|_| !root.palette.query.trim().is_empty()).map(Path::to_owned),
                     root.palette.shortcut_focus, root.fill.prefs.language,
                     crate::palette::remote_thread_items(root, &root.palette.query),
+                    root.displayed_project().is_some(),
                 ))
             }) else { return };
             let archived = home.is_some();
@@ -1155,9 +1156,10 @@ impl RootView {
             let (items, shortcuts, inputs) = worker.spawn(async move {
                 let mut items = crate::palette::collect_with_unread_state(&query, &sessions, now_ms, Some(&store), &unread, lang, |_| None);
                 items.extend(remote_threads.iter().cloned());
-                if threads_only {
-                    items.retain(|item| item.thread_key.is_some());
-                }
+                items.retain(|item| {
+                    (!threads_only || item.thread_key.is_some())
+                        && (project_selected || item.command.as_deref() != Some("agentProject.status"))
+                });
                 let shortcuts = shortcut_focus.map(keys::shortcut_labels);
                 (items, shortcuts, (query, sessions, store, unread, home, remote_threads))
             }).await;
@@ -1188,9 +1190,10 @@ impl RootView {
                     session_list::load_thread(&home, &session.id.0, None)
                 });
                 items.extend(remote_threads);
-                if threads_only {
-                    items.retain(|item| item.thread_key.is_some());
-                }
+                items.retain(|item| {
+                    (!threads_only || item.thread_key.is_some())
+                        && (project_selected || item.command.as_deref() != Some("agentProject.status"))
+                });
                 items
             }).await;
             let _ = this.update(cx, |root, cx| {
@@ -1555,8 +1558,12 @@ impl RootView {
         }
     }
 
+    pub(super) fn request_frame_refresh(&mut self) {
+        self.refresh.frame_started = None;
+    }
+
     pub(super) fn refresh_frame_periodically(&mut self, active: bool, cx: &mut Context<Self>) {
-        let interval = match (active, self.settings.open) {
+        let interval = match (active, self.settings.open || self.project_board.is_some()) {
             (true, true) => Duration::from_secs(2),
             (true, false) => Duration::from_secs(30),
             (false, _) => Duration::from_secs(60),

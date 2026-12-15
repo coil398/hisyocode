@@ -463,6 +463,13 @@ impl SidebarIndex {
                 }
             }
         }
+        let coordinators = membership.iter().filter_map(|(key, (group, _))| {
+            let project = projects::group_project_id(group)?;
+            let coordinator = request.agent_projects.board(&project)?.coordinator.as_ref()?;
+            let active = request.active_segments.get(key).unwrap_or(key);
+            (coordinator == key || coordinator == active || request.owned_aliases.get(active) == Some(coordinator))
+                .then(|| key.clone())
+        }).collect();
         let (mut sections, statuses) = RootView::grouped_sidebar_sections(
             &request.workspaces,
             &request.agent_projects,
@@ -471,6 +478,7 @@ impl SidebarIndex {
             &mut parents,
             &mut children,
             &own,
+            &coordinators,
             |group| (!project_pins.contains(group), request.project_order.iter()
                 .position(|id| id == group).unwrap_or(usize::MAX)),
         );

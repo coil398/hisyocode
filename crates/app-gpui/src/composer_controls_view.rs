@@ -1709,13 +1709,18 @@ impl RootView {
             .when(self.new_thread.remote.is_none() && !self.agent_projects.entries.is_empty(), |row| {
                 let project = self.new_thread.project.as_ref().and_then(|id| self.agent_projects.get(id));
                 let label = self.label("プロジェクト");
-                let name = project.map_or(label, |project| project.name.as_str());
+                let name = match project {
+                    Some(project) if self.new_thread.coordinator =>
+                        format!("{}・{}", project.name, self.label("調整役")),
+                    Some(project) => project.name.clone(),
+                    None => label.to_owned(),
+                };
                 row.child(div().relative().min_w_0().flex_shrink()
                     .child(crate::ui::button_shell("fresh-project", ButtonVariant::Ghost, false, true, theme)
                         .h(CONTROL_SM_H).px(SP_2).min_w_0().max_w(crate::theme::MENU_W_MIN)
                         .debug_selector(|| "fresh-project".into())
                         .tooltip(crate::theme::tooltip(label))
-                        .child(chip_label(name.to_owned()))
+                        .child(chip_label(name))
                         .child(icon(Icon::ChevronDown, SP_3, theme.fg[1]))
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.toggle_composer_menu(ComposerMenu::Project);
