@@ -172,6 +172,10 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "ワークスペースを追加" => "Add workspace",
         "プロジェクトを追加" => "Add project",
         "プロジェクトを編集" => "Edit project",
+        "スレッドを追加" => "Add threads",
+        "題名やフォルダ名で絞り込む" => "Filter by title or folder name",
+        "追加できるスレッドがありません" => "No threads to add",
+        "スレッドを追加できませんでした" => "Could not add threads",
         "担当とアカウント" => "Roles and accounts",
         "担当を追加" => "Add role",
         "既定のモデル" => "Default model",
@@ -1463,6 +1467,14 @@ fn app_control_label(ja: &str) -> &str {
     }
 }
 
+pub fn project_threads_added(lang: UiLanguage, count: usize) -> String {
+    match lang {
+        UiLanguage::Ja => format!("{count} 件を追加しました"),
+        UiLanguage::En if count == 1 => "Added 1 thread".into(),
+        UiLanguage::En => format!("Added {count} threads"),
+    }
+}
+
 pub fn queue_item_count(lang: UiLanguage, count: usize) -> String {
     match lang {
         UiLanguage::Ja => format!("{count} 件"),
@@ -1941,6 +1953,9 @@ mod tests {
 
     #[test]
     fn i18n_translates_major_menus_and_settings() {
+        assert_eq!(project_threads_added(Ja, 2), "2 件を追加しました");
+        assert_eq!(project_threads_added(En, 1), "Added 1 thread");
+        assert_eq!(project_threads_added(En, 2), "Added 2 threads");
         for sort in ThreadSort::ALL {
             assert!(ui_label(En, sort.label()).is_ascii(), "{}", sort.label());
         }
@@ -1949,6 +1964,10 @@ mod tests {
             ("設定…", "Settings…"),
             ("新規スレッド", "New thread"),
             ("タイトルを書き換える", "Rename thread"),
+            ("スレッドを追加", "Add threads"),
+            ("題名やフォルダ名で絞り込む", "Filter by title or folder name"),
+            ("追加できるスレッドがありません", "No threads to add"),
+            ("スレッドを追加できませんでした", "Could not add threads"),
             ("画面の表示言語を切り替える", "Change the display language"),
             ("毎回確認", "Ask every time"),
             ("編集は自動", "Auto edit"),

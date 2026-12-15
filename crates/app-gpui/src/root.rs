@@ -340,6 +340,8 @@ pub mod bench;
 mod app_update;
 #[path = "project_board.rs"]
 mod project_board;
+#[path = "project_thread_picker.rs"]
+mod project_thread_picker;
 #[path = "project_assignments.rs"]
 mod project_assignments;
 #[path = "project_memory.rs"]
@@ -850,6 +852,7 @@ pub struct RootView {
     project_memory: Option<project_memory::Dialog>,
     project_assignments: Option<project_assignments::Dialog>,
     project_board: Option<project_board::Dialog>,
+    project_thread_picker: Option<project_thread_picker::Dialog>,
     project_board_starts: BTreeSet<(hisyocode_core::work_split::UuidString, hisyocode_core::work_split::UuidString)>,
     project_memory_revision: u64,
     agent_projects: Arc<projects::Projects>,
@@ -1370,6 +1373,7 @@ impl RootView {
             project_memory: None,
             project_assignments: None,
             project_board: None,
+            project_thread_picker: None,
             project_board_starts: BTreeSet::new(),
             project_memory_revision: 0,
             agent_projects: Default::default(),
@@ -2990,6 +2994,7 @@ impl RootView {
         self.project_memory = None;
         self.project_assignments = None;
         self.project_board = None;
+        self.project_thread_picker = None;
         self.composer_menu = None;
         self.plugins.bookmarks_open = false;
         self.plugins.page_editing = None;
@@ -13589,6 +13594,21 @@ impl Render for RootView {
                     this.notify_text_input(input, cx);
                     return;
                 }
+                if this.project_thread_picker.is_some() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if this.project_thread_picker_key(&stroke, event.is_held, cx) {
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    } else if this.on_text_edit_key(&stroke, window, cx) {
+                        this.notify_text_input(input, cx);
+                    } else if input.is_some() && event.keystroke.key_char.as_deref()
+                        .is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.project_board.is_some() {
                     let stroke = keystroke_label(&event.keystroke);
                     if !event.is_held || matches!(stroke.as_str(), "tab" | "shift-tab" | "up" | "down" | "left" | "right") {
@@ -14008,6 +14028,7 @@ impl Render for RootView {
             .children(self.render_project_memory(window, cx))
             .children(self.render_project_assignments(window, cx))
             .children(self.render_project_board_dialog(window, cx))
+            .children(self.render_project_thread_picker(window, cx))
             .child(self.render_sidebar_context(cx))
             .child(self.render_confirm(cx))
             .children(self.render_guest_dialog(theme, cx))

@@ -56,6 +56,13 @@ impl Projects {
         (format!("{GROUP_PREFIX}{}", project.id), project.name.clone())
     }
 
+    pub(super) fn assigned_threads(&self) -> impl Iterator<Item = &ThreadKey> {
+        let projects: BTreeSet<_> = self.entries.iter().map(|project| &project.id).collect();
+        self.members.iter().filter_map(move |(key, member)| {
+            member.project.as_ref().filter(|id| projects.contains(*id)).map(|_| key)
+        })
+    }
+
     pub(super) fn project_of(&self, key: &ThreadKey) -> Option<&AgentProject> {
         self.get(self.members.get(key)?.project.as_ref()?)
     }
@@ -107,6 +114,9 @@ impl RootView {
             Ok(projects) => {
                 if self.project_board.as_ref().is_some_and(|dialog| projects.get(&dialog.project).is_none()) {
                     self.project_board = None;
+                }
+                if self.project_thread_picker.as_ref().is_some_and(|dialog| projects.get(&dialog.project).is_none()) {
+                    self.close_project_thread_picker();
                 }
                 self.agent_projects = Arc::new(projects);
             }
@@ -340,16 +350,29 @@ impl RootView {
     }
 
     pub(super) fn set_thread_project(&mut self, key: &ThreadKey, project: Option<UuidString>) -> Result<(), String> {
-        let keys = self.thread_project_keys(key);
+        self.set_threads_project(std::slice::from_ref(key), project)?;
+        self.sidebar_context = None;
+        self.thread_actions_open = false;
+        self.thread_submenu = None;
+        Ok(())
+    }
+
+    pub(super) fn set_threads_project(&mut self, threads: &[ThreadKey], project: Option<UuidString>) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let mut keys: Vec<_> = threads.iter().flat_map(|key| self.thread_project_keys(key)).collect();
+        keys.sort_unstable();
+        keys.dedup();
         agent_projects::set_projects(&self.refresh_home(), &keys, project.clone())?;
         for key in &keys {
             if let Some(launch) = self.fresh_launches.get_mut(key) { launch.project.clone_from(&project); }
         }
-        hisyocode_core::dlog::kv("agent_projects.membership", &[("thread", &key.0), ("keys", &keys.len().to_string())]);
+        hisyocode_core::dlog::kv("agent_projects.membership", &[
+            ("project", project.as_ref().map_or_else(String::new, ToString::to_string).as_str()),
+            ("threads", &threads.len().to_string()),
+            ("keys", &keys.len().to_string()),
+            ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+        ]);
         self.reload_agent_projects();
-        self.sidebar_context = None;
-        self.thread_actions_open = false;
-        self.thread_submenu = None;
         Ok(())
     }
 
@@ -536,6 +559,88 @@ mod tests {
         assert!(agent_projects::load(home.path(), &created.id).unwrap().is_some());
         click(cx, "confirm-yes");
         assert!(agent_projects::list(home.path()).unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn project_thread_picker_orders_available_threads_and_adds_two(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let project = agent_projects::create(
+            home.path(), "Release".into(), String::new(), String::new(),
+            vec![ProjectFolder { location: Location::Native, remote: None, path: "/work/release".into() }],
+        ).unwrap();
+        let other = agent_projects::create(home.path(), "Other".into(), String::new(), String::new(), vec![]).unwrap();
+        let (group, _) = Projects::group(&project);
+        let session = |id, title, folder, at| {
+            let mut session = super::super::tests::session(id, title, TurnStatus::Completed);
+            session.cwd = Some(PathBuf::from(folder));
+            session.updated_at = Some(at);
+            session
+        };
+        let newer = session("newer", "Newer", "/work/release/src", 2000);
+        let older = session("older", "Older", "/work/release", 1000);
+        let outside = session("outside", "Outside", "/work/release-other", 3000);
+        let assigned = session("assigned", "Assigned", "/work/release", 4000);
+        let archived = session("archived", "Archived", "/work/release", 5000);
+        let deleted = session("deleted", "Deleted", "/work/release", 6000);
+        let mut child = session("child", "Child", "/work/release", 7000);
+        child.parent = Some(newer.id.clone());
+        let (newer_key, outside_key, assigned_key) = (ThreadKey::of(&newer), ThreadKey::of(&outside), ThreadKey::of(&assigned));
+        agent_projects::set_project(home.path(), &assigned_key, Some(other.id.clone())).unwrap();
+        hisyocode_core::event_replay::append(home.path(), &hisyocode_core::agent::ThreadEvent {
+            thread_id: ThreadId("newer".into()),
+            seq: 1,
+            at_ms: 2000,
+            event: hisyocode_core::agent::AgentEvent::Started {
+                native_session_id: "native-newer".into(),
+                model: "model".into(),
+            },
+        }).unwrap();
+        let archived_key = ThreadKey::of(&archived);
+        let deleted_key = ThreadKey::of(&deleted);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![outside, older, assigned, archived, deleted, child, newer]);
+            root.refresh.home = Some(home.path().to_owned());
+            root.sidebar.store.threads.entry(archived_key).or_default().placement = threads::Placement::Archived { at: 5000 };
+            root.sidebar.store.threads.entry(deleted_key).or_default().placement = threads::Placement::Deleted { at: 6000 };
+            root.reload_agent_projects();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        draw(cx);
+        let heading = cx.debug_bounds(format!("section-{group}").leak()).unwrap().center();
+        cx.simulate_mouse_down(heading, gpui::MouseButton::Right, gpui::Modifiers::default());
+        click(cx, "project-add-threads-menu");
+        draw(cx);
+        let row = |cx: &mut gpui::VisualTestContext, id| cx.debug_bounds(id).unwrap();
+        assert!(row(cx, "project-thread-row-codex/newer").top() < row(cx, "project-thread-row-codex/older").top());
+        let outside_top = row(cx, "project-thread-row-codex/outside").top();
+        assert!(row(cx, "project-thread-row-codex/older").top() < outside_top);
+        for id in ["assigned", "archived", "deleted", "child"] {
+            assert!(cx.debug_bounds(format!("project-thread-row-codex/{id}").leak()).is_none());
+        }
+        click(cx, "project-thread-add");
+        assert_eq!(agent_projects::project_of(home.path(), &newer_key).unwrap(), None);
+        cx.simulate_keystrokes("enter tab space");
+        click(cx, "project-thread-query");
+        draw(cx);
+        view.read_with(cx, |root, _| assert_eq!(root.input_target(), Some(InputField::ProjectThreadQuery)));
+        cx.simulate_input("release-other");
+        draw(cx);
+        view.read_with(cx, |root, _| assert_eq!(root.project_thread_picker.as_ref().unwrap().query, "release-other"));
+        assert!(row(cx, "project-thread-row-codex/outside").top() < outside_top);
+        cx.simulate_keystrokes("down space tab tab enter");
+
+        for key in [newer_key, outside_key, ThreadKey("codex/native-newer".into())] {
+            assert_eq!(agent_projects::project_of(home.path(), &key).unwrap(), Some(project.id.clone()), "{key:?}");
+        }
+        assert_eq!(agent_projects::project_of(home.path(), &assigned_key).unwrap(), Some(other.id));
+        view.read_with(cx, |root, _| {
+            assert!(root.project_thread_picker.is_none());
+            assert_eq!(
+                root.sidebar.visible_toast().unwrap().message,
+                i18n::project_threads_added(root.fill.prefs.language, 2),
+            );
+        });
     }
 
     #[gpui::test]

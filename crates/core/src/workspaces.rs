@@ -169,6 +169,11 @@ pub fn same_folder(left: &str, right: &str, location: &Location) -> bool {
         .is_some_and(|(left, right)| left == right)
 }
 
+pub fn folder_contains(folder: &str, cwd: &str, location: &Location) -> bool {
+    path_parts(cwd, location).zip(path_parts(folder, location))
+        .is_some_and(|(cwd, folder)| cwd.starts_with(&folder))
+}
+
 fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),

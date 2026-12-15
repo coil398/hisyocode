@@ -453,7 +453,16 @@ impl RootView {
                                 .when_some(group.clone(), |menu, group| menu.child(self.group_mute_row(group, theme, cx)))
                                 .when_some(group.as_deref().and_then(projects::group_project_id), |menu, id| {
                                     let board = self.project_board_button("project-board-menu", id.clone(), theme, cx);
+                                    let add_project = id.clone();
                                     menu.child(crate::ui::compact_button(
+                                        "project-add-threads-menu", self.label("スレッドを追加"), crate::ui::ButtonVariant::Ghost, false, true, theme,
+                                    ).debug_selector(|| "project-add-threads-menu".into())
+                                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                            root.open_project_thread_picker(add_project.clone());
+                                            root.ensure_focus(cx).focus(window);
+                                            cx.notify();
+                                        })))
+                                        .child(crate::ui::compact_button(
                                         "project-memory-menu", self.label("記憶"), crate::ui::ButtonVariant::Ghost, false, true, theme,
                                     ).debug_selector(|| "project-memory-menu".into())
                                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {

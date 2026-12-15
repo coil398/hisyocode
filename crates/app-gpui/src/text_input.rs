@@ -384,6 +384,7 @@ pub(crate) enum InputField {
     ProjectMemory(super::project_memory::Field),
     ProjectRoleName(usize),
     ProjectRoleModelQuery,
+    ProjectThreadQuery,
     FileFilter,
     DiffSearch,
     CommitMessage,
@@ -1544,6 +1545,8 @@ impl RootView {
             } else {
                 self.hermes.editing
             }
+        } else if let Some(dialog) = &self.project_thread_picker {
+            dialog.input_target()
         } else if self.project_board.is_some() {
             None
         } else if let Some(dialog) = &self.project_assignments {
@@ -1892,6 +1895,7 @@ impl RootView {
             InputField::ProjectMemory(field) => self.project_memory.as_ref().map_or("", |dialog| dialog.text(field)),
             InputField::ProjectRoleName(index) => self.project_assignments.as_ref().map_or("", |dialog| dialog.name(index)),
             InputField::ProjectRoleModelQuery => self.project_assignments.as_ref().map_or("", |dialog| dialog.model_query()),
+            InputField::ProjectThreadQuery => self.project_thread_picker.as_ref().map_or("", |dialog| &dialog.query),
             InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
             InputField::Terminal => "",
         }
@@ -2051,6 +2055,11 @@ impl RootView {
     pub(super) fn reset_project_memory_input(&mut self) {
         self.reset_project_inputs(|field| matches!(field, InputField::ProjectMemory(_)));
         self.text_input.project_memory_scroll.set_offset(gpui::Point::default());
+        self.text_input.single_scroll.set_offset(gpui::Point::default());
+    }
+
+    pub(super) fn reset_project_thread_query(&mut self) {
+        self.reset_project_inputs(|field| field == InputField::ProjectThreadQuery);
         self.text_input.single_scroll.set_offset(gpui::Point::default());
     }
 
@@ -2320,6 +2329,9 @@ impl RootView {
             InputField::ProjectRoleModelQuery => {
                 if let Some(dialog) = &mut self.project_assignments { dialog.set_model_query(text); }
             }
+            InputField::ProjectThreadQuery => {
+                if let Some(dialog) = &mut self.project_thread_picker { dialog.set_query(text); }
+            }
             InputField::WorkspaceName => {
                 if let Some(editor) = &mut self.workspace_editor {
                     editor.draft.name = text;
@@ -2450,6 +2462,9 @@ impl RootView {
             }
             InputField::ProjectRoleModelQuery => {
                 if let Some(dialog) = &mut self.project_assignments { dialog.focus_model_query(); }
+            }
+            InputField::ProjectThreadQuery => {
+                if let Some(dialog) = &mut self.project_thread_picker { dialog.focus_query(); }
             }
             InputField::ProjectMemory(field) => {
                 if let Some(dialog) = &mut self.project_memory { dialog.focus_field(field); }
