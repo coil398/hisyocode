@@ -886,7 +886,14 @@ mod tests {
             assert_eq!(control.windows(&|| true).err(), Some(PAUSED));
             assert_eq!(worker.join().unwrap().err(), Some(INTERRUPTED));
         });
-        assert_eq!(control.history()[0].error, Some(INTERRUPTED));
+        assert_eq!(
+            control
+                .history()
+                .iter()
+                .filter(|entry| entry.error == Some(INTERRUPTED))
+                .count(),
+            1
+        );
         assert!(fixture(home.path(), None).0.preferences().paused);
         control.set_paused(false).unwrap();
         assert!(!control.preferences().paused);
