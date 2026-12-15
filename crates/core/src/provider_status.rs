@@ -109,6 +109,30 @@ pub fn probe(kind: ProviderLogin, location: &Location) -> ProviderStatus {
     probe_provider(provider, location)
 }
 
+pub fn logout(kind: ProviderLogin, location: &Location) -> Result<(), String> {
+    let started = Instant::now();
+    let mut command = provider_login::logout_cmd(kind);
+    let result = (|| {
+        if matches!(location, Location::Wsl { .. }) {
+            command.program = command.official_name.into();
+        }
+        if matches!(location, Location::Native) && !provider_login::available(&command) {
+            return Err(format!("{} がありません", command.official_name));
+        }
+        match run_in_captured(location, &command.program, &command.args.iter().map(String::as_str).collect::<Vec<_>>(), None) {
+            Some(output) if output.success => Ok(()),
+            _ => Err("ログアウトできませんでした".into()),
+        }
+    })();
+    crate::dlog::kv("provider.logout", &[
+        ("provider", command.official_name),
+        ("location", &format!("{location:?}")),
+        ("result", if result.is_ok() { "ok" } else { "error" }),
+        ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+    ]);
+    result
+}
+
 fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStatus {
     let mut command = provider_login::login_cmd(provider.kind);
     if matches!(location, Location::Wsl { .. }) {
@@ -747,6 +771,17 @@ fn clean_version(raw: &str) -> Option<String> {
 }
 
 pub fn parse_auth(kind: ProviderLogin, raw: &str, success: bool) -> AuthState {
+    if kind == ProviderLogin::OpenCode && success {
+        let cleaned = strip_ansi(raw).to_ascii_lowercase();
+        if cleaned.trim().is_empty() || cleaned.contains("no credentials")
+            || cleaned.lines().any(|line| {
+                let words = line.split_whitespace().collect::<Vec<_>>();
+                words.windows(2).any(|pair| pair == ["0", "credentials"])
+            })
+        {
+            return AuthState::Unauthenticated;
+        }
+    }
     let text = raw.to_ascii_lowercase();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
         for key in ["loggedIn", "isLoggedIn", "authenticated", "is_logged_in", "logged_in"] {
@@ -823,6 +858,36 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn logout_executes_the_cli_and_reports_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "HISYOCODE_LOGOUT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("hisyocode-logout-test-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let cli = dir.join("claude");
+            std::fs::write(&cli, "#!/bin/sh\n[ \"$*\" = 'auth logout' ] || exit 9\nexit 0\n").unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let output = crate::sys::cmd(std::env::current_exe().unwrap())
+                .args(["--exact", concat!(module_path!(), "::logout_executes_the_cli_and_reports_failures").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::"))])
+                .env(CHILD, "1")
+                .env("HISYOCODE_CLAUDE", &cli)
+                .env("PATH", &dir)
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        assert_eq!(logout(ProviderLogin::Claude, &Location::Native), Ok(()));
+        let cli = PathBuf::from(std::env::var_os("HISYOCODE_CLAUDE").unwrap());
+        std::fs::write(&cli, "#!/bin/sh\n[ \"$*\" = 'auth logout' ] || exit 9\nexit 4\n").unwrap();
+        assert_eq!(logout(ProviderLogin::Claude, &Location::Native), Err("ログアウトできませんでした".into()));
+        std::env::set_var("HISYOCODE_CLAUDE", "/missing/hisyocode-logout-cli");
+        assert_eq!(logout(ProviderLogin::Claude, &Location::Native), Err("claude がありません".into()));
+    }
+
     #[test]
     fn claude_launch_uses_a_fresh_authenticated_profile() {
         let directory = tempfile::tempdir().unwrap();
@@ -895,6 +960,16 @@ mod tests {
             parse_auth(ProviderLogin::Claude, "unexpected output", true),
             AuthState::Unknown
         );
+    }
+
+    #[test]
+    fn parses_opencode_auth_list_credentials() {
+        let empty = "┌  Credentials ~/.local/share/opencode/auth.json\n│\n└  0 credentials";
+        let ansi_empty = "\x1b[32m┌  Credentials ~/.local/share/opencode/auth.json\x1b[0m\n│\n└  0 credentials";
+        let authenticated = "┌  Credentials ~/.local/share/opencode/auth.json\n│\n●  OpenAI api\n│\n└  1 credential";
+        assert_eq!(parse_auth(ProviderLogin::OpenCode, empty, true), AuthState::Unauthenticated);
+        assert_eq!(parse_auth(ProviderLogin::OpenCode, ansi_empty, true), AuthState::Unauthenticated);
+        assert_eq!(parse_auth(ProviderLogin::OpenCode, authenticated, true), AuthState::Authenticated);
     }
 
     #[test]

@@ -79,6 +79,28 @@ pub fn login_cmd(kind: ProviderLogin) -> LoginCmd {
     }
 }
 
+pub fn logout_cmd(kind: ProviderLogin) -> LoginCmd {
+    let (env, program, args, label): (&str, &str, &[&str], &str) = match kind {
+        ProviderLogin::Claude => ("HISYOCODE_CLAUDE", "claude", &["auth", "logout"], "Claude のログアウト"),
+        ProviderLogin::Codex => ("HISYOCODE_CODEX", "codex", &["logout"], "Codex のログアウト"),
+        ProviderLogin::OpenCode => ("HISYOCODE_OPENCODE", "opencode", &["auth", "logout"], "OpenCode のログアウト"),
+        ProviderLogin::Agy => ("HISYOCODE_AGY", "agy", &["logout"], "Antigravity のログアウト"),
+        ProviderLogin::Grok => ("HISYOCODE_GROK", "grok", &["logout"], "Grok のログアウト"),
+        ProviderLogin::Cursor => ("HISYOCODE_CURSOR", "cursor-agent", &["logout"], "Cursor のログアウト"),
+        ProviderLogin::Devin => ("HISYOCODE_DEVIN", "devin", &["auth", "logout"], "Devin のログアウト"),
+    };
+    LoginCmd {
+        program: bin(env, program),
+        args: args.iter().map(|arg| (*arg).into()).collect(),
+        official_name: program,
+        label,
+    }
+}
+
+pub fn logout_interactive(kind: ProviderLogin) -> bool {
+    matches!(kind, ProviderLogin::OpenCode)
+}
+
 #[derive(Clone, Copy)]
 pub enum AccountAction {
     Login,
@@ -133,6 +155,18 @@ pub fn account_launch(
 
 pub fn available(cmd: &LoginCmd) -> bool {
     program_path(&cmd.program).is_some()
+}
+
+pub fn native_launch(cmd: &LoginCmd, cwd: std::path::PathBuf) -> Result<location::LaunchSpec, String> {
+    #[cfg(windows)]
+    if let Some((node, mut args)) = native_cli(&cmd.program) {
+        args.extend(cmd.args.iter().cloned());
+        return Ok(location::LaunchSpec { program: node.to_string_lossy().into_owned(), args, cwd: Some(cwd), env: Vec::new() });
+    }
+    if !available(cmd) {
+        return Err(format!("{} がありません", cmd.official_name));
+    }
+    Ok(location::LaunchSpec { program: cmd.program.clone(), args: cmd.args.clone(), cwd: Some(cwd), env: Vec::new() })
 }
 
 /// WSL 用のログイン端末起動引数。
@@ -286,6 +320,31 @@ mod tests {
             assert_eq!(login_cmd(kind).args, args);
         }
         assert_eq!(from_name("Antigravity"), Some(ProviderLogin::Agy));
+    }
+
+    #[test]
+    fn every_provider_uses_its_official_logout_command() {
+        for (kind, args, label) in [
+            (ProviderLogin::Claude, vec!["auth", "logout"], "Claude のログアウト"),
+            (ProviderLogin::Codex, vec!["logout"], "Codex のログアウト"),
+            (ProviderLogin::OpenCode, vec!["auth", "logout"], "OpenCode のログアウト"),
+            (ProviderLogin::Agy, vec!["logout"], "Antigravity のログアウト"),
+            (ProviderLogin::Grok, vec!["logout"], "Grok のログアウト"),
+            (ProviderLogin::Cursor, vec!["logout"], "Cursor のログアウト"),
+            (ProviderLogin::Devin, vec!["auth", "logout"], "Devin のログアウト"),
+        ] {
+            let cmd = logout_cmd(kind);
+            assert_eq!(cmd.args, args);
+            assert_eq!(cmd.label, label);
+        }
+    }
+
+    #[test]
+    fn only_opencode_logout_is_interactive() {
+        for kind in [ProviderLogin::Claude, ProviderLogin::Codex, ProviderLogin::Agy, ProviderLogin::Grok, ProviderLogin::Cursor, ProviderLogin::Devin] {
+            assert!(!logout_interactive(kind));
+        }
+        assert!(logout_interactive(ProviderLogin::OpenCode));
     }
 
     #[test]

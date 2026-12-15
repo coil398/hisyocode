@@ -1062,6 +1062,7 @@ impl RootView {
         let update = self.drain_terminal_updates(|text| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         });
+        self.drain_provider_logout_reprobes(cx);
         if !self.desktop_services || self.unread.focused || !self.visible_tab_ids().is_empty() {
             self.request_terminal_frames();
         }
@@ -1191,10 +1192,12 @@ impl RootView {
                 let pending = self.pending_login.as_ref().is_some_and(|pending| pending.terminal.id == id);
                 let account_finished = matches!(&message.event, Event::Exited(_) | Event::Closed(_))
                     && self.settings.account_login_finished(id);
+                let logout_finished = matches!(&message.event, Event::Exited(_) | Event::Closed(_))
+                    && self.settings.provider_logout_finished(id);
                 match message.event {
                     Event::Exited(0) => {
                         if !self.login_terminals.values().any(|terminal| terminal.id == id) {
-                            return account_finished.into();
+                            return (account_finished || logout_finished).into();
                         }
                         let was_active = self.active_login_terminal.as_ref().is_some_and(|key| {
                             self.login_terminals.get(key).is_some_and(|terminal| terminal.id == id)
@@ -1237,12 +1240,22 @@ impl RootView {
                         }
                     }
                     Event::StartFailed(error) if pending => {
+                        let logout = self.settings.provider_logout_discard(id);
                         let pending = self.pending_login.take().expect("matching login");
                         if self.focus == Focus::LoginTerminal {
                             self.focus = pending.previous_focus;
                         }
-                        self.fill.announce_error(error.lines().next().unwrap_or(&error));
-                        self.last_error = Some(error);
+                        let logout_key = logout.and_then(|(kind, location)| {
+                            hisyocode_core::provider_status::providers()
+                                .find(|(_, provider)| *provider == kind)
+                                .map(|(display_name, _)| crate::root::provider_updates::terminal_key(display_name, &location))
+                        });
+                        if let Some(key) = logout_key {
+                            self.settings.provider_logout_errors.insert(key, error);
+                        } else {
+                            self.fill.announce_error(error.lines().next().unwrap_or(&error));
+                            self.last_error = Some(error);
+                        }
                     }
                     Event::Frame(frame) if visible => {
                         let terminal = self.active_login_terminal_mut().expect("visible login");
@@ -1266,7 +1279,7 @@ impl RootView {
                     }
                     Event::Error(error) if visible => self.last_error = Some(error),
                     Event::Excerpt(result) if visible => return self.finish_terminal_excerpt(result).into(),
-                    _ => return account_finished.into(),
+                    _ => return (account_finished || logout_finished).into(),
                 }
                 TerminalUpdate::Root
             }
@@ -3910,6 +3923,34 @@ esac
         }
         assert!(root.last_error.is_none());
         assert_eq!(root.active_login_terminal.as_deref(), Some("login:replacement"));
+    }
+
+    #[test]
+    fn provider_logout_start_failed_records_row_error_without_overwriting_shared_error() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut root = RootView::new();
+        root.last_error = Some("existing error".into());
+        let (entered, started) = mpsc::channel();
+        let (release, unblock) = mpsc::channel();
+        root.start_login_worker(move || {
+            entered.send(()).unwrap();
+            unblock.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err("logout start failed".into())
+        }).unwrap();
+        let id = root.pending_login.as_ref().unwrap().terminal.id;
+        root.settings.provider_logout_terminals.insert(id, (
+            hisyocode_core::provider_login::ProviderLogin::OpenCode,
+            hisyocode_core::agent::location::Location::Native,
+        ));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        let message = root.terminal_workers.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(message.event, Event::StartFailed(_)));
+        assert_eq!(root.apply_terminal_update(message, |_| {}), TerminalUpdate::Root);
+        assert_eq!(root.last_error.as_deref(), Some("existing error"));
+        assert_eq!(root.settings.provider_logout_errors.get("update:opencode:native").map(String::as_str), Some("logout start failed"));
     }
 
     #[test]

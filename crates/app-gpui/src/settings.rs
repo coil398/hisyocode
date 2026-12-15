@@ -183,6 +183,12 @@ pub struct Settings {
     pub(super) account_logins: BTreeMap<usize, crate::root::provider_accounts::AccountId>,
     pub provider_status_loading: usize,
     pub(crate) provider_updates: BTreeMap<String, crate::root::provider_updates::UpdateRow>,
+    pub(crate) provider_logging_out: BTreeMap<String, usize>,
+    pub(super) provider_logout_terminals: BTreeMap<usize, (hisyocode_core::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)>,
+    pub(super) provider_logout_reprobes: Vec<(hisyocode_core::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)>,
+    pub(crate) provider_status_seq: u64,
+    pub(crate) provider_status_applied_seq: BTreeMap<String, u64>,
+    pub(crate) provider_logout_errors: BTreeMap<String, String>,
     pub(crate) provider_update_batch: Option<crate::root::provider_updates::UpdateBatch>,
     pub(crate) provider_checked: Option<std::time::Instant>,
     pub provider_status_loaded: bool,
@@ -218,6 +224,24 @@ impl Drop for Settings {
 }
 
 impl Settings {
+    pub(super) fn next_provider_status_seq(&mut self) -> u64 {
+        self.provider_status_seq += 1;
+        self.provider_status_seq
+    }
+
+    pub(super) fn provider_logout_finished(&mut self, terminal: usize) -> bool {
+        if let Some(item) = self.provider_logout_terminals.remove(&terminal) {
+            self.provider_logout_reprobes.push(item);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn provider_logout_discard(&mut self, terminal: usize) -> Option<(hisyocode_core::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)> {
+        self.provider_logout_terminals.remove(&terminal)
+    }
+
     pub fn new() -> Self {
         Self::with_pairing_file(default_pairing_file())
     }
@@ -301,6 +325,12 @@ impl Settings {
             account_logins: BTreeMap::new(),
             provider_status_loading: 0,
             provider_updates: BTreeMap::new(),
+            provider_logging_out: BTreeMap::new(),
+            provider_logout_terminals: BTreeMap::new(),
+            provider_logout_reprobes: Vec::new(),
+            provider_status_seq: 0,
+            provider_status_applied_seq: BTreeMap::new(),
+            provider_logout_errors: BTreeMap::new(),
             provider_update_batch: None,
             provider_checked: None,
             provider_status_loaded: false,
@@ -1297,7 +1327,7 @@ fn load_theme_pref(path: &Path) -> (ThemeMode, ThemePreset) {
         .unwrap_or((ThemeMode::Dark, ThemePreset::Default))
 }
 
-fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus) -> (String, bool) {
+fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus) -> (String, bool, bool) {
     let label = match status.installed {
         Some(false) => "",
         _ => match status.auth {
@@ -1306,7 +1336,9 @@ fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus
             hisyocode_core::provider_status::AuthState::Unknown => "",
         },
     };
-    (label.into(), status.installed != Some(false) && status.auth != hisyocode_core::provider_status::AuthState::Authenticated)
+    let show_login = status.installed != Some(false) && status.auth != hisyocode_core::provider_status::AuthState::Authenticated;
+    let show_logout = status.installed == Some(true) && status.auth != hisyocode_core::provider_status::AuthState::Unauthenticated;
+    (label.into(), show_login, show_logout)
 }
 
 fn save_theme_pref(path: &Path, mode: ThemeMode, preset: ThemePreset) -> Result<(), String> {
@@ -2682,11 +2714,17 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 let location = location.clone();
                 let location_text = crate::live::location_label(&location);
                 let provider = name.to_ascii_lowercase();
+                let login_provider = provider.clone();
+                let login_location = location.clone();
+                let logout_provider = provider.clone();
+                let logout_location = location.clone();
                 let key = terminal_key(name, &location);
+                let logout_error_key = key.clone();
                 let update = settings.provider_updates.get(&key);
-                let (status_text, show_login) = status.as_ref().map_or_else(
-                    || ("確認中…".to_owned(), false), provider_status_view,
+                let (status_text, show_login, show_logout) = status.as_ref().map_or_else(
+                    || ("確認中…".to_owned(), false, false), provider_status_view,
                 );
+                let logging_out = settings.provider_logging_out.get(&key).copied().unwrap_or(0) > 0;
                 let version = status.as_ref().and_then(|status| status.version.as_deref());
                 let latest = update.and_then(|row| row.latest.as_deref())
                     .filter(|latest| version.is_some_and(|installed| is_newer(latest, installed)));
@@ -2757,7 +2795,16 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             .when(show_login, |row| row.child(
                                 control_button(format!("provider-login-{provider}-{location_text}"), ui_label(lang, "ログイン"), false, theme)
                                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                                        root.last_error = root.login_provider_at(&provider, location.clone(), cx).err();
+                                        root.last_error = root.login_provider_at(&login_provider, login_location.clone(), cx).err();
+                                        cx.notify();
+                                    })),
+                            ))
+                            .when(show_logout, |row| row.child(
+                                control_button(format!("provider-logout-{provider}-{location_text}"), ui_label(lang, if logging_out { "ログアウト中…" } else { "ログアウト" }), false, theme)
+                                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                    if let Err(error) = root.logout_provider_at(&logout_provider, logout_location.clone(), cx) {
+                                        root.settings.provider_logout_errors.insert(logout_error_key.clone(), error);
+                                    }
                                         cx.notify();
                                     })),
                             )),
@@ -2766,6 +2813,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .children(accounts)
                     .when_some(update.and_then(|row| row.error.as_deref()), |row, error| {
                         row.child(div().pb_2().text_color(rgb(theme.danger)).child(error.to_owned()))
+                    })
+                    .when_some(settings.provider_logout_errors.get(&key), |row, error| {
+                        row.child(div().pb_2().text_color(rgb(theme.danger)).child(format_error(lang, error)))
                     })
             }))}));
             div()
@@ -5236,13 +5286,39 @@ mod tests {
             auth: hisyocode_core::provider_status::AuthState::Unknown,
             message: "ログイン状態を確認する公式コマンドがありません".into(),
         };
-        let (label, show_login) = provider_status_view(&status);
+        let (label, show_login, show_logout) = provider_status_view(&status);
         assert!(label.is_empty());
         assert!(show_login);
+        assert!(show_logout);
+        let authenticated = hisyocode_core::provider_status::ProviderStatus { auth: hisyocode_core::provider_status::AuthState::Authenticated, ..status.clone() };
+        let (label, show_login, show_logout) = provider_status_view(&authenticated);
+        assert_eq!(label, "ログイン中");
+        assert!(!show_login);
+        assert!(show_logout);
+        let unauthenticated = hisyocode_core::provider_status::ProviderStatus { auth: hisyocode_core::provider_status::AuthState::Unauthenticated, ..status.clone() };
+        let (label, show_login, show_logout) = provider_status_view(&unauthenticated);
+        assert_eq!(label, "未ログイン");
+        assert!(show_login);
+        assert!(!show_logout);
         let installed = hisyocode_core::provider_status::ProviderStatus { installed: Some(false), ..status };
-        let (label, show_login) = provider_status_view(&installed);
+        let (label, show_login, show_logout) = provider_status_view(&installed);
         assert!(label.is_empty());
         assert!(!show_login);
+        assert!(!show_logout);
+        let unknown_install = hisyocode_core::provider_status::ProviderStatus { installed: None, auth: hisyocode_core::provider_status::AuthState::Unknown, ..installed };
+        let (_, show_login, show_logout) = provider_status_view(&unknown_install);
+        assert!(show_login);
+        assert!(!show_logout);
+    }
+
+    #[test]
+    fn provider_logout_finished_queues_reprobe() {
+        let mut settings = Settings::new();
+        let location = hisyocode_core::agent::location::Location::Native;
+        settings.provider_logout_terminals.insert(7, (hisyocode_core::provider_login::ProviderLogin::OpenCode, location.clone()));
+        assert!(settings.provider_logout_finished(7));
+        assert_eq!(settings.provider_logout_reprobes, vec![(hisyocode_core::provider_login::ProviderLogin::OpenCode, location)]);
+        assert!(!settings.provider_logout_finished(7));
     }
 
     #[test]
