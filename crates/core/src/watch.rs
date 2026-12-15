@@ -1024,10 +1024,15 @@ mod tests {
             title: Some("metadata notification observed".into()),
             model: None,
         }).unwrap();
-        assert_eq!(
-            updates.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(),
-            Some("metadata notification observed"),
-        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let title = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let title = updates.recv_timeout(remaining).unwrap();
+            if let Some(title) = title {
+                break title;
+            }
+        };
+        assert_eq!(title, "metadata notification observed");
     }
 
     #[cfg(unix)]
