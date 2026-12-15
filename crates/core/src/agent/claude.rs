@@ -607,6 +607,14 @@ impl Live for ClaudeLive {
         self.request_control(json!({"subtype": "mcp_reconnect", "serverName": name}), Duration::from_secs(60), None).map(|_| ())
     }
 
+    fn authenticate_mcp(&self, name: &str) -> Result<Option<String>, AgentError> {
+        let response = self.request_control(
+            json!({"subtype": "mcp_authenticate", "serverName": name}),
+            Duration::from_secs(60), None,
+        )?;
+        Ok(response["authUrl"].as_str().map(str::to_owned))
+    }
+
     fn process_ids(&self) -> Option<(u32, Option<u32>)> {
         Some(self.proc.process_ids())
     }

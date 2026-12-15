@@ -627,6 +627,10 @@ impl Supervisor {
         self.running(thread)?.reconnect_mcp(name)
     }
 
+    pub fn authenticate_mcp(&self, thread: &ThreadId, name: &str) -> Result<Option<String>, AgentError> {
+        self.running(thread)?.authenticate_mcp(name)
+    }
+
     pub fn compact(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
         self.running(thread_id)?.compact()
     }

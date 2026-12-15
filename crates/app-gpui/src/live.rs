@@ -94,6 +94,9 @@ pub trait AgentClient: Send + Sync {
     fn reconnect_mcp(&self, _thread: &ThreadId, _name: &str) -> Result<(), String> {
         Err(hisyocode_core::agent::AgentError::Unsupported { op: "mcp reconnect".into() }.to_string())
     }
+    fn authenticate_mcp(&self, _thread: &ThreadId, _name: &str) -> Result<Option<String>, String> {
+        Err(hisyocode_core::agent::AgentError::Unsupported { op: "mcp authenticate".into() }.to_string())
+    }
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn compact_after_cache_expiry(&self, thread_id: &ThreadId, idle_cutoff_ms: u64) -> Result<Option<u64>, String>;
     fn wait_for_cache_compaction(&self, thread: &ThreadId, cursor: u64) -> Result<&'static str, String>;
@@ -220,6 +223,10 @@ impl AgentClient for LocalAgent {
 
     fn reconnect_mcp(&self, thread: &ThreadId, name: &str) -> Result<(), String> {
         self.supervisor.reconnect_mcp(thread, name).map_err(|err| err.to_string())
+    }
+
+    fn authenticate_mcp(&self, thread: &ThreadId, name: &str) -> Result<Option<String>, String> {
+        self.supervisor.authenticate_mcp(thread, name).map_err(|err| err.to_string())
     }
 
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String> {

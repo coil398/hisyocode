@@ -693,6 +693,10 @@ pub trait Live: Send + Sync {
     fn reconnect_mcp(&self, _name: &str) -> Result<(), AgentError> {
         Err(AgentError::Unsupported { op: "mcp reconnect".into() })
     }
+    /// Returns the login URL to open in a browser, or `None` when no URL is needed.
+    fn authenticate_mcp(&self, _name: &str) -> Result<Option<String>, AgentError> {
+        Err(AgentError::Unsupported { op: "mcp authenticate".into() })
+    }
 
     /// The owned child PID and, for a WSL launch, its Linux PID once available.
     fn process_ids(&self) -> Option<(u32, Option<u32>)> { None }

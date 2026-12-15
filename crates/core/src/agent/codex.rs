@@ -228,6 +228,14 @@ impl Live for CodexLive {
         Ok(())
     }
 
+    fn authenticate_mcp(&self, name: &str) -> Result<Option<String>, AgentError> {
+        let thread = self.thread_id()?;
+        let response = self.rpc.request(
+            "mcpServer/oauth/login", json!({"name": name, "threadId": thread}), THREAD_TIMEOUT,
+        ).map_err(map_rpc)?;
+        Ok(response["authorizationUrl"].as_str().map(str::to_owned))
+    }
+
     fn process_ids(&self) -> Option<(u32, Option<u32>)> {
         Some(self.rpc.process_ids())
     }
