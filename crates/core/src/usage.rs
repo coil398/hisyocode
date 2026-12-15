@@ -675,6 +675,7 @@ pub fn plan_label(plan: &str) -> Option<&'static str> {
         "prolite" => "Pro Lite",
         "promax" => "Pro Max",
         "max" => "Max",
+        "ultra" => "Ultra",
         "team" => "Team",
         "business" => "Business",
         "enterprise" => "Enterprise",

@@ -146,6 +146,8 @@ struct LiveState {
     account_label: String,
     account_is_default: bool,
     account_host: Option<PathBuf>,
+    plan_name: Option<String>,
+    plan_requested: bool,
     auth_failed: bool,
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
@@ -1105,6 +1107,8 @@ fn start_live(
         account_label: params.account_profile.clone().unwrap_or_else(|| "既定のアカウント".into()),
         account_is_default: params.account_profile.is_none(),
         account_host,
+        plan_name: None,
+        plan_requested: false,
         auth_failed: false,
         native_id: None,
         pending: HashMap::new(),
@@ -1641,6 +1645,9 @@ fn handle_line(
             }
         }
         "control_response" => {
+            if handle_account_response(value, state) {
+                return;
+            }
             if handle_usage_response(value, state, events) {
                 return;
             }
@@ -2524,9 +2531,27 @@ fn map_stream_event(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped {
 }
 
 const USAGE_REQUEST_PREFIX: &str = "hisyocode-usage-";
+const ACCOUNT_REQUEST_PREFIX: &str = "hisyocode-account-";
 
-/// ターン完了後に使用量を問い合わせる。応答は `handle_usage_response` が受ける。
+/// ターン完了後、最初にプラン名を問い合わせてから使用量を取得する。
 fn request_usage(proc: &Arc<ChildProc>, state: &Arc<Mutex<LiveState>>) {
+    let account_request = {
+        let mut st = lock(state);
+        if st.plan_requested {
+            None
+        } else {
+            st.plan_requested = true;
+            let n = st.next_control.fetch_add(1, Ordering::Relaxed);
+            Some(json!({
+                "type": "control_request",
+                "request_id": format!("{ACCOUNT_REQUEST_PREFIX}{n}"),
+                "request": {"subtype": "initialize"},
+            }))
+        }
+    };
+    if let Some(command) = account_request {
+        let _ = write_json(proc, &command);
+    }
     let n = lock(state).next_control.fetch_add(1, Ordering::Relaxed);
     let command = json!({
         "type": "control_request",
@@ -2534,6 +2559,31 @@ fn request_usage(proc: &Arc<ChildProc>, state: &Arc<Mutex<LiveState>>) {
         "request": {"subtype": "get_usage", "skip_behaviors": true},
     });
     let _ = write_json(proc, &command);
+}
+
+/// subscription_type は Max と Ultra を区別しないため、initialize の製品名で表示を補う。
+fn handle_account_response(value: &Value, state: &Arc<Mutex<LiveState>>) -> bool {
+    let is_account = value
+        .pointer("/response/request_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with(ACCOUNT_REQUEST_PREFIX));
+    if !is_account {
+        return false;
+    }
+    if value.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
+        return true;
+    }
+    let Some(name) = value
+        .pointer("/response/response/account/subscriptionType")
+        .and_then(Value::as_str)
+    else {
+        return true;
+    };
+    let name = name.strip_prefix("Claude ").unwrap_or(name);
+    if crate::usage::plan_label(name).is_some() {
+        lock(state).plan_name = Some(name.to_string());
+    }
+    true
 }
 
 /// `get_usage` の応答なら使用量を流して true を返す。それ以外は false。
@@ -2574,11 +2624,13 @@ fn handle_usage_response(value: &Value, state: &Arc<Mutex<LiveState>>, events: &
     if windows.is_empty() {
         return true;
     }
-    let plan = response
-        .get("subscription_type")
-        .and_then(Value::as_str)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string);
+    let plan = lock(state).plan_name.clone().or_else(|| {
+        response
+            .get("subscription_type")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+    });
     let _ = events.send(AgentEvent::RateLimits {
         snapshot: RateLimitSnapshot { windows, plan },
     });
@@ -3086,6 +3138,8 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         account_label: "既定のアカウント".into(),
         account_is_default: true,
         account_host: None,
+        plan_name: None,
+        plan_requested: false,
         auth_failed: false,
         native_id: None,
         pending: HashMap::new(),
@@ -3160,6 +3214,9 @@ fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<Age
             }
         }
         "control_response" => {
+            if handle_account_response(value, state) {
+                return;
+            }
             handle_usage_response(value, state, events);
         }
         "control_request" | "keep_alive" => {}
@@ -3757,6 +3814,28 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         }
         assert_eq!(lock(&state).model_scoped_limits.len(), 1);
         assert_eq!(lock(&state).unknown.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn account_response_labels_ultra_usage_plan() {
+        let (_, state) = replay("");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let account = json!({"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-account-1","response":{"account":{"subscriptionType":"Claude Ultra"}}}});
+        let usage = json!({"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-usage-2","response":{
+            "subscription_type":"max",
+            "rate_limits":{"seven_day":{"utilization":42}}
+        }}});
+        replay_line(&account, &state, &tx);
+        replay_line(&usage, &state, &tx);
+        drop(tx);
+        let events: Vec<AgentEvent> = rx.iter().collect();
+        match events.as_slice() {
+            [AgentEvent::RateLimits { snapshot }] => {
+                assert_eq!(snapshot.plan.as_deref(), Some("Ultra"));
+                assert_eq!(crate::usage::plan_label(snapshot.plan.as_deref().unwrap()), Some("Ultra"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -4465,7 +4544,7 @@ for line in sys.stdin:
         recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::TurnCompleted { .. }));
         assert_eq!(live.native_session_id().as_deref(), Some("slow-1"));
         let sent: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| v["request"]["subtype"] != "get_usage").collect();
+            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize"))).collect();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["type"], "user");
         let _ = live.stop();
@@ -4521,7 +4600,7 @@ with open(sys.argv[1], "w") as log:
     for line in sys.stdin:
         message = json.loads(line)
         is_control = message["type"] == "control_request"
-        if is_control and message["request"]["subtype"] == "get_usage":
+        if is_control and message["request"]["subtype"] in ("get_usage", "initialize"):
             continue
         log.write(line)
         log.flush()
@@ -4901,7 +4980,7 @@ with open(sys.argv[1], "w") as log:
             )
         });
         let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| v["request"]["subtype"] != "get_usage").collect();
+            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize"))).collect();
         assert_eq!(wire[2]["request"], json!({"subtype":"set_permission_mode","mode":"acceptEdits"}));
         assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
         assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":true,"autoCompactEnabled":false}}));
@@ -4929,7 +5008,7 @@ with open(sys.argv[1], "w") as log:
                     }
                     value
                 })
-                .filter(|v: &Value| v["request"]["subtype"] != "get_usage").collect();
+                .filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize"))).collect();
             if wire.iter().any(|line| *line == user_message("unchanged")) || std::time::Instant::now() >= deadline {
                 break wire;
             }
@@ -4966,7 +5045,7 @@ with open(sys.argv[1], "w") as log:
     for line in sys.stdin:
         message = json.loads(line)
         request = message.get("request", {})
-        if request.get("subtype") != "get_usage":
+        if request.get("subtype") not in ("get_usage", "initialize"):
             log.write(line)
             log.flush()
         if message["type"] == "control_request":
@@ -5149,7 +5228,7 @@ with open(sys.argv[1], "w") as log:
         elif message["type"] == "control_request":
             request = message["request"]
             subtype = request["subtype"]
-            if subtype == "get_usage":
+            if subtype in ("get_usage", "initialize"):
                 continue
             log.write(json.dumps(request) + "\n")
             log.flush()
