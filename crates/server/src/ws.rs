@@ -3784,6 +3784,7 @@ mod tests {
     #[test]
     fn http_mcp_read_token_lists_and_rejects_write() {
         use crate::mcp_auth::Scope;
+        let _home = crate::backend::IsolatedHome::new();
         let (server, _) = started();
         let port = server.local_addr().port();
         let shared = &server.shared;
