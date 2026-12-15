@@ -3118,7 +3118,7 @@ fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> O
         }
     }
     let title_from_provider = crate::provider_titles::usable(&title).is_some();
-    if title.is_empty() {
+    if !title_from_provider {
         title = path
             .parent()
             .and_then(|p| p.file_name())
@@ -3571,12 +3571,16 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128, histo
     let cwd = sql_str(row, cols, &["directory", "cwd", "project", "path"]).unwrap_or_default();
     let stored_title = sql_str(row, cols, &["title", "name", "summary"]);
     let title_from_provider = stored_title.as_deref().and_then(crate::provider_titles::opencode_title).is_some();
-    let title = stored_title.unwrap_or_else(|| {
-        Path::new(&cwd)
-            .file_name()
-            .map(|s| s.to_string_lossy().into())
-            .unwrap_or_else(|| id.clone())
-    });
+    let title = stored_title
+        .as_deref()
+        .and_then(crate::provider_titles::opencode_title)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            Path::new(&cwd)
+                .file_name()
+                .map(|s| s.to_string_lossy().into())
+                .unwrap_or_else(|| id.clone())
+        });
     let tokens_in = sql_i64(row, cols, &["tokens_input", "input_tokens"])
         .map(|v| v.max(0) as u64)
         .unwrap_or(0);
@@ -3996,7 +4000,12 @@ fn devin_build_agents(
         } else if r.title.is_empty() {
             ("", slug.clone())
         } else {
-            ("", r.title.clone())
+            let title = strip_wrapper(&r.title);
+            if title.is_empty() {
+                ("", slug.clone())
+            } else {
+                ("", title)
+            }
         };
         let age = now.saturating_sub(beat as u128);
         // プロセスが生きていれば open 中。活動が新しければ実行中、古ければ入力待ち
@@ -8221,7 +8230,9 @@ fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: u128, now: 
     } else {
         stored_title.and_then(crate::provider_titles::usable).is_some()
     };
-    let title = stored_title.map(str::to_owned)
+    let title = stored_title
+        .and_then(crate::provider_titles::usable)
+        .map(str::to_owned)
         .or_else(|| basename(cwd))
         .or_else(|| basename(&path.to_string_lossy()))?;
     let last = v
@@ -10414,6 +10425,39 @@ mod tests {
 "#;
         let s = agent_from("name-goal", lines);
         assert_eq!(s.name, "ウィジェットを直す");
+    }
+
+    #[test]
+    fn devin_titles_strip_hisyocode_wrappers_in_listing() {
+        let now = now_ms();
+        let cut = "<hisyocode_project> hisyocode のプロジェクトの指示です。このスレッドのこれから先のすべての依頼に適用してください。 後の依頼に <...";
+        let closed = "<hisyocode_project>指示</hisyocode_project>題名";
+        let agents = devin_build_agents(
+            [cut, closed]
+                .into_iter()
+                .enumerate()
+                .map(|(i, title)| DevinRow {
+                    id: format!("fixture-{i}"),
+                    cwd: format!("/proj/fixture-{i}"),
+                    model: String::new(),
+                    created: now as u64,
+                    beat: now as u64,
+                    title: title.into(),
+                    hidden: false,
+                    tokens: Some((0, 0, 0)),
+                    last_msg: None,
+                })
+                .collect(),
+            now as u128,
+            &HashSet::new(),
+            &HashMap::new(),
+            Path::new("fixture.db"),
+            |_| ((0, 0, 0), String::new()),
+        )
+        .unwrap();
+        assert_eq!(agents[0].name, "fixture-0");
+        assert_eq!(agents[1].name, "題名");
+        assert!(agents.iter().all(|agent| !agent.name.contains("hisyocode_")));
     }
 
     #[test]

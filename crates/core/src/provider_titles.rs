@@ -16,7 +16,12 @@ use crate::session::{AgentKind, Session};
 
 pub(crate) fn usable(title: &str) -> Option<&str> {
     let title = title.trim();
-    (!title.is_empty() && crate::scan::injected_user_turn(title).is_none()).then_some(title)
+    (!title.is_empty()
+        && !["<hisyocode_project>", "<hisyocode_plan_mode>", "<hisyocode_handoff>"]
+            .iter()
+            .any(|prefix| title.starts_with(prefix))
+        && crate::scan::injected_user_turn(title).is_none())
+    .then_some(title)
 }
 
 pub(crate) fn opencode_title(title: &str) -> Option<&str> {
@@ -335,6 +340,59 @@ pub(crate) fn grok_summary_title(summary: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_hisyocode_wrappers_in_provider_titles() {
+        let titles = [
+            "<hisyocode_project> hisyocode のプロジェクトの指示です。このスレッドのこれから先のすべての依頼に適用してください。 後の依頼に <...",
+            "<hisyocode_project>指示</hisyocode_project>題名",
+            "<hisyocode_plan_mode>計画指示</hisyocode_plan_mode>題名",
+            "<hisyocode_handoff>引き継ぎ</hisyocode_handoff>題名",
+        ];
+        for title in titles {
+            assert_eq!(usable(title), None);
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let db_path = home.path().join(".local/share/devin/cli/sessions.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE sessions (id TEXT, title TEXT);").unwrap();
+        for (index, title) in titles.into_iter().enumerate() {
+            let id = format!("fixture-{index}");
+            conn.execute(
+                "INSERT INTO sessions (id, title) VALUES (?1, ?2)",
+                rusqlite::params![id, title],
+            )
+            .unwrap();
+            let session = Session {
+                goal: None,
+                id: crate::session::SessionId(id),
+                agent: AgentKind::Devin,
+                title: None,
+                title_from_provider: false,
+                cwd: None,
+                location: None,
+                git: None,
+                parent: None,
+                model: crate::session::ModelSelection {
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    provider: None,
+                },
+                turns: vec![],
+                pending_approvals: vec![],
+                usage: crate::session::TokenUsage::default(),
+                context: None,
+                context_updated_at: None,
+                compacting_since: None,
+                started_at: None,
+                updated_at: None,
+            };
+            assert_eq!(owned_title(home.path(), &session), None);
+        }
+    }
 
     #[test]
     fn claude_desktop_index_preserves_title_priority_and_detects_store_changes() {
