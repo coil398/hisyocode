@@ -39,6 +39,13 @@ struct Change {
     workspace: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantScopeChange {
+    grant_id: String,
+    scope: Scope,
+}
+
 fn workspace(home: &Path, id: Option<u64>) -> Result<Option<(PathBuf, String)>, String> {
     let Some(id) = id else {
         return Ok(None);
@@ -70,6 +77,7 @@ fn enrich(
     fields: &mut [McpField],
     project: Option<&Path>,
     models: &model_catalog::ModelCatalog,
+    scope: Scope,
     context: Context<'_>,
 ) {
     let live = context.sidebar.and_then(PhoneSidebar::settings);
@@ -88,12 +96,21 @@ fn enrich(
                     "outbound":outbound.into_iter().map(|r| r.name).collect::<Vec<_>>(),
                 }))
             }
-            "mcp" => context.auth.grants(SystemTime::now()).ok().map(|grants| json!({
-                "running":true,
-                "clients":grants.into_iter().map(|g| json!({
-                    "name":g.client_name,"scope":g.scope.as_str(),"oauth":g.oauth
-                })).collect::<Vec<_>>()
-            })),
+            "mcp" => context.auth.grants(SystemTime::now()).ok().map(|grants| {
+                if scope == Scope::Full {
+                    row.access = McpAccess::Writable;
+                }
+                json!({
+                    "running":true,
+                    "clients":grants.into_iter().map(|g| {
+                        let mut client = json!({"name":g.client_name,"scope":g.scope.as_str(),"oauth":g.oauth});
+                        if scope == Scope::Full {
+                            client["grant_id"] = json!(g.id);
+                        }
+                        client
+                    }).collect::<Vec<_>>()
+                })
+            }),
             "agent-mcp" => {
                 let prefs = ui_prefs::load(home).mcp;
                 mcp_selection::discover(home, &Location::Native, project).ok().map(|inventory| {
@@ -170,6 +187,24 @@ pub(crate) fn call(
         )
     } else if name == "settings_set" {
         let change: Change = serde_json::from_value(args).map_err(invalid)?;
+        if change.id == "mcp" {
+            if change.workspace.is_some() {
+                return Err("この設定にフォルダーは指定できません".into());
+            }
+            let update: GrantScopeChange =
+                serde_json::from_value(change.value).map_err(invalid)?;
+            if !active() {
+                return Err("権限がありません".into());
+            }
+            if !context.auth.set_grant_scope(&update.grant_id, update.scope, SystemTime::now())
+                .map_err(|_| "接続の権限を保存できませんでした".to_owned())?
+            {
+                return Err("接続が見つかりません".into());
+            }
+            return Ok(json!({"workspace":null,"setting":{"id":"mcp","value":{
+                "grant_id":update.grant_id,"scope":update.scope.as_str()
+            }},"saved":true}));
+        }
         (
             Query {
                 category: None,
@@ -218,6 +253,7 @@ pub(crate) fn call(
         &mut fields,
         project.as_ref().map(|(path, _)| path.as_path()),
         &models,
+        scope,
         context,
     );
     if scope < Scope::Full {

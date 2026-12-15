@@ -310,6 +310,21 @@ impl Authorization {
         Ok(())
     }
 
+    /// Change only an existing, unexpired client grant. Does not issue new tokens.
+    /// The MCP settings route requires a full-access caller.
+    pub(crate) fn set_grant_scope(
+        &self,
+        id: &str,
+        scope: Scope,
+        now: SystemTime,
+    ) -> AuthResult<bool> {
+        let updated = self.lock().db()?.execute(
+            "UPDATE grants SET scope = ?1 WHERE id = ?2 AND expires > ?3",
+            params![scope.as_str(), id, now_s(now)],
+        ).map_err(db_error)?;
+        Ok(updated == 1)
+    }
+
     pub(crate) fn authenticate(
         &self,
         token: &str,
