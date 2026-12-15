@@ -1055,6 +1055,7 @@ mod tests {
             context: None,
             goal: None,
             context_updated_at: None,
+            compacting_since: None,
             started_at: None,
             updated_at: Some(10),
         };

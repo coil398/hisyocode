@@ -1011,17 +1011,22 @@ impl Phone {
                 let before = body.get("before").and_then(Value::as_u64);
                 let web = web_device || body.get("web").and_then(Value::as_bool) == Some(true);
                 let image_context = hisyocode_core::conversation_image::ImageContext::from(&session);
-                let turns = session
+                let mut turns = session
                     .turns
                     .iter()
                     .rev()
                     .filter(|turn| before.is_none_or(|before| u64::from(turn.index) < before))
                     .take(25)
-                    .map(|row| turn(row, web, &key.0, &image_context, &self.images))
+                    .map(|row| turn(row, session.compacting_since, web, &key.0, &image_context, &self.images))
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
-                    .collect();
+                    .collect::<Vec<_>>();
+                if web && before.is_none() && session.compacting_since.is_some() {
+                    if let Some(turn) = turns.last_mut() {
+                        turn.activity = Some(tool_view::compaction_activity());
+                    }
+                }
                 let caps =
                     live.and_then(|row| backend.supervisor()?.provider_capabilities(&row.provider));
                 let provider_id = provider(&session);
@@ -1813,6 +1818,7 @@ fn summary(
 
 fn turn(
     turn: &hisyocode_core::session::Turn,
+    compacting_since: Option<hisyocode_core::session::Timestamp>,
     web: bool,
     thread: &str,
     context: &hisyocode_core::conversation_image::ImageContext,
@@ -1849,7 +1855,7 @@ fn turn(
                 (if *tool { "toolImages" } else { "images" }, String::new(), None)
             }
             TurnItem::Notice { text } if web && text == "送信前に圧縮" => {
-                let label = if turn.status.is_active() { "" } else { "圧縮しました" };
+                let label = if tool_view::compaction_running(compacting_since, turn, index) { "" } else { "圧縮しました" };
                 ("notice", label.into(), None)
             }
             TurnItem::Notice { text } => ("notice", text.clone(), None),
@@ -2427,7 +2433,7 @@ mod tests {
             (4, hisyocode_core::session::ItemTime { started_at: 25_000, updated_at: 25_000 }),
             (5, hisyocode_core::session::ItemTime { started_at: 30_000, updated_at: 31_000 }),
         ]);
-        let projection = turn(current, true, "thread", &context, &crate::phone_images::PhoneImages::default());
+        let projection = turn(current, None, true, "thread", &context, &crate::phone_images::PhoneImages::default());
         assert_eq!(projection.work_log_times[&2].elapsed.as_deref(), Some("0:15"));
         assert_eq!(projection.work_log_times[&5].started_at, Some(30_000));
     }
@@ -2440,7 +2446,7 @@ mod tests {
         current.items = vec![TurnItem::Attachment { path: PathBuf::from("image.png") }];
         current.item_times.clear();
         current.item_times.insert(0, hisyocode_core::session::ItemTime { started_at: 10_000, updated_at: 10_000 });
-        let projection = turn(current, true, "thread", &context, &crate::phone_images::PhoneImages::default());
+        let projection = turn(current, None, true, "thread", &context, &crate::phone_images::PhoneImages::default());
         assert!(projection.work_log_times.is_empty());
     }
 

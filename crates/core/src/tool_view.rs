@@ -350,12 +350,22 @@ pub fn work_log_label(tools: usize, thoughts: usize) -> String {
     }
 }
 
+pub const COMPACTING: &str = "圧縮中…";
+
+pub fn compaction_activity() -> Activity {
+    Activity::new(Operation::Tool, COMPACTING, true)
+}
+
+/// 送信前の圧縮は終わっている前のターンに記録されるので、ターンの状態では見分けられない。
+pub fn compaction_running(since: Option<crate::session::Timestamp>, turn: &Turn, index: usize) -> bool {
+    since.is_some() && turn.item_times.get(&index).map(|time| time.started_at) == since
+}
+
 pub fn turn_activity_status(turn: &Turn) -> Option<&'static str> {
     if !turn.status.is_active() {
         return None;
     }
     match turn.items.last() {
-        Some(TurnItem::Notice { text }) if text == "送信前に圧縮" => Some("圧縮中…"),
         Some(TurnItem::Reasoning { .. }) => Some("考え中…"),
         _ => None,
     }

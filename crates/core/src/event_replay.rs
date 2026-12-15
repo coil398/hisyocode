@@ -554,6 +554,7 @@ fn finish_status(
         }
     } else {
         session.pending_approvals.clear();
+        session.compacting_since = None;
         close_open_turns(&mut session.turns, None);
     }
 }
@@ -841,6 +842,7 @@ impl ReplayState {
                 context: None,
                 goal: None,
                 context_updated_at: None,
+                compacting_since: None,
                 started_at: None,
                 updated_at: None,
             },
@@ -917,6 +919,7 @@ impl ReplayState {
             context: session.context.clone(),
             goal: session.goal.clone(),
             context_updated_at: session.context_updated_at,
+            compacting_since: session.compacting_since,
             started_at: session.started_at,
             updated_at: session.updated_at,
         }
@@ -1009,7 +1012,7 @@ impl ReplayState {
         } = self;
         let Session {
             agent, cwd: session_cwd, title, title_from_provider, model: ModelSelection { model, .. }, started_at, updated_at, context,
-            context_updated_at, turns, usage: total_usage, goal, ..
+            context_updated_at, compacting_since, turns, usage: total_usage, goal, ..
         } = session;
         let is_claude = *agent == AgentKind::Claude;
         started_at.get_or_insert(ev.at_ms);
@@ -1030,6 +1033,7 @@ impl ReplayState {
             } => {
                 // 再開したプロセスに、以前の承認やターン内 ID を引き継がない。
                 *process_started_seq = Some(ev.seq);
+                *compacting_since = None;
                 pending.clear();
                 approval_items.clear();
                 close_open_turns(turns, None);
@@ -1088,6 +1092,7 @@ impl ReplayState {
             }
             AgentEvent::TurnCompleted { turn_id, outcome } => {
                 *cache_compacting = false;
+                *compacting_since = None;
                 let pos = if let Some(pos) = legacy_claude_turn.take() {
                     // Old Claude logs use the session ID for output and the result UUID for completion.
                     *native_seed_used |= !*native_from_event;
@@ -1533,6 +1538,7 @@ impl ReplayState {
             AgentEvent::AutoCompactionStarted { .. } | AgentEvent::CacheCompactionStarted => {
                 let kind = if matches!(ev.event, AgentEvent::CacheCompactionStarted) {
                     *cache_compacting = true;
+                    *compacting_since = Some(ev.at_ms);
                     "cache-compact"
                 } else {
                     "auto-compact"
@@ -1563,6 +1569,7 @@ impl ReplayState {
             }
             AgentEvent::Exited { .. } => {
                 *cache_compacting = false;
+                *compacting_since = None;
                 *hook_preamble = None;
                 for PendingHook { turn, slot, .. } in std::mem::take(hook_runs).into_values().flatten() {
                     update_hook(&mut turns[turn].items[slot], ev, None);
@@ -1574,6 +1581,7 @@ impl ReplayState {
             }
             AgentEvent::Status { status: crate::agent::RunStatus::Idle } => {
                 *cache_compacting = false;
+                *compacting_since = None;
             }
             _ => {}
         }
@@ -3425,6 +3433,39 @@ mod tests {
     }
 
     #[test]
+    fn cache_compaction_stays_running_until_its_turn_ends() {
+        let hook = |phase, status| AgentEvent::Item {
+            turn_id: "compact".into(), item_id: "hook".into(), phase,
+            kind: ItemKind::Hook { event: "SessionStart".into(), label: "SessionStart:compact".into(), status, source: None, duration_ms: None },
+            text: String::new(), exit_code: None, outcome: None,
+        };
+        let events = [
+            AgentEvent::TurnStarted { turn_id: "before".into() },
+            AgentEvent::TurnCompleted { turn_id: "before".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::CacheCompactionStarted,
+            AgentEvent::Status { status: crate::agent::RunStatus::Running },
+            hook(ItemPhase::Started, crate::agent::HookStatus::Running),
+            hook(ItemPhase::Completed, crate::agent::HookStatus::Succeeded),
+            AgentEvent::TurnStarted { turn_id: "compact".into() },
+            AgentEvent::TurnCompleted { turn_id: "compact".into(), outcome: TurnOutcome::Completed },
+        ].into_iter().enumerate().map(|(index, event)| ev(index as u64 + 1, event)).collect::<Vec<_>>();
+        let started = events[2].at_ms;
+        for end in 3..events.len() {
+            let session = session_from_events("h-1", None, &events[..end]);
+            assert_eq!(session.compacting_since, Some(started), "after {end} events");
+            assert_eq!(session.turns[0].status, TurnStatus::Completed);
+            assert!(crate::tool_view::compaction_running(session.compacting_since, &session.turns[0], 0));
+        }
+        let done = session_from_events("h-1", None, &events);
+        assert_eq!(done.compacting_since, None);
+        assert!(!crate::tool_view::compaction_running(done.compacting_since, &done.turns[0], 0));
+
+        let mut stopped = session_from_events("h-1", None, &events[..4]);
+        finish_status("h-1", None, &mut stopped, None);
+        assert_eq!(stopped.compacting_since, None);
+    }
+
+    #[test]
     fn acp_output_uses_the_started_turn_and_unfinished_turns_expire() {
         let native = "ses_open";
         let turn_id = "turn-1";
@@ -4488,6 +4529,7 @@ mod tests {
             context: None,
             goal: None,
             context_updated_at: None,
+            compacting_since: None,
             started_at: None,
             updated_at: None,
         }];

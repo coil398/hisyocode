@@ -369,6 +369,7 @@ fn fixture_session_with_items(
         context: None,
         goal: None,
         context_updated_at: None,
+        compacting_since: None,
         started_at: None,
         updated_at: None,
     }

@@ -232,6 +232,7 @@ pub fn compose_session(
             .clone_from(&session.pending_approvals);
         composed.context.clone_from(&session.context);
         composed.context_updated_at = session.context_updated_at;
+        composed.compacting_since = session.compacting_since;
         composed.goal.clone_from(&session.goal);
         composed.updated_at = session.updated_at;
         composed.model.clone_from(&session.model);

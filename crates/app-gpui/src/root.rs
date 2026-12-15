@@ -10581,6 +10581,7 @@ impl RootView {
                             other => {
                                 (
                                     3u8,
+                                    hisyocode_core::tool_view::compaction_running(session.compacting_since, turn, *item_index),
                                     std::mem::discriminant(other),
                                     session_list::item_text(other).map(|text| text.len()),
                                 )
@@ -11881,22 +11882,28 @@ impl RootView {
     }
 
     fn render_turn_progress(&self) -> Option<gpui::Stateful<gpui::Div>> {
+        let theme = Theme::current();
+        let progress_row = |started_at: Option<u64>| div().id("turn-progress").debug_selector(|| "turn-progress".into())
+            .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
+            .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+            .child(self.turn_spinner_icon(theme.accent))
+            .when_some(started_at, |row, at| row.child(self.elapsed_label(at, live_duration::Format::Clock)));
+        if let Some(since) = self.transcript_session().and_then(|session| session.compacting_since) {
+            return Some(progress_row(Some(since)).child(div().flex_1().min_w_0().overflow_hidden()
+                .debug_selector(|| "turn-progress-compacting".into())
+                .child(self.shimmer_label("turn-progress-activity", hisyocode_core::tool_view::COMPACTING, theme))));
+        }
         let Some(turn) = self.progress_turn() else {
             self.clear_shimmer_label("turn-progress-activity");
             return None;
         };
-        let theme = Theme::current();
         let TurnProgress { files, commands, activity, activity_monospace } = self.displaying_hermes().then(|| self.hermes.progress()).flatten()
             .or_else(|| self.selected_remote()
                 .and_then(|(remote, thread)| remote.progress(thread)))
             .or_else(|| self.displayed_key().and_then(|key| self.refresh.progress_for(&key)))
             .unwrap_or_else(|| self.turn_progress_cache.get_or_init(|| TurnProgress::from_turn(turn)));
         let status = hisyocode_core::tool_view::turn_activity_status(turn);
-        Some(div().id("turn-progress").debug_selector(|| "turn-progress".into())
-            .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
-            .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-            .child(self.turn_spinner_icon(theme.accent))
-            .when_some(turn.started_at, |row, at| row.child(self.elapsed_label(at, live_duration::Format::Clock)))
+        Some(progress_row(turn.started_at)
             .child(div().flex_1().min_w_0().overflow_hidden()
                 .when(*activity_monospace && status.is_none(), |label| label.font_family(crate::theme::font_mono()))
                 .child(self.shimmer_label("turn-progress-activity", status.map_or_else(|| activity.clone(), Into::into), theme)))
@@ -15301,14 +15308,30 @@ mod tests {
         assert_eq!(root.remote_selected.as_ref(), Some(&("laptop".into(), thread)));
     }
 
+    #[gpui::test]
+    fn cache_compaction_shows_progress_then_the_result(cx: &mut gpui::TestAppContext) {
+        // 位置の記録は描き直しても残るので、状態ごとに窓を分ける。
+        for since in [Some(1_000), None] {
+            let (_, cx) = cx.add_window_view(|_, _| {
+                let mut row = session("compacting", "圧縮", TurnStatus::Completed);
+                let slot = row.turns[0].items.len();
+                row.turns[0].items.push(TurnItem::Notice { text: "送信前に圧縮".into() });
+                row.turns[0].item_times.insert(slot, hisyocode_core::session::ItemTime { started_at: 1_000, updated_at: 1_000 });
+                row.compacting_since = since;
+                let mut root = RootView::with_sessions(vec![row]);
+                root.list.select(0);
+                root
+            });
+            cx.simulate_resize(size(px(1000.), px(640.)));
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            assert_eq!(cx.debug_bounds("turn-progress-compacting").is_some(), since.is_some());
+            assert_eq!(cx.debug_bounds("cache-compaction-done").is_some(), since.is_none());
+        }
+    }
+
     #[test]
-    fn cache_compaction_progress_is_active_only() {
-        let mut session = session("compact-status", "圧縮", TurnStatus::Running);
-        session.turns[0].items.push(TurnItem::Notice { text: "送信前に圧縮".into() });
-        assert_eq!(TurnProgress::from_turn(&session.turns[0]).activity.as_ref(), "圧縮中…");
-        session.turns[0].status = TurnStatus::Completed;
-        assert_eq!(TurnProgress::from_turn(&session.turns[0]).activity.as_ref(), "作業中");
-        session.turns[0].status = TurnStatus::Running;
+    fn reasoning_progress_shows_thinking() {
+        let mut session = session("thinking-status", "思考", TurnStatus::Running);
         session.turns[0].items = vec![TurnItem::Reasoning { text: "確認する".into() }];
         assert_eq!(TurnProgress::from_turn(&session.turns[0]).activity.as_ref(), "考え中…");
     }
@@ -18719,6 +18742,7 @@ mod tests {
             context: None,
             goal: None,
             context_updated_at: None,
+            compacting_since: None,
             started_at: None,
             updated_at: Some(10),
         };

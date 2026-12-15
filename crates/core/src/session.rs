@@ -139,6 +139,9 @@ pub struct Session {
     pub context: Option<ContextWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_updated_at: Option<Timestamp>,
+    /// 送信前の圧縮を始めた時刻。圧縮中だけ入る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacting_since: Option<Timestamp>,
     pub started_at: Option<Timestamp>,
     pub updated_at: Option<Timestamp>,
 }
@@ -684,6 +687,7 @@ pub fn from_agent(agent: &Agent) -> Session {
         usage: usage_of(agent),
         context: context_window(agent),
         context_updated_at: agent.codex.context_at.or(agent.claude.context_at),
+        compacting_since: None,
         started_at: stamp(agent.started_at),
         updated_at: stamp(agent.last_beat_at),
     }
