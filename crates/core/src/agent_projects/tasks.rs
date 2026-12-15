@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{read_json, save_json, transact};
+use super::{AgentProject, accounts, read_json, save_json, transact};
 use crate::agent::{
     ProjectLaunch, ProviderId, StartParams, Supervisor, ThreadId, delegate, launch,
     location::Location,
@@ -12,6 +12,7 @@ use crate::agent::{
 use crate::session::{PermissionMode, Timestamp};
 use crate::terminal::ProjectDirectory;
 use crate::threads::ThreadKey;
+use crate::usage_history::LimitCache;
 use crate::work_split::UuidString;
 
 const FILE: &str = "tasks.json";
@@ -48,6 +49,7 @@ pub struct Report {
 pub enum ReportOutcome {
     Completed,
     Failed,
+    UsageLimit,
     Interrupted,
 }
 
@@ -80,6 +82,8 @@ pub enum TaskState {
 pub struct TaskLaunch {
     pub provider: ProviderId,
     pub account: Option<String>,
+    #[serde(default)]
+    pub auto_account: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission: PermissionMode,
@@ -143,10 +147,18 @@ pub(super) fn edit_if_changed<T>(
     project: &UuidString,
     change: impl FnOnce(&mut Board) -> Result<(T, bool), String>,
 ) -> Result<T, String> {
+    edit_with_project(home, project, |_, board| change(board))
+}
+
+fn edit_with_project<T>(
+    home: &Path,
+    project: &UuidString,
+    change: impl FnOnce(&AgentProject, &mut Board) -> Result<(T, bool), String>,
+) -> Result<T, String> {
     transact(home, |dir| {
-        super::load(home, project)?.ok_or("プロジェクトが見つかりません")?;
+        let config = super::load(home, project)?.ok_or("プロジェクトが見つかりません")?;
         let mut board = load(home, project)?;
-        let (result, changed) = change(&mut board)?;
+        let (result, changed) = change(&config, &mut board)?;
         if changed {
             save_json(&dir.join(project.to_string()), FILE, &board)?;
         }
@@ -240,7 +252,7 @@ pub fn start(
     request: StartTask,
 ) -> Result<Task, String> {
     let thread = supervisor.reserve_thread_id();
-    let (task, previous) = edit(home, project, |board| {
+    let (task, previous) = edit_with_project(home, project, |config, board| {
         let (mut task, previous) = match request {
             StartTask::New(request) => (request.into_task(), None),
             StartTask::Proposed(id) => {
@@ -255,6 +267,12 @@ pub fn start(
                 (task.clone(), Some(task.clone()))
             }
         };
+        let spec = &mut task.launch;
+        if spec.auto_account {
+            if let Some(allowed) = config.accounts.get(spec.provider.as_str()) {
+                select_launch_account(home, spec, allowed);
+            }
+        }
         task.thread = Some(thread.clone());
         task.state = TaskState::Open;
         task.updated_at = crate::storage::now_ms();
@@ -263,7 +281,7 @@ pub fn start(
         } else {
             board.tasks.push(task.clone());
         }
-        Ok((task, previous))
+        Ok(((task, previous), true))
     })?;
 
     let timer = std::time::Instant::now();
@@ -311,6 +329,32 @@ pub fn start(
         ],
     );
     Ok(task)
+}
+
+fn select_launch_account(home: &Path, spec: &mut TaskLaunch, allowed: &[String]) {
+    if allowed.is_empty() {
+        return;
+    }
+    let limits = LimitCache::load(home);
+    if let Some(selection) = accounts::choose(
+        allowed,
+        &limits.local,
+        &spec.location,
+        &spec.provider,
+        spec.model.as_deref(),
+        crate::storage::now_ms(),
+    ) {
+        let selected = &allowed[selection.index];
+        spec.account = (!selected.is_empty()).then(|| selected.clone());
+        crate::dlog::kv(
+            "agent_projects.account_selected",
+            &[
+                ("position", &(selection.index + 1).to_string()),
+                ("candidates", &allowed.len().to_string()),
+                ("all_limited", &selection.all_limited.to_string()),
+            ],
+        );
+    }
 }
 
 fn launch_task(
@@ -418,6 +462,7 @@ mod tests {
             launch: TaskLaunch {
                 provider: ProviderId("fake".into()),
                 account: None,
+                auto_account: false,
                 model: None,
                 effort: None,
                 permission: PermissionMode::Supervised,

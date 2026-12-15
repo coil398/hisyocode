@@ -340,6 +340,8 @@ pub mod bench;
 mod app_update;
 #[path = "project_board.rs"]
 mod project_board;
+#[path = "project_assignments.rs"]
+mod project_assignments;
 #[path = "project_memory.rs"]
 mod project_memory;
 #[path = "projects.rs"]
@@ -846,6 +848,7 @@ pub struct RootView {
     workspace_editor: Option<workspaces::WorkspaceEditor>,
     project_editor: Option<projects::ProjectEditor>,
     project_memory: Option<project_memory::Dialog>,
+    project_assignments: Option<project_assignments::Dialog>,
     project_board: Option<project_board::Dialog>,
     project_board_starts: BTreeSet<(hisyocode_core::work_split::UuidString, hisyocode_core::work_split::UuidString)>,
     project_memory_revision: u64,
@@ -1365,6 +1368,7 @@ impl RootView {
             workspace_editor: None,
             project_editor: None,
             project_memory: None,
+            project_assignments: None,
             project_board: None,
             project_board_starts: BTreeSet::new(),
             project_memory_revision: 0,
@@ -2984,6 +2988,7 @@ impl RootView {
         self.workspace_editor = None;
         self.project_editor = None;
         self.project_memory = None;
+        self.project_assignments = None;
         self.project_board = None;
         self.composer_menu = None;
         self.plugins.bookmarks_open = false;
@@ -13594,9 +13599,9 @@ impl Render for RootView {
                     cx.stop_propagation();
                     return;
                 }
-                if this.project_memory.is_some() && this.pending_confirm.is_none() {
+                if (this.project_memory.is_some() || this.project_assignments.is_some()) && this.pending_confirm.is_none() {
                     let stroke = keystroke_label(&event.keystroke);
-                    if this.project_memory_key(&stroke) {
+                    if this.project_assignments_key(&stroke) || this.project_memory_key(&stroke) {
                         this.ensure_focus(cx).focus(window);
                         cx.notify();
                     } else if this.on_text_edit_key(&stroke, window, cx) {
@@ -14001,6 +14006,7 @@ impl Render for RootView {
             .child(self.render_workspace_editor(window, cx))
             .children(self.render_project_editor(window, cx))
             .children(self.render_project_memory(window, cx))
+            .children(self.render_project_assignments(window, cx))
             .children(self.render_project_board_dialog(window, cx))
             .child(self.render_sidebar_context(cx))
             .child(self.render_confirm(cx))

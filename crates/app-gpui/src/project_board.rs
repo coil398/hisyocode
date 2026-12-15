@@ -49,7 +49,7 @@ impl Status {
                 RowStatus::Attention(_) => Self::Attention,
                 RowStatus::Running => Self::Running,
                 RowStatus::Completed if interrupted || task.reports.last().is_some_and(|report| {
-                    matches!(report.outcome, ReportOutcome::Failed | ReportOutcome::Interrupted)
+                    matches!(report.outcome, ReportOutcome::Failed | ReportOutcome::UsageLimit | ReportOutcome::Interrupted)
                 }) => Self::Attention,
                 RowStatus::Completed if !task.reports.is_empty() => Self::Report,
                 RowStatus::Completed => Self::Idle,
@@ -543,6 +543,7 @@ mod tests {
             prompt: "/reply".into(),
             launch: tasks::TaskLaunch {
                 provider: ProviderId("codex".into()), account: None, model: None, effort: None,
+                auto_account: false,
                 permission: PermissionMode::Supervised, location: Location::Native, folder: home.to_owned(),
                 additional_folders: vec![], worktree: false,
             },

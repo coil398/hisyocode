@@ -9,11 +9,12 @@ use hisyocode_core::{
         location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, Availability,
         ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
     },
-    agent_projects::{self, memory, tasks},
+    agent_projects::{self, accounts, memory, tasks},
     app_control::{self, Action},
     event_replay::{self, ThreadMeta, live_meta},
     session::{PermissionMode, Session, TurnItem},
     threads::ThreadKey,
+    usage_history::LimitCache,
     work_split::UuidString,
     workspaces::Workspaces,
 };
@@ -92,7 +93,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "project_status",
-        description: "調整役のプロジェクトと仕事の状況を読む。AI のモデルとアカウントは providers_list で見られる。",
+        description: "調整役のプロジェクトと仕事の状況を読む。limited にある AI を避けて別の AI を選べる。AI のモデルとアカウントは providers_list で見られる。",
         scope: Scope::Read,
     },
     Tool {
@@ -270,6 +271,7 @@ fn schema(name: &str) -> Value {
         "project_task_start" => (json!({
             "title":{"type":"string"},
             "prompt":{"type":"string","minLength":1},
+            "role":{"type":"string","description":"担当の名前"},
             "provider":{"type":"string","description":"省略時は調整役と同じ"},
             "model":{"type":"string"}, "effort":{"type":"string"},
             "account":{"type":"string","description":"アカウント名。空文字で既定アカウント"},
@@ -1226,6 +1228,27 @@ fn call_project_task(
                 .filter(|provider| matches!(provider.availability, Availability::Ready { .. }))
                 .map(|provider| provider.id)
                 .collect::<Vec<_>>();
+            let location = project.folders.first().map_or(&params.location, |folder| &folder.location);
+            let limits = LimitCache::load(home);
+            let now = hisyocode_core::storage::now_ms();
+            let limited = providers.iter().filter_map(|target| {
+                let default;
+                let allowed = match project.accounts.get(target.as_str()).filter(|names| !names.is_empty()) {
+                    Some(names) => names.as_slice(),
+                    None => {
+                        let account = if target == &provider {
+                            params.account_profile.clone()
+                        } else {
+                            hisyocode_core::account_profiles::launch_choice(home, target.as_str(), location)
+                        };
+                        default = [account.unwrap_or_default()];
+                        &default
+                    }
+                };
+                accounts::choose(allowed, &limits.local, location, target, None, now)
+                    .filter(|selection| selection.all_limited)
+                    .map(|selection| json!({"provider":target,"resets_at_ms":selection.resets_at_ms}))
+            }).collect::<Vec<_>>();
             let folders = project.folders.iter().map(|folder| {
                 json!({"path":folder.path,"location":folder.location})
             }).collect::<Vec<_>>();
@@ -1240,7 +1263,8 @@ fn call_project_task(
             ]);
             return Ok(json!({
                 "name":project.name,"goal":project.goal,"folders":folders,
-                "confirm_tasks":project.confirm_tasks,"providers":providers,"tasks":rows
+                "confirm_tasks":project.confirm_tasks,"providers":providers,"tasks":rows,"limited":limited,
+                "roles":project.roles
             }));
         }
         "project_task_start" => {
@@ -1248,6 +1272,7 @@ fn call_project_task(
             struct Start {
                 title: String,
                 prompt: String,
+                role: Option<String>,
                 provider: Option<String>,
                 model: Option<String>,
                 effort: Option<String>,
@@ -1259,7 +1284,32 @@ fn call_project_task(
                 worktree: bool,
             }
             let start: Start = parse(args)?;
-            let target_provider = start.provider.unwrap_or_else(|| provider.0.clone());
+            let role = start.role.as_deref().map(|name| {
+                project.roles.iter().find(|role| role.name == name).ok_or_else(|| {
+                    format!("担当が見つかりません。使える担当: {}", project.roles.iter()
+                        .map(|role| role.name.as_str()).collect::<Vec<_>>().join("、"))
+                })
+            }).transpose()?;
+            let target_provider = start.provider.clone().unwrap_or_else(|| {
+                role.map_or_else(|| provider.0.clone(), |role| role.provider.0.clone())
+            });
+            let use_role_settings = role.is_some_and(|role| role.provider.as_str() == target_provider);
+            let model = start.model.clone().or_else(|| {
+                use_role_settings.then(|| role.and_then(|role| role.model.clone())).flatten()
+            });
+            let effort = start.effort.clone().or_else(|| {
+                use_role_settings.then(|| role.and_then(|role| role.effort.clone())).flatten()
+            });
+            let allowed = project.accounts.get(&target_provider).filter(|names| !names.is_empty());
+            if let (Some(names), Some(account)) = (allowed, start.account.as_ref()) {
+                if !names.contains(account) {
+                    return Err(format!(
+                        "使えるアカウント: {}（空文字は既定のアカウント）",
+                        json!(names)
+                    ));
+                }
+            }
+            let auto_account = allowed.is_some() && start.account.is_none();
             let folder = start.folder
                 .or_else(|| project.folders.first().map(|folder| PathBuf::from(&folder.path)))
                 .unwrap_or(params.cwd);
@@ -1281,8 +1331,8 @@ fn call_project_task(
                 parent_thread_id: (target_provider == provider.0).then_some(coordinator.0.clone()),
                 provider: target_provider,
                 account: start.account,
-                model: start.model,
-                effort: start.effort,
+                model,
+                effort,
                 permission_mode: start.permission_mode,
                 prompt: start.prompt,
                 title: None,
@@ -1291,6 +1341,7 @@ fn call_project_task(
             };
             let mode = caller.and_then(|key| caller_permission(supervisor, home, key));
             let mut launch = resolve_launch(supervisor, home, scope, &launch_args, mode.as_ref())?;
+            launch.auto_account = auto_account;
             launch.worktree = start.worktree;
             let request = tasks::TaskRequest { title: start.title, prompt: launch_args.prompt, launch };
             if project.confirm_tasks {
@@ -1613,7 +1664,7 @@ fn launch(
             side_session: false,
             account_profile: spec.account.clone(),
             cwd: spec.folder,
-            location: spec.location,
+            location: spec.location.clone(),
             additional_folders: spec.additional_folders,
             model: spec.model,
             effort: spec.effort,
@@ -1627,6 +1678,9 @@ fn launch(
         args.title.as_deref(),
         None,
     )?;
+    hisyocode_core::account_profiles::remember_launch(
+        home, spec.provider.as_str(), &spec.location, spec.account.as_deref(),
+    );
     Ok(json!({"thread_id":id,"after_seq":0,"account":spec.account}))
 }
 
@@ -1691,7 +1745,7 @@ fn resolve_launch(
         hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
     };
     Ok(tasks::TaskLaunch {
-        provider, account: account_profile, model: args.model.clone(), effort: args.effort.clone(),
+        provider, account: account_profile, auto_account: false, model: args.model.clone(), effort: args.effort.clone(),
         permission, location, folder: cwd, additional_folders, worktree: false,
     })
 }
@@ -1960,7 +2014,10 @@ mod project_memory_tests {
 #[cfg(test)]
 mod project_task_tests {
     use super::*;
-    use hisyocode_core::agent::{FakeAdapter, FakeRule, FakeScript, ItemKind, ItemPhase, ProjectLaunch};
+    use hisyocode_core::agent::{
+        FakeAdapter, FakeRule, FakeScript, ItemKind, ItemPhase, LocatedLimit, ProjectLaunch,
+        RateLimitSnapshot, RateWindow, UsageState,
+    };
     use hisyocode_core::agent_projects::{runner::Runner, AgentProject, ProjectFolder};
 
     struct Fixture {
@@ -2063,6 +2120,28 @@ mod project_task_tests {
             tasks::load(self.home.path(), &self.project.id).unwrap()
         }
 
+        fn save_limits(&self, default: f32, work: f32, reset: u64) {
+            LimitCache {
+                local: [(None, default), (Some("work".to_owned()), work)].into_iter()
+                    .enumerate().map(|(index, (account, used_percent))| LocatedLimit {
+                        location: Location::Native,
+                        provider: ProviderId("codex".into()),
+                        account,
+                        state: UsageState::Known {
+                            at_ms: hisyocode_core::storage::now_ms(),
+                            snapshot: RateLimitSnapshot {
+                                plan: None,
+                                windows: vec![RateWindow {
+                                    label: "5h".into(), used_percent, window_minutes: Some(300),
+                                    resets_at_ms: Some(reset + index as u64),
+                                }],
+                            },
+                        },
+                    }).collect(),
+                ..Default::default()
+            }.save(self.home.path()).unwrap();
+        }
+
         fn runner(&self) -> Runner {
             Runner::start(self.home.path().to_owned(), &self.supervisor, Default::default()).unwrap()
         }
@@ -2078,6 +2157,107 @@ mod project_task_tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    #[test]
+    fn mcp_starts_tasks_with_an_available_allowed_account() {
+        let fixture = Fixture::new(false);
+        let home = fixture.home.path();
+        let config = agent_projects::update(home, &fixture.project.id, |project| {
+            project.accounts.insert("codex".into(), vec![String::new(), "work".into()]);
+            project.roles.push(hisyocode_core::agent_projects::ProjectRole {
+                name: "実装".into(),
+                provider: ProviderId("codex".into()),
+                model: Some("role-model".into()),
+                effort: Some("high".into()),
+            });
+        }).unwrap();
+        assert_eq!(config.revision, fixture.project.revision + 1);
+        assert_eq!(fixture.call("status", json!({}))["roles"][0], json!({
+            "name":"実装","provider":"codex","model":"role-model","effort":"high"
+        }));
+        let reset = hisyocode_core::storage::now_ms() + 60_000;
+        fixture.save_limits(100.0, 10.0, reset);
+        assert_eq!(fixture.call("status", json!({}))["limited"], json!([]));
+
+        let args = json!({"title":"仕事","prompt":"/hold","role":"実装"});
+        let mut rejected = args.clone();
+        rejected["account"] = json!("project-account");
+        let error = fixture.invoke("task_start", &fixture.coordinator, rejected).unwrap_err();
+        assert!(error.contains(r#"["","work"]"#), "{error}");
+
+        let result = fixture.call("task_start", args.clone());
+        let thread = ThreadId(result["thread_id"].as_str().unwrap().into());
+        assert_eq!(fixture.supervisor.start_meta(&thread).unwrap().1.account_profile.as_deref(), Some("work"));
+        let params = &fixture.supervisor.start_meta(&thread).unwrap().1;
+        assert_eq!(params.model.as_deref(), Some("role-model"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+        assert_eq!(fixture.board().tasks[0].launch.provider.as_str(), "codex");
+        assert_eq!(fixture.board().tasks[0].launch.account.as_deref(), Some("work"));
+
+        let mut explicit = args.clone();
+        explicit["model"] = json!("requested-model");
+        explicit["effort"] = json!("low");
+        let result = fixture.call("task_start", explicit);
+        let thread = ThreadId(result["thread_id"].as_str().unwrap().into());
+        let params = &fixture.supervisor.start_meta(&thread).unwrap().1;
+        assert_eq!(params.model.as_deref(), Some("requested-model"));
+        assert_eq!(params.effort.as_deref(), Some("low"));
+
+        let missing_role = fixture.invoke("task_start", &fixture.coordinator, json!({
+            "title":"不明な担当","prompt":"/hold","role":"未登録"
+        })).unwrap_err();
+        assert!(missing_role.contains("実装"), "{missing_role}");
+
+        let mut explicit_default = args.clone();
+        explicit_default["account"] = json!("");
+        fixture.call("task_start", explicit_default);
+        assert_eq!(fixture.board().tasks[2].launch.account, None);
+        assert!(!fixture.board().tasks[2].launch.auto_account);
+
+        fixture.save_limits(100.0, 100.0, reset);
+        assert_eq!(fixture.call("status", json!({}))["limited"], json!([
+            {"provider":"codex","resets_at_ms":reset}
+        ]));
+        let result = fixture.call("task_start", args);
+        assert_eq!(result["state"], "Open");
+        assert_eq!(fixture.board().tasks[3].launch.account, None);
+
+        agent_projects::update(home, &fixture.project.id, |project| project.accounts.clear()).unwrap();
+        assert_eq!(fixture.call("status", json!({}))["limited"], json!([]));
+    }
+
+    #[test]
+    fn mcp_proposal_chooses_account_when_started() {
+        let fixture = Fixture::new(false);
+        let home = fixture.home.path();
+        assert_eq!(fixture.call("status", json!({}))["roles"], json!([]));
+        agent_projects::update(home, &fixture.project.id, |project| {
+            project.confirm_tasks = true;
+            project.accounts.insert("codex".into(), vec![String::new(), "work".into()]);
+        }).unwrap();
+        let reset = hisyocode_core::storage::now_ms() + 60_000;
+        fixture.save_limits(10.0, 100.0, reset);
+        let result = fixture.call("task_start", json!({"title":"仕事","prompt":"/hold"}));
+        assert_eq!(result["state"], "Proposed");
+        let proposal = fixture.board().tasks.remove(0);
+        assert!(proposal.launch.auto_account);
+        assert_eq!(proposal.launch.account.as_deref(), Some("project-account"));
+
+        fixture.save_limits(100.0, 10.0, reset);
+        let task = tasks::start(&fixture.supervisor, home, &fixture.project.id, tasks::StartTask::Proposed(proposal.id)).unwrap();
+        assert_eq!(task.state, tasks::TaskState::Open);
+        let thread = task.thread.unwrap();
+        assert_eq!(fixture.supervisor.start_meta(&thread).unwrap().1.account_profile.as_deref(), Some("work"));
+        assert_eq!(fixture.board().tasks[0].launch.account.as_deref(), Some("work"));
+
+        fixture.call("task_start", json!({"title":"次の仕事","prompt":"/hold"}));
+        let proposal = fixture.board().tasks.remove(1);
+        agent_projects::update(home, &fixture.project.id, |project| {
+            project.accounts.get_mut("codex").unwrap().clear();
+        }).unwrap();
+        let task = tasks::start(&fixture.supervisor, home, &fixture.project.id, tasks::StartTask::Proposed(proposal.id)).unwrap();
+        assert_eq!(task.launch.account.as_deref(), Some("project-account"));
     }
 
     #[test]

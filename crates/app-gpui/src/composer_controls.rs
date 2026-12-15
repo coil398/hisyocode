@@ -192,7 +192,7 @@ struct ThreadAccount {
     current: Option<String>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 struct ModelFilter {
     location: Location,
     remote: Option<String>,
@@ -397,6 +397,19 @@ fn ranked_models(rows: Vec<ModelRow>, query: &str) -> Vec<ModelRow> {
         row.recent_order_rank.unwrap_or(usize::MAX),
     ));
     matches.into_iter().map(|(_, row)| row).collect()
+}
+
+pub(super) fn ranked_catalog_models(
+    catalog: &ModelCatalog,
+    location: &Location,
+    provider: &ProviderId,
+    prefs: &ModelPrefs,
+    query: &str,
+) -> Vec<Model> {
+    let filter = ModelFilter { location: location.clone(), ..Default::default() };
+    let tab = ProviderTab { id: provider.clone(), disabled: None, missing: false };
+    ranked_models(filter.visible_models(catalog, &tab, prefs), query)
+        .into_iter().map(|row| row.model).collect()
 }
 
 fn jump_row(rows: &[PickerRow], number: usize) -> Option<usize> {

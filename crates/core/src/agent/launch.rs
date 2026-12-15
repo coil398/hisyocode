@@ -5,7 +5,7 @@ use std::path::Path;
 use super::{ProviderId, StartParams, Supervisor, ThreadId};
 use crate::session::{PermissionMode, TurnItem};
 use crate::threads::{MetaStore, ThreadKey};
-use crate::{account_profiles, dlog, event_replay, events, storage};
+use crate::{dlog, event_replay, events, storage};
 
 pub fn start_thread(
     supervisor: &Supervisor,
@@ -16,8 +16,6 @@ pub fn start_thread(
     title: Option<&str>,
     reserved: Option<ThreadId>,
 ) -> Result<ThreadId, String> {
-    let location = params.location.clone();
-    let account = params.account_profile.clone();
     let permission = params.permission_mode.clone();
     let supervised = permission == PermissionMode::Supervised;
     params.initial_prompt = (!supervised).then(|| prompt.clone());
@@ -56,7 +54,6 @@ pub fn start_thread(
             dlog::err("thread.title", &format!("thread={} {error}", id.0));
         }
     }
-    account_profiles::remember_launch(home, provider.as_str(), &location, account.as_deref());
     Ok(id)
 }
 

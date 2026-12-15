@@ -12,6 +12,7 @@ use crate::session::Timestamp;
 use crate::threads::ThreadKey;
 use crate::work_split::UuidString;
 
+pub mod accounts;
 pub mod memory;
 pub mod runner;
 pub mod tasks;
@@ -25,9 +26,23 @@ pub struct AgentProject {
     pub folders: Vec<ProjectFolder>,
     #[serde(default)]
     pub confirm_tasks: bool,
+    #[serde(default)]
+    pub accounts: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub roles: Vec<ProjectRole>,
     pub revision: u64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRole {
+    pub name: String,
+    pub provider: crate::agent::ProviderId,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +130,8 @@ pub fn create(
             instructions,
             folders,
             confirm_tasks: false,
+            accounts: BTreeMap::new(),
+            roles: Vec::new(),
             revision: 1,
             created_at: now,
             updated_at: now,
@@ -141,6 +158,7 @@ pub fn update(
             || project.goal != previous.goal
             || project.instructions != previous.instructions
             || project.confirm_tasks != previous.confirm_tasks
+            || project.roles != previous.roles
         {
             project.revision += 1;
         }
@@ -311,10 +329,24 @@ pub(crate) fn instructions_for(
             "- 互いに待たなくてよい仕事は並べて始めてください。同じファイルを触る仕事を並べるときは `worktree` を true にしてください。\n",
             "- 始めたら待たずに返答を終えてください。仕事の報告はこの会話に自動で届きます。届くまで状況を繰り返し確かめたり、代わりに調べたりしないでください。終える前に確認を求められても、報告待ちならその旨だけ答えて返答を終えてください。\n",
             "- 報告を読み、足りなければ `hisyocode_project_task_send` で同じスレッドに続きを頼んでください。済んだら `hisyocode_project_task_close` で終わりにしてください。\n",
+            "- 利用上限で止まった仕事は自動で続きます。頼み直さないでください。\n",
             "- 利用者には、何を始めたか、何が終わったか、判断してほしいことだけを短く伝えてください。",
         ));
         if project.confirm_tasks {
             text.push_str("\n- 仕事を始めると提案として残り、利用者が画面で始めるまで動きません。提案したことを利用者に伝えてください。");
+        }
+        if !project.roles.is_empty() {
+            text.push_str("\n\n# 担当\n");
+            for role in &project.roles {
+                text.push_str(&format!(
+                    "- {}: {} / {} / {}\n",
+                    role.name,
+                    role.provider.as_str(),
+                    role.model.as_deref().unwrap_or("指定なし"),
+                    role.effort.as_deref().unwrap_or("指定なし"),
+                ));
+            }
+            text.push_str("合う担当があれば `role` に名前を渡してください。利用者が AI を指定したときはそちらを優先してください。");
         }
     }
     text
@@ -342,6 +374,7 @@ mod tests {
         let project = create(home, "名前".into(), String::new(), String::new(), vec![]).unwrap();
         let id = project.id.clone();
         let revision = project.revision;
+        assert!(!instructions_for(&project, &memory::Memory::default(), true).contains("# 担当"));
         assert_eq!(list(home).unwrap(), [project]);
 
         assert_eq!(
@@ -375,6 +408,19 @@ mod tests {
         let saved = update(home, &id, |project| project.confirm_tasks = true).unwrap();
         assert_eq!(saved.revision, revision + 4);
         assert!(load(home, &id).unwrap().unwrap().confirm_tasks);
+
+        let saved = update(home, &id, |project| project.roles.push(ProjectRole {
+            name: "実装".into(),
+            provider: crate::agent::ProviderId("codex".into()),
+            model: Some("gpt-x".into()),
+            effort: Some("high".into()),
+        })).unwrap();
+        assert_eq!(saved.revision, revision + 5);
+        let instructions = instructions_for(&saved, &memory::Memory::default(), true);
+        assert!(instructions.contains("# 担当\n- 実装: codex / gpt-x / high"));
+        assert!(instructions.contains("合う担当があれば `role` に名前を渡してください。利用者が AI を指定したときはそちらを優先してください。"));
+        assert!(!instructions_for(&saved, &memory::Memory::default(), false).contains("# 担当"));
+        assert!(wrap_prompt(&instructions, "次の依頼").contains("# 担当\n- 実装: codex / gpt-x / high"));
 
         remove(home, &id).unwrap();
         assert!(list(home).unwrap().is_empty());

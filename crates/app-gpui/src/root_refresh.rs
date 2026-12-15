@@ -1543,7 +1543,7 @@ impl RootView {
     pub(super) fn sync_settings_data(&mut self, cx: &mut Context<Self>) {
         let panel = self.settings_request();
         let reload_panel = panel.is_some() && self.refresh.frame.settings.request != panel;
-        let reload_models = self.composer_menu == Some(ComposerMenu::Model)
+        let reload_models = (self.composer_menu == Some(ComposerMenu::Model) || self.project_assignments.is_some())
             && self.refresh.frame.model_prefs.as_ref().is_none_or(|(generation, _)| {
                 *generation != self.settings.data_generation
             });
@@ -1604,7 +1604,8 @@ impl RootView {
         let comment_home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let comments_revision = self.project_git.comments_revision;
         let request = self.settings_request();
-        let wants_models = request.is_some() || self.composer_menu == Some(ComposerMenu::Model);
+        let wants_models = request.is_some() || self.composer_menu == Some(ComposerMenu::Model)
+            || self.project_assignments.is_some();
         let prefs_generation = self.settings.data_generation;
         let show_accounts = request.as_ref().is_some_and(|request| request.page == crate::settings::Page::Providers);
         let desktop_services = self.desktop_services;

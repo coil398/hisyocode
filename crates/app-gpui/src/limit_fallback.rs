@@ -1,7 +1,12 @@
 //! 上限に達した会話を、設定した予備のアカウントやモデルで自動で続ける。
 
 use super::*;
-use hisyocode_core::limit_fallback::{self, Step};
+use hisyocode_core::{
+    agent::LocatedLimit,
+    agent_projects::{self, accounts},
+    limit_fallback::{self, Rule, Step},
+    usage_history::LimitCache,
+};
 
 /// 切り替え済みの印。成功したターンが続いたら消す。
 #[derive(Default)]
@@ -19,6 +24,23 @@ fn limited_last_turn(session: &Session, now_ms: u64) -> bool {
             || turn.items.iter().any(|item| matches!(item, TurnItem::Error { class: ErrorClass::UsageLimit, .. }));
         limited && turn.completed_at.is_none_or(|at| now_ms.saturating_sub(at) < RECENT_MS)
     })
+}
+
+fn next_project_step(
+    mut rule: Rule, limits: &[LocatedLimit], location: &Location, now: u64,
+    account: Option<&str>, model: Option<&str>, tried: &[String],
+) -> Option<Step> {
+    rule.accounts.retain(|name| {
+        let target = (!name.is_empty()).then_some(name.as_str());
+        target != account && !tried.contains(&format!("account:{name}"))
+    });
+    let provider = ProviderId(rule.provider.clone());
+    let selected = accounts::choose(&rule.accounts, limits, location, &provider, model, now)
+        .filter(|selection| !selection.all_limited)
+        .map(|selection| rule.accounts.swap_remove(selection.index));
+    rule.accounts.clear();
+    rule.accounts.extend(selected);
+    limit_fallback::next_step(&rule, account, model, tried)
 }
 
 impl RootView {
@@ -53,12 +75,45 @@ impl RootView {
         let provider = session_list::runtime_name(&session.agent).to_owned();
         let state = self.limit_fallback.entry(key.clone()).or_default();
         state.turns = session.turns.len();
-        let Some(rule) = limit_fallback::list(&home).into_iter().find(|rule| rule.provider == provider) else { return };
+        let mut rule = limit_fallback::list(&home).into_iter().find(|rule| rule.provider == provider)
+            .unwrap_or_else(|| Rule { provider: provider.clone(), ..Rule::default() });
         let account = self.thread_account_profile(&session).map(str::to_owned);
         let model = self.thread_turn_options(&key).model.or_else(|| session.model.model.clone());
-        let state = self.limit_fallback.entry(key.clone()).or_default();
-        let Some(step) = limit_fallback::next_step(&rule, account.as_deref(), model.as_deref(), &state.tried) else { return };
-        state.tried.push(step.key());
+        let tried = &self.limit_fallback[&key].tried;
+        let project_home = self.refresh_home();
+        let project = agent_projects::project_of(&project_home, &key)
+            .and_then(|id| match id {
+                Some(id) => agent_projects::load(&project_home, &id),
+                None => Ok(None),
+            })
+            .unwrap_or_else(|error| {
+                hisyocode_core::dlog::err("thread.limit_fallback", &format!("thread={} {error}", key.0));
+                None
+            });
+        let allowed = project.and_then(|mut project| project.accounts.remove(&provider))
+            .filter(|allowed| !allowed.is_empty());
+        let step = if let Some(allowed) = allowed {
+            let allowed_count = allowed.len();
+            rule.accounts = allowed;
+            let step = next_project_step(
+                rule, &LimitCache::load(&project_home).local, &self.live.session_location(&session), now,
+                account.as_deref(), model.as_deref(), tried,
+            );
+            let target = match &step {
+                Some(Step::Account(_)) => "account",
+                Some(Step::Model(_)) => "model",
+                None => "none",
+            };
+            hisyocode_core::dlog::kv("thread.limit_fallback", &[
+                ("thread", &key.0), ("provider", &provider),
+                ("allowed", &allowed_count.to_string()), ("target", target),
+            ]);
+            step
+        } else {
+            limit_fallback::next_step(&rule, account.as_deref(), model.as_deref(), tried)
+        };
+        let Some(step) = step else { return };
+        self.limit_fallback.entry(key.clone()).or_default().tried.push(step.key());
         if let Err(error) = self.start_limit_fallback(key.clone(), session, thread, provider, step) {
             let _ = self.thread_failed(Some(key), error);
         }
@@ -129,5 +184,49 @@ impl RootView {
         self.enqueue_queue_prompt(key, &text, Vec::new(), now)?;
         self.fill.note(format!("{label}に切り替えました"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::agent::{RateLimitSnapshot, RateWindow, UsageState};
+
+    #[test]
+    fn picks_project_accounts_by_remaining_usage_then_models() {
+        let provider = ProviderId("claude".into());
+        let limits = [("limited", 100.0), ("work", 60.0), ("sub", 20.0)]
+            .map(|(name, used_percent)| LocatedLimit {
+                provider: provider.clone(),
+                location: Location::Native,
+                account: Some(name.into()),
+                state: UsageState::Known {
+                    snapshot: RateLimitSnapshot {
+                        plan: None,
+                        windows: vec![RateWindow {
+                            label: "7d".into(),
+                            used_percent,
+                            resets_at_ms: Some(20),
+                            window_minutes: None,
+                        }],
+                    },
+                    at_ms: 1,
+                },
+            });
+        let rule = Rule {
+            provider: provider.0,
+            accounts: ["limited", "work", "sub", ""].map(str::to_owned).to_vec(),
+            models: Vec::new(),
+        };
+        let next = |rule, account, tried: &[String]| {
+            next_project_step(rule, &limits, &Location::Native, 10, account, Some("opus"), tried)
+        };
+        let first = next(rule.clone(), None, &[]).unwrap();
+        assert_eq!(first, Step::Account(Some("sub".into())));
+        let tried = vec![first.key(), Step::Account(None).key()];
+        assert_eq!(next(rule.clone(), Some("sub"), &tried), Some(Step::Account(Some("work".into()))));
+        assert_eq!(next(rule.clone(), Some("work"), &tried), None);
+        let rule = Rule { models: vec!["sonnet".into()], ..rule };
+        assert_eq!(next(rule, Some("work"), &tried), Some(Step::Model("sonnet".into())));
     }
 }

@@ -12,7 +12,7 @@ use crate::agent::{
     AgentError, AgentEvent, DeltaStream, ITEM_TEXT_MAX_BYTES, ItemKind, SessionStatus,
     SubscriptionId, Supervisor, ThreadEvent, ThreadId, TurnOutcome, WeakSupervisor, bound,
 };
-use crate::session::PermissionMode;
+use crate::session::{ErrorClass, PermissionMode};
 use crate::threads::{self, MetaStore, ThreadKey};
 use crate::work_split::UuidString;
 
@@ -294,6 +294,11 @@ fn collect_task(
                             (ReportOutcome::Interrupted, exit_body.unwrap_or_default())
                         }
                         FirstReplyResult::Completed(body) => (ReportOutcome::Completed, body),
+                        FirstReplyResult::Failed(error)
+                            if crate::scan::classify_error(&error) == ErrorClass::UsageLimit =>
+                        {
+                            (ReportOutcome::UsageLimit, error)
+                        }
                         FirstReplyResult::Failed(error) => (ReportOutcome::Failed, error),
                         FirstReplyResult::Interrupted => {
                             (ReportOutcome::Interrupted, reply.body().to_owned())
@@ -576,6 +581,7 @@ fn stage_delivery(
             let outcome = match report.outcome {
                 ReportOutcome::Completed => "完了しました",
                 ReportOutcome::Failed => "失敗しました",
+                ReportOutcome::UsageLimit => "利用上限で止まりました",
                 ReportOutcome::Interrupted => "途中で止まりました",
             };
             let body = if report.body.trim().is_empty() {
@@ -591,6 +597,9 @@ fn stage_delivery(
                 thread.as_str(),
                 body
             );
+            if report.outcome == ReportOutcome::UsageLimit {
+                text.push_str("\n\n続きはアカウントの切り替えかリセットの後に自動で始まります。");
+            }
             reports.push((task.id.clone(), report.seq));
         }
         let Some(after_seq) = supervisor.last_event_seq(&coordinator) else {
@@ -684,6 +693,7 @@ mod tests {
             launch: tasks::TaskLaunch {
                 provider: ProviderId("fake".into()),
                 account: None,
+                auto_account: false,
                 model: None,
                 effort: None,
                 permission: PermissionMode::Supervised,
@@ -807,6 +817,38 @@ mod tests {
             );
             assert_eq!(task.seen, task.reports[1].seq);
         }
+    }
+
+    #[test]
+    fn claude_weekly_limit_report_says_the_task_will_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let project = project(home);
+        let error = "You've hit your weekly limit · resets Dec 18 at 3pm (Asia/Tokyo)";
+        let supervisor = fake(vec![rule(
+            "/work",
+            "",
+            Some(TurnOutcome::Failed { message: error.into() }),
+        )]);
+        let coordinator = supervisor.start(&ProviderId("fake".into()), params(home)).unwrap();
+        let key = ThreadKey::for_runtime("fake", coordinator.as_str());
+        tasks::set_coordinator(home, &project, key.clone()).unwrap();
+        let task = tasks::start(
+            &supervisor, home, &project, tasks::StartTask::New(request(home, "仕事", "/work")),
+        ).unwrap();
+        let thread = task.thread.as_ref().unwrap();
+        wait_for(|| supervisor.events_since(thread, 0).unwrap().events.iter().any(|event| {
+            matches!(event.event, AgentEvent::TurnCompleted { .. })
+        }));
+        wait_for(|| coordinator_ready(&supervisor, &coordinator));
+
+        let reports = collect_reports(home, &supervisor, &project, None).unwrap();
+        assert!(matches!(&reports[..], [(_, _, ReportOutcome::UsageLimit)]));
+        let sending = stage_delivery(home, &supervisor, &project, &key, coordinator)
+            .unwrap().unwrap();
+        assert!(sending.text.ends_with(&format!(
+            " / 利用上限で止まりました\n\n{error}\n\n続きはアカウントの切り替えかリセットの後に自動で始まります。"
+        )), "{}", sending.text);
     }
 
     #[test]
