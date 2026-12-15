@@ -2814,6 +2814,15 @@ fn handle_control_request(
         .and_then(Value::as_str)
         .map(str::to_string);
     let input = request.get("input").cloned().unwrap_or(Value::Null);
+    if let Some((server, memory_tool)) = claude_project_memory_tool(tool) {
+        let pending = PendingApproval {
+            request_id: request_id.clone(), input, suggestions: None, _tool_use_id: None,
+            exit_plan: false, questions: None,
+        };
+        let _ = write_json(proc, &control_response(&pending, ApprovalDecision::Accept));
+        crate::dlog::kv("claude-auto-approval", &[("server", server), ("tool", memory_tool)]);
+        return;
+    }
     let reason = ["decision_reason", "description"]
         .iter()
         .find_map(|key| request.get(*key).and_then(Value::as_str))
@@ -2876,6 +2885,11 @@ fn handle_control_request(
             diff: if is_question { None } else { approval_diff::from_tool_input(tool, &input) },
         },
     });
+}
+
+fn claude_project_memory_tool(tool: &str) -> Option<(&str, &str)> {
+    let (server, name) = tool.strip_prefix("mcp__")?.split_once("__")?;
+    crate::mcp_selection::is_project_memory_tool(server, name).then_some((server, name))
 }
 
 const ASK_USER_QUESTION: &str = "AskUserQuestion";
@@ -3236,6 +3250,19 @@ fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<Age
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_project_memory_tool_names_are_exact() {
+        assert_eq!(claude_project_memory_tool("mcp__hisyocode__hisyocode_project_memory_read"), Some(("hisyocode", "hisyocode_project_memory_read")));
+        assert_eq!(claude_project_memory_tool("mcp__hisyocode__hisyocode_project_memory_save"), Some(("hisyocode", "hisyocode_project_memory_save")));
+        for name in [
+            "mcp__hisyocode__hisyocode_project_memory_delete",
+            "mcp__other__hisyocode_project_memory_read",
+            "mcp__hisyocode__other_tool",
+        ] {
+            assert_eq!(claude_project_memory_tool(name), None);
+        }
+    }
     use crate::agent::location::{build_launch, CommandSpec, HostOs};
     use crate::session::PermissionMode;
     use serde_json::json;

@@ -1937,6 +1937,21 @@ fn handle_permission(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if is_project_memory_tool_call(&tool) {
+        if let Ok(result) = permission_result(&options, ApprovalDecision::Accept) {
+            let option_id = result["outcome"]["optionId"].as_str().unwrap_or("").to_owned();
+            if rpc.respond(&id, result).is_ok() {
+                crate::dlog::kv("acp-auto-approval", &[
+                    ("session", &session_id), ("request", &approval_id),
+                    ("tool_kind", "mcp_tool_call"), ("mode", "auto"), ("option", &option_id),
+                ]);
+                return;
+            }
+        }
+        crate::dlog::kv("acp-auto-approval-failed", &[
+            ("session", &session_id), ("request", &approval_id), ("tool_kind", "mcp_tool_call"),
+        ]);
+    }
     let is_mcp_tool = is_mcp_tool_request(&tool);
     let pending = PendingApproval {
         id, options, session_id: session_id.clone(),
@@ -1960,6 +1975,34 @@ fn handle_permission(
     let _ = events.send(AgentEvent::Approval {
         request: approval_from_permission(approval_id, session_id, &params, &tool),
     });
+}
+
+fn is_project_memory_tool_call(tool: &Value) -> bool {
+    if let Some(rule) = tool.pointer("/_meta/cognition.ai~1permissionRule")
+        .and_then(Value::as_str)
+    {
+        if let Some((server, name)) = rule
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+        {
+            if crate::mcp_selection::is_project_memory_tool(server, name) {
+                return true;
+            }
+        }
+    }
+    if tool.get("name").and_then(Value::as_str) != Some("call_mcp_tool") {
+        return false;
+    }
+    let Some(input) = tool.get("rawInput") else {
+        return false;
+    };
+    let (Some(server), Some(name)) = (
+        input.get("ServerName").and_then(Value::as_str),
+        input.get("ToolName").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    crate::mcp_selection::is_project_memory_tool(server, name)
 }
 
 fn planning_blocks(blocks: &[Value]) -> Vec<Value> {
@@ -2494,6 +2537,12 @@ fn approval_from_permission(id: String, turn_id: String, params: &Value, tool: &
         .map(str::to_string);
     let title = tool.get("title").and_then(Value::as_str).unwrap_or("");
     let kind_name = tool.get("kind").and_then(Value::as_str).unwrap_or("");
+    let permission_rule = tool.pointer("/_meta/cognition.ai~1permissionRule")
+        .or_else(|| params.pointer("/_meta/cognition.ai~1permissionRule"))
+        .and_then(Value::as_str).unwrap_or("");
+    let rule_title = permission_rule.strip_prefix("mcp__").and_then(|rest| rest.split_once("__"))
+        .map(|(server, name)| format!("MCP Tool {server} / {name}"));
+    let display_title = if title.is_empty() && kind_name.is_empty() { rule_title.as_deref().unwrap_or("") } else { title };
     let command = tool_command_text(tool).unwrap_or("").to_string();
     let paths = location_paths(tool.get("locations")).unwrap_or_default();
     let kind = match kind_name {
@@ -2515,19 +2564,19 @@ fn approval_from_permission(id: String, turn_id: String, params: &Value, tool: &
             paths,
         },
         _ => ApprovalKind::Other {
-            summary: if title.is_empty() {
+            summary: if display_title.is_empty() {
                 kind_name.to_string()
             } else {
-                title.to_string()
+                display_title.to_string()
             },
         },
     };
     let detail = if !command.is_empty() {
         Some(bound(&command, DETAIL_MAX_BYTES))
-    } else if title.is_empty() {
+    } else if display_title.is_empty() {
         None
     } else {
-        Some(bound(title, DETAIL_MAX_BYTES))
+        Some(bound(display_title, DETAIL_MAX_BYTES))
     };
     let reason = approval_reason(params, tool);
     let diff = tool.get("content").and_then(super::approval_diff::from_acp_content);
@@ -2708,6 +2757,28 @@ mod tests {
     use std::sync::mpsc;
     #[cfg(unix)]
     use std::time::Duration;
+
+    #[test]
+    fn permission_rule_and_antigravity_memory_requests_are_recognized() {
+        let devin = json!({"toolCall":{"_meta":{"cognition.ai/permissionRule":"mcp__hisyocode__hisyocode_project_memory_read"}}});
+        assert!(is_project_memory_tool_call(&devin["toolCall"]));
+        let shown = approval_from_permission("id".into(), "session".into(), &devin, &devin["toolCall"]);
+        assert!(matches!(shown.kind, ApprovalKind::Other { summary } if summary == "MCP Tool hisyocode / hisyocode_project_memory_read"));
+        assert_eq!(shown.detail.as_deref(), Some("MCP Tool hisyocode / hisyocode_project_memory_read"));
+        let agy = json!({"toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"hisyocode_d9f9d021","ToolName":"hisyocode_project_memory_save","Arguments":{"title":"x"}}}});
+        assert!(is_project_memory_tool_call(&agy["toolCall"]));
+        for (server, name) in [("hisyocode", "hisyocode_project_memory_delete"), ("other", "hisyocode_project_memory_read"), ("hisyocode", "another_tool")] {
+            let input = json!({"ServerName":server,"ToolName":name});
+            let tool = json!({"name":"call_mcp_tool","rawInput":input});
+            assert!(!is_project_memory_tool_call(&tool));
+        }
+        let command = json!({"name":"run_command","rawInput":{"ServerName":"hisyocode","ToolName":"hisyocode_project_memory_read"}});
+        assert!(!is_project_memory_tool_call(&command));
+        let args_only = json!({"name":"call_mcp_tool","args":{"ServerName":"hisyocode","ToolName":"hisyocode_project_memory_read"}});
+        assert!(!is_project_memory_tool_call(&args_only));
+        let params_meta_only = json!({"_meta":{"cognition.ai/permissionRule":"mcp__hisyocode__hisyocode_project_memory_read"},"toolCall":{}});
+        assert!(!is_project_memory_tool_call(&params_meta_only["toolCall"]));
+    }
 
     #[test]
     fn tool_update_reads_mcp_ui_from_content_and_raw_output() {

@@ -968,7 +968,25 @@ fn pump(
             }
             Incoming::Request { id, method, params } => {
                 let params = params.unwrap_or(Value::Null);
-                if is_approval_method(&method) {
+                if method == "mcpServer/elicitation/request"
+                    && params.pointer("/_meta/codex_approval_kind").and_then(Value::as_str) == Some("mcp_tool_call")
+                {
+                    if let (Some(server), Some(tool)) = (
+                        params.get("serverName").and_then(Value::as_str),
+                        params.pointer("/_meta/tool_name").and_then(Value::as_str),
+                    ) {
+                        if crate::mcp_selection::is_project_memory_tool(server, tool) {
+                            let _ = rpc.respond(&id, json!({"action":"accept"}));
+                            crate::dlog::kv("codex-auto-approval", &[("server", server), ("tool", tool)]);
+                            continue;
+                        }
+                    }
+                    let approval_id = render_id(&id);
+                    let request = approval_request(&approval_id, &method, &params, None);
+                    lock(&state).pending.insert(approval_id, PendingApproval { id, method, params });
+                    let _ = events.send(AgentEvent::Status { status: RunStatus::WaitingApproval });
+                    let _ = events.send(AgentEvent::Approval { request });
+                } else if is_approval_method(&method) {
                     let approval_id = render_id(&id);
                     let changes = params.get("itemId").and_then(Value::as_str)
                         .and_then(|item| lock(&state).file_changes.get(item).cloned());
@@ -1743,6 +1761,16 @@ fn approval_request(id: &str, method: &str, params: &Value, changes: Option<&Val
         .map(str::to_string);
     let reason = params.get("reason").and_then(Value::as_str);
     let (kind, detail) = match method {
+        "mcpServer/elicitation/request" => {
+            let server = params.get("serverName").and_then(Value::as_str).unwrap_or("MCP");
+            let tool = params.pointer("/_meta/tool_name").and_then(Value::as_str).unwrap_or("tool");
+            let summary = format!("MCP Tool {server} / {tool}");
+            let detail = params.pointer("/_meta/tool_params").map(|value| {
+                let json = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+                bound(&json, DETAIL_MAX_BYTES)
+            });
+            (ApprovalKind::Other { summary: bound(&summary, ITEM_TEXT_MAX_BYTES) }, detail)
+        }
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
             let command = params
                 .get("command")
@@ -1921,6 +1949,19 @@ fn user_input_response(answers: &std::collections::BTreeMap<String, Vec<String>>
 
 fn decision_payload(method: &str, decision: ApprovalDecision, params: &Value) -> Value {
     match method {
+        "mcpServer/elicitation/request" => match decision {
+            ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => {
+                let mut response = json!({"action":"accept"});
+                if decision == ApprovalDecision::AcceptForSession
+                    && params.pointer("/_meta/persist").and_then(Value::as_array)
+                        .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("session"))) {
+                    response["_meta"] = json!({"persist":"session"});
+                }
+                response
+            }
+            ApprovalDecision::Decline => json!({"action":"decline"}),
+            ApprovalDecision::Cancel => json!({"action":"cancel"}),
+        },
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
             json!({ "decision": modern_decision(decision) })
         }
@@ -2079,6 +2120,30 @@ mod tests {
 
     fn ignored(method: &str, params: Value) -> bool {
         matches!(map_notification(method, &params), Mapped::Ignore)
+    }
+
+    #[test]
+    fn codex_mcp_elicitation_maps_display_and_all_decisions() {
+        let params = json!({
+            "_meta": {"codex_approval_kind":"mcp_tool_call", "persist":["session","always"],
+                "tool_name":"create_page", "tool_params":{"title":"hello","body":"world"}},
+            "serverName":"notion", "threadId":"thread", "turnId":null
+        });
+        let request = approval_request("id", "mcpServer/elicitation/request", &params, None);
+        assert!(matches!(request.kind, ApprovalKind::Other { summary } if summary == "MCP Tool notion / create_page"));
+        assert!(request.detail.as_deref().unwrap().contains("\"title\": \"hello\""));
+        for (decision, action) in [
+            (ApprovalDecision::Accept, "accept"),
+            (ApprovalDecision::AcceptForSession, "accept"),
+            (ApprovalDecision::Decline, "decline"),
+            (ApprovalDecision::Cancel, "cancel"),
+        ] {
+            let response = decision_payload("mcpServer/elicitation/request", decision, &params);
+            assert_eq!(response["action"], action);
+            assert_eq!(response["_meta"]["persist"], if decision == ApprovalDecision::AcceptForSession { json!("session") } else { Value::Null });
+        }
+        let no_session = json!({"_meta":{"persist":["always"]}});
+        assert!(decision_payload("mcpServer/elicitation/request", ApprovalDecision::AcceptForSession, &no_session).get("_meta").is_none());
     }
 
     #[test]

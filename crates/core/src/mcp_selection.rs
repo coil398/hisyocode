@@ -18,6 +18,14 @@ pub mod managed;
 pub(crate) const CLAUDE_CONNECTORS: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
 /// Name under which hisyocode's own MCP server is handed to agents it starts.
 pub const HISYOCODE_SERVER: &str = "hisyocode";
+/// Project memory tools are safe to allow once without an interactive prompt.
+pub(crate) fn is_project_memory_tool(server: &str, tool: &str) -> bool {
+    let server_matches = server == HISYOCODE_SERVER
+        || server.strip_prefix(HISYOCODE_SERVER).is_some_and(|suffix| {
+            suffix.strip_prefix('_').is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+    server_matches && matches!(tool, "hisyocode_project_memory_read" | "hisyocode_project_memory_save")
+}
 pub(crate) const HISYOCODE_TOKEN_ENV: &str = "HISYOCODE_MCP_TOKEN";
 
 /// hisyocode's own MCP endpoint, reachable from agents on this machine.
@@ -1157,6 +1165,24 @@ pub(crate) fn restrict_windows_file(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_memory_tool_match_is_exact_and_accepts_antigravity_server_suffix() {
+        for server in [HISYOCODE_SERVER, "hisyocode_d9f9d021"] {
+            for tool in ["hisyocode_project_memory_read", "hisyocode_project_memory_save"] {
+                assert!(is_project_memory_tool(server, tool), "{server} / {tool}");
+            }
+        }
+        for (server, tool) in [
+            (HISYOCODE_SERVER, "hisyocode_project_memory_delete"),
+            (HISYOCODE_SERVER, "other_tool"),
+            ("other", "hisyocode_project_memory_read"),
+            ("hisyocode_d9f9d02z", "hisyocode_project_memory_read"),
+            ("hisyocode_d9f9d021x", "hisyocode_project_memory_read"),
+        ] {
+            assert!(!is_project_memory_tool(server, tool), "{server} / {tool}");
+        }
+    }
 
     fn write(path: &Path, value: Value) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
