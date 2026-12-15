@@ -74,6 +74,7 @@ pub(super) struct ProjectEditor {
     memory_count: usize,
     confirm_tasks: bool,
     pub(super) confirm_tasks_focused: bool,
+    pub(super) assignments_focused: bool,
     name: String,
     goal: String,
     instructions: String,
@@ -131,6 +132,7 @@ impl RootView {
             memory_count,
             confirm_tasks: project.is_some_and(|project| project.confirm_tasks),
             confirm_tasks_focused: false,
+            assignments_focused: false,
             name: project.map_or_else(String::new, |project| project.name.clone()),
             goal: project.map_or_else(String::new, |project| project.goal.clone()),
             instructions: project.map_or_else(String::new, |project| project.instructions.clone()),
@@ -221,7 +223,14 @@ impl RootView {
         match stroke {
             "escape" => self.close_project_editor(),
             "tab" | "shift-tab" => {
+                self.keyboard_navigation = true;
                 let editor = self.project_editor.as_mut().unwrap();
+                if editor.assignments_focused {
+                    editor.assignments_focused = false;
+                    editor.confirm_tasks_focused = stroke == "tab";
+                    editor.field = Field::Instructions;
+                    return true;
+                }
                 match (editor.confirm_tasks_focused, editor.field, stroke) {
                     (true, _, "tab") => {
                         editor.field = Field::Name;
@@ -229,13 +238,15 @@ impl RootView {
                         return true;
                     }
                     (true, _, _) => {
-                        editor.field = Field::Instructions;
                         editor.confirm_tasks_focused = false;
+                        editor.assignments_focused = true;
                         return true;
                     }
-                    (false, Field::Instructions, "tab") | (false, Field::Name, "shift-tab")
-                        if editor.id.is_some() =>
-                    {
+                    (false, Field::Instructions, "tab") if editor.id.is_some() => {
+                        editor.assignments_focused = true;
+                        return true;
+                    }
+                    (false, Field::Name, "shift-tab") if editor.id.is_some() => {
                         editor.confirm_tasks_focused = true;
                         return true;
                     }
@@ -246,6 +257,11 @@ impl RootView {
                     (Field::Goal, "tab") | (Field::Name, "shift-tab") => Field::Instructions,
                     _ => Field::Name,
                 };
+            }
+            "enter" | "space" if self.project_editor.as_ref().is_some_and(|editor| editor.assignments_focused) => {
+                if let Some(id) = self.project_editor.as_ref().and_then(|editor| editor.id.clone()) {
+                    self.open_project_assignments(id);
+                }
             }
             "enter" | "space" if self.project_editor.as_ref().is_some_and(|editor| editor.confirm_tasks_focused) => {
                 let editor = self.project_editor.as_mut().unwrap();
@@ -424,18 +440,26 @@ impl RootView {
                             })))))
                 .when(browsing, |panel| panel.child(self.render_folder_browser("project-folder-browser", Some(height * 0.55), theme, cx)))
                 .when_some(editor.error.as_ref(), |panel, error| panel.child(ui::error_banner_shell(theme).child(error.clone())))
-                .child(div().flex().flex_shrink_0().items_center().gap_2().justify_end()
+                .child(div().flex().flex_wrap().flex_shrink_0().items_center().gap_2().justify_end()
                     .when_some(editor.id.clone(), |row, id| {
                         let label = self.label("記憶");
                         let caption = if editor.memory_count == 0 { label.to_owned() } else {
                             format!("{label} ({})", editor.memory_count)
                         };
+                        let memory_project = id.clone();
                         row.child(control_button("project-memory-open", caption, false, theme)
                             .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                                root.open_project_memory(id.clone());
+                                root.open_project_memory(memory_project.clone());
                                 root.ensure_focus(cx).focus(window);
                                 cx.notify();
                             })))
+                            .child(control_button("project-assignments-open", self.label("担当とアカウント"), false, theme)
+                                .when(editor.assignments_focused && self.keyboard_navigation, |button| button.border_color(rgb(theme.ring)))
+                                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                    root.open_project_assignments(id.clone());
+                                    root.ensure_focus(cx).focus(window);
+                                    cx.notify();
+                                })))
                     })
                     .when(editor.id.is_some(), |row| row.child(control_button("project-remove", self.label("削除"), false, theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| { root.request_project_remove(); cx.notify(); }))))

@@ -382,6 +382,8 @@ pub(crate) enum InputField {
     WorkspaceName,
     AgentProject(super::projects::Field),
     ProjectMemory(super::project_memory::Field),
+    ProjectRoleName(usize),
+    ProjectRoleModelQuery,
     FileFilter,
     DiffSearch,
     CommitMessage,
@@ -1544,6 +1546,8 @@ impl RootView {
             }
         } else if self.project_board.is_some() {
             None
+        } else if let Some(dialog) = &self.project_assignments {
+            dialog.field()
         } else if let Some(dialog) = &self.project_memory {
             dialog.field().filter(|_| self.pending_confirm.is_none()).map(InputField::ProjectMemory)
         } else if self.usage_page.open {
@@ -1551,7 +1555,7 @@ impl RootView {
         } else if self.composer_menu.is_some() {
             self.picker_input_field()
         } else if let Some(editor) = &self.project_editor {
-            (self.pending_confirm.is_none() && !editor.confirm_tasks_focused).then_some(InputField::AgentProject(editor.field))
+            (self.pending_confirm.is_none() && !editor.confirm_tasks_focused && !editor.assignments_focused).then_some(InputField::AgentProject(editor.field))
         } else if self.workspace_editor.is_some() {
             Some(InputField::WorkspaceName)
         } else if self.side.open && self.focus == Focus::Side {
@@ -1887,6 +1891,8 @@ impl RootView {
             InputField::Folder | InputField::Model => &self.picker.query,
             InputField::AgentProject(field) => self.project_editor.as_ref().map_or("", |editor| editor.text(field)),
             InputField::ProjectMemory(field) => self.project_memory.as_ref().map_or("", |dialog| dialog.text(field)),
+            InputField::ProjectRoleName(index) => self.project_assignments.as_ref().map_or("", |dialog| dialog.name(index)),
+            InputField::ProjectRoleModelQuery => self.project_assignments.as_ref().map_or("", |dialog| dialog.model_query()),
             InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
             InputField::Terminal => "",
         }
@@ -2046,6 +2052,16 @@ impl RootView {
     pub(super) fn reset_project_memory_input(&mut self) {
         self.reset_project_inputs(|field| matches!(field, InputField::ProjectMemory(_)));
         self.text_input.project_memory_scroll.set_offset(gpui::Point::default());
+        self.text_input.single_scroll.set_offset(gpui::Point::default());
+    }
+
+    pub(super) fn reset_project_role_inputs(&mut self) {
+        self.reset_project_inputs(|field| matches!(field, InputField::ProjectRoleName(_)));
+        self.reset_project_role_query();
+    }
+
+    pub(super) fn reset_project_role_query(&mut self) {
+        self.reset_project_inputs(|field| field == InputField::ProjectRoleModelQuery);
         self.text_input.single_scroll.set_offset(gpui::Point::default());
     }
 
@@ -2299,6 +2315,12 @@ impl RootView {
             InputField::ProjectMemory(field) => {
                 if let Some(dialog) = &mut self.project_memory { dialog.set_text(field, text); }
             }
+            InputField::ProjectRoleName(index) => {
+                if let Some(dialog) = &mut self.project_assignments { dialog.set_name(index, text); }
+            }
+            InputField::ProjectRoleModelQuery => {
+                if let Some(dialog) = &mut self.project_assignments { dialog.set_model_query(text); }
+            }
             InputField::WorkspaceName => {
                 if let Some(editor) = &mut self.workspace_editor {
                     editor.draft.name = text;
@@ -2421,7 +2443,14 @@ impl RootView {
                 if let Some(editor) = &mut self.project_editor {
                     editor.field = field;
                     editor.confirm_tasks_focused = false;
+                    editor.assignments_focused = false;
                 }
+            }
+            InputField::ProjectRoleName(index) => {
+                if let Some(dialog) = &mut self.project_assignments { dialog.focus_name(index); }
+            }
+            InputField::ProjectRoleModelQuery => {
+                if let Some(dialog) = &mut self.project_assignments { dialog.focus_model_query(); }
             }
             InputField::ProjectMemory(field) => {
                 if let Some(dialog) = &mut self.project_memory { dialog.focus_field(field); }
