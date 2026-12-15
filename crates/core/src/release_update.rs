@@ -645,6 +645,8 @@ fn restart(exe: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // worker のシグナルマスクは exec 後のアプリにも引き継がれる。
+        crate::sys::clear_signal_mask()?;
         Err(cmd.exec())
     }
     #[cfg(windows)]

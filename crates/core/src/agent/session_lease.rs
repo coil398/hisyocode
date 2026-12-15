@@ -385,12 +385,26 @@ fn reap_native(process: &ProcessIdentity) -> io::Result<bool> {
     let deadline = Instant::now() + Duration::from_secs(3);
     while matches()? {
         if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "エージェントが実行中",
-            ));
+            break;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+    if matches()? {
+        // A monitor started with SIGTERM blocked never runs its trap. Once its
+        // child dies, its wait returns and it cleans up the agent's group itself.
+        crate::sys::cmd("pkill")
+            .args(["-KILL", "-P", &process.pid.to_string()])
+            .status()?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while matches()? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "エージェントが実行中",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     Ok(true)
 }

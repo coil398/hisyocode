@@ -8,6 +8,20 @@ use std::os::unix::process::CommandExt as _;
 #[cfg(unix)]
 use std::process::Stdio;
 
+/// 呼び出しスレッドのシグナルマスクを空にする。
+#[cfg(unix)]
+pub(crate) fn clear_signal_mask() -> std::io::Result<()> {
+    let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    if unsafe { libc::sigemptyset(set.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let error = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, set.as_ptr(), std::ptr::null_mut()) };
+    if error != 0 {
+        return Err(std::io::Error::from_raw_os_error(error));
+    }
+    Ok(())
+}
+
 /// 指定時刻のローカル時刻と UTC の差（秒）。
 #[cfg(unix)]
 pub fn local_utc_offset(at_ms: u64) -> Option<i32> {
