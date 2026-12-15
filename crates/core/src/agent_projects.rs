@@ -12,6 +12,7 @@ use crate::session::Timestamp;
 use crate::threads::ThreadKey;
 use crate::work_split::UuidString;
 
+pub mod accounts;
 pub mod memory;
 pub mod runner;
 pub mod tasks;
@@ -25,6 +26,8 @@ pub struct AgentProject {
     pub folders: Vec<ProjectFolder>,
     #[serde(default)]
     pub confirm_tasks: bool,
+    #[serde(default)]
+    pub accounts: BTreeMap<String, Vec<String>>,
     pub revision: u64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -115,6 +118,7 @@ pub fn create(
             instructions,
             folders,
             confirm_tasks: false,
+            accounts: BTreeMap::new(),
             revision: 1,
             created_at: now,
             updated_at: now,

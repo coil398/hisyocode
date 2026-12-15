@@ -543,6 +543,7 @@ mod tests {
             prompt: "/reply".into(),
             launch: tasks::TaskLaunch {
                 provider: ProviderId("codex".into()), account: None, model: None, effort: None,
+                auto_account: false,
                 permission: PermissionMode::Supervised, location: Location::Native, folder: home.to_owned(),
                 additional_folders: vec![], worktree: false,
             },

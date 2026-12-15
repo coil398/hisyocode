@@ -9,11 +9,12 @@ use hisyocode_core::{
         location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, Availability,
         ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
     },
-    agent_projects::{self, memory, tasks},
+    agent_projects::{self, accounts, memory, tasks},
     app_control::{self, Action},
     event_replay::{self, ThreadMeta, live_meta},
     session::{PermissionMode, Session, TurnItem},
     threads::ThreadKey,
+    usage_history::LimitCache,
     work_split::UuidString,
     workspaces::Workspaces,
 };
@@ -92,7 +93,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "project_status",
-        description: "調整役のプロジェクトと仕事の状況を読む。AI のモデルとアカウントは providers_list で見られる。",
+        description: "調整役のプロジェクトと仕事の状況を読む。limited にある AI を避けて別の AI を選べる。AI のモデルとアカウントは providers_list で見られる。",
         scope: Scope::Read,
     },
     Tool {
@@ -1226,6 +1227,27 @@ fn call_project_task(
                 .filter(|provider| matches!(provider.availability, Availability::Ready { .. }))
                 .map(|provider| provider.id)
                 .collect::<Vec<_>>();
+            let location = project.folders.first().map_or(&params.location, |folder| &folder.location);
+            let limits = LimitCache::load(home);
+            let now = hisyocode_core::storage::now_ms();
+            let limited = providers.iter().filter_map(|target| {
+                let default;
+                let allowed = match project.accounts.get(target.as_str()).filter(|names| !names.is_empty()) {
+                    Some(names) => names.as_slice(),
+                    None => {
+                        let account = if target == &provider {
+                            params.account_profile.clone()
+                        } else {
+                            hisyocode_core::account_profiles::launch_choice(home, target.as_str(), location)
+                        };
+                        default = [account.unwrap_or_default()];
+                        &default
+                    }
+                };
+                accounts::choose(allowed, &limits.local, location, target, None, now)
+                    .filter(|selection| selection.all_limited)
+                    .map(|selection| json!({"provider":target,"resets_at_ms":selection.resets_at_ms}))
+            }).collect::<Vec<_>>();
             let folders = project.folders.iter().map(|folder| {
                 json!({"path":folder.path,"location":folder.location})
             }).collect::<Vec<_>>();
@@ -1240,7 +1262,7 @@ fn call_project_task(
             ]);
             return Ok(json!({
                 "name":project.name,"goal":project.goal,"folders":folders,
-                "confirm_tasks":project.confirm_tasks,"providers":providers,"tasks":rows
+                "confirm_tasks":project.confirm_tasks,"providers":providers,"tasks":rows,"limited":limited
             }));
         }
         "project_task_start" => {
@@ -1260,6 +1282,16 @@ fn call_project_task(
             }
             let start: Start = parse(args)?;
             let target_provider = start.provider.unwrap_or_else(|| provider.0.clone());
+            let allowed = project.accounts.get(&target_provider).filter(|names| !names.is_empty());
+            if let (Some(names), Some(account)) = (allowed, start.account.as_ref()) {
+                if !names.contains(account) {
+                    return Err(format!(
+                        "使えるアカウント: {}（空文字は既定のアカウント）",
+                        json!(names)
+                    ));
+                }
+            }
+            let auto_account = allowed.is_some() && start.account.is_none();
             let folder = start.folder
                 .or_else(|| project.folders.first().map(|folder| PathBuf::from(&folder.path)))
                 .unwrap_or(params.cwd);
@@ -1291,6 +1323,7 @@ fn call_project_task(
             };
             let mode = caller.and_then(|key| caller_permission(supervisor, home, key));
             let mut launch = resolve_launch(supervisor, home, scope, &launch_args, mode.as_ref())?;
+            launch.auto_account = auto_account;
             launch.worktree = start.worktree;
             let request = tasks::TaskRequest { title: start.title, prompt: launch_args.prompt, launch };
             if project.confirm_tasks {
@@ -1691,7 +1724,7 @@ fn resolve_launch(
         hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
     };
     Ok(tasks::TaskLaunch {
-        provider, account: account_profile, model: args.model.clone(), effort: args.effort.clone(),
+        provider, account: account_profile, auto_account: false, model: args.model.clone(), effort: args.effort.clone(),
         permission, location, folder: cwd, additional_folders, worktree: false,
     })
 }
@@ -1960,7 +1993,10 @@ mod project_memory_tests {
 #[cfg(test)]
 mod project_task_tests {
     use super::*;
-    use hisyocode_core::agent::{FakeAdapter, FakeRule, FakeScript, ItemKind, ItemPhase, ProjectLaunch};
+    use hisyocode_core::agent::{
+        FakeAdapter, FakeRule, FakeScript, ItemKind, ItemPhase, LocatedLimit, ProjectLaunch,
+        RateLimitSnapshot, RateWindow, UsageState,
+    };
     use hisyocode_core::agent_projects::{runner::Runner, AgentProject, ProjectFolder};
 
     struct Fixture {
@@ -2063,6 +2099,28 @@ mod project_task_tests {
             tasks::load(self.home.path(), &self.project.id).unwrap()
         }
 
+        fn save_limits(&self, default: f32, work: f32, reset: u64) {
+            LimitCache {
+                local: [(None, default), (Some("work".to_owned()), work)].into_iter()
+                    .enumerate().map(|(index, (account, used_percent))| LocatedLimit {
+                        location: Location::Native,
+                        provider: ProviderId("codex".into()),
+                        account,
+                        state: UsageState::Known {
+                            at_ms: hisyocode_core::storage::now_ms(),
+                            snapshot: RateLimitSnapshot {
+                                plan: None,
+                                windows: vec![RateWindow {
+                                    label: "5h".into(), used_percent, window_minutes: Some(300),
+                                    resets_at_ms: Some(reset + index as u64),
+                                }],
+                            },
+                        },
+                    }).collect(),
+                ..Default::default()
+            }.save(self.home.path()).unwrap();
+        }
+
         fn runner(&self) -> Runner {
             Runner::start(self.home.path().to_owned(), &self.supervisor, Default::default()).unwrap()
         }
@@ -2078,6 +2136,79 @@ mod project_task_tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    #[test]
+    fn mcp_starts_tasks_with_an_available_allowed_account() {
+        let fixture = Fixture::new(false);
+        let home = fixture.home.path();
+        let config = agent_projects::update(home, &fixture.project.id, |project| {
+            project.accounts.insert("codex".into(), vec![String::new(), "work".into()]);
+        }).unwrap();
+        assert_eq!(config.revision, fixture.project.revision);
+        let reset = hisyocode_core::storage::now_ms() + 60_000;
+        fixture.save_limits(100.0, 10.0, reset);
+        assert_eq!(fixture.call("status", json!({}))["limited"], json!([]));
+
+        let args = json!({"title":"仕事","prompt":"/hold"});
+        let mut rejected = args.clone();
+        rejected["account"] = json!("project-account");
+        let error = fixture.invoke("task_start", &fixture.coordinator, rejected).unwrap_err();
+        assert!(error.contains(r#"["","work"]"#), "{error}");
+
+        let result = fixture.call("task_start", args.clone());
+        let thread = ThreadId(result["thread_id"].as_str().unwrap().into());
+        assert_eq!(fixture.supervisor.start_meta(&thread).unwrap().1.account_profile.as_deref(), Some("work"));
+        assert_eq!(fixture.board().tasks[0].launch.account.as_deref(), Some("work"));
+
+        let mut explicit_default = args.clone();
+        explicit_default["account"] = json!("");
+        fixture.call("task_start", explicit_default);
+        assert_eq!(fixture.board().tasks[1].launch.account, None);
+        assert!(!fixture.board().tasks[1].launch.auto_account);
+
+        fixture.save_limits(100.0, 100.0, reset);
+        assert_eq!(fixture.call("status", json!({}))["limited"], json!([
+            {"provider":"codex","resets_at_ms":reset}
+        ]));
+        let result = fixture.call("task_start", args);
+        assert_eq!(result["state"], "Open");
+        assert_eq!(fixture.board().tasks[2].launch.account, None);
+
+        agent_projects::update(home, &fixture.project.id, |project| project.accounts.clear()).unwrap();
+        assert_eq!(fixture.call("status", json!({}))["limited"], json!([]));
+    }
+
+    #[test]
+    fn mcp_proposal_chooses_account_when_started() {
+        let fixture = Fixture::new(false);
+        let home = fixture.home.path();
+        agent_projects::update(home, &fixture.project.id, |project| {
+            project.confirm_tasks = true;
+            project.accounts.insert("codex".into(), vec![String::new(), "work".into()]);
+        }).unwrap();
+        let reset = hisyocode_core::storage::now_ms() + 60_000;
+        fixture.save_limits(10.0, 100.0, reset);
+        let result = fixture.call("task_start", json!({"title":"仕事","prompt":"/hold"}));
+        assert_eq!(result["state"], "Proposed");
+        let proposal = fixture.board().tasks.remove(0);
+        assert!(proposal.launch.auto_account);
+        assert_eq!(proposal.launch.account.as_deref(), Some("project-account"));
+
+        fixture.save_limits(100.0, 10.0, reset);
+        let task = tasks::start(&fixture.supervisor, home, &fixture.project.id, tasks::StartTask::Proposed(proposal.id)).unwrap();
+        assert_eq!(task.state, tasks::TaskState::Open);
+        let thread = task.thread.unwrap();
+        assert_eq!(fixture.supervisor.start_meta(&thread).unwrap().1.account_profile.as_deref(), Some("work"));
+        assert_eq!(fixture.board().tasks[0].launch.account.as_deref(), Some("work"));
+
+        fixture.call("task_start", json!({"title":"次の仕事","prompt":"/hold"}));
+        let proposal = fixture.board().tasks.remove(1);
+        agent_projects::update(home, &fixture.project.id, |project| {
+            project.accounts.get_mut("codex").unwrap().clear();
+        }).unwrap();
+        let task = tasks::start(&fixture.supervisor, home, &fixture.project.id, tasks::StartTask::Proposed(proposal.id)).unwrap();
+        assert_eq!(task.launch.account.as_deref(), Some("project-account"));
     }
 
     #[test]

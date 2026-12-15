@@ -684,6 +684,7 @@ mod tests {
             launch: tasks::TaskLaunch {
                 provider: ProviderId("fake".into()),
                 account: None,
+                auto_account: false,
                 model: None,
                 effort: None,
                 permission: PermissionMode::Supervised,
