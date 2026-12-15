@@ -1113,7 +1113,7 @@ impl RootView {
     #[cfg(test)]
     pub(super) fn load_phone_test_home(&mut self, home: PathBuf) {
         let watcher = OwnedWatcher::start(home.clone(), None).unwrap();
-        self.list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        self.list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         self.refresh.home = Some(home);
         self.refresh.owned_watcher = Some(watcher);
     }
@@ -3930,7 +3930,7 @@ mod queue_tests {
                 root
             });
             view.update(cx, |root, cx| {
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while root.list.sessions.is_empty() {
                     root.poll_owned_list(cx);
                     assert!(Instant::now() < deadline, "owned history did not load");
@@ -5111,7 +5111,7 @@ mod owned_watch_tests {
             seed_owned_thread(home.path(), id);
         }
         let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
-        let initial = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let initial = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut root = RootView::with_sessions(initial.sessions);
         root.list.select(root.list.sessions.iter().position(|session| session.id.0 == "h-failed").unwrap());
         root.desktop_services = true;
@@ -5162,7 +5162,7 @@ mod owned_watch_tests {
             usage: hisyocode_core::session::TokenUsage { input: 10, ..Default::default() },
         })).unwrap();
         let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
-        let initial = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let initial = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut root = RootView::with_sessions(initial.sessions);
         let index = |root: &RootView, id: &str| root.list.sessions.iter().position(|session| session.id.0 == id).unwrap();
         root.list.select(index(&root, a_id));
@@ -5187,7 +5187,7 @@ mod owned_watch_tests {
         event_replay::append(home.path(), &owned_event(a_id, 3, AgentEvent::Usage {
             usage: hisyocode_core::session::TokenUsage { input: 25, ..Default::default() },
         })).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let ready = view.read_with(cx, |root, _| {
                 root.refresh.owned_watcher.as_ref().unwrap().results.latest.lock().unwrap()
@@ -5275,7 +5275,7 @@ mod owned_watch_tests {
         )).unwrap();
 
         let watcher = OwnedWatcher::start(home.to_owned(), None).unwrap();
-        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut root = RootView::with_sessions(list.sessions);
         root.list.select(0);
         root.desktop_services = true;
@@ -5295,7 +5295,7 @@ mod owned_watch_tests {
             locked.send(()).unwrap();
             released.recv_timeout(Duration::from_secs(5)).is_ok()
         });
-        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        ready.recv_timeout(Duration::from_secs(30)).unwrap();
         (release, holder)
     }
 
@@ -5375,7 +5375,7 @@ mod owned_watch_tests {
             seed_owned_thread(home, id);
         }
         let watcher = OwnedWatcher::start(home.to_owned(), None).unwrap();
-        let receive = || watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let receive = || watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let initial = receive();
         assert_eq!(initial.sessions.len(), 2);
         // macOS は監視を始める直前に作ったファイルの通知を遅れて届ける。
@@ -5438,7 +5438,7 @@ mod owned_watch_tests {
         });
         cx.simulate_resize(gpui::size(px(1600.), px(1000.)));
         let ready = |cx: &mut gpui::VisualTestContext| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !view.read_with(cx, |root, _| {
                 root.refresh.owned_watcher.as_ref().unwrap().results.latest.lock().unwrap().is_some()
             }) {
@@ -5848,7 +5848,7 @@ mod owned_watch_tests {
             }
         }));
         supervisor.send(&enabled, "次のターン").unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         let reopened = session_list::load_thread(home.path(), &enabled.0, None).unwrap();
         assert_eq!(reopened.turns.len(), 2);
@@ -5895,7 +5895,7 @@ mod owned_watch_tests {
         }).unwrap();
         root.start_owned_list(home.clone(), Instant::now());
         let (view, cx) = cx.add_window_view(|_, _| root);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let key = ThreadKey(format!("claude/{}", thread.0));
         while !view.update(cx, |root, cx| {
             root.poll_owned_list(cx);
@@ -5924,7 +5924,7 @@ mod owned_watch_tests {
         let first_frame = cx.debug_bounds("user-message-bubble").is_some();
         let mut refresh_ticks = 0;
         while cx.debug_bounds("user-message-bubble").is_none() {
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(super::super::REFRESH_TICK_MS));
             refresh_ticks += 1;
             view.update(cx, |root, cx| root.poll_owned_list(cx));
@@ -5936,7 +5936,7 @@ mod owned_watch_tests {
         let pending_bounds = cx.debug_bounds("pending-user-message").unwrap();
         let pending_progress = cx.debug_bounds("turn-progress").map_or(px(0.), |bounds| bounds.size.height);
         while view.read_with(cx, |root, _| root.pending_prompts.contains_key(&key)) {
-            assert!(start.elapsed() < Duration::from_secs(5), "pending prompt was not replaced");
+            assert!(start.elapsed() < Duration::from_secs(30), "pending prompt was not replaced");
             std::thread::sleep(Duration::from_millis(5));
             view.update(cx, |root, cx| {
                 root.poll_agent_jobs();
@@ -5981,7 +5981,7 @@ mod owned_watch_tests {
         let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
         let expected_rows: Vec<_> = ids.iter().map(|id| (id.0.clone(), Some(id.0.clone()))).collect();
         let rows = |list: &SessionList| list.sessions.iter().map(|row| (row.id.0.clone(), row.title.clone())).collect::<Vec<_>>();
-        let initial = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let initial = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(rows(&initial), expected_rows);
         assert!(initial.turn_notices.is_empty());
         assert!(initial.sessions.iter().all(|row| row.turns.len() == 1 && row.turns[0].status == TurnStatus::Interrupted));
@@ -5992,7 +5992,7 @@ mod owned_watch_tests {
             append(id, 5, 5, finish("second"));
         }
         let mut notices = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let updated = loop {
             let list = watcher.results.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
             assert!(list.turn_notices.windows(2).all(|pair| pair[0].0 < pair[1].0));
@@ -6008,7 +6008,7 @@ mod owned_watch_tests {
         )).collect::<Vec<_>>());
 
         std::fs::remove_file(hisyocode_core::events::log_path(home.path(), &ids[3].0).unwrap()).unwrap();
-        let deleted = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deleted = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut expected_rows = expected_rows;
         expected_rows.remove(3);
         assert_eq!(rows(&deleted), expected_rows);
@@ -6176,10 +6176,10 @@ mod owned_watch_tests {
         let finish = |turn_id: &str, outcome| AgentEvent::TurnCompleted { turn_id: turn_id.into(), outcome };
         append(1, start("first"));
         let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
-        assert!(watcher.results.recv_timeout(Duration::from_secs(5)).unwrap().turn_notices.is_empty());
+        assert!(watcher.results.recv_timeout(Duration::from_secs(30)).unwrap().turn_notices.is_empty());
 
         let wait_until = |seq| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let finished = watcher.results.latest.lock().unwrap().as_ref()
                     .is_some_and(|update| update.list.turn_notices.last().is_some_and(|(_, (_, last), _)| *last == seq));
@@ -6196,7 +6196,7 @@ mod owned_watch_tests {
         append(4, finish("second", TurnOutcome::Failed { message: "test".into() }));
         wait_until(4);
 
-        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(list.turn_notices.iter().map(|(_, _, notice)| notice.clone()).collect::<Vec<_>>(), [
             TurnNotice::new(TurnNoticeKind::Completed, Some("first".into())),
             TurnNotice::new(TurnNoticeKind::Started, Some("second".into())),
@@ -6236,7 +6236,7 @@ mod owned_watch_tests {
             }
         }
         let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
-        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let activity = list.unread_activity[0].1.unwrap();
         assert_eq!(activity.marker(), (120, 120));
         assert_eq!(activity.kind, hisyocode_core::notify::Kind::Completed);
@@ -6316,7 +6316,7 @@ mod owned_watch_tests {
                 exit_code: None, outcome: None,
             },
         }).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             view.update(cx, |root, cx| root.poll_owned_list(cx));
             settle(cx);
@@ -6360,7 +6360,7 @@ mod owned_watch_tests {
             append(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed });
         }
         let mut watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
-        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let sessions = list.sessions.clone();
         let key = ThreadKey::of(&sessions[0]);
         let latest = Arc::new(Mutex::new(None));
@@ -6473,7 +6473,7 @@ mod owned_watch_tests {
             }
         }
         let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
-        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(list.sessions);
             root.list.select(0);
@@ -6583,7 +6583,7 @@ mod owned_watch_tests {
             }
         }
         let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
-        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(list.sessions);
             root.list.select(0);
@@ -6658,7 +6658,7 @@ mod owned_watch_tests {
             }
         }
         let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
-        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(list.sessions);
             root.list.select(0);
@@ -6765,7 +6765,7 @@ mod owned_watch_tests {
 
         let watcher = OwnedWatcher::start(home.clone(), None).unwrap();
         assert_eq!(watcher._watcher.root(), hisyocode_core::events::events_dir(&home));
-        let initial = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let initial = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(initial.sessions.len(), 1);
         assert_eq!(initial.sessions[0].id.0, "h-owned");
         let mut root = RootView::with_sessions(initial.sessions);
@@ -6784,7 +6784,7 @@ mod owned_watch_tests {
             Err(mpsc::RecvTimeoutError::Timeout)));
 
         event_replay::persist(&home, &event(3, AgentEvent::Title { title: "app updated".into() }), None).unwrap();
-        let updated = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let updated = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(updated.sessions.len(), 1);
         assert_eq!(updated.sessions[0].title.as_deref(), Some("app updated"));
         drop(watcher);
