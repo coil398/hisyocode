@@ -31,6 +31,7 @@ struct PhoneView {
     open_children: BTreeMap<ThreadKey, bool>,
     collapsed_sections: BTreeSet<String>,
     archive_expanded: bool,
+    project_starts: BTreeSet<(hisyocode_core::work_split::UuidString, hisyocode_core::work_split::UuidString)>,
 }
 
 #[derive(Default)]
@@ -855,12 +856,20 @@ impl RootView {
         }
         let thread_keys = sections.iter().filter(|(name, _, _)| !name.starts_with('@'))
             .flat_map(|(_, _, keys)| keys.iter().filter(|key| local(key)).cloned()).collect();
+        let project_boards = self.agent_projects.entries.iter().filter_map(|project| {
+            let board = self.agent_projects.board(&project.id)?;
+            let tasks = board.tasks.iter().map(|task| {
+                (task.id.clone(), (task.thread.clone(), self.project_task_activity(&project.id, task)))
+            }).collect();
+            let coordinator = board.coordinator.clone().map(|saved| (saved, self.board_coordinator(board)));
+            Some((project.id.clone(), hisyocode_server::phone_sidebar::ProjectBoardThreads { coordinator, tasks }))
+        }).collect();
         SidebarSnapshot {
             sections: mirror, host_pins: index.host_pins, collapsed_sections,
             groups: index.groups.iter().map(|(id, name)| SidebarGroup {
                 id: id.clone(), name: name.clone(), open: self.sidebar_group_open(id),
             }).collect(),
-            projects: launch, sessions: Arc::new(sessions), thread_keys, history: self.phone_history(),
+            projects: launch, project_boards, sessions: Arc::new(sessions), thread_keys, history: self.phone_history(),
         }
     }
 
@@ -874,6 +883,7 @@ impl RootView {
                 && view.open_children == self.open_children
                 && view.collapsed_sections == self.workspaces.collapsed_sections
                 && view.archive_expanded == self.workspaces.archive_expanded
+                && view.project_starts == self.project_board_starts
         }) {
             return;
         }
@@ -887,6 +897,7 @@ impl RootView {
             defaults: self.frame_data().defaults.clone(), rail: self.sidebar.collapsed,
             show_working: self.fill.prefs.show_working, open_children: self.open_children.clone(),
             collapsed_sections: self.workspaces.collapsed_sections.clone(), archive_expanded: self.workspaces.archive_expanded,
+            project_starts: self.project_board_starts.clone(),
         });
     }
 

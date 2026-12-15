@@ -78,6 +78,85 @@ pub enum TaskState {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BoardStatus {
+    Attention,
+    Running,
+    Starting,
+    Proposed,
+    Report,
+    Idle,
+    Closed,
+}
+
+impl BoardStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Attention => "要対応",
+            Self::Running => "実行中",
+            Self::Starting => "開始しています",
+            Self::Proposed => "提案",
+            Self::Report => "報告あり",
+            Self::Idle => "待機中",
+            Self::Closed => "終了",
+        }
+    }
+
+    fn from_task(task: &Task, activity: &TaskActivity) -> Self {
+        if activity.starting {
+            return Self::Starting;
+        }
+        match task.state {
+            TaskState::Closed => Self::Closed,
+            TaskState::Proposed => Self::Proposed,
+            TaskState::Open if activity.status == Some(ThreadActivity::Attention) => Self::Attention,
+            TaskState::Open if activity.status == Some(ThreadActivity::Running) => Self::Running,
+            TaskState::Open if activity.interrupted || task.reports.last().is_some_and(|report| {
+                matches!(report.outcome, ReportOutcome::Failed | ReportOutcome::UsageLimit | ReportOutcome::Interrupted)
+            }) => Self::Attention,
+            TaskState::Open if !task.reports.is_empty() => Self::Report,
+            TaskState::Open => Self::Idle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadActivity {
+    Attention,
+    Running,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TaskActivity {
+    pub key: Option<ThreadKey>,
+    pub status: Option<ThreadActivity>,
+    pub interrupted: bool,
+    pub starting: bool,
+    pub updated_at: Option<Timestamp>,
+}
+
+pub struct BoardRow<'a> {
+    pub task: &'a Task,
+    pub key: Option<ThreadKey>,
+    pub status: BoardStatus,
+    pub updated_at: Timestamp,
+}
+
+pub fn board_rows(board: &Board, mut activity: impl FnMut(&Task) -> TaskActivity) -> Vec<BoardRow<'_>> {
+    let mut rows: Vec<_> = board.tasks.iter().map(|task| {
+        let activity = activity(task);
+        BoardRow {
+            task,
+            status: BoardStatus::from_task(task, &activity),
+            key: activity.key,
+            updated_at: task.updated_at.max(activity.updated_at.unwrap_or_default()),
+        }
+    }).collect();
+    rows.sort_by_key(|row| (row.status, std::cmp::Reverse(row.updated_at)));
+    rows
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskLaunch {
     pub provider: ProviderId,

@@ -107,6 +107,42 @@ main {
   overscroll-behavior-y: contain;
   padding: 0 var(--gutter) max(var(--sp-6), env(safe-area-inset-bottom));
 }
+#project-board {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: var(--sp-4) var(--gutter) max(var(--sp-6), env(safe-area-inset-bottom));
+}
+.project-board-content { display: grid; gap: var(--sp-3); max-width: var(--list-width); margin-inline: auto; }
+.project-goal, .project-task-prompt { white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-coordinator, .project-task-actions, .project-task-meta { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.project-task {
+  display: flex;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-2);
+  padding: var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card);
+}
+.project-task-content {
+  flex: 1 1 min-content;
+  min-width: min(100%, 12rem);
+  display: grid;
+  align-content: center;
+  padding-inline: var(--sp-1);
+  text-align: start;
+}
+.project-task-title { color: var(--fg-primary); overflow-wrap: anywhere; }
+.project-board-content > .error { width: 100%; margin: 0; padding-block: var(--sp-2); }
+.project-task-meta { font-size: var(--text-xs); color: var(--fg-secondary); }
+.project-task-prompt { width: 100%; }
+.project-task .state[data-status="report"] { --state-dot: var(--info); }
+.project-task .state[data-status="starting"] { --state-dot: var(--success); }
+.project-finished > summary { min-height: var(--touch-target); align-content: center; cursor: pointer; }
+.project-finished > .project-task + .project-task { margin-top: var(--sp-2); }
 #thread-list { scroll-padding-block-start: var(--sp-2); }
 #thread-list > * { width: min(100%, var(--list-width)); margin-inline: auto; }
 #thread-list:has(#empty-list:not([hidden])) > :is(.list-title, .search-bar, #list) { display: none; }
@@ -991,7 +1027,7 @@ dialog.sheet:not(.new-thread)::before {
   }
   body:has(#thread-list:not([hidden])) #title { transition: opacity var(--motion-fast) var(--easing); }
 
-  #conversation:not([hidden]) { animation: screen-in var(--motion-base) var(--easing); }
+  :is(#conversation, #project-board):not([hidden]) { animation: screen-in var(--motion-base) var(--easing); }
   #thread-list.returning:not([hidden]) { animation: screen-in var(--motion-base) var(--easing); --screen-start: -100%; }
   @keyframes screen-in { from { translate: var(--screen-start, 100%); } }
 
@@ -1137,7 +1173,7 @@ dialog.sheet:not(.new-thread)::before {
   #thread-list { min-height: 0; background: var(--bg-rail); border-inline-end: 1px solid var(--line); }
   #thread-list > * { width: 100%; }
   #conversation { min-width: 0; }
-  #back { display: none; }
+  body:not(:has(#project-board:not([hidden]))) #back { display: none; }
   body:has(#thread-list:not([hidden])) #title { opacity: 1; }
 }
 

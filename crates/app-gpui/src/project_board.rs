@@ -1,5 +1,5 @@
 use hisyocode_core::{
-    agent_projects::tasks::{self, Board, ReportOutcome, Task, TaskState},
+    agent_projects::tasks::{self, Board, BoardRow, BoardStatus as Status, Task, TaskActivity, TaskState, ThreadActivity},
     sys::{local_clock, local_date},
     work_split::UuidString,
 };
@@ -28,86 +28,45 @@ pub(super) struct Dialog {
     error: Option<(&'static str, String)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Status {
-    Attention,
-    Running,
-    Starting,
-    Proposed,
-    Report,
-    Idle,
-    Closed,
+fn render_status(status: Status, root: &RootView, theme: Theme, cx: &Context<RootView>) -> gpui::Div {
+    use theme::StatusTone;
+    let tone = match status {
+        Status::Attention => StatusTone::Watching,
+        Status::Running | Status::Starting => StatusTone::Running,
+        Status::Report => StatusTone::Waiting,
+        Status::Proposed | Status::Idle | Status::Closed => StatusTone::Idle,
+    };
+    let label = status.label();
+    let label = if status == Status::Closed {
+        i18n::t(root.fill.prefs.language, label, "Closed")
+    } else {
+        root.label(label)
+    };
+    let dot = theme::dot(theme.status_bar(tone));
+    let dot = if matches!(status, Status::Running | Status::Starting) && !theme::reduce_motion(cx) {
+        dot.with_animation("board-status-pulse", gpui::Animation::new(theme::MOTION_PULSE).repeat(),
+            |dot, progress| dot.opacity(1.0 - progress.min(1.0 - progress))).into_any_element()
+    } else {
+        dot.into_any_element()
+    };
+    div().flex().items_center().gap_1().text_size(theme::TEXT_XS)
+        .text_color(rgb(theme.fg[1])).flex_shrink_0().whitespace_nowrap().child(dot).child(label)
 }
 
-impl Status {
-    fn from_task(task: &Task, row: RowStatus, interrupted: bool, starting: bool) -> Self {
-        match task.state {
-            _ if starting => Self::Starting,
-            TaskState::Closed => Self::Closed,
-            TaskState::Proposed => Self::Proposed,
-            TaskState::Open => match row {
-                RowStatus::Attention(_) => Self::Attention,
-                RowStatus::Running => Self::Running,
-                RowStatus::Completed if interrupted || task.reports.last().is_some_and(|report| {
-                    matches!(report.outcome, ReportOutcome::Failed | ReportOutcome::UsageLimit | ReportOutcome::Interrupted)
-                }) => Self::Attention,
-                RowStatus::Completed if !task.reports.is_empty() => Self::Report,
-                RowStatus::Completed => Self::Idle,
-            },
-        }
-    }
-
-    fn render(self, root: &RootView, theme: Theme, cx: &Context<RootView>) -> gpui::Div {
-        use theme::StatusTone;
-        let (label, tone) = match self {
-            Self::Attention => ("要対応", StatusTone::Watching),
-            Self::Running => ("実行中", StatusTone::Running),
-            Self::Starting => ("開始しています", StatusTone::Running),
-            Self::Proposed => ("提案", StatusTone::Idle),
-            Self::Report => ("報告あり", StatusTone::Waiting),
-            Self::Idle => ("待機中", StatusTone::Idle),
-            Self::Closed => ("終了", StatusTone::Idle),
-        };
-        let label = if self == Self::Closed {
-            i18n::t(root.fill.prefs.language, label, "Closed")
-        } else {
-            root.label(label)
-        };
-        let dot = theme::dot(theme.status_bar(tone));
-        let dot = if matches!(self, Self::Running | Self::Starting) && !theme::reduce_motion(cx) {
-            dot.with_animation("board-status-pulse", gpui::Animation::new(theme::MOTION_PULSE).repeat(),
-                |dot, progress| dot.opacity(1.0 - progress.min(1.0 - progress))).into_any_element()
-        } else {
-            dot.into_any_element()
-        };
-        div().flex().items_center().gap_1().text_size(theme::TEXT_XS)
-            .text_color(rgb(theme.fg[1])).flex_shrink_0().whitespace_nowrap().child(dot).child(label)
-    }
-}
-
-struct Row<'a> {
-    task: &'a Task,
-    key: Option<ThreadKey>,
-    status: Status,
-    updated_at: hisyocode_core::session::Timestamp,
-}
-
-impl Row<'_> {
-    fn targets(&self) -> Vec<Target> {
-        let id = &self.task.id;
-        match self.status {
-            Status::Starting => vec![],
-            Status::Proposed => vec![Target::Task(id.clone()), Target::Start(id.clone()), Target::Cancel(id.clone())],
-            _ => {
-                let mut targets = Vec::new();
-                if self.key.is_some() {
-                    targets.push(Target::Task(id.clone()));
-                }
-                if self.task.state == TaskState::Open {
-                    targets.push(Target::End(id.clone()));
-                }
-                targets
+fn row_targets(row: &BoardRow<'_>) -> Vec<Target> {
+    let id = &row.task.id;
+    match row.status {
+        Status::Starting => vec![],
+        Status::Proposed => vec![Target::Task(id.clone()), Target::Start(id.clone()), Target::Cancel(id.clone())],
+        _ => {
+            let mut targets = Vec::new();
+            if row.key.is_some() {
+                targets.push(Target::Task(id.clone()));
             }
+            if row.task.state == TaskState::Open {
+                targets.push(Target::End(id.clone()));
+            }
+            targets
         }
     }
 }
@@ -145,7 +104,7 @@ impl RootView {
             && self.sidebar_session(&alias).is_some()).then_some(alias)
     }
 
-    fn board_coordinator(&self, board: &Board) -> Option<ThreadKey> {
+    pub(super) fn board_coordinator(&self, board: &Board) -> Option<ThreadKey> {
         let key = board.coordinator.as_ref()?;
         if self.is_archived_thread(key) || threads::is_deleted(self.sidebar.store.threads.get(key)) {
             return None;
@@ -174,27 +133,29 @@ impl RootView {
             .or_else(|| self.coordinated_project(&key))
     }
 
-    fn project_board_rows<'a>(&self, project: &UuidString, board: &'a Board) -> Vec<Row<'a>> {
-        let mut rows: Vec<_> = board.tasks.iter().map(|task| {
-            let runtime_key = task.thread.as_ref().map(|id| ThreadKey::for_runtime(task.launch.provider.as_str(), id.as_str()));
-            let key = runtime_key.as_ref().and_then(|key| self.project_board_thread(key));
-            let session = key.as_ref().and_then(|key| self.sidebar_session(key));
-            let active = session.map(|session| self.active_switch_session(session));
-            let interrupted = active.is_some_and(|session| session_list::last_turn_status(session) == TurnStatus::Interrupted);
-            let thread_status = session.map(|session| self.local_row_status(session))
-                .or_else(|| task.thread.as_ref().and_then(|id| self.live.thread_info(id.as_str()))
-                    .map(|info| self.live.thread_status(info)))
-                .unwrap_or(RowStatus::Completed);
-            let starting = self.project_board_starts.contains(&(project.clone(), task.id.clone()));
-            Row {
-                task,
-                key,
-                status: Status::from_task(task, thread_status, interrupted, starting),
-                updated_at: task.updated_at.max(active.and_then(|session| session.updated_at).unwrap_or_default()),
-            }
-        }).collect();
-        rows.sort_by_key(|row| (row.status, std::cmp::Reverse(row.updated_at)));
-        rows
+    pub(super) fn project_task_activity(&self, project: &UuidString, task: &Task) -> TaskActivity {
+        let runtime_key = task.thread.as_ref().map(|id| ThreadKey::for_runtime(task.launch.provider.as_str(), id.as_str()));
+        let key = runtime_key.as_ref().and_then(|key| self.project_board_thread(key));
+        let session = key.as_ref().and_then(|key| self.sidebar_session(key));
+        let active = session.map(|session| self.active_switch_session(session));
+        let thread_status = session.map(|session| self.local_row_status(session))
+            .or_else(|| task.thread.as_ref().and_then(|id| self.live.thread_info(id.as_str()))
+                .map(|info| self.live.thread_status(info)));
+        TaskActivity {
+            key,
+            status: match thread_status {
+                Some(RowStatus::Attention(_)) => Some(ThreadActivity::Attention),
+                Some(RowStatus::Running) => Some(ThreadActivity::Running),
+                _ => None,
+            },
+            interrupted: active.is_some_and(|session| session_list::last_turn_status(session) == TurnStatus::Interrupted),
+            starting: self.project_board_starts.contains(&(project.clone(), task.id.clone())),
+            updated_at: active.and_then(|session| session.updated_at),
+        }
+    }
+
+    fn project_board_rows<'a>(&self, project: &UuidString, board: &'a Board) -> Vec<BoardRow<'a>> {
+        tasks::board_rows(board, |task| self.project_task_activity(project, task))
     }
 
     fn project_board_error(&mut self, project: &UuidString, label: &'static str, error: String) {
@@ -321,7 +282,7 @@ impl RootView {
                 break;
             }
             let item = index + usize::from(index >= open_count);
-            targets.extend(row.targets().into_iter().map(|target| (target, Some(item))));
+            targets.extend(row_targets(row).into_iter().map(|target| (target, Some(item))));
         }
         targets.push((Target::Close, None));
         let current = targets.iter().position(|(target, _)| *target == dialog.target);
@@ -399,7 +360,7 @@ impl RootView {
             div().flex().items_center().gap_2().min_w_0()
                 .child(div().flex_shrink_0().text_size(theme::TEXT_SM).child(self.label("調整役")))
                 .child(theme::single_line(self.presented_title(session).to_owned()).flex_1().min_w_0())
-                .child(status.render(self, theme, cx))
+                .child(render_status(status, self, theme, cx))
                 .child(coordinator_button)
         } else {
             div().flex().items_center().child(coordinator_button.justify_start())
@@ -453,7 +414,7 @@ impl RootView {
             .into_any_element())
     }
 
-    fn render_board_row(&self, data: &Row<'_>, dialog: &Dialog, theme: Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_board_row(&self, data: &BoardRow<'_>, dialog: &Dialog, theme: Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let row = data;
         let id = &row.task.id;
         let key = id.to_string();
@@ -497,12 +458,12 @@ impl RootView {
                     .child(div().flex().items_center().gap_2().min_w_0().pl(theme::SP_2)
                         .child(div().id(SharedString::from(format!("board-status-{id}")))
                             .debug_selector(move || format!("board-status-{status_id}"))
-                            .flex_shrink_0().child(row.status.render(self, theme, cx)))
+                            .flex_shrink_0().child(render_status(row.status, self, theme, cx)))
                         .child(theme::single_line(agent).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).min_w_0())
                         .child(div().id("board-last-active").text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2]))
                             .flex_shrink_0().tooltip(theme::tooltip(time_detail)).child(time_label))))
                 .child(div().flex_shrink_0().flex().items_center().gap_1()
-                    .children(row.targets().into_iter().filter_map(|target| {
+                    .children(row_targets(row).into_iter().filter_map(|target| {
                         let (name, label) = match &target {
                             Target::Start(_) => ("start", "開始"),
                             Target::Cancel(_) => ("cancel", "取り消し"),
@@ -522,6 +483,7 @@ impl RootView {
 
 #[cfg(test)]
 mod tests {
+    use hisyocode_core::agent_projects::tasks::ReportOutcome;
     use std::path::Path;
 
     use super::*;

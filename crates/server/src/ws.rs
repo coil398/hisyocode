@@ -801,13 +801,27 @@ fn phone_response<I, B: Backend + 'static>(
         "phone.webPushStatus" if secure_web => crate::web_push::status(home, &device_id),
         "phone.webPush" if secure_web => crate::web_push::register(home, &device_id, &request.body),
         "phone.webPushStatus" | "phone.webPush" => return crate::fail(request.id, UNAUTHORIZED),
+        "phone.projectTask" => crate::phone_rpc::project_task(home, request.body, shared.supervisor.as_ref()),
         "phone.list" => {
             if let (DeviceKind::Web, Some(sidebar)) = (kind, &shared.phone_sidebar) {
                 return match sidebar.snapshot() {
                     Some(snapshot) => {
                         let now = (shared.clock)().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
                         match hisyocode_core::threads::MetaStore::load(home) {
-                            Ok(meta) => crate::json_ok(request.id, snapshot.response(now.as_millis() as u64, &meta)),
+                            Ok(meta) => {
+                                let mut body = snapshot.response(now.as_millis() as u64, &meta);
+                                if let Some(project) = request.body.get("project") {
+                                    match crate::phone_rpc::project_board(
+                                        home, &serde_json::json!({ "id": project }), Some(&snapshot), &[],
+                                        shared.supervisor.as_ref(),
+                                    ) {
+                                        Ok(board) => body["projectBoard"] = board,
+                                        Err(error) => body["projectBoardError"] = serde_json::json!(error),
+                                    }
+                                }
+                                crate::json_ok(request.id, body)
+                            }
+
                             Err(error) => {
                                 hisyocode_core::dlog::err("phone.list", error);
                                 crate::fail(request.id, error)
@@ -3951,6 +3965,7 @@ mod tests {
             projects: Vec::new(),
             sessions: Arc::new(sessions),
             thread_keys: keys.iter().cloned().collect(),
+            project_boards: Default::default(),
             history: None,
         });
         let backend = CoreBackend::with_supervisor(Supervisor::new(Vec::new())).with_phone_sidebar(sidebar.clone());

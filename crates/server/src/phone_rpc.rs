@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hisyocode_core::agent::{
-    location::Location, ApprovalKind, SessionStatus, Supervisor, ThreadId, ThreadInfo,
+    location::Location, ApprovalKind, ProjectLaunch, SessionStatus, Supervisor, ThreadId, ThreadInfo,
 };
+use hisyocode_core::agent_projects::{self, tasks::{self, Task, TaskActivity, ThreadActivity}};
+use hisyocode_core::work_split::UuidString;
 use hisyocode_core::session::{PermissionMode, Session, SessionId, TurnItem, TurnStatus};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::tool_view;
@@ -34,6 +36,7 @@ pub(crate) const PHONE_WRITES: &[&str] = &[
     "phone.terminal",
     "phone.commit",
     "phone.start",
+    "phone.projectTask",
     "phone.send",
     "phone.setPermission",
     "phone.approve",
@@ -577,6 +580,11 @@ impl Phone {
                     json!(self.projects(&meta, &reads, &project_meta::load(home), &live, &provider_switch::load(home), backend.now_ms()))
                 })
             }
+            "phone.project" => {
+                if sidebar.is_none() { self.refresh(backend); }
+                project_board(home, &body, sidebar.as_deref(), &self.sessions, backend.supervisor())
+            }
+            "phone.projectTask" => project_task(home, body, backend.supervisor()),
             "phone.start" => self.start(backend, home, body, sidebar.as_deref(), kind == DeviceKind::Web),
             "phone.options" => phone_options(backend, home, &body),
             "phone.settings" | "phone.setSetting" => {
@@ -772,7 +780,7 @@ impl Phone {
     }
 
     fn start(
-        &mut self, backend: &impl Backend, home: &Path, body: Value, sidebar: Option<&SidebarSnapshot>,
+        &mut self, backend: &impl Backend, home: &Path, mut body: Value, sidebar: Option<&SidebarSnapshot>,
         web_device: bool,
     ) -> Result<Value, String> {
         let account_given = body.get("accountProfile").is_some();
@@ -784,6 +792,21 @@ impl Phone {
             .unwrap_or_default();
         let remember = body.get("rememberAccount").and_then(Value::as_bool) == Some(true);
         let repository: Option<PathBuf> = decode(body.get("repository").cloned().unwrap_or(Value::Null))?;
+        let project: Option<UuidString> = decode(body.get("project").cloned().unwrap_or(Value::Null))?;
+        let mut project_folder = None;
+        if let Some(id) = project {
+            let project = agent_projects::load(home, &id)?.ok_or("プロジェクトが見つかりません")?;
+            project_folder = project.folders.into_iter().next();
+            if let Some(folder) = &project_folder {
+                body["cwd"] = json!(folder.path);
+                body["location"] = json!(folder.location);
+            }
+            body["project"] = json!(ProjectLaunch {
+                id: id.to_string(),
+                instructions: None,
+                coordinator: body.get("coordinator").and_then(Value::as_bool) == Some(true),
+            });
+        }
         let mut incoming: AgentStartBody = decode(body)?;
         let claude = incoming.provider == "claude";
         if claude {
@@ -798,7 +821,7 @@ impl Phone {
             self.refresh(backend);
         }
         let projects = project_meta::load(home);
-        let known = self.is_known_project(home, sidebar, &incoming.cwd, &incoming.location);
+        let known = project_folder.is_some() || self.is_known_project(home, sidebar, &incoming.cwd, &incoming.location);
         if !known || project_meta::get(&projects, &incoming.cwd).is_some_and(|meta| meta.archived) {
             return Err("フォルダが見つかりません".into());
         }
@@ -807,7 +830,7 @@ impl Phone {
         }) {
             return Err("このフォルダでは使えないプロバイダーです".into());
         }
-        if let Some(repository) = repository {
+        if let Some(repository) = repository.filter(|_| project_folder.is_none()) {
             let parent = ProjectDirectory::new(&incoming.cwd, incoming.location.clone())?;
             incoming.cwd = workspace::registered_repository(&parent, &repository)?.cwd;
         }
@@ -835,7 +858,7 @@ impl Phone {
             "agent.start",
             json!({
                 "provider": incoming.provider, "cwd": incoming.cwd, "location": incoming.location,
-                "model": incoming.model, "effort": incoming.effort,
+                "model": incoming.model, "effort": incoming.effort, "project": incoming.project,
                 "initialPrompt": if parts.is_empty() { incoming.initial_prompt } else { None },
                 "accountProfile": incoming.account_profile, "permissionMode": incoming.permission_mode,
             }),
@@ -1590,6 +1613,107 @@ fn remember_permission(home: &Path, provider: &str, mode: PermissionMode) -> Res
         ui_prefs::save(home, &prefs)?;
     }
     Ok(())
+}
+
+pub(crate) fn project_board(
+    home: &Path, body: &Value, sidebar: Option<&SidebarSnapshot>, sessions: &[Session],
+    supervisor: Option<&Supervisor>,
+) -> Result<Value, String> {
+    let _span = hisyocode_core::dlog::slow("phone.project");
+    let id: UuidString = decode(body["id"].clone())?;
+    let project = agent_projects::load(home, &id)?.ok_or("プロジェクトが見つかりません")?;
+    let board = tasks::load(home, &id)?;
+    let desktop = sidebar.and_then(|sidebar| sidebar.project_boards.get(&id));
+    let sessions = sidebar.map_or(sessions, |sidebar| sidebar.sessions.as_slice());
+    let live = std::cell::LazyCell::new(|| supervisor.map_or_else(Vec::new, Supervisor::list));
+    let rows = tasks::board_rows(&board, |task| {
+        desktop.and_then(|desktop| desktop.tasks.get(&task.id))
+            .filter(|(thread, _)| thread == &task.thread)
+            .map(|(_, activity)| activity.clone())
+            .unwrap_or_else(|| project_task_activity(task, sessions, &live))
+    });
+    let coordinator = board.coordinator.as_ref().and_then(|saved| {
+        desktop.and_then(|desktop| desktop.coordinator.as_ref())
+            .filter(|(key, _)| key == saved)
+            .map_or(Some(saved), |(_, displayed)| displayed.as_ref())
+    });
+    Ok(json!({
+        "id": id, "name": project.name, "goal": project.goal, "coordinator": coordinator,
+        "folder": project.folders.first().map(|folder| json!({ "cwd": folder.path, "location": folder.location })),
+        "tasks": rows.into_iter().map(|row| {
+            let task = row.task;
+            let mut value = json!({
+                "id": task.id, "title": task.title,
+                "agent": hisyocode_core::settings_catalog::provider_label(task.launch.provider.as_str()),
+                "status": row.status, "statusLabel": row.status.label(),
+                "key": row.key, "updatedAt": row.updated_at,
+            });
+            if task.state == tasks::TaskState::Proposed {
+                value["prompt"] = json!(task.prompt);
+            }
+            value
+        }).collect::<Vec<_>>(),
+        "deliveryError": board.delivery_error,
+    }))
+}
+
+fn project_task_activity(task: &Task, sessions: &[Session], live: &[ThreadInfo]) -> TaskActivity {
+    let Some(id) = &task.thread else { return TaskActivity::default() };
+    let provider = task.launch.provider.as_str();
+    let info = live.iter().find(|info| &info.thread_id == id && info.provider.as_str() == provider);
+    let native = info.and_then(|info| info.native_session_id.as_deref());
+    let runtime_key = ThreadKey::for_runtime(provider, id.as_str());
+    let native_key = native.map(|native| ThreadKey::for_runtime(provider, native));
+    let session = sessions.iter().find(|session| {
+        let key = ThreadKey::of(session);
+        key == runtime_key || native_key.as_ref() == Some(&key)
+    });
+    let status = match (session, info) {
+        (Some(session), info) => current_status(session, info),
+        (None, Some(info)) => match info.status {
+            SessionStatus::WaitingApproval if info.pending_approvals_count > 0 => "waitingApproval",
+            SessionStatus::Running | SessionStatus::WaitingApproval => "running",
+            SessionStatus::Exited { code: Some(code) } if code != 0 => "failed",
+            _ => "none",
+        },
+        _ => "none",
+    };
+    TaskActivity {
+        key: session.map(ThreadKey::of).or(Some(runtime_key)),
+        status: match status {
+            "waitingApproval" | "failed" => Some(ThreadActivity::Attention),
+            "running" => Some(ThreadActivity::Running),
+            _ => None,
+        },
+        interrupted: session.is_some_and(|session| crate::last_status(session) == "interrupted"),
+        starting: false,
+        updated_at: session.and_then(|session| session.updated_at),
+    }
+}
+
+pub(crate) fn project_task(home: &Path, body: Value, supervisor: Option<&Supervisor>) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Change {
+        project: UuidString,
+        id: UuidString,
+        action: Action,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum Action { Start, Cancel, Close }
+
+    let _span = hisyocode_core::dlog::slow("phone.projectTask");
+    let Change { project, id, action } = decode(body)?;
+    match action {
+        Action::Start => tasks::start(
+            supervisor.ok_or("起動できません")?, home, &project, tasks::StartTask::Proposed(id),
+        ).map(drop),
+        Action::Cancel => tasks::cancel(home, &project, &id),
+        Action::Close => tasks::close(home, &project, &id).map(drop),
+    }?;
+    Ok(ok())
 }
 
 fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Value, String> {
@@ -2739,6 +2863,7 @@ mod tests {
             projects: Vec::new(),
             sessions: Default::default(),
             thread_keys: Default::default(),
+            project_boards: Default::default(),
             history: None,
         });
         phone.tick(&mut backend);
@@ -2885,6 +3010,107 @@ mod tests {
                 "captured": false, "files": [{ "path": "edited.rs", "added": null, "removed": 1, "patch": null }]
             })
         );
+    }
+
+    #[test]
+    fn phone_project_orders_tasks_by_board_status_then_recent_activity() {
+        use hisyocode_core::agent::ProviderId;
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let project = agent_projects::create(home, "開発".into(), "動作確認".into(), String::new(), vec![]).unwrap();
+        let mut board = tasks::Board {
+            delivery_error: Some("報告先が応答しません".into()),
+            ..Default::default()
+        };
+        let entries = [
+            ("終了", tasks::TaskState::Closed, 60, None),
+            ("古い提案", tasks::TaskState::Proposed, 10, None),
+            ("報告", tasks::TaskState::Open, 50, Some(tasks::ReportOutcome::Completed)),
+            ("待機", tasks::TaskState::Open, 70, None),
+            ("新しい提案", tasks::TaskState::Proposed, 20, None),
+            ("要対応", tasks::TaskState::Open, 5, Some(tasks::ReportOutcome::Failed)),
+        ];
+        for (title, state, updated_at, outcome) in entries {
+            let mut task = tasks::propose(home, &project.id, tasks::TaskRequest {
+                title: title.into(),
+                prompt: "確認してください".into(),
+                launch: tasks::TaskLaunch {
+                    provider: ProviderId("codex".into()), account: None, auto_account: false,
+                    model: None, effort: None, permission: PermissionMode::Supervised,
+                    location: Location::Native, folder: home.to_owned(),
+                    additional_folders: vec![], worktree: false,
+                },
+            }).unwrap();
+            task.state = state;
+            task.updated_at = updated_at;
+            if let Some(outcome) = outcome {
+                task.reports.push(tasks::Report { seq: 1, at_ms: updated_at, outcome, body: String::new() });
+            }
+            board.tasks.push(task);
+        }
+        let path = home.join(".hisyocode/agent-projects").join(project.id.to_string()).join("tasks.json");
+        std::fs::write(path, serde_json::to_vec(&board).unwrap()).unwrap();
+
+        let mut phone = Phone::default();
+        let mut backend = Loopback::new(MemoryBackend::default());
+        let response = call(&mut phone, &mut backend, home, "phone.project", json!({ "id": project.id }));
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let response = response.body.unwrap();
+        assert_eq!(response["name"], "開発");
+        assert_eq!(response["goal"], "動作確認");
+        assert_eq!(response["coordinator"], Value::Null);
+        assert_eq!(response["deliveryError"], "報告先が応答しません");
+        let rows = response["tasks"].as_array().unwrap();
+        let titles: Vec<_> = rows.iter().map(|row| row["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["要対応", "新しい提案", "古い提案", "報告", "待機", "終了"]);
+        assert_eq!(rows[0]["status"], "attention");
+        assert_eq!(rows[1]["prompt"], "確認してください");
+        assert_eq!(rows[1]["agent"], "Codex");
+        assert_eq!(rows[1]["updatedAt"], 20);
+        assert!(rows[3].get("prompt").is_none());
+    }
+
+    #[test]
+    fn phone_start_records_project_membership_and_coordinator() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        use std::sync::Arc;
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let project = agent_projects::create(home, "開発".into(), String::new(), String::new(),
+            [&first, &second].into_iter().map(|folder| agent_projects::ProjectFolder {
+                location: Location::Native, remote: None, path: folder.path().to_str().unwrap().into(),
+            }).collect(),
+        ).unwrap();
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("phone-project-test")))]);
+        hisyocode_core::event_replay::persist_supervised(home.to_owned(), &supervisor);
+        let mut backend = Loopback::new(MemoryBackend::with_supervisor(supervisor.handle()));
+        let mut phone = Phone::default();
+
+        let mut launch = |coordinator| {
+            let response = call(&mut phone, &mut backend, home, "phone.start", json!({
+                "provider": "fake", "cwd": second.path(), "project": project.id, "coordinator": coordinator,
+            }));
+            assert!(response.error.is_none(), "{:?}", response.error);
+            let response = response.body.unwrap();
+            let id = response["threadId"].as_str().unwrap();
+            assert_eq!(supervisor.start_meta(&ThreadId(id.into())).unwrap().1.cwd, first.path());
+            ThreadKey::for_runtime("fake", id)
+        };
+
+        let member = launch(false);
+        assert_eq!(agent_projects::project_of(home, &member).unwrap(), Some(project.id.clone()));
+        assert_eq!(tasks::load(home, &project.id).unwrap().coordinator, None);
+
+        let coordinator = launch(true);
+        let members = agent_projects::members(home).unwrap();
+        assert!(!members[&member].coordinator);
+        assert_eq!(members[&coordinator].project.as_ref(), Some(&project.id));
+        assert!(members[&coordinator].coordinator);
+        assert_eq!(tasks::load(home, &project.id).unwrap().coordinator, Some(coordinator));
     }
 
     #[test]

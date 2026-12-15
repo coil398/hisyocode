@@ -1,5 +1,5 @@
 //! The desktop sidebar supplies the order and presentation. The server publishes it to Safari.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -161,6 +161,14 @@ impl PhoneSidebar {
 
 pub type ReadHistory = Arc<dyn Fn(&str, Option<u64>) -> Option<(Session, usize)> + Send + Sync>;
 
+pub struct ProjectBoardThreads {
+    pub coordinator: Option<(ThreadKey, Option<ThreadKey>)>,
+    pub tasks: BTreeMap<
+        hisyocode_core::work_split::UuidString,
+        (Option<hisyocode_core::agent::ThreadId>, hisyocode_core::agent_projects::tasks::TaskActivity),
+    >,
+}
+
 pub struct SidebarSnapshot {
     pub sections: Vec<SidebarSection>,
     pub host_pins: bool,
@@ -168,6 +176,7 @@ pub struct SidebarSnapshot {
     /// Group headings in desktop order, including groups whose only rows are host pins.
     pub groups: Vec<SidebarGroup>,
     pub projects: Vec<LaunchProject>,
+    pub project_boards: BTreeMap<hisyocode_core::work_split::UuidString, ProjectBoardThreads>,
     pub sessions: Arc<Vec<Session>>,
     /// Conversation keys in the sidebar layout before sections are collapsed.
     pub thread_keys: BTreeSet<ThreadKey>,
@@ -464,7 +473,7 @@ mod tests {
             host_pins: true,
             collapsed_sections: BTreeSet::new(),
             groups: vec![SidebarGroup { id: group.into(), name: "Release".into(), open: true }],
-            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), history: None,
+            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), project_boards: Default::default(), history: None,
         };
         let mut meta = MetaStore::default();
         meta.threads.insert(ThreadKey("project-thread".into()), ThreadMeta { pin: Some(1), ..Default::default() });
@@ -487,7 +496,7 @@ mod tests {
             ],
             collapsed_sections: BTreeSet::new(),
             host_pins: true, groups: vec![SidebarGroup { id: group.into(), name: "example".into(), open: true }],
-            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), history: None,
+            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), project_boards: Default::default(), history: None,
         };
         let mut meta = MetaStore::default();
         meta.pin(ThreadKey("new-pin".into()), 5);
@@ -533,7 +542,7 @@ mod tests {
             let sidebar = SidebarSnapshot {
                 sections, host_pins: true, collapsed_sections: BTreeSet::from([working.into()]),
                 groups: vec![SidebarGroup { id: group.into(), name: "example".into(), open: true }],
-                projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), history: None,
+                projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), project_boards: Default::default(), history: None,
             };
             let response = sidebar.response(5, &MetaStore::default());
             let sections = response["sections"].as_array().unwrap();
@@ -568,7 +577,7 @@ mod tests {
             ],
             collapsed_sections: BTreeSet::new(),
             host_pins: false, groups: vec![SidebarGroup { id: "folder:example".into(), name: "example".into(), open: true }],
-            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), history: None,
+            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), project_boards: Default::default(), history: None,
         };
         let mut meta = MetaStore::default();
         for (key, placement) in [
