@@ -107,6 +107,9 @@ fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
         let _ = std::thread::Builder::new()
             .name("agent-spawner".into())
             .spawn(move || {
+                if let Err(error) = crate::sys::clear_signal_mask() {
+                    crate::dlog::err("agent.spawner.signal_mask", &error.to_string());
+                }
                 for (mut command, reply) in rx {
                     let _ = reply.send(command.spawn());
                 }
@@ -727,6 +730,87 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    #[cfg(unix)]
+    fn block_sigterm() {
+        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        assert_eq!(unsafe { libc::sigemptyset(set.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::sigaddset(set.as_mut_ptr(), libc::SIGTERM) }, 0);
+        assert_eq!(unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut()) }, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_clears_a_blocked_sigterm_mask_in_the_keeper() {
+        thread::spawn(|| {
+            block_sigterm();
+            let proc = ChildProc::spawn(&launch_sh("sleep 30")).unwrap();
+            proc.stop(Duration::ZERO).unwrap();
+            assert!(!proc.is_alive());
+        }).join().unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn resume_reaps_a_watcher_with_blocked_sigterm_and_its_agent_tree() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("agent-child-pid");
+        let mut command = managed_command(
+            &LaunchSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), format!("trap '' TERM; sleep 30 & echo $! > '{}'; wait", marker.display())],
+                cwd: None,
+                env: Vec::new(),
+            },
+            &[],
+        );
+        unsafe {
+            command.pre_exec(|| {
+                let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                if libc::sigemptyset(set.as_mut_ptr()) != 0 || libc::sigaddset(set.as_mut_ptr(), libc::SIGTERM) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let error = libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut());
+                if error != 0 { return Err(io::Error::from_raw_os_error(error)); }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let monitor_pid = child.id();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert!(line.starts_with(READY_PREFIX), "{line:?}");
+        input.write_all(b"start\n").unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        let agent_pid: u32 = line.trim().strip_prefix(PROVIDER_PID_PREFIX).unwrap().parse().unwrap();
+        assert!(poll_until(Duration::from_secs(2), || marker.exists()));
+        let child_pid: u32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        let identity = ProcessIdentity {
+            pid: monitor_pid,
+            started: super::super::session_lease::native_start(monitor_pid).unwrap().unwrap(),
+        };
+        let location = location::Location::Native;
+        let lease = SessionLease::acquire_in(dir.path(), "test", &location, "blocked-monitor", false).unwrap();
+        lease.publish(&identity).unwrap();
+        drop(lease);
+
+        let resumed = SessionLease::acquire_in(dir.path(), "test", &location, "blocked-monitor", true);
+        drop(input);
+        if let Err(error) = resumed {
+            unsafe { libc::kill(monitor_pid as i32, libc::SIGHUP); }
+            let _ = child.wait();
+            panic!("{error}");
+        }
+        assert!(child.wait().unwrap().success() || !pid_alive(monitor_pid));
+        assert!(poll_until(Duration::from_secs(3), || {
+            super::super::session_lease::native_start(agent_pid).unwrap().is_none()
+                && super::super::session_lease::native_start(child_pid).unwrap().is_none()
+        }), "agent {agent_pid} or its child {child_pid} remained");
     }
 
     #[cfg(unix)]
