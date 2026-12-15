@@ -1208,6 +1208,7 @@ impl LivePanel {
                 })
         };
         let params = StartParams {
+            project: None,
             side_session: false,
             account_profile,
             cwd: PathBuf::from(&self.cwd),

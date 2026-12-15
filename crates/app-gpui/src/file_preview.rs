@@ -1843,6 +1843,7 @@ mod tests {
         std::fs::write(&file, contents).unwrap();
         let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("remote-files-ui")))]);
         let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            project: None,
             cwd: project.clone(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised, initial_prompt: None,
             resume_native_id: None, fork_from_native_id: None, effort: None, location: Location::Native,

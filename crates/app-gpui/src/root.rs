@@ -21529,6 +21529,7 @@ mod tests {
         root.live = LivePanel::fake(FakeScript::new("shared-folder"));
         let supervisor = root.live.supervisor_handle().unwrap();
         let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            project: None,
             cwd: repo.clone(), additional_folders: vec![shared.to_str().unwrap().into()],
             side_session: false, account_profile: None, model: None, effort: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -22045,6 +22046,7 @@ mod tests {
         let supervisor = root.live.supervisor_handle().unwrap();
         let thread = ThreadId("h-queue-reconnected".into());
         supervisor.resume_owned(&ProviderId("agy".into()), StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
@@ -22088,6 +22090,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
         let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            project: None,
             service_tier: None,
             side_session: false,
             account_profile: None,
@@ -22134,6 +22137,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
             let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                project: None,
                 side_session: false,
                 account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
@@ -22229,6 +22233,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
             let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                project: None,
                 side_session: false, account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -22284,6 +22289,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
             let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                project: None,
                 side_session: false, account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -22328,6 +22334,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
             let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                project: None,
                 side_session: false, account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -22358,6 +22365,7 @@ mod tests {
         root.live = LivePanel::fake(FakeScript::new("native-composer-idle"));
         let supervisor = root.live.supervisor_handle().unwrap();
         let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            project: None,
             side_session: false, account_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -22437,6 +22445,7 @@ mod tests {
             root.live = LivePanel::fake(script);
             let supervisor = root.live.supervisor_handle().unwrap();
             let thread = supervisor.start(&ProviderId("claude".into()), StartParams {
+                project: None,
                 side_session: false,
                 account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,

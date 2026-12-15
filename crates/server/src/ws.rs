@@ -3877,6 +3877,7 @@ mod tests {
             fake: FakeAdapter::new(FakeScript::new("fake-native")), starting, proceed: Mutex::new(resume),
         })]);
         let parent = sup.start(&ProviderId("fake".into()), StartParams {
+            project: None,
             cwd: hisyocode_core::sys::home_dir(), location: Default::default(), account_profile: None,
             side_session: false, additional_folders: Vec::new(), initial_prompt: None, model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised, resume_native_id: None, fork_from_native_id: None,
@@ -3995,6 +3996,7 @@ mod tests {
         };
         let supervisor = Supervisor::new(vec![adapter("codex", "a"), adapter("claude", "b")]);
         let start = |provider: &str| supervisor.start(&ProviderId(provider.into()), StartParams {
+            project: None,
             cwd: home.path().to_owned(), location: Default::default(), account_profile: None,
             side_session: false, additional_folders: Vec::new(), initial_prompt: None, model: None,
             permission_mode: PermissionMode::Supervised, resume_native_id: None, fork_from_native_id: None,

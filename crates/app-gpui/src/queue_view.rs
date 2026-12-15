@@ -515,6 +515,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         supervisor.subscribe(std::sync::Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
         let thread = supervisor.start(&hisyocode_core::agent::ProviderId("fake".into()), StartParams {
+            project: None,
             side_session: false, account_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -566,6 +567,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         supervisor.subscribe(std::sync::Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
         let thread = supervisor.start(&hisyocode_core::agent::ProviderId("fake".into()), StartParams {
+            project: None,
             side_session: false, account_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,

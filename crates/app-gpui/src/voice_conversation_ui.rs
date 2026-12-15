@@ -1220,6 +1220,7 @@ mod tests {
             .start_reserved(
                 &ProviderId("fake".into()),
                 StartParams {
+                    project: None,
                     account_profile: None,
                     side_session: false,
                     cwd: base.path().to_path_buf(),

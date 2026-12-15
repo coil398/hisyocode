@@ -75,6 +75,8 @@ impl CodexAdapter {
 }
 
 impl Adapter for CodexAdapter {
+    fn native_instructions(&self) -> bool { true }
+
     fn id(&self) -> ProviderId {
         ProviderId("codex".into())
     }
@@ -772,6 +774,9 @@ fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) 
         "approvalsReviewer": reviewer,
         "sandbox": sandbox,
     });
+    if let Some(instructions) = params.project_instructions() {
+        body["developerInstructions"] = json!(instructions);
+    }
     if !params.additional_folders.is_empty() {
         let folders: Vec<String> = if matches!(params.location, Location::Wsl { .. }) {
             params
@@ -1467,20 +1472,24 @@ fn item_result(typ: &str, item: &Value) -> (Option<i32>, Option<ItemOutcome>) {
 
 #[cfg(test)]
 #[test]
-fn provider_switch_codex_live_user_item_removes_both_wrappers() {
+fn codex_live_user_item_removes_project_plan_and_handoff_wrappers() {
     let wrapped = crate::provider_switch::wrap_handoff_prompt("以前の履歴", "続けてください");
     let planned = crate::plan_doc::wrap_planning_prompt(&wrapped);
-    let item = serde_json::json!({"content": [{"type": "text", "text": planned}]});
-    assert_eq!(item_kind_text("userMessage", &item), (ItemKind::UserMessage, "続けてください".into()));
+    for prompt in [
+        planned.clone(),
+        crate::agent_projects::wrap_prompt("共通の指示", &planned),
+        crate::plan_doc::wrap_planning_prompt(&crate::agent_projects::wrap_prompt("共通の指示", &wrapped)),
+    ] {
+        let item = serde_json::json!({"content": [{"type": "text", "text": prompt}]});
+        assert_eq!(item_kind_text("userMessage", &item), (ItemKind::UserMessage, "続けてください".into()));
+    }
 }
 
 fn item_kind_text(typ: &str, item: &Value) -> (ItemKind, String) {
     match typ {
         "userMessage" => (
             ItemKind::UserMessage,
-            crate::provider_switch::strip_handoff_prompt(
-                &crate::plan_doc::strip_planning_prompt(&join_user_content(item.get("content"))),
-            ),
+            crate::titles::strip_prompt_wrappers(&join_user_content(item.get("content"))),
         ),
         "agentMessage" => (
             ItemKind::AgentMessage,
@@ -2122,8 +2131,28 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn project_instructions_are_in_each_thread_open_request() {
+        let mut params = sample_start("/project");
+        params.project = Some(super::super::ProjectLaunch { id: "project".into(), instructions: Some("共通の指示".into()) });
+        for (method, resume, fork) in [
+            ("thread/start", None, None),
+            ("thread/resume", Some("resume"), None),
+            ("thread/fork", None, Some("fork")),
+        ] {
+            params.resume_native_id = resume.map(str::to_owned);
+            params.fork_from_native_id = fork.map(str::to_owned);
+            let (sent, body) = thread_open_params(&params, "/project");
+            assert_eq!(sent, method);
+            assert_eq!(body["developerInstructions"], "共通の指示");
+        }
+        let serialized = serde_json::to_value(&params).unwrap();
+        assert_eq!(serialized["project"], json!({"id": "project"}));
+    }
+
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: PathBuf::from(cwd),
@@ -3271,6 +3300,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let (tx, rx) = mpsc::channel();
         let result = CodexAdapter::new().start(
             StartParams {
+                project: None,
                 side_session: false,
                 account_profile: None,
                 cwd: dir.clone(),

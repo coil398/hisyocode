@@ -2176,6 +2176,7 @@ fn deliver_parts(
                 .and_then(|meta| meta.permission_mode.clone())
                 .unwrap_or(hisyocode_core::session::PermissionMode::Supervised);
             let params = hisyocode_core::agent::StartParams {
+                project: None,
                 side_session: meta.side_session,
                 account_profile: meta.account_profile,
                 cwd: cwd.clone(),
@@ -2543,6 +2544,7 @@ mod tests {
             .start(
                 &hisyocode_core::agent::ProviderId("fake".into()),
                 StartParams {
+                    project: None,
                     service_tier: None,
                     side_session: false,
                     account_profile: None,
@@ -3270,6 +3272,7 @@ mod tests {
             let _ = tx.send(record.event.clone());
         }));
         let thread = supervisor.handle().start(&hisyocode_core::agent::ProviderId("fake".into()), StartParams {
+            project: None,
             service_tier: None,
             side_session: false,
             account_profile: None,

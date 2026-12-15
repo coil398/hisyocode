@@ -126,7 +126,7 @@ fn delegate_with_wait(
             let _ = tx_events.send(event.clone());
         }
     }));
-    let child = sup.start_delegated(&req.provider, StartParams { side_session: false, account_profile, cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: req.location.clone() }, req.parent.clone())
+    let child = sup.start_delegated(&req.provider, StartParams { project: None, side_session: false, account_profile, cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: req.location.clone() }, req.parent.clone())
         .map_err(|error| {
             sup.unsubscribe(sub);
             let mut message = error.to_string();
@@ -819,7 +819,7 @@ mod tests {
     }
 
     fn start_parent(sup: &Supervisor) -> ThreadId {
-        sup.start(&ProviderId("fake".into()), StartParams { side_session: false, account_profile: None, cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native }).unwrap()
+        sup.start(&ProviderId("fake".into()), StartParams { project: None, side_session: false, account_profile: None, cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native }).unwrap()
     }
 
     #[test]

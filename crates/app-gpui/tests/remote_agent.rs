@@ -132,6 +132,7 @@ impl Fixture {
             .start(
                 &ProviderId("fake".into()),
                 StartParams {
+                    project: None,
                     side_session: false,
                     account_profile: None,
                     cwd: self.home.clone(),

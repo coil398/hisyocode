@@ -50,6 +50,7 @@ static NEXT_STEER_ITEM: AtomicU64 = AtomicU64::new(1);
 /// 一つの ACP プロバイダの起動と、公式ドキュメントに書かれた能力。
 #[derive(Debug, Clone)]
 pub struct AcpProfile {
+    pub native_instructions: bool,
     pub id: &'static str,
     pub program: &'static str,
     pub steer: AcpSteer,
@@ -79,6 +80,7 @@ pub struct AcpAdapter {
 impl AcpAdapter {
     pub fn cursor() -> Self {
         Self::new(AcpProfile {
+            native_instructions: false,
             id: "cursor",
             program: "cursor-agent",
             steer: AcpSteer::None,
@@ -98,6 +100,7 @@ impl AcpAdapter {
 
     pub fn devin() -> Self {
         Self::new(AcpProfile {
+            native_instructions: false,
             id: "devin",
             program: "devin",
             steer: AcpSteer::Prompt,
@@ -124,6 +127,7 @@ impl AcpAdapter {
     /// 登録した任意の ACP コマンド。
     pub fn custom(agent: &crate::acp_agents::AcpAgent) -> Self {
         Self::new(AcpProfile {
+            native_instructions: false,
             id: crate::acp_agents::interned(&agent.id),
             program: crate::acp_agents::interned(&agent.command),
             steer: AcpSteer::None,
@@ -138,6 +142,8 @@ impl AcpAdapter {
 }
 
 impl Adapter for AcpAdapter {
+    fn native_instructions(&self) -> bool { self.profile.native_instructions }
+
     fn id(&self) -> ProviderId {
         ProviderId(self.profile.id.into())
     }
@@ -271,6 +277,7 @@ impl AcpAdapter {
         let cwd = location_cwd(&workspace.path().to_string_lossy(), location, HostOs::current())
             .map_err(|_| "location")?;
         let params = StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: workspace.path().to_owned(),
@@ -937,6 +944,11 @@ fn handshake(
 
     let resume = params.resume_native_id.as_deref().zip(profile.resume_method);
     let mut body = session_open_params(cwd);
+    if profile.native_instructions {
+        if let Some(instructions) = params.project_instructions() {
+            body["_meta"] = json!({"antigravity": {"systemPrompt": {"append": instructions}}});
+        }
+    }
     if let Some(server) = hisyocode_mcp_server(&caps, params) {
         body["mcpServers"] = json!([server]);
     }
@@ -1093,6 +1105,8 @@ impl AcpLive {
         let mut params = self.params.clone();
         params.initial_prompt = None;
         params.resume_native_id = state.native_id.clone();
+        // Reconnect to the same conversation without reapplying the launch-time instructions.
+        params.project = None;
         params.permission_mode = state.permission_mode.clone();
         params.model = state.config.current_model().map(str::to_owned);
         params.effort = state.config.current_effort().map(str::to_owned);
@@ -1384,7 +1398,7 @@ fn emit_user_prompt(events: &Sender<AgentEvent>, turn_id: &str, blocks: &[Value]
         let _ = events.send(AgentEvent::Item {
             turn_id: turn_id.to_owned(), item_id, phase: ItemPhase::Completed,
             kind: ItemKind::UserMessage,
-            text: bound(&crate::provider_switch::strip_handoff_prompt(&text), ITEM_TEXT_MAX_BYTES),
+            text: bound(&crate::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&text)), ITEM_TEXT_MAX_BYTES),
             exit_code: None, outcome: None,
         });
     }
@@ -3032,6 +3046,7 @@ while True:
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: PathBuf::from(cwd),
@@ -3052,6 +3067,7 @@ while True:
             Vec::new()
         }
         AcpProfile {
+            native_instructions: false,
             id: "opencode",
             program: "opencode",
             steer: if steer { AcpSteer::Prompt } else { AcpSteer::None },
@@ -4133,6 +4149,32 @@ while True:
         assert!(models[2].efforts.is_empty());
         let log = fs::read_to_string(log).unwrap();
         assert!(!log.contains("session/prompt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_sends_project_instructions_when_opening_a_session() {
+        for (profile, resume, method, expected) in [
+            (super::super::agy::profile(), None, "session/new", Some("共通の指示")),
+            (super::super::agy::profile(), Some("sess-resume"), "session/resume", Some("共通の指示")),
+            (AcpAdapter::devin().profile, None, "session/new", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("wire.jsonl");
+            let cwd = dir.path().to_str().unwrap();
+            let mut params = sample_start(cwd);
+            params.resume_native_id = resume.map(str::to_owned);
+            params.project = Some(super::super::ProjectLaunch { id: "project".into(), instructions: Some("共通の指示".into()) });
+            let (tx, _rx) = mpsc::channel();
+            let live = start_live_for_test(launch_mock(false, Some(&log)), params, cwd.into(), profile, tx).unwrap();
+            live.stop().unwrap();
+
+            let opened = fs::read_to_string(log).unwrap().lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|request| request["method"] == method)
+                .unwrap();
+            assert_eq!(opened.pointer("/params/_meta/antigravity/systemPrompt/append").and_then(Value::as_str), expected);
+        }
     }
 
     #[cfg(unix)]

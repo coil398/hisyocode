@@ -866,10 +866,7 @@ fn call(
             let parent = work_split_parent(supervisor, home, args.thread_id)?;
             Ok(json!({"plans":work_split_values(home, &parent)?}))
         }
-        "thread_launch" => {
-            let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
-            launch(supervisor, home, scope, parse(args)?, caller_mode)
-        }
+        "thread_launch" => launch(supervisor, home, scope, parse(args)?, caller),
         "thread_set_permission" => {
             let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
             set_thread_permission(supervisor, home, scope, parse(args)?, caller_mode.as_ref())
@@ -1302,8 +1299,14 @@ fn launch(
     home: &Path,
     scope: Scope,
     mut args: Launch,
-    caller_mode: Option<PermissionMode>,
+    caller: Option<&str>,
 ) -> Result<Value, String> {
+    let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
+    let project = caller.and_then(|key| {
+        let (thread, _) = supervisor.thread_for_mcp_caller(key)?;
+        let info = live_thread(supervisor, &thread)?;
+        hisyocode_core::agent_projects::launch_for_thread(home, &ThreadKey::of_agent(&info))
+    });
     let provider = ProviderId(args.provider.clone());
     let requested_permission = args.permission_mode.map(PermissionMode::from).or_else(|| caller_mode.clone());
     let allowed_permissions = hisyocode_core::mode_filter::allowed(
@@ -1364,6 +1367,7 @@ fn launch(
         .start(
             &provider,
             StartParams {
+                project,
                 side_session: false,
                 account_profile: account_profile.clone(),
                 cwd,
@@ -1805,11 +1809,17 @@ mod resume_permissions_tests {
         event_replay::persist_supervised(home.path().to_owned(), &supervisor);
         let provider = ProviderId("claude".into());
         let parent = supervisor.start(&provider, StartParams {
+            project: None,
             side_session: false, account_profile: None, cwd: home.path().to_owned(), location: Location::Native,
             additional_folders: Vec::new(), model: None, effort: None,
             permission_mode: PermissionMode::Auto, initial_prompt: None, resume_native_id: None,
             service_tier: None, fork_from_native_id: None,
         }).unwrap();
+        let project = hisyocode_core::agent_projects::create(
+            home.path(), "課題".into(), "".into(), "共通の指示".into(), vec![],
+        ).unwrap();
+        let parent_key = ThreadKey::for_runtime(provider.as_str(), &parent.0);
+        hisyocode_core::agent_projects::set_project(home.path(), &parent_key, Some(project.id.clone())).unwrap();
         let caller = supervisor.mcp_caller(&parent).unwrap();
         let launch_args = |permission_mode| {
             let mut args = json!({"folder":home.path(), "provider":"claude", "prompt":"hello"});
@@ -1819,9 +1829,13 @@ mod resume_permissions_tests {
         let started = call(&supervisor, home.path(), Scope::Supervised, "thread_launch", launch_args(None), || true, Some(&caller)).unwrap();
         let child = ThreadId(started["thread_id"].as_str().unwrap().to_owned());
         assert_eq!(supervisor.start_meta(&child).unwrap().1.permission_mode, PermissionMode::Auto);
+        let child_key = ThreadKey::for_runtime(provider.as_str(), &child.0);
+        assert_eq!(hisyocode_core::agent_projects::project_of(home.path(), &child_key).unwrap(), Some(project.id));
         let standalone = call(&supervisor, home.path(), Scope::Supervised, "thread_launch", launch_args(None), || true, None).unwrap();
         let standalone = ThreadId(standalone["thread_id"].as_str().unwrap().to_owned());
         assert_eq!(supervisor.start_meta(&standalone).unwrap().1.permission_mode, PermissionMode::Supervised);
+        let standalone_key = ThreadKey::for_runtime(provider.as_str(), &standalone.0);
+        assert_eq!(hisyocode_core::agent_projects::project_of(home.path(), &standalone_key).unwrap(), None);
         assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_launch", launch_args(Some("full_access")), || true, Some(&caller)).is_err());
         assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_send", json!({"thread_id":child,"prompt":"again"}), || true, Some(&caller)).is_ok());
     }

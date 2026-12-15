@@ -148,7 +148,16 @@ pub enum Availability {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectLaunch {
+    pub id: String,
+    #[serde(skip)]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectLaunch>,
     /// Set by the local side-session launcher or restored from its thread history.
     #[serde(skip)]
     pub side_session: bool,
@@ -655,11 +664,18 @@ impl AgentError {
 }
 
 
+impl StartParams {
+    pub(super) fn project_instructions(&self) -> Option<&str> {
+        self.project.as_ref()?.instructions.as_deref()
+    }
+}
+
 /// 一つのプロバイダ実装。`start` は子の寿命を `Live` に渡す。
 ///
 /// 子プロセスは `location::build_launch` が返す `LaunchSpec` だけから作る。
 /// `probe` はホストの PATH を見て、無ければ Windows 上の WSL ディストロを見る。
 pub trait Adapter: Send + Sync {
+    fn native_instructions(&self) -> bool { false }
     fn id(&self) -> ProviderId;
     fn capabilities(&self) -> Capabilities;
     fn probe(&self) -> Availability;

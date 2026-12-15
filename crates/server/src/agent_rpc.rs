@@ -27,6 +27,8 @@ use crate::{fail, json_ok, RpcResponse};
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStartBody {
+    #[serde(default)]
+    pub project: Option<hisyocode_core::agent::ProjectLaunch>,
     #[serde(alias = "codexProfile")]
     pub account_profile: Option<String>,
     pub provider: String,
@@ -972,6 +974,7 @@ fn resume(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcRe
         supervisor,
         id,
         AgentStartBody {
+            project: None,
             account_profile: incoming.account_profile,
             provider: incoming.provider,
             cwd: incoming.cwd,
@@ -995,6 +998,7 @@ fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody, remote_chil
     }
     let provider = ProviderId(body.provider);
     let mut params = StartParams {
+        project: body.project,
         side_session: false,
         account_profile: body.account_profile,
         cwd: body.cwd,

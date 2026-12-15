@@ -340,6 +340,7 @@ mod tests {
         script.provider_id = Some("claude".into());
         let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
         let params = StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: home.path().to_owned(), initial_prompt: None, resume_native_id: Some(native_id.into()),

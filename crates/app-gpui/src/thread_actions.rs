@@ -774,6 +774,7 @@ impl RootView {
                 error
             };
             let mut params = StartParams {
+                project: None,
                 side_session: false,
                 account_profile: account_profile.clone(),
                 cwd: path.clone(), additional_folders: Vec::new(), model: model.clone(),
@@ -1034,6 +1035,7 @@ mod tests {
         let supervisor = live.supervisor_handle().unwrap();
         event_replay::persist_supervised(home.path().to_owned(), &supervisor);
         let id = live.client().start(&ProviderId(provider.into()), StartParams {
+            project: None,
             side_session: false, account_profile: None, cwd: worktree.clone(), additional_folders: Vec::new(),
             model: None, permission_mode: hisyocode_core::session::PermissionMode::Supervised,
             initial_prompt: None, resume_native_id: None,
@@ -1968,6 +1970,7 @@ mod tests {
         script.provider_id = Some("codex".into());
         let live = crate::live::LivePanel::fake(script);
         let parent = live.client().start(&ProviderId("codex".into()), StartParams {
+            project: None,
             side_session: false, account_profile: None, cwd: repo.path().to_owned(), additional_folders: Vec::new(),
             model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
             fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native,
@@ -2114,6 +2117,7 @@ mod tests {
         script.provider_id = Some("codex".into());
         let mut live = crate::live::LivePanel::fake(script);
         let parent = live.client().start(&ProviderId("codex".into()), StartParams {
+            project: None,
             side_session: false, account_profile: None, cwd: repo.path().to_owned(), additional_folders: Vec::new(),
             model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
             fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native,

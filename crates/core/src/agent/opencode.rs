@@ -26,6 +26,7 @@ fn cli_args(_: &StartParams) -> Vec<String> {
 
 pub fn profile() -> AcpProfile {
     AcpProfile {
+        native_instructions: false,
         id: "opencode",
         program: "opencode",
         steer: AcpSteer::Extension("_session/steering"),

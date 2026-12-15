@@ -27,6 +27,7 @@ pub fn cli_args(_: &StartParams) -> Vec<String> {
 
 pub fn profile() -> AcpProfile {
     AcpProfile {
+        native_instructions: false,
         id: "grok",
         program: "grok",
         steer: AcpSteer::SendNow,
@@ -122,6 +123,7 @@ mod tests {
 
     fn params(mode: PermissionMode) -> crate::agent::StartParams {
         crate::agent::StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: PathBuf::from("/tmp/example"),

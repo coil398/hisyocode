@@ -513,7 +513,13 @@ impl RootView {
             &ProviderId(pending.provider.clone()),
             &cwd.to_string_lossy(),
         );
+        let home = self.worktree_home();
+        let thread_key = self.live.thread_info(&session.id.0).map(ThreadKey::of_agent)
+            .or_else(|| hisyocode_core::event_replay::thread_id_for(&home, &session.id.0)
+                .map(|thread| ThreadKey::with_id(session, &thread)))
+            .unwrap_or_else(|| anchor.clone());
         let params = StartParams {
+            project: hisyocode_core::agent_projects::launch_for_thread(&home, &thread_key),
             side_session: false,
             account_profile: None,
             cwd,
@@ -533,7 +539,6 @@ impl RootView {
             let _span = hisyocode_core::dlog::slow("provider_switch.handoff");
             let chain = self.provider_switch.store.chains.get(&anchor);
             let snapshots = chain.map_or_else(Vec::new, |chain| self.provider_switch_snapshots(chain));
-            let home = self.worktree_home();
             let supervisor = self.live.supervisor_handle();
             let (latest_session, _) = compose_switch_history(session, chain, &snapshots, |key| {
                 let (_, id) = key.0.split_once('/')?;
@@ -1383,6 +1388,7 @@ mod provider_switch_tests {
         let supervisor = root.live.supervisor_handle().unwrap();
         let thread = ThreadId(root.list.selected_session().unwrap().id.0.clone());
         let params = StartParams {
+            project: None,
             side_session: false, account_profile: None, cwd: home.path().to_owned(),
             additional_folders: Vec::new(), model: None, effort: None, service_tier: None,
             permission_mode: PermissionMode::Supervised, initial_prompt: None,

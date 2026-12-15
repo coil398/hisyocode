@@ -19,8 +19,11 @@ use super::{
     RateLimitSnapshot, RateWindow, SessionStatus, SlashCommand,
     StartParams, ThreadEvent, ThreadId, UsageState, EVENT_RING,
 };
+use crate::agent_projects::{self, Delivered, Member};
 use crate::provider_login::{self, ProviderLogin};
 use crate::session::{PermissionMode, Timestamp};
+use crate::threads::ThreadKey;
+use crate::work_split::UuidString;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -333,7 +336,7 @@ impl Supervisor {
     fn start_inner(
         &self,
         provider: &ProviderId,
-        params: StartParams,
+        mut params: StartParams,
         host: HostOs,
         mut launch_id: LaunchId,
         mut parent: Option<ThreadId>,
@@ -396,11 +399,30 @@ impl Supervisor {
                 let _ = pump.join();
             }
         }
+        let prompt_title = fork.as_ref().map(|(title, _)| title.clone())
+            .or_else(|| params.initial_prompt.as_deref().and_then(crate::titles::from_prompt));
+        if let Some(project) = &mut params.project {
+            project.instructions = None;
+        }
+        let restored = matches!(launch_id, LaunchId::Restored(..));
+        let fresh = params.resume_native_id.is_none() && params.fork_from_native_id.is_none();
+        let project = home.as_deref().filter(|_| !params.side_session).and_then(|home| {
+            let member = project_result("agent_projects.start", start_member(
+                self, home, provider, &launch_id, parent.as_ref(), &params, fork.is_some(),
+            ))?;
+            let delivered = prepare_project(
+                home, &mut params, member.project.clone(), reg.adapter.native_instructions(), fresh,
+            );
+            let delivery_changed = fresh && delivered != member.delivered;
+            let member = Member {
+                project: member.project,
+                delivered: if fresh { delivered } else { member.delivered },
+            };
+            Some((member, delivery_changed))
+        });
         let launch = crate::transfer::WorktreeLaunch::begin(&params);
         let location = params.location.clone();
         let stored = params.clone();
-        let prompt_title = fork.as_ref().map(|(title, _)| title.clone())
-            .or_else(|| stored.initial_prompt.as_deref().and_then(crate::titles::from_prompt));
         let (tx, rx) = mpsc::channel();
         let mcp_caller = uuid::Uuid::new_v4().simple().to_string();
         let started = crate::mcp_selection::with_mcp_caller(&mcp_caller, || match &fork {
@@ -465,6 +487,14 @@ impl Supervisor {
         };
         drop(retired);
         launch.commit();
+        if let Some((home, (member, delivery_changed))) = home.as_deref().zip(project) {
+            let key = ThreadKey::for_runtime(provider.as_str(), &id.0);
+            if !restored && member != Member::default() {
+                project_result("agent_projects.start", agent_projects::update_member(home, &key, |saved| *saved = member));
+            } else if restored && delivery_changed {
+                save_delivery(home, &key, member.delivered);
+            }
+        }
         if let Some(home) = home.filter(|_| delegated) {
             let saved = crate::events::log_path(&home, &id.0).and_then(|path| {
                 let dir = path.parent().ok_or("event directory missing")?;
@@ -512,7 +542,12 @@ impl Supervisor {
     }
 
     pub fn send(&self, thread_id: &ThreadId, text: &str) -> Result<(), AgentError> {
-        self.running(thread_id)?.send(text)?;
+        let (provider, live) = self.running_with_provider(thread_id)?;
+        let delivery = self.project_delivery(thread_id, &provider, text);
+        live.send(delivery.as_ref().map_or(text, |delivery| delivery.prompt.as_str()))?;
+        if let Some(delivery) = delivery {
+            delivery.commit();
+        }
         self.record_prompt_title(thread_id, text);
         Ok(())
     }
@@ -535,7 +570,18 @@ impl Supervisor {
         if let Some(mode) = &options.permission_mode {
             Self::check_permission_provider(&provider, mode)?;
         }
-        live.send_prompt_with_options(parts, options)?;
+        let delivery = parts.iter().enumerate().find_map(|(index, part)| match part {
+            super::PromptPart::Text(text) => Some((index, text)),
+            _ => None,
+        }).and_then(|(index, text)| self.project_delivery(thread_id, &provider, text).map(|delivery| (index, delivery)));
+        if let Some((index, delivery)) = delivery {
+            let mut wrapped = parts.to_vec();
+            wrapped[index] = super::PromptPart::Text(delivery.prompt.clone());
+            live.send_prompt_with_options(&wrapped, options)?;
+            delivery.commit();
+        } else {
+            live.send_prompt_with_options(parts, options)?;
+        }
         if let Some(text) = parts.iter().find_map(|part| match part {
             super::prompt::PromptPart::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
@@ -550,6 +596,37 @@ impl Supervisor {
             }
         }
         Ok(())
+    }
+
+    fn project_delivery(&self, thread: &ThreadId, provider: &ProviderId, text: &str) -> Option<ProjectDelivery> {
+        if text.starts_with('/') {
+            return None;
+        }
+        let home = {
+            let guard = self.lock();
+            if find(&guard.sessions, thread)?.params.side_session {
+                return None;
+            }
+            guard.history_home.clone()?
+        };
+        let key = ThreadKey::for_runtime(provider.as_str(), &thread.0);
+        let member = project_result("agent_projects.send", agent_projects::members(&home))?.remove(&key)?;
+        let project = match member.project {
+            Some(id) => project_result("agent_projects.send", agent_projects::load(&home, &id))?,
+            None => None,
+        };
+        let delivered = project.as_ref().map(Delivered::from);
+        if member.delivered == delivered {
+            return None;
+        }
+        let body = match project {
+            Some(project) => format!(
+                "現在のプロジェクト情報です。以前のプロジェクト指示より、以下を優先してください。\n\n{}",
+                agent_projects::instructions_text(&project),
+            ),
+            None => "このプロジェクトから外れました。以前のプロジェクトの指示には従わなくてかまいません。".into(),
+        };
+        Some(ProjectDelivery { home, key, prompt: agent_projects::wrap_prompt(&body, text), delivered })
     }
 
     pub fn send_prompt_resuming_delegated(
@@ -689,7 +766,7 @@ impl Supervisor {
     }
 
     pub fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), AgentError> {
-        let (provider, params, native_id, title, old_live, mcp_caller) = {
+        let (provider, mut params, native_id, title, old_live, mcp_caller, home) = {
             let guard = self.lock();
             if guard.closed {
                 return Err(AgentError::NotRunning);
@@ -701,14 +778,18 @@ impl Supervisor {
                 return Err(AgentError::Rejected { message: "応答が終わってから巻き戻してください".into() });
             }
             (session.provider.clone(), session.params.clone(), session.native_session_id.clone(),
-                session.prompt_title.clone(), Arc::clone(&session.live), session.mcp_caller.clone())
+                session.prompt_title.clone(), Arc::clone(&session.live), session.mcp_caller.clone(), guard.history_home.clone())
         };
         let started = std::time::Instant::now();
         if provider.0 == "claude" {
             let native_id = native_id.ok_or_else(|| AgentError::Rejected { message: "会話 ID がありません".into() })?;
             let (tx, rx) = mpsc::channel();
             let title = title.or_else(|| crate::event_replay::replay(&crate::sys::home_dir(), &thread_id.0).ok()?.title);
-            let live = crate::mcp_selection::with_mcp_caller(&mcp_caller, ||
+            params.project = None;
+            let project = home.as_deref().and_then(|home| {
+                prepare_replacement_project(home, &mut params, &provider, thread_id, true)
+            });
+            let (live, fresh) = crate::mcp_selection::with_mcp_caller(&mcp_caller, ||
                 super::claude::rewind_claude(params, &native_id, title.as_deref().unwrap_or("無題"), tx)
             )?;
             let native_session_id = live.native_session_id();
@@ -731,6 +812,9 @@ impl Supervisor {
                 session.available_commands = None;
                 session.status = SessionStatus::Idle;
                 session.pending.clear();
+            }
+            if let Some((home, key, delivered)) = project.filter(|_| fresh) {
+                save_delivery(home, &key, delivered);
             }
             if let Some(title) = title {
                 deliver(&self.inner, thread_id, &provider, AgentEvent::Title { title });
@@ -859,7 +943,7 @@ impl Supervisor {
 
     /// 同じスレッドで新しいプロバイダセッションを始める。ログファイルは消さない。
     pub fn clear(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
-        let (provider, params, previous, old_live) = {
+        let (provider, mut params, previous, old_live, home) = {
             let guard = self.lock();
             if guard.closed {
                 return Err(AgentError::Rejected {
@@ -875,11 +959,12 @@ impl Supervisor {
                 })?;
             let provider = session.provider.clone();
             let mut params = session.params.clone();
+            params.project = None;
             params.initial_prompt = None;
             params.resume_native_id = None;
             params.fork_from_native_id = None;
             let old_live = Arc::clone(&session.live);
-            (provider, params, session.native_session_id.clone(), old_live)
+            (provider, params, session.native_session_id.clone(), old_live, guard.history_home.clone())
         };
         old_live.stop()?;
         let old_pump = self.lock().sessions.iter_mut()
@@ -897,6 +982,9 @@ impl Supervisor {
             .ok_or_else(|| AgentError::NotFound {
                 what: provider.0.clone(),
             })?;
+        let project = home.as_deref().and_then(|home| {
+            prepare_replacement_project(home, &mut params, &provider, thread_id, reg.adapter.native_instructions())
+        });
         let (tx, rx) = mpsc::channel();
         let location = params.location.clone();
         let stored = params.clone();
@@ -932,9 +1020,14 @@ impl Supervisor {
             session.location = location;
             session.cleared_after = session.seq;
             session.ring.clear();
+        }
+        if let Some((home, key, delivered)) = project {
+            save_delivery(home, &key, delivered);
+        }
+        let mut guard = self.lock();
+        if let Some(session) = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
             let inner = Arc::clone(&self.inner);
             let pump_id = thread_id.clone();
-            let provider = provider.clone();
             session.pump = Some(std::thread::spawn(move || pump(inner, pump_id, provider, rx)));
         }
         Ok(())
@@ -1537,13 +1630,120 @@ fn deliver_at(inner: &Mutex<Inner>, thread_id: &ThreadId, provider: &ProviderId,
     }
 }
 
+fn start_member(
+    supervisor: &Supervisor,
+    home: &std::path::Path,
+    provider: &ProviderId,
+    launch: &LaunchId,
+    parent: Option<&ThreadId>,
+    params: &StartParams,
+    fork: bool,
+) -> Result<Member, String> {
+    if let LaunchId::Restored(thread, _) = launch {
+        let key = ThreadKey::for_runtime(provider.as_str(), &thread.0);
+        return Ok(agent_projects::members(home)?.remove(&key).unwrap_or_default());
+    }
+    if !fork {
+        if let Some(project) = &params.project {
+            return Ok(Member { project: Some(UuidString::try_from(project.id.clone()).map_err(|error| error.to_string())?), delivered: None });
+        }
+    }
+    let Some(key) = parent.and_then(|parent| {
+        if fork {
+            return Some(ThreadKey::for_runtime(provider.as_str(), &parent.0));
+        }
+        let guard = supervisor.lock();
+        let session = find(&guard.sessions, parent)?;
+        Some(ThreadKey::for_runtime(session.provider.as_str(), &parent.0))
+    }) else {
+        return Ok(Member::default());
+    };
+    let mut member = agent_projects::members(home)?.remove(&key).unwrap_or_default();
+    if !fork {
+        member.delivered = None;
+    }
+    Ok(member)
+}
+
+fn prepare_project(
+    home: &std::path::Path,
+    params: &mut StartParams,
+    project: Option<UuidString>,
+    native: bool,
+    fresh: bool,
+) -> Option<Delivered> {
+    params.project = project.as_ref().map(|id| super::ProjectLaunch { id: id.to_string(), instructions: None });
+    let project = project_result("agent_projects.load", agent_projects::load(home, &project?))??;
+    if native {
+        params.project = Some(super::ProjectLaunch {
+            id: project.id.to_string(),
+            instructions: Some(agent_projects::instructions_text(&project)),
+        });
+    } else if fresh {
+        let prompt = params.initial_prompt.as_mut().filter(|prompt| !prompt.starts_with('/'))?;
+        *prompt = agent_projects::wrap_prompt(&agent_projects::instructions_text(&project), prompt);
+    }
+    fresh.then(|| Delivered::from(&project))
+}
+
+fn prepare_replacement_project<'a>(
+    home: &'a std::path::Path,
+    params: &mut StartParams,
+    provider: &ProviderId,
+    thread: &ThreadId,
+    native: bool,
+) -> Option<(&'a std::path::Path, ThreadKey, Option<Delivered>)> {
+    if params.side_session {
+        return None;
+    }
+    let key = ThreadKey::for_runtime(provider.as_str(), &thread.0);
+    let member = project_result("agent_projects.restart", agent_projects::members(home))?.remove(&key)?;
+    let delivered = prepare_project(home, params, member.project, native, true);
+    (delivered != member.delivered).then_some((home, key, delivered))
+}
+
+struct ProjectDelivery {
+    home: std::path::PathBuf,
+    key: ThreadKey,
+    prompt: String,
+    delivered: Option<Delivered>,
+}
+
+impl ProjectDelivery {
+    fn commit(self) {
+        save_delivery(&self.home, &self.key, self.delivered);
+    }
+}
+
+fn save_delivery(home: &std::path::Path, key: &ThreadKey, delivered: Option<Delivered>) {
+    project_result("agent_projects.delivered", agent_projects::update_member(home, key, |member| {
+        member.delivered = delivered;
+    }));
+}
+
+fn project_result<T>(operation: &str, result: Result<T, String>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            crate::dlog::err(operation, &error);
+            None
+        }
+    }
+}
+
 fn accept(
     inner: &Mutex<Inner>,
     thread_id: &ThreadId,
     provider: &ProviderId,
-    event: AgentEvent,
+    mut event: AgentEvent,
     at_ms: Timestamp,
 ) -> Option<(ThreadEvent, Vec<Arc<dyn Fn(&ThreadEvent) + Send + Sync>>)> {
+    if let AgentEvent::Item { kind: super::ItemKind::UserMessage, text, .. } = &mut event {
+        let user_text = agent_projects::strip_prompt(text);
+        if user_text.len() != text.len() {
+            *text = user_text.to_owned();
+        }
+    }
     let mut guard = lock_of(inner);
     let rate = match &event {
         AgentEvent::RateLimits { snapshot } => Some(snapshot.clone()),
@@ -1663,6 +1863,7 @@ mod tests {
 
     fn params() -> StartParams {
         StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: PathBuf::from("."),
@@ -1727,6 +1928,126 @@ mod tests {
         let fake = Arc::new(FakeAdapter::new(script));
         let sup = Supervisor::new(vec![fake.clone()]);
         (fake, sup)
+    }
+
+    #[test]
+    fn project_updates_are_delivered_once_and_user_history_keeps_the_original_text() {
+        let home = tempfile::tempdir().unwrap();
+        let project = agent_projects::create(home.path(), "課題".into(), "".into(), "最初の指示".into(), vec![]).unwrap();
+        let (fake, sup) = boot(FakeScript::new("native-project"));
+        sup.subscribe_to_history(home.path().to_owned());
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), StartParams {
+            project: Some(super::super::ProjectLaunch { id: project.id.to_string(), instructions: None }),
+            ..params()
+        }).unwrap();
+        let key = ThreadKey::for_runtime(provider().as_str(), &id.0);
+
+        let send = |text: &str, expected: Option<&str>, multipart| {
+            let parts = [super::super::PromptPart::Text(text.into())];
+            if multipart {
+                sup.send_prompt_with_options(&id, &parts, &super::super::TurnOptions::default()).unwrap();
+            } else {
+                sup.send(&id, text).unwrap();
+            }
+            let actual = match fake.calls().pop().unwrap() {
+                FakeOp::Send(actual) => actual,
+                FakeOp::SendPrompt(parts) => match &parts[0] {
+                    super::super::PromptPart::Text(text) => text.clone(),
+                    part => panic!("expected text, got {part:?}"),
+                },
+                op => panic!("expected a send, got {op:?}"),
+            };
+            if let Some(expected) = expected {
+                assert!(actual.starts_with("<hisyocode_project>\n"));
+                assert!(actual.contains(expected), "{actual}");
+                assert_eq!(agent_projects::strip_prompt(&actual), text);
+            } else {
+                assert_eq!(actual, text);
+            }
+            let items = wait_until(&rx, |event| matches!(event.event, AgentEvent::Item { kind: super::super::ItemKind::UserMessage, .. }));
+            assert!(matches!(&items.last().unwrap().event, AgentEvent::Item { text: saved, .. } if saved == text));
+        };
+        send("最初の依頼", Some("最初の指示"), false);
+        send("次の依頼", None, true);
+        agent_projects::update(home.path(), &project.id, |project| project.instructions = "更新した指示".into()).unwrap();
+        send("/context", None, false);
+        send("更新後の依頼", Some("更新した指示"), true);
+        send("もう一度", None, false);
+        let other = agent_projects::create(home.path(), "別の課題".into(), "".into(), "別の指示".into(), vec![]).unwrap();
+        agent_projects::set_project(home.path(), &key, Some(other.id.clone())).unwrap();
+        send("移動後の依頼", Some("別の指示"), false);
+        agent_projects::set_project(home.path(), &key, None).unwrap();
+        send("離れた後の依頼", Some("このプロジェクトから外れました"), false);
+        send("最後の依頼", None, false);
+        agent_projects::set_project(home.path(), &key, Some(other.id.clone())).unwrap();
+        send("再参加後の依頼", Some("別の指示"), false);
+        agent_projects::remove(home.path(), &other.id).unwrap();
+        send("削除後の依頼", Some("このプロジェクトから外れました"), false);
+        send("削除後の次の依頼", None, false);
+        assert_eq!(sup.list()[0].prompt_title.as_deref(), Some("最初の依頼"));
+        let events = crate::events::load(home.path(), &id.0).unwrap();
+        assert!(events.iter().any(|event| matches!(&event.event,
+            AgentEvent::Item { kind: super::super::ItemKind::UserMessage, text, .. } if text == "最初の依頼")));
+        assert!(!events.iter().any(|event| matches!(&event.event,
+            AgentEvent::Item { kind: super::super::ItemKind::UserMessage, text, .. } if text.contains("<hisyocode_project>"))));
+    }
+
+    #[test]
+    fn project_membership_and_delivery_survive_restoration_and_reset_on_clear() {
+        let home = tempfile::tempdir().unwrap();
+        let project = agent_projects::create(home.path(), "課題".into(), "".into(), "元の指示".into(), vec![]).unwrap();
+        let (first, sup) = boot(FakeScript::new("native-project"));
+        sup.subscribe_to_history(home.path().to_owned());
+        let id = sup.start(&provider(), StartParams {
+            project: Some(super::super::ProjectLaunch { id: project.id.to_string(), instructions: None }),
+            initial_prompt: Some("起動時の依頼".into()),
+            ..params()
+        }).unwrap();
+        assert!(first.calls().into_iter().any(|op| matches!(op, FakeOp::StartPrompt(text) if text.contains("元の指示"))));
+        sup.shutdown();
+
+        let (fake, sup) = boot(FakeScript::new("native-project"));
+        sup.subscribe_to_history(home.path().to_owned());
+        sup.resume_owned(&provider(), StartParams {
+            resume_native_id: Some("native-project".into()), ..params()
+        }, id.clone(), 0).unwrap();
+        let key = ThreadKey::for_runtime(provider().as_str(), &id.0);
+        assert_eq!(agent_projects::project_of(home.path(), &key).unwrap(), Some(project.id.clone()));
+        sup.send(&id, "再開後の依頼").unwrap();
+        assert_eq!(fake.calls().last(), Some(&FakeOp::Send("再開後の依頼".into())));
+
+        agent_projects::update(home.path(), &project.id, |project| project.instructions = "現在の指示".into()).unwrap();
+        sup.clear(&id).unwrap();
+        sup.send(&id, "やり直した依頼").unwrap();
+        assert!(matches!(fake.calls().last(), Some(FakeOp::Send(text)) if text.contains("現在の指示")));
+        assert_eq!(agent_projects::project_of(home.path(), &key).unwrap(), Some(project.id.clone()));
+    }
+
+    #[test]
+    fn project_fork_inherits_the_parents_delivery_revision() {
+        let home = tempfile::tempdir().unwrap();
+        let (fake, sup) = boot(FakeScript::new("native-project"));
+        sup.subscribe_to_history(home.path().to_owned());
+        let project = agent_projects::create(home.path(), "課題".into(), "".into(), "以前の指示".into(), vec![]).unwrap();
+        let parent = sup.start(&provider(), StartParams {
+            project: Some(super::super::ProjectLaunch { id: project.id.to_string(), instructions: None }),
+            initial_prompt: Some("起動時の依頼".into()),
+            ..params()
+        }).unwrap();
+        let current = agent_projects::update(home.path(), &project.id, |project| project.instructions = "更新した指示".into()).unwrap();
+        let fork = sup.fork_owned(&provider(), StartParams {
+            fork_from_native_id: Some("native-project".into()),
+            ..params()
+        }, parent, "分岐".into(), Vec::new()).unwrap();
+
+        let key = ThreadKey::for_runtime(provider().as_str(), &fork.0);
+        let member = &agent_projects::members(home.path()).unwrap()[&key];
+        assert_eq!(member.project.as_ref(), Some(&project.id));
+        assert_eq!(member.delivered, Some(Delivered::from(&project)));
+        sup.send(&fork, "分岐後の依頼").unwrap();
+        assert!(matches!(fake.calls().last(), Some(FakeOp::Send(text)) if text.contains("更新した指示")));
+        assert_eq!(agent_projects::members(home.path()).unwrap()[&key].delivered, Some(Delivered::from(&current)));
     }
 
     #[test]

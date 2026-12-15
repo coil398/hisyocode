@@ -469,6 +469,7 @@ fn start_transfer(
             .find(|mode| *mode == permission)
             .unwrap_or(PermissionMode::Supervised);
         let mut params = StartParams {
+            project: None,
             side_session: false,
             account_profile: profile.clone(),
             cwd: dest.cwd.clone(),

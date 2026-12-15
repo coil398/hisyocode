@@ -71,6 +71,7 @@ struct FanoutSend {
     images: Vec<PathBuf>,
     cwd: PathBuf,
     source_location: Location,
+    project_source: Option<ThreadKey>,
     home: PathBuf,
     targets: Vec<FanoutTarget>,
     use_worktree: bool,
@@ -108,6 +109,8 @@ fn send_targets(send: FanoutSend) -> FanoutGroup {
         let profile = hisyocode_core::event_replay::load_meta(&send.home, &thread)?.account_profile?;
         Some((provider, location, profile))
     });
+    let project = send.project_source.as_ref()
+        .and_then(|key| hisyocode_core::agent_projects::launch_for_thread(&send.home, key));
     for (target, entry) in send.targets.iter().zip(&mut entries) {
         if entry.error.is_none() {
             let result = (|| {
@@ -134,6 +137,7 @@ fn send_targets(send: FanoutSend) -> FanoutGroup {
                     })
                     .map(|(_, _, profile)| profile.clone());
                 let params = StartParams {
+                    project: project.clone(),
                     side_session: false,
                     account_profile,
                     cwd: entry.cwd.clone(),
@@ -357,7 +361,14 @@ impl RootView {
         } else {
             (None, None)
         };
+        let project_source = origin.as_ref().and_then(|key| self.sidebar_session(key)).map(|session| {
+            self.live.thread_info(&session.id.0).map(ThreadKey::of_agent)
+                .or_else(|| hisyocode_core::event_replay::thread_id_for(&home, &session.id.0)
+                    .map(|thread| ThreadKey::with_id(session, &thread)))
+                .unwrap_or_else(|| ThreadKey::of(session))
+        });
         let send = FanoutSend {
+            project_source,
             id: uuid::Uuid::new_v4().to_string(),
             prompt,
             images: self.composer.image_paths(),
@@ -1481,6 +1492,7 @@ mod tests {
         ]
         .concat();
         let group = send_targets(FanoutSend {
+            project_source: None,
             id: "mixed".into(),
             prompt: "README を直す".into(),
             images: Vec::new(),

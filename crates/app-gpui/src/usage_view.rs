@@ -2365,6 +2365,7 @@ mod limit_tests {
         let mut threads = Vec::new();
         for (text, account) in [("default", None), ("work", Some("work"))] {
             let id = supervisor.start(&provider, StartParams {
+                project: None,
                 side_session: false,
                 account_profile: account.map(str::to_owned), cwd: home.clone(),
                 additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised,

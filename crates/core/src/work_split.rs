@@ -89,6 +89,12 @@ pub struct Plan {
 #[serde(try_from = "String", into = "String")]
 pub struct UuidString(Uuid);
 
+impl UuidString {
+    pub(crate) fn new_v4() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
 impl TryFrom<String> for UuidString {
     type Error = uuid::Error;
     fn try_from(value: String) -> Result<Self, Self::Error> {

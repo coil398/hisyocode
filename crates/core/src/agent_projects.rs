@@ -1,0 +1,323 @@
+//! AI に共通の目的と指示を渡すプロジェクト。作業フォルダの設定とは別に保存する。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent::{ProjectLaunch, location::Location};
+use crate::session::Timestamp;
+use crate::threads::ThreadKey;
+use crate::work_split::UuidString;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProject {
+    pub id: UuidString,
+    pub name: String,
+    pub goal: String,
+    pub instructions: String,
+    pub folders: Vec<ProjectFolder>,
+    pub archived: bool,
+    pub revision: u64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFolder {
+    pub location: Location,
+    pub remote: Option<String>,
+    pub path: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub project: Option<UuidString>,
+    pub delivered: Option<Delivered>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delivered {
+    pub project: UuidString,
+    pub revision: u64,
+}
+
+impl From<&AgentProject> for Delivered {
+    fn from(project: &AgentProject) -> Self {
+        Self {
+            project: project.id.clone(),
+            revision: project.revision,
+        }
+    }
+}
+
+fn directory(home: &Path) -> PathBuf {
+    home.join(".hisyocode/agent-projects")
+}
+
+pub fn list(home: &Path) -> Result<Vec<AgentProject>, String> {
+    let entries = match fs::read_dir(directory(home)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut projects = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| UuidString::try_from(name.to_owned()).ok())
+        {
+            if let Some(project) = load(home, &id)? {
+                projects.push(project);
+            }
+        }
+    }
+    projects.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(projects)
+}
+
+pub fn load(home: &Path, id: &UuidString) -> Result<Option<AgentProject>, String> {
+    let project =
+        read_json::<AgentProject>(&directory(home).join(id.to_string()).join("project.json"))?;
+    if project.as_ref().is_some_and(|project| project.id != *id) {
+        return Err("プロジェクトの ID が保存先と一致しません".into());
+    }
+    Ok(project)
+}
+
+pub fn create(
+    home: &Path,
+    name: String,
+    goal: String,
+    instructions: String,
+    folders: Vec<ProjectFolder>,
+) -> Result<AgentProject, String> {
+    transact(home, |dir| {
+        let now = crate::storage::now_ms();
+        let project = AgentProject {
+            id: UuidString::new_v4(),
+            name,
+            goal,
+            instructions,
+            folders,
+            archived: false,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        save_project(dir, &project)?;
+        Ok(project)
+    })
+}
+
+pub fn update(
+    home: &Path,
+    id: &UuidString,
+    change: impl FnOnce(&mut AgentProject),
+) -> Result<AgentProject, String> {
+    transact(home, |dir| {
+        let previous = load(home, id)?.ok_or("プロジェクトが見つかりません")?;
+        let mut project = previous.clone();
+        change(&mut project);
+        project.id = previous.id.clone();
+        project.created_at = previous.created_at;
+        project.updated_at = previous.updated_at;
+        project.revision = previous.revision;
+        if project.name != previous.name
+            || project.goal != previous.goal
+            || project.instructions != previous.instructions
+        {
+            project.revision += 1;
+        }
+        if project != previous {
+            project.updated_at = crate::storage::now_ms();
+            save_project(dir, &project)?;
+        }
+        Ok(project)
+    })
+}
+
+pub fn remove(home: &Path, id: &UuidString) -> Result<(), String> {
+    transact(home, |dir| {
+        match fs::remove_dir_all(dir.join(id.to_string())) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    })
+}
+
+pub fn members(home: &Path) -> Result<BTreeMap<ThreadKey, Member>, String> {
+    Ok(read_json(&directory(home).join("members.json"))?.unwrap_or_default())
+}
+
+pub fn project_of(home: &Path, thread: &ThreadKey) -> Result<Option<UuidString>, String> {
+    Ok(members(home)?
+        .get(thread)
+        .and_then(|member| member.project.clone()))
+}
+
+pub fn set_project(
+    home: &Path,
+    thread: &ThreadKey,
+    project: Option<UuidString>,
+) -> Result<(), String> {
+    update_member(home, thread, |member| member.project = project)
+}
+
+pub fn launch_for_thread(home: &Path, thread: &ThreadKey) -> Option<ProjectLaunch> {
+    match project_of(home, thread) {
+        Ok(project) => project.map(|id| ProjectLaunch {
+            id: id.to_string(),
+            instructions: None,
+        }),
+        Err(error) => {
+            crate::dlog::err(
+                "agent_projects.inherit",
+                &format!("thread={} {error}", thread.0),
+            );
+            None
+        }
+    }
+}
+
+pub(crate) fn update_member(
+    home: &Path,
+    thread: &ThreadKey,
+    change: impl FnOnce(&mut Member),
+) -> Result<(), String> {
+    transact(home, |dir| {
+        let mut members = members(home)?;
+        let before = members.get(thread).cloned().unwrap_or_default();
+        let mut member = before.clone();
+        change(&mut member);
+        if member != before {
+            if member == Member::default() {
+                members.remove(thread);
+            } else {
+                members.insert(thread.clone(), member);
+            }
+            save_json(dir, "members.json", &members)?;
+        }
+        Ok(())
+    })
+}
+
+fn transact<T>(home: &Path, action: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    let dir = directory(home);
+    crate::events::ensure_dir(&dir)?;
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join(".hisyocode/agent-projects.lease"))
+        .map_err(|error| error.to_string())?;
+    lease.lock().map_err(|error| error.to_string())?;
+    action(&dir)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn save_project(dir: &Path, project: &AgentProject) -> Result<(), String> {
+    let dir = dir.join(project.id.to_string());
+    crate::events::ensure_dir(&dir)?;
+    save_json(&dir, "project.json", project)
+}
+
+fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+    crate::events::save_atomic(dir, &dir.join(name), &bytes).map_err(str::to_owned)
+}
+
+pub fn instructions_text(project: &AgentProject) -> String {
+    [
+        ("プロジェクト", &project.name),
+        ("目的", &project.goal),
+        ("指示", &project.instructions),
+    ]
+    .into_iter()
+    .filter(|(_, text)| !text.trim().is_empty())
+    .map(|(label, text)| format!("# {label}\n{text}"))
+    .collect::<Vec<_>>()
+    .join("\n\n")
+}
+
+pub fn wrap_prompt(body: &str, user_text: &str) -> String {
+    let body = body.replace("</hisyocode_project>", "&lt;/hisyocode_project&gt;");
+    format!("<hisyocode_project>\n{body}\n</hisyocode_project>\n\n{user_text}")
+}
+
+pub fn strip_prompt(text: &str) -> &str {
+    text.strip_prefix("<hisyocode_project>\n")
+        .and_then(|wrapped| wrapped.split_once("\n</hisyocode_project>\n\n"))
+        .map_or(text, |(_, user_text)| user_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_tracks_only_the_text_sent_to_the_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let project = create(home, "名前".into(), String::new(), String::new(), vec![]).unwrap();
+        let id = project.id.clone();
+        let revision = project.revision;
+        assert_eq!(list(home).unwrap(), [project]);
+
+        assert_eq!(
+            update(home, &id, |project| project.instructions = "指示".into())
+                .unwrap()
+                .revision,
+            revision + 1
+        );
+        assert_eq!(
+            update(home, &id, |project| project.name = "新しい名前".into())
+                .unwrap()
+                .revision,
+            revision + 2
+        );
+        assert_eq!(
+            update(home, &id, |project| project.goal = "目的".into())
+                .unwrap()
+                .revision,
+            revision + 3
+        );
+        let saved = update(home, &id, |project| {
+            project.folders.push(ProjectFolder {
+                location: Location::Native,
+                remote: None,
+                path: "/docs".into(),
+            });
+            project.archived = true;
+        })
+        .unwrap();
+        assert_eq!(saved.revision, revision + 3);
+        assert_eq!(load(home, &id).unwrap(), Some(saved));
+
+        remove(home, &id).unwrap();
+        assert!(list(home).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wrapper_preserves_the_original_prompt_with_a_literal_closing_tag_in_instructions() {
+        let user = "\n  </hisyocode_project> 本文";
+        let wrapped = wrap_prompt("例: </hisyocode_project>", user);
+        assert!(wrapped.contains("&lt;/hisyocode_project&gt;"));
+        assert_eq!(strip_prompt(&wrapped), user);
+    }
+}

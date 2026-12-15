@@ -28,9 +28,15 @@ pub fn suggest(session: &Session) -> Option<String> {
     from_prompt(text)
 }
 
+pub(crate) fn strip_prompt_wrappers(text: &str) -> String {
+    let text = crate::agent_projects::strip_prompt(text);
+    let planned = crate::plan_doc::strip_planning_prompt(text);
+    // Codex adds the plan wrapper while submitting the turn.
+    crate::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&planned))
+}
+
 pub fn from_prompt(text: &str) -> Option<String> {
-    let text = crate::plan_doc::strip_planning_prompt(text);
-    let text = crate::provider_switch::strip_handoff_prompt(&text);
+    let text = strip_prompt_wrappers(text);
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;

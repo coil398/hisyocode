@@ -2668,6 +2668,7 @@ fn owned_params(
     let location = meta_location.or_else(|| session.location.clone()).unwrap_or_default();
     let previous = saved_native.filter(|id| id != &thread.0);
     let params = crate::agent::StartParams {
+        project: None,
         side_session: meta.as_ref().is_some_and(|item| item.side_session),
         account_profile: meta.and_then(|item| item.account_profile),
         cwd,

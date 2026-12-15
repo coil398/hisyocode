@@ -7768,6 +7768,7 @@ fn strip_wrapper(raw: &str) -> String {
     let mut t = raw.trim().to_string();
     for (open, close) in [
         ("<environment_context>", "</environment_context>"),
+        ("<hisyocode_project>", "</hisyocode_project>"),
         ("<hisyocode_plan_mode>", "</hisyocode_plan_mode>"),
         ("<hisyocode_handoff>", "</hisyocode_handoff>"),
         ("<skills_instructions>", "</skills_instructions>"),

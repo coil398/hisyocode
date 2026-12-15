@@ -2634,6 +2634,7 @@ impl RootView {
             model = self.current_model().map(|model| model.id.clone());
         }
         let params = StartParams {
+            project: None,
             side_session: false,
             account_profile: if provider.as_str() == "claude" {
                 self.fresh_claude_account()

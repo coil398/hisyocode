@@ -333,6 +333,7 @@ impl ScheduleAttempt {
             error
         };
         let params = StartParams {
+            project: None,
             side_session: false,
             account_profile: (provider.as_str() == "claude")
                 .then(|| {
@@ -2398,6 +2399,7 @@ mod tests {
 
     fn start_schedule_session(cwd: &Path, live: &LivePanel, agent: AgentKind) -> Session {
         let id = live.client().start(&ProviderId(agent.runtime_name().into()), StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: cwd.to_owned(),
@@ -2591,6 +2593,7 @@ mod tests {
             .start(
                 &ProviderId("fake".into()),
                 StartParams {
+                    project: None,
                     side_session: false,
                     account_profile: None,
                     cwd: cwd.clone(),

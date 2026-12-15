@@ -1327,6 +1327,7 @@ mod tests {
             full_token: "hym_full_fixture".into(),
         }));
         let params = StartParams {
+            project: None,
             side_session: false, account_profile: None, cwd, additional_folders: Vec::new(),
             model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None,
             resume_native_id: None, service_tier: None, fork_from_native_id: None,
@@ -1348,6 +1349,7 @@ mod tests {
         };
         set_hisyocode_endpoint(Some(endpoint.clone()));
         let mut params = StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: cwd.clone(),

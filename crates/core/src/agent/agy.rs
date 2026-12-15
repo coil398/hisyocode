@@ -26,6 +26,7 @@ use std::sync::mpsc::Sender;
 
 pub fn profile() -> AcpProfile {
     AcpProfile {
+        native_instructions: true,
         id: "agy",
         program: "agy",
         steer: AcpSteer::Prompt,
@@ -63,6 +64,8 @@ impl AgyAdapter {
 }
 
 impl Adapter for AgyAdapter {
+    fn native_instructions(&self) -> bool { self.inner.native_instructions() }
+
     fn id(&self) -> ProviderId {
         self.inner.id()
     }
@@ -93,6 +96,7 @@ mod tests {
 
     fn params(mode: PermissionMode) -> crate::agent::StartParams {
         crate::agent::StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: PathBuf::from("/tmp/example"),

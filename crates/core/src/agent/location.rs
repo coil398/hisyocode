@@ -2203,6 +2203,7 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
             r#"{"type":"wsl","distro":"Ubuntu"}"#
         );
         let params = StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: PathBuf::from("."),

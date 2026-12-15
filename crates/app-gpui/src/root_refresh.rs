@@ -3775,6 +3775,7 @@ mod queue_tests {
     fn resume_at(root: &RootView, cwd: PathBuf) -> ThreadId {
         let thread = ThreadId(THREAD.into());
         root.live.supervisor_handle().unwrap().resume_owned(&ProviderId("agy".into()), StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd,
@@ -4343,6 +4344,7 @@ mod queue_tests {
         root.list.select(0);
         root.live = LivePanel::without_refresh(Box::new(crate::live::LocalAgent::new(vec![
             Arc::new(AcpAdapter::new(AcpProfile {
+                native_instructions: false,
                 id: "acp-test", program: "env", steer: hisyocode_core::agent::acp::AcpSteer::None,
                 resume_method: Some("session/load"), images: false, fork: false, rate_limits: false, fixed_args: Vec::new(),
                 args: |params| vec![
@@ -4357,6 +4359,7 @@ mod queue_tests {
         let (tx, events) = mpsc::channel();
         supervisor.subscribe(Arc::new(move |record| { let _ = tx.send(record.event.clone()); }));
         supervisor.start_reserved(&provider, StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: home.clone(), additional_folders: Vec::new(), model: None, effort: None,
@@ -4435,6 +4438,7 @@ mod queue_tests {
         let supervisor = live.supervisor_handle().unwrap();
         event_replay::persist_supervised(home.path().to_owned(), &supervisor);
         let thread = supervisor.start(&ProviderId("codex".into()), StartParams {
+            project: None,
             cwd: home.path().to_owned(), location: Location::Native, additional_folders: Vec::new(),
             model: None, initial_prompt: Some("start".into()), resume_native_id: None,
             fork_from_native_id: None, permission_mode: PermissionMode::FullAccess,
@@ -5594,6 +5598,7 @@ mod owned_watch_tests {
         for action in [ClosedPrAction::Settle, ClosedPrAction::Archive] {
             let live = LivePanel::fake(FakeScript::new("closed-parent"));
             let id = live.supervisor_handle().unwrap().start(&ProviderId("fake".into()), StartParams {
+                project: None,
                 cwd: home.path().to_owned(), location: Location::Native, additional_folders: Vec::new(),
                 model: None, initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
                 permission_mode: PermissionMode::Supervised, side_session: false, effort: None,
@@ -5772,6 +5777,7 @@ mod owned_watch_tests {
         let supervisor = root.live.supervisor_handle().unwrap();
         event_replay::persist_supervised(home.path().to_owned(), &supervisor);
         let start = |cwd| supervisor.start(&ProviderId("fake".into()), StartParams {
+            project: None,
             cwd, additional_folders: Vec::new(), model: None,
             permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
             fork_from_native_id: None, effort: None, location: Location::Native,
@@ -5852,6 +5858,7 @@ mod owned_watch_tests {
         let supervisor = root.live.supervisor_handle().unwrap();
         event_replay::persist_supervised(home.clone(), &supervisor);
         let thread = supervisor.start(&ProviderId("claude".into()), StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: home.clone(), additional_folders: Vec::new(), model: None,

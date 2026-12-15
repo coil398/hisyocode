@@ -866,6 +866,7 @@ mod tests {
         let starts = dir.path().join("starts");
         let id = uuid::Uuid::new_v4().to_string();
         let params = StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: dir.path().into(),

@@ -653,6 +653,7 @@ mod tests {
                 .resume_owned(
                     &ProviderId("codex".into()),
                     StartParams {
+                        project: None,
                         side_session: false,
                         account_profile: None,
                         cwd: home.path().to_owned(),

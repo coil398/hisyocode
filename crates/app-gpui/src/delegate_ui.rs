@@ -215,6 +215,7 @@ fn start_cross_pc(
         .find(|mode| *mode == permission)
         .unwrap_or(PermissionMode::Supervised);
     let params = StartParams {
+        project: None,
         side_session: false,
         account_profile: if remote.is_none() && req.provider.as_str() == "claude" {
             hisyocode_core::account_profiles::last_claude(home, &project.location)
@@ -2244,6 +2245,7 @@ mod tests {
             .start(
                 &ProviderId("codex".into()),
                 StartParams {
+                    project: None,
                     side_session: false,
                     account_profile: None,
                     cwd: home.to_owned(),
@@ -2561,6 +2563,7 @@ mod tests {
 
     fn start_fake(sup: &Supervisor, path: &Path, prompt: &str) -> ThreadId {
         sup.start(&ProviderId("codex".into()), StartParams {
+            project: None,
             side_session: false, account_profile: None, cwd: path.to_owned(), additional_folders: Vec::new(),
             model: None, permission_mode: PermissionMode::Supervised, initial_prompt: Some(prompt.into()),
             resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None,

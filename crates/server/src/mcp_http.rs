@@ -1853,6 +1853,7 @@ mod tests {
             supervisor
         };
         let start = |supervisor: &Supervisor| supervisor.start(&ProviderId("fake".into()), StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: home.clone(),

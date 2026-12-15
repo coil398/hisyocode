@@ -462,6 +462,7 @@ mod tests {
 
     fn transfer_start_params(cwd: std::path::PathBuf) -> StartParams {
         StartParams {
+            project: None,
             cwd,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
             side_session: false,
@@ -659,6 +660,7 @@ mod tests {
 
         let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("remote-dev-port")))]);
         let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            project: None,
             cwd: project.path().to_path_buf(), additional_folders: Vec::new(), model: None,
             permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
             fork_from_native_id: None, effort: None, location: Location::Native,
@@ -1881,6 +1883,9 @@ impl RemoteAgent {
         }
         if let Some(speed) = params.service_tier.filter(|_| provider.as_str() == "codex") {
             args["serviceTier"] = json!(speed);
+        }
+        if let Some(project) = &params.project {
+            args["project"] = json!(project);
         }
         let started: Started = self.rpc_with_timeout(method, args, timeout, response_limit)?;
         Ok(started.thread_id)

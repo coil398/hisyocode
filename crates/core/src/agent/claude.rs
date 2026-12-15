@@ -90,6 +90,8 @@ impl ClaudeAdapter {
 }
 
 impl Adapter for ClaudeAdapter {
+    fn native_instructions(&self) -> bool { true }
+
     fn id(&self) -> ProviderId {
         ProviderId("claude".into())
     }
@@ -228,7 +230,7 @@ impl SubmittedTurn {
             ),
             phase: ItemPhase::Completed,
             kind: ItemKind::UserMessage,
-            text: bound(&crate::provider_switch::strip_handoff_prompt(&self.text), ITEM_TEXT_MAX_BYTES),
+            text: bound(&crate::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&self.text)), ITEM_TEXT_MAX_BYTES),
             exit_code: None,
             outcome: None,
         });
@@ -1018,7 +1020,7 @@ pub(super) fn rewind_claude(
     native_id: &str,
     title: &str,
     events: Sender<AgentEvent>,
-) -> Result<Box<dyn Live>, AgentError> {
+) -> Result<(Box<dyn Live>, bool), AgentError> {
     let reject = |message: String| AgentError::Rejected { message };
     let turns = native_turns(&crate::sys::home_dir(), &params.location, &params.cwd, native_id, params.account_profile.as_deref())
         .map_err(reject)?;
@@ -1032,7 +1034,8 @@ pub(super) fn rewind_claude(
     params.initial_prompt = None;
     params.resume_native_id = None;
     params.fork_from_native_id = resume_at.map(|_| native_id.to_owned());
-    start_claude(params, events, Some(title), resume_at)
+    let live = start_claude(params, events, Some(title), resume_at)?;
+    Ok((live, resume_at.is_none()))
 }
 
 fn materialize_branch(
@@ -1296,15 +1299,20 @@ pub fn cli_args(params: &StartParams) -> Vec<String> {
         "--allow-dangerously-skip-permissions".into(),
     ];
     args.extend(params.additional_folders.iter().flat_map(|dir| ["--add-dir".into(), dir.clone()]));
+    let mut instructions = Vec::new();
     #[cfg(target_os = "macos")]
     if matches!(params.location, Location::Native) {
         // macOS can attribute a shell tool or a delegated worker's filesystem reads to hisyocode.
-        args.extend(["--append-system-prompt".into(), concat!(
+        instructions.push(concat!(
             "Start file searches in the current workspace and explicitly selected folders. ",
             "Do not recursively search the home directory, the entire disk, or other broad roots to find a file. ",
             "If the user asks you to work with a file outside the workspace, use its exact path or the smallest relevant folder. ",
             "Pass the same search scope to delegated Codex workers and other subagents."
-        ).into()]);
+        ));
+    }
+    instructions.extend(params.project_instructions());
+    if !instructions.is_empty() {
+        args.extend(["--append-system-prompt".into(), instructions.join("\n\n")]);
     }
     args.push("--permission-mode".into());
     args.push(permission_wire(&params.permission_mode).into());
@@ -3277,6 +3285,7 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            project: None,
             side_session: false,
             account_profile: None,
             cwd: PathBuf::from(cwd),
@@ -3466,6 +3475,21 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         assert!(spec.args.iter().any(|arg| arg == "--fork-session"));
         assert!(spec.args.windows(2).any(|args| args == ["--resume-session-at", "previous-assistant"]));
         assert!(!spec.args.iter().any(|arg| arg == "--rewind-files"));
+    }
+
+    #[test]
+    fn cli_args_append_project_instructions_once() {
+        let mut params = sample_start("/tmp/example");
+        params.project = Some(super::super::ProjectLaunch { id: "project".into(), instructions: Some("共通の指示".into()) });
+        let args = cli_args(&params);
+        let instructions: Vec<_> = args.windows(2)
+            .filter(|pair| pair[0] == "--append-system-prompt")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(instructions.len(), 1);
+        assert!(instructions[0].contains("共通の指示"));
+        #[cfg(target_os = "macos")]
+        assert!(instructions[0].contains("Start file searches in the current workspace"));
     }
 
     #[test]

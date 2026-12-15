@@ -216,6 +216,7 @@ fn execute_step(store: &Store, home: &Path, client: &dyn AgentClient, run: &Run)
                     permission.clone(),
                 );
                 let params = StartParams {
+                    project: None,
                     side_session: false,
                     account_profile: (provider.as_str() == "claude")
                         .then(|| {
