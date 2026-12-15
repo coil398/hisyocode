@@ -167,7 +167,7 @@ fn route(
             scope,
             &req.body,
             remotes,
-            crate::mcp_settings::Context { auth, sidebar },
+            crate::mcp_settings::Context { auth, sidebar, now },
             Some((
                 req.header("mcp-protocol-version"),
                 req.header("mcp-method"),
@@ -1471,6 +1471,56 @@ mod tests {
         assert_eq!(read_back["structuredContent"]["settings"][0]["value"], false);
         let invalid = rpc(&full, "hisyocode_settings_set", json!({"workspace":1,"id":"text-size","value":"small"}));
         assert_eq!(invalid["isError"], true);
+    }
+
+    #[test]
+    fn full_access_can_manage_only_the_selected_mcp_connection() {
+        let _home = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let client = Client::start(Authorization::persisted(&home), FakeScript::new("native"));
+        let reader = client.auth.issue_bearer("reader", Scope::Read, client.now()).unwrap();
+        let operator = client.auth.issue_bearer("operator", Scope::Supervised, client.now()).unwrap();
+        let owner = client.auth.issue_bearer("owner", Scope::Full, client.now()).unwrap();
+        let rpc = |token: &str, tool: &str, args: Value| client.rpc(token, json!({
+            "jsonrpc":"2.0","id":31,"method":"tools/call",
+            "params":{"name":tool,"arguments":args},
+        })).ok(200).json()["result"].clone();
+        let connections = |token: &str| {
+            rpc(token, "hisyocode_settings_list", json!({"id":"mcp"}))
+                ["structuredContent"]["settings"][0]["value"]["clients"].clone()
+        };
+        let public = connections(&reader);
+        assert!(public.as_array().unwrap().iter().all(|row| row.get("grant_id").is_none()));
+        let inventory = connections(&owner);
+        let grant_id = inventory.as_array().unwrap().iter()
+            .find(|row| row["name"] == "operator").unwrap()["grant_id"].as_str().unwrap();
+        let patch = |scope| json!({"id":"mcp","value":{"grant_id":grant_id,"scope":scope}});
+        let revoke = json!({"id":"mcp","value":{"grant_id":grant_id,"revoke":true}});
+        for token in [&reader, &operator] {
+            assert_eq!(rpc(token, "hisyocode_settings_set", patch("full"))["isError"], true);
+            assert_eq!(rpc(token, "hisyocode_settings_set", revoke.clone())["isError"], true);
+        }
+        assert_eq!(rpc(&owner, "hisyocode_settings_set", json!({"id":"mcp","value":{
+            "grant_id":grant_id,"scope":"full","revoke":true
+        }}))["isError"], true);
+        assert_eq!(rpc(&owner, "hisyocode_settings_set", json!({"id":"mcp","value":{
+            "grant_id":"missing","scope":"full"
+        }}))["isError"], true);
+        let result = rpc(&owner, "hisyocode_settings_set", patch("full"));
+        assert_eq!(result["structuredContent"]["setting"]["value"]["scope"], "full");
+        assert!(connections(&operator).as_array().unwrap().iter().any(|row| {
+            row["name"] == "operator" && row["scope"] == "full" && row["grant_id"] == grant_id
+        }));
+        let result = rpc(&owner, "hisyocode_settings_set", patch("supervised"));
+        assert_eq!(result["isError"], false);
+        assert_eq!(rpc(&operator, "hisyocode_settings_set", patch("full"))["isError"], true);
+        let removed = rpc(&owner, "hisyocode_settings_set", revoke);
+        assert_eq!(removed["structuredContent"]["setting"]["value"]["revoked"], true);
+        client.rpc(&operator, json!({"jsonrpc":"2.0","id":32,"method":"tools/list"})).ok(401);
+        assert!(!connections(&owner).as_array().unwrap().iter().any(|row| row["grant_id"] == grant_id));
+        assert!(connections(&owner).as_array().unwrap().iter().any(|row| {
+            row["name"] == "reader" && row["scope"] == "read"
+        }));
     }
 
     #[test]
