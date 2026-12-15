@@ -45,6 +45,7 @@ pub(super) enum ThreadSubmenu {
     Copy,
     Pr,
     Other,
+    Project,
 }
 
 struct ThreadMenu {
@@ -542,18 +543,20 @@ impl RootView {
             (ThreadSubmenu::Copy, "thread-menu-copy", "コピー", !items.copy.is_empty()),
             (ThreadSubmenu::Pr, "thread-menu-pr", "PR", !items.pr.is_empty() && !items.other.is_empty()),
             (ThreadSubmenu::Other, "thread-menu-other", "その他", !items.other.is_empty()),
+            (ThreadSubmenu::Project, "thread-menu-project", "プロジェクト",
+                !self.agent_projects.entries.is_empty() && !key.0.starts_with('@') && !key.0.starts_with("hermes:")),
         ];
         let groups: Vec<_> = groups.into_iter().filter(|group| group.3)
             .map(|(group, id, label, _)| (group, id, label)).collect();
         let group_count = groups.len();
-        let group_rows = Rc::new(Cell::new([Bounds::default(); 3]));
+        let group_rows = Rc::new(Cell::new([Bounds::default(); 4]));
         let delete = items.primary.iter().copied().find(|(id, _)| *id == "thread.delete");
         let trailing = usize::from(delete.is_some()) * 2;
         let mut primary = thread_menu_surface(theme)
             .on_children_prepainted({
                 let group_rows = group_rows.clone();
                 move |bounds, _, _| {
-                    let mut rows = [Bounds::default(); 3];
+                    let mut rows = [Bounds::default(); 4];
                     let end = bounds.len() - trailing;
                     rows[..group_count].copy_from_slice(&bounds[end - group_count..end]);
                     group_rows.set(rows);
@@ -593,11 +596,34 @@ impl RootView {
                     ThreadSubmenu::Copy => items.copy,
                     ThreadSubmenu::Pr => items.pr,
                     ThreadSubmenu::Other => items.other,
+                    ThreadSubmenu::Project => Vec::new(),
                 };
                 let menu = thread_menu_surface(theme).id("thread-submenu")
                     .debug_selector(|| "thread-submenu".into())
                     .overflow_y_scroll()
-                    .children(actions.into_iter().map(&mut action));
+                    .children(actions.into_iter().map(&mut action))
+                    .when(groups[index].0 == ThreadSubmenu::Project, |menu| {
+                        let active = self.active_switch_key(key);
+                        let selected = self.agent_projects.project_of(active)
+                            .or_else(|| self.sidebar_session(active).and_then(|session| {
+                                self.live.thread_info(&session.id.0)
+                                    .and_then(|info| self.agent_projects.project_of(&ThreadKey::of_agent(info)))
+                            }))
+                            .or_else(|| self.agent_projects.project_of(key));
+                        menu.children(std::iter::once((None, self.label("なし").to_owned()))
+                            .chain(self.agent_projects.entries.iter().map(|project| (Some(project.id.clone()), project.name.clone())))
+                            .enumerate().map(|(index, (id, name))| {
+                                let key = key.clone();
+                                crate::ui::menu_row(("thread-project-option", index), None, name,
+                                    id.as_ref() == selected.map(|project| &project.id), true, theme)
+                                    .debug_selector(move || format!("thread-project-option-{index}"))
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                        root.last_error = root.set_thread_project(&key, id.clone()).err();
+                                        cx.notify();
+                                    }))
+                            }))
+                    });
                 (index, menu)
             });
 

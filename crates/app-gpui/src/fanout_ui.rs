@@ -72,6 +72,7 @@ struct FanoutSend {
     cwd: PathBuf,
     source_location: Location,
     project_source: Option<ThreadKey>,
+    project: Option<hisyocode_core::agent::ProjectLaunch>,
     home: PathBuf,
     targets: Vec<FanoutTarget>,
     use_worktree: bool,
@@ -109,8 +110,8 @@ fn send_targets(send: FanoutSend) -> FanoutGroup {
         let profile = hisyocode_core::event_replay::load_meta(&send.home, &thread)?.account_profile?;
         Some((provider, location, profile))
     });
-    let project = send.project_source.as_ref()
-        .and_then(|key| hisyocode_core::agent_projects::launch_for_thread(&send.home, key));
+    let project = send.project.or_else(|| send.project_source.as_ref()
+        .and_then(|key| hisyocode_core::agent_projects::launch_for_thread(&send.home, key)));
     for (target, entry) in send.targets.iter().zip(&mut entries) {
         if entry.error.is_none() {
             let result = (|| {
@@ -137,7 +138,7 @@ fn send_targets(send: FanoutSend) -> FanoutGroup {
                     })
                     .map(|(_, _, profile)| profile.clone());
                 let params = StartParams {
-                    project: project.clone(),
+                    project: if target.remote.is_none() { project.clone() } else { None },
                     side_session: false,
                     account_profile,
                     cwd: entry.cwd.clone(),
@@ -368,6 +369,7 @@ impl RootView {
                 .unwrap_or_else(|| ThreadKey::of(session))
         });
         let send = FanoutSend {
+            project: if fresh { self.fresh_project_launch() } else { None },
             project_source,
             id: uuid::Uuid::new_v4().to_string(),
             prompt,
@@ -1493,6 +1495,7 @@ mod tests {
         .concat();
         let group = send_targets(FanoutSend {
             project_source: None,
+            project: None,
             id: "mixed".into(),
             prompt: "README を直す".into(),
             images: Vec::new(),

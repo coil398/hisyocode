@@ -13,6 +13,8 @@ pub struct FolderChoice {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewThreadChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::work_split::UuidString>,
     #[serde(default, alias = "codex_profile", skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,
     pub location: crate::agent::location::Location,
@@ -1016,6 +1018,7 @@ mod tests {
         use crate::session::PermissionMode;
         let mut prefs = UiPrefs::default();
         prefs.new_thread = Some(NewThreadChoice {
+            project: None,
             account_profile: None,
             location: crate::agent::location::Location::Native,
             remote: None,
@@ -1037,6 +1040,7 @@ mod tests {
         use crate::session::PermissionMode;
         let mut prefs = UiPrefs::default();
         prefs.new_thread = Some(NewThreadChoice {
+            project: None,
             account_profile: None,
             location: crate::agent::location::Location::Native,
             remote: None,

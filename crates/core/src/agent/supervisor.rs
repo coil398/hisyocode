@@ -407,7 +407,7 @@ impl Supervisor {
         let restored = matches!(launch_id, LaunchId::Restored(..));
         let fresh = params.resume_native_id.is_none() && params.fork_from_native_id.is_none();
         let project = home.as_deref().filter(|_| !params.side_session).and_then(|home| {
-            let member = project_result("agent_projects.start", start_member(
+            let (member, inherited) = project_result("agent_projects.start", start_member(
                 self, home, provider, &launch_id, parent.as_ref(), &params, fork.is_some(),
             ))?;
             let delivered = prepare_project(
@@ -418,7 +418,7 @@ impl Supervisor {
                 project: member.project,
                 delivered: if fresh { delivered } else { member.delivered },
             };
-            Some((member, delivery_changed))
+            Some((member, delivery_changed, inherited))
         });
         let launch = crate::transfer::WorktreeLaunch::begin(&params);
         let location = params.location.clone();
@@ -487,9 +487,9 @@ impl Supervisor {
         };
         drop(retired);
         launch.commit();
-        if let Some((home, (member, delivery_changed))) = home.as_deref().zip(project) {
+        if let Some((home, (member, delivery_changed, inherited))) = home.as_deref().zip(project) {
             let key = ThreadKey::for_runtime(provider.as_str(), &id.0);
-            if !restored && member != Member::default() {
+            if (!restored || inherited) && member != Member::default() {
                 project_result("agent_projects.start", agent_projects::update_member(home, &key, |saved| *saved = member));
             } else if restored && delivery_changed {
                 save_delivery(home, &key, member.delivered);
@@ -1638,14 +1638,21 @@ fn start_member(
     parent: Option<&ThreadId>,
     params: &StartParams,
     fork: bool,
-) -> Result<Member, String> {
+) -> Result<(Member, bool), String> {
     if let LaunchId::Restored(thread, _) = launch {
         let key = ThreadKey::for_runtime(provider.as_str(), &thread.0);
-        return Ok(agent_projects::members(home)?.remove(&key).unwrap_or_default());
+        let mut members = agent_projects::members(home)?;
+        if let Some(member) = members.remove(&key) {
+            return Ok((member, false));
+        }
+        let inherited = params.resume_native_id.as_deref().and_then(|native| {
+            members.remove(&ThreadKey::for_runtime(provider.as_str(), native))
+        });
+        return Ok((inherited.unwrap_or_default(), true));
     }
     if !fork {
         if let Some(project) = &params.project {
-            return Ok(Member { project: Some(UuidString::try_from(project.id.clone()).map_err(|error| error.to_string())?), delivered: None });
+            return Ok((Member { project: Some(UuidString::try_from(project.id.clone()).map_err(|error| error.to_string())?), delivered: None }, false));
         }
     }
     let Some(key) = parent.and_then(|parent| {
@@ -1656,13 +1663,13 @@ fn start_member(
         let session = find(&guard.sessions, parent)?;
         Some(ThreadKey::for_runtime(session.provider.as_str(), &parent.0))
     }) else {
-        return Ok(Member::default());
+        return Ok((Member::default(), false));
     };
     let mut member = agent_projects::members(home)?.remove(&key).unwrap_or_default();
     if !fork {
         member.delivered = None;
     }
-    Ok(member)
+    Ok((member, false))
 }
 
 fn prepare_project(
@@ -2022,6 +2029,26 @@ mod tests {
         sup.send(&id, "やり直した依頼").unwrap();
         assert!(matches!(fake.calls().last(), Some(FakeOp::Send(text)) if text.contains("現在の指示")));
         assert_eq!(agent_projects::project_of(home.path(), &key).unwrap(), Some(project.id.clone()));
+    }
+
+    #[test]
+    fn project_membership_follows_a_native_conversation_to_its_owned_resume_key() {
+        let home = tempfile::tempdir().unwrap();
+        let project = agent_projects::create(home.path(), "Release".into(), String::new(), "Review".into(), vec![]).unwrap();
+        let (fake, sup) = boot(FakeScript::new("native-project"));
+        sup.subscribe_to_history(home.path().to_owned());
+        let native = ThreadKey::for_runtime(provider().as_str(), "native-project");
+        let id = ThreadId("h-imported-project".into());
+        let owned = ThreadKey::for_runtime(provider().as_str(), &id.0);
+        agent_projects::set_project(home.path(), &native, Some(project.id.clone())).unwrap();
+        sup.resume_owned(&provider(), StartParams {
+            resume_native_id: Some("native-project".into()), ..params()
+        }, id.clone(), 0).unwrap();
+        assert_eq!(agent_projects::project_of(home.path(), &owned).unwrap(), Some(project.id));
+        sup.send(&id, "Continue").unwrap();
+        assert!(matches!(fake.calls().last(), Some(FakeOp::Send(text)) if text.contains("# 指示\nReview")));
+        sup.send(&id, "Again").unwrap();
+        assert_eq!(fake.calls().last(), Some(&FakeOp::Send("Again".into())));
     }
 
     #[test]

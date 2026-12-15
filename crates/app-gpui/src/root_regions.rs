@@ -14,6 +14,8 @@ pub(super) struct SidebarInputs {
     sort: hisyocode_core::sidebar_layout::ThreadSort,
     filter: SidebarFilter,
     workspaces: Workspaces,
+    agent_projects: Arc<projects::Projects>,
+    fresh_projects: BTreeMap<ThreadKey, hisyocode_core::work_split::UuidString>,
     projects: project_meta::Store,
     project_order: Vec<String>,
     meta: threads::MetaStore,
@@ -45,6 +47,10 @@ impl SidebarInputs {
         root.fresh_launches.iter().filter_map(|(key, launch)| Some((key, launch.workspace?)))
     }
 
+    fn fresh_projects(root: &RootView) -> impl Iterator<Item = (&ThreadKey, &hisyocode_core::work_split::UuidString)> {
+        root.fresh_launches.iter().filter_map(|(key, launch)| Some((key, launch.project.as_ref()?)))
+    }
+
     fn same_remote_sources(&self, root: &RootView) -> bool {
         self.language == root.fill.prefs.language && self.remotes.len() == root.remotes.len()
             && self.remotes.iter().zip(&root.remotes).all(|(old, new)| {
@@ -65,6 +71,8 @@ impl SidebarInputs {
             && self.next_snooze.is_none_or(|until| root.sidebar.now_ms < until)
             && self.live == root.live.threads && self.pending == root.live.pending
             && self.workspaces == root.workspaces && self.projects == root.refresh.frame.projects
+            && self.agent_projects == root.agent_projects
+            && self.fresh_projects.iter().map(|(key, id)| (key, id)).eq(Self::fresh_projects(root))
             && self.project_order == root.fill.sidebar.project_order && self.meta == root.sidebar.store
             && self.defaults == root.frame_data().defaults && self.open_children == root.open_children
             && self.fresh_workspaces.iter().map(|(key, &id)| (key, id)).eq(Self::fresh_workspaces(root))
@@ -87,6 +95,8 @@ impl SidebarInputs {
             sort: root.fill.sidebar.sort,
             filter: root.sidebar_filter.clone(),
             workspaces: root.workspaces.clone(),
+            agent_projects: root.agent_projects.clone(),
+            fresh_projects: Self::fresh_projects(root).map(|(key, id)| (key.clone(), id.clone())).collect(),
             projects: root.refresh.frame.projects.clone(),
             project_order: root.fill.sidebar.project_order.clone(),
             meta: root.sidebar.store.clone(),

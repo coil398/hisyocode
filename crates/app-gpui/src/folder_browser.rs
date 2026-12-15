@@ -272,10 +272,14 @@ impl FolderBrowser {
 
 impl RootView {
     pub(super) fn folder_browser_location(&self) -> Location {
+        if let Some(editor) = &self.project_editor {
+            return editor.location.clone();
+        }
         self.workspace_editor.as_ref().map_or_else(|| self.composer_location(), |editor| editor.draft.location.clone())
     }
 
     pub(super) fn folder_browser_remote(&self) -> Option<&str> {
+        if self.project_editor.is_some() { return None; }
         self.workspace_editor.as_ref().map_or_else(
             || self.new_thread.remote.as_deref(),
             |editor| editor.draft.remote.as_deref(),
@@ -394,7 +398,9 @@ impl RootView {
             Ok(path) => {
                 let remote = self.folder_browser_remote().map(str::to_owned);
                 self.record_recent_folder(&location, remote.as_deref(), &path);
-                if self.workspace_editor.is_some() {
+                if self.project_editor.is_some() {
+                    self.apply_project_folder(location, path);
+                } else if self.workspace_editor.is_some() {
                     self.apply_workspace_folder(path);
                 } else {
                     self.set_fresh_folder(path);

@@ -225,7 +225,9 @@ impl SidebarSnapshot {
                     None
                 };
                 let (group, kind) = if parent.pin.is_some() {
-                    (if self.host_pins { None } else { parent.origin_group.clone() }, "pinned")
+                    let origin = parent.origin_group.clone();
+                    let host_pin = self.host_pins && !origin.as_deref().is_some_and(|group| group.starts_with("agent-project:"));
+                    (if host_pin { None } else { origin }, "pinned")
                 } else if source == "pinned" {
                     let origin = parent.origin_group.clone();
                     match placement {
@@ -239,8 +241,9 @@ impl SidebarSnapshot {
                             continue;
                         }
                         Placement::Archived { .. } => (None, "archive"),
+                        Placement::Settled { .. } if origin.as_deref().is_some_and(|group| group.starts_with("agent-project:")) => (origin, "settled"),
                         Placement::Settled { .. } => (None, "done"),
-                        Placement::Snoozed { .. } if !origin.as_deref().is_some_and(|group| group.starts_with("workspace:")) => (origin, "snoozed"),
+                        Placement::Snoozed { .. } if !origin.as_deref().is_some_and(|group| group.starts_with("workspace:") || group.starts_with("agent-project:")) => (origin, "snoozed"),
                         _ => (origin, parent.origin_kind),
                     }
                 } else {
@@ -303,7 +306,7 @@ impl SidebarSnapshot {
                                 && section_order(section_kind(&section.id), Some(group)) < section_order(&kind, Some(group))))
                             .map_or(sections.len(), |index| index + 1)
                     } else if kind == "pinned" && self.host_pins {
-                        0
+                        sections.iter().take_while(|section| section.id.starts_with("agent-project:")).count()
                     } else {
                         sections.iter().position(|section| section.group.is_none()
                             && section_order(section_kind(&section.id), None) > section_order(&kind, None))
@@ -366,7 +369,7 @@ fn section_kind(id: &str) -> &str {
 }
 
 fn section_order(kind: &str, group: Option<&str>) -> usize {
-    let order = if group.is_some_and(|group| group.starts_with("workspace:")) {
+    let order = if group.is_some_and(|group| group.starts_with("workspace:") || group.starts_with("agent-project:")) {
         ["pinned", "working", "active", "settled", "snoozed", "done", "archive"]
     } else {
         ["pinned", "active", "working", "settled", "snoozed", "done", "archive"]
@@ -445,6 +448,32 @@ mod tests {
 
     fn section(id: &str, group: Option<&str>, threads: Vec<SidebarThread>) -> SidebarSection {
         SidebarSection { id: id.into(), name: id.into(), group: group.map(str::to_owned), unread_count: 99, threads }
+    }
+
+    #[test]
+    fn project_group_keeps_its_name_order_and_pins_with_workspace_grouping_off() {
+        let group = "agent-project:example";
+        let mut thread = row("project-thread", "running", 0, true);
+        thread.origin_group = Some(group.into());
+        let sidebar = SidebarSnapshot {
+            sections: vec![
+                SidebarSection { name: "Release".into(), ..section(group, None, vec![]) },
+                section("agent-project:example/working", Some(group), vec![thread]),
+                section("folder:example", None, vec![]),
+            ],
+            host_pins: true,
+            collapsed_sections: BTreeSet::new(),
+            groups: vec![SidebarGroup { id: group.into(), name: "Release".into(), open: true }],
+            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), history: None,
+        };
+        let mut meta = MetaStore::default();
+        meta.threads.insert(ThreadKey("project-thread".into()), ThreadMeta { pin: Some(1), ..Default::default() });
+        let response = sidebar.response(5, &meta);
+        assert_eq!(response["sections"][0]["name"], "Release");
+        assert_eq!(response["sections"][1]["group"], group);
+        assert_eq!(response["sections"][1]["threads"][0]["key"], "project-thread");
+        assert_eq!(response["sections"][2]["group"], group);
+        assert_eq!(response["sections"][3]["id"], "folder:example");
     }
 
     #[test]

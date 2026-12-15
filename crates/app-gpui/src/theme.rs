@@ -1306,6 +1306,7 @@ mod tests {
             ("root.rs", include_str!("root.rs")),
             ("session_list.rs", include_str!("session_list.rs")),
             ("palette.rs", include_str!("palette.rs")),
+            ("projects.rs", include_str!("projects.rs")),
             ("composer.rs", include_str!("composer.rs")),
             ("settings.rs", include_str!("settings.rs")),
             ("live.rs", include_str!("live.rs")),

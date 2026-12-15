@@ -126,7 +126,7 @@ impl RootView {
             || self.usage_page.open
             || self.palette.open
             || self.pending_confirm.is_some()
-            || self.workspace_editor.is_some()
+            || self.folder_editor_open()
             || self.sidebar_context.is_some()
             || self.sidebar_menu.is_some()
             || self.context_menu.is_some()

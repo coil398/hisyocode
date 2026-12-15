@@ -1496,7 +1496,7 @@ impl RootView {
             (None, crate::live::location_label(&location), true, location)
         }).collect();
         if locations.is_empty() { locations.push((None, "この PC".into(), true, Location::Native)); }
-        for remote in &self.remotes {
+        for remote in self.remotes.iter().filter(|_| self.project_editor.is_none()) {
             if remote.panel.locations.is_empty() {
                 locations.push((Some(remote.remote.id.clone()), remote.destination_label(&Location::Native, self.fill.prefs.language), false, Location::Native));
             } else {
@@ -1512,11 +1512,12 @@ impl RootView {
             .p(SP_1)
             .children(locations.into_iter().enumerate().map(
                 |(row, (remote, label, connected, location))| {
-                    let selected = self.workspace_editor.as_ref().map_or_else(
-                        || self.composer_remote().map(|pc| &pc.remote.id) == remote.as_ref()
-                            && self.composer_location() == location,
-                        |editor| editor.draft.remote == remote && editor.draft.location == location,
-                    );
+                    let selected = if self.folder_editor_open() {
+                        self.folder_browser_remote() == remote.as_deref() && self.folder_browser_location() == location
+                    } else {
+                        self.composer_remote().map(|pc| &pc.remote.id) == remote.as_ref()
+                            && self.composer_location() == location
+                    };
                     let remote_detail = remote.as_ref().map(|_| label.clone());
                     crate::ui::menu_row(("fresh-location", row), None, label, selected, connected, theme)
                         .flex_shrink_0()
@@ -1524,25 +1525,14 @@ impl RootView {
                         .when(connected, |row| {
                             row.cursor_pointer().on_click(cx.listener(
                                 move |root, _: &ClickEvent, _, cx| {
-                                    if let Some(editor) = &mut root.workspace_editor {
-                                        let draft = &mut editor.draft;
-                                        if draft.remote != remote || draft.location != location {
-                                            draft.remote = remote.clone();
-                                            draft.location = location.clone();
-                                            draft.folder.clear();
-                                            draft.additional_folders.clear();
-                                        }
-                                        root.focus_composer();
-                                    } else {
-                                        root.set_fresh_location(remote.clone(), location.clone());
-                                    }
+                                    root.select_folder_editor_location(remote.clone(), location.clone());
                                     cx.notify();
                                 },
                             ))
                         })
                 },
             ))
-            .children(self.remotes.iter().filter_map(|remote| {
+            .children(self.remotes.iter().filter(|_| self.project_editor.is_none()).filter_map(|remote| {
                 let routes = self.destination_route_buttons(&remote.remote.id, cx)?;
                 Some(div().flex().flex_col().p(crate::theme::SP_1)
                     .child(remote.remote.name.clone()).child(routes))
@@ -1647,7 +1637,7 @@ impl RootView {
         let folder_label = format!("fresh-folder-label-{folder_display}");
         let location = self.composer_location_label();
         let folder_anchor = self.folder_anchor.clone();
-        let folder_open = self.workspace_editor.is_none()
+        let folder_open = !self.folder_editor_open()
             && matches!(self.composer_menu, Some(ComposerMenu::Folder | ComposerMenu::WorkspaceFolders));
         div()
             .flex()
@@ -1710,12 +1700,47 @@ impl RootView {
                         ),
                     )
                     .when(
-                        self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Location),
+                        !self.folder_editor_open() && self.composer_menu == Some(ComposerMenu::Location),
                         |trigger| {
                             trigger.child(self.composer_popover(Corner::BottomLeft, self.location_panel(cx)))
                         },
                     ),
             )
+            .when(self.new_thread.remote.is_none() && !self.agent_projects.entries.is_empty(), |row| {
+                let project = self.new_thread.project.as_ref().and_then(|id| self.agent_projects.get(id));
+                let label = self.label("プロジェクト");
+                let name = project.map_or(label, |project| project.name.as_str());
+                row.child(div().relative().min_w_0().flex_shrink()
+                    .child(crate::ui::button_shell("fresh-project", ButtonVariant::Ghost, false, true, theme)
+                        .h(CONTROL_SM_H).px(SP_2).min_w_0().max_w(crate::theme::MENU_W_MIN)
+                        .debug_selector(|| "fresh-project".into())
+                        .tooltip(crate::theme::tooltip(label))
+                        .child(chip_label(name.to_owned()))
+                        .child(icon(Icon::ChevronDown, SP_3, theme.fg[1]))
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.toggle_composer_menu(ComposerMenu::Project);
+                            cx.notify();
+                        })))
+                    .when(self.composer_menu == Some(ComposerMenu::Project), |trigger| {
+                        let selected = project.map(|project| &project.id);
+                        let panel = popup_surface("fresh-project-popup", theme).w(MENU_W_MAX)
+                            .overflow_y_scroll().p(SP_1)
+                            .children(std::iter::once((None, self.label("なし").to_owned()))
+                                .chain(self.agent_projects.entries.iter().map(|project|
+                                    (Some(project.id.clone()), project.name.clone())))
+                                .enumerate().map(|(index, (id, name))| {
+                                    crate::ui::menu_row(("fresh-project-option", index), None, name, id.as_ref() == selected, true, theme)
+                                        .debug_selector(move || format!("fresh-project-option-{index}"))
+                                        .flex_shrink_0()
+                                        .when(self.picker.highlight == Some(index), |row| row.bg(rgb(theme.bg[2])))
+                                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                            root.select_fresh_project(id.clone());
+                                            cx.notify();
+                                        }))
+                                }));
+                        trigger.child(self.composer_popover(Corner::BottomLeft, panel))
+                    }))
+            })
             .child(self.render_fresh_git_controls(cx))
     }
 }

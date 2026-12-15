@@ -76,6 +76,11 @@ impl SidebarUnread {
 }
 
 impl SidebarIndex {
+    pub(super) fn agent_project_group(&self, key: &ThreadKey) -> Option<&str> {
+        let (group, _) = self.membership.get(key)?;
+        projects::is_group(group).then_some(group)
+    }
+
     /// デスクトップの一覧に出す分。
     pub(super) fn view(&self) -> &SidebarLayout {
         self.filtered.as_ref().unwrap_or(&self.layout)
@@ -154,6 +159,10 @@ pub(super) struct SidebarRequest {
     sort: hisyocode_core::sidebar_layout::ThreadSort,
     filter: super::SidebarFilter,
     workspaces: Workspaces,
+    agent_projects: Arc<projects::Projects>,
+    active_segments: BTreeMap<ThreadKey, ThreadKey>,
+    owned_aliases: BTreeMap<ThreadKey, ThreadKey>,
+    fresh_projects: BTreeMap<ThreadKey, hisyocode_core::work_split::UuidString>,
     projects: project_meta::Store,
     project_order: Vec<String>,
     meta: threads::MetaStore,
@@ -180,6 +189,17 @@ impl SidebarRequest {
             sort: root.fill.sidebar.sort,
             filter: root.sidebar_filter.clone(),
             workspaces: root.workspaces.clone(),
+            agent_projects: root.agent_projects.clone(),
+            active_segments: root.provider_switch.store.chains.keys().filter_map(|anchor| {
+                Some((anchor.clone(), root.provider_switch.store.active_segment(anchor)?.key.clone()))
+            }).collect(),
+            owned_aliases: root.live.threads.iter().filter_map(|info| {
+                let native = info.native_session_id.as_deref()?;
+                Some((ThreadKey::for_runtime(info.provider.as_str(), native), ThreadKey::of_agent(info)))
+            }).collect(),
+            fresh_projects: root.fresh_launches.iter()
+                .filter_map(|(key, launch)| Some((key.clone(), launch.project.clone()?)))
+                .collect(),
             projects: root.refresh.frame.projects.clone(),
             project_order: root.fill.sidebar.project_order.clone(),
             meta: root.sidebar.store.clone(),
@@ -256,8 +276,7 @@ impl SidebarIndex {
         let _span = hisyocode_core::dlog::slow("sidebar.classify");
         let local = threads::sections_sorted(sessions, &request.meta, now, request.sort);
         let local_pins = local.pinned;
-        let settled = local.settled;
-        let settled_keys: BTreeSet<_> = settled.iter().cloned().collect();
+        let mut settled = local.settled;
         let pinned: BTreeSet<_> = local_pins.iter().cloned().collect();
         let mut sections = if request.mode == ListMode::Project {
             let mut projects = project_sections(sessions, &request.meta, &request.projects, request.sort);
@@ -279,13 +298,12 @@ impl SidebarIndex {
             .map(|(id, keys)| (id.to_owned(), Sidebar::section_label(id).to_owned(), keys))
             .collect()
         };
+        let settled_keys: BTreeSet<_> = settled.iter().cloned().collect();
         for (_, _, keys) in &mut sections {
             keys.retain(|key| !settled_keys.contains(key));
         }
-        let visible: BTreeSet<_> = sections
-            .iter()
-            .flat_map(|(_, _, keys)| keys.iter().cloned())
-            .collect();
+        let visible: BTreeSet<_> = sections.iter().flat_map(|(_, _, keys)| keys.iter())
+            .chain(settled.iter()).cloned().collect();
         let (mut parents, mut children) = session_list::thread_tree(sessions, &visible);
         let pending = pending_counts(&request.pending);
         let live: HashMap<_, _> = request
@@ -333,6 +351,28 @@ impl SidebarIndex {
             let status = request.filter.switch_status(&key).unwrap_or(status);
             own.insert(key, status);
         }
+        // A subthread shares the project of its top-level thread.
+        for (key, parent) in &parents {
+            let mut ancestor = parent;
+            while let Some(next) = parents.get(ancestor) {
+                ancestor = next;
+            }
+            if projects::is_group(&membership[ancestor].0) {
+                membership.insert(key.clone(), membership[ancestor].clone());
+            }
+        }
+        let (project_settled, other_settled): (Vec<_>, Vec<_>) = settled.into_iter()
+            .partition(|key| membership.get(key).is_some_and(|(group, _)| projects::is_group(group)));
+        settled = other_settled;
+        if !project_settled.is_empty() {
+            sections.push(("settled".into(), "返答あり".into(), project_settled));
+        }
+        let settled_keys: BTreeSet<_> = settled.iter().cloned().collect();
+        parents.retain(|child, parent| !settled_keys.contains(child) && !settled_keys.contains(parent));
+        children.retain(|parent, keys| {
+            keys.retain(|key| parents.get(key) == Some(parent));
+            !keys.is_empty()
+        });
         let mut remote_pins = Vec::new();
         let insert_at = sections
             .iter()
@@ -425,6 +465,7 @@ impl SidebarIndex {
         }
         let (mut sections, statuses) = RootView::grouped_sidebar_sections(
             &request.workspaces,
+            &request.agent_projects,
             sections,
             &membership,
             &mut parents,
@@ -444,6 +485,7 @@ impl SidebarIndex {
         if host_pins && !local_pins.is_empty() {
             let mut emptied = BTreeSet::new();
             sections.retain_mut(|(name, _, keys)| {
+                if projects::is_group(name) { return true; }
                 let was_empty = keys.is_empty();
                 keys.retain(|key| !pinned.contains(key));
                 if !was_empty && keys.is_empty() {
@@ -462,12 +504,13 @@ impl SidebarIndex {
                 }
             }
             sections.retain(|(name, _, _)| !emptied.contains(name));
-            let pins = local_pins.into_iter().filter(|key| visible.contains(key)).collect::<Vec<_>>();
+            let pins = local_pins.into_iter().filter(|key| visible.contains(key) && !projects::is_group(&membership[key].0)).collect::<Vec<_>>();
             if !pins.is_empty() {
-                sections.insert(0, ("host/pinned".into(), "ピン留め".into(), pins));
+                let index = sections.iter().take_while(|(id, _, _)| projects::is_group(id)).count();
+                sections.insert(index, ("host/pinned".into(), "ピン留め".into(), pins));
             }
         }
-        let pins_start = usize::from(sections.first().is_some_and(|(id, _, _)| id == "host/pinned"));
+        let pins_start = sections.iter().take_while(|(id, _, _)| projects::is_group(id) || id == "host/pinned").count();
         sections.splice(pins_start..pins_start, remote_pins);
         for keys in children.values_mut() {
             keys.sort_by_key(|key| statuses.get(key).priority());
@@ -553,6 +596,16 @@ impl SidebarRequest {
     ) -> (String, String) {
         use super::workspaces::{folder_key_part, folder_name};
         let cwd = session.and_then(|session| session.cwd.as_deref());
+        if remote.is_none() {
+            let active = self.active_segments.get(key).unwrap_or(key);
+            let project = self.agent_projects.project_of(active)
+                .or_else(|| self.owned_aliases.get(active).and_then(|owned| self.agent_projects.project_of(owned)))
+                .or_else(|| self.agent_projects.project_of(key))
+                .or_else(|| self.fresh_projects.get(key).and_then(|id| self.agent_projects.get(id)));
+            if let Some(project) = project {
+                return projects::Projects::group(project);
+            }
+        }
         if self.workspaces.grouped() {
             let workspace = self
                 .fresh_workspaces
@@ -701,7 +754,7 @@ impl RootView {
             if group == Some(name) {
                 let local_workspace = name.strip_prefix("workspace:").and_then(|id| id.parse().ok())
                     .and_then(|id| self.workspaces.get(id)).is_some_and(|workspace| workspace.remote.is_none());
-                if !local_workspace && !local_groups.contains(name.as_str()) {
+                if !local_workspace && !projects::is_group(name) && !local_groups.contains(name.as_str()) {
                     continue;
                 }
                 mirror.push(SidebarSection {

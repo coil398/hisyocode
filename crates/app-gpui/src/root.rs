@@ -338,6 +338,8 @@ use refresh::RefreshState;
 pub mod bench;
 #[path = "app_update.rs"]
 mod app_update;
+#[path = "projects.rs"]
+mod projects;
 #[path = "workspaces.rs"]
 mod workspaces;
 #[path = "usage_view.rs"]
@@ -838,6 +840,9 @@ pub struct RootView {
     selected_repos: HashMap<(Option<ThreadKey>, String), String>,
     recent_folders: hisyocode_core::workspaces::RecentFolders,
     workspace_editor: Option<workspaces::WorkspaceEditor>,
+    project_editor: Option<projects::ProjectEditor>,
+    agent_projects: Arc<projects::Projects>,
+    agent_projects_revision: u64,
     workspace_error: Option<String>,
     open_children: BTreeMap<ThreadKey, bool>,
     pub focus: Focus,
@@ -1282,6 +1287,9 @@ impl RootView {
             selected_repos: Default::default(),
             recent_folders: Default::default(),
             workspace_editor: None,
+            project_editor: None,
+            agent_projects: Default::default(),
+            agent_projects_revision: 0,
             workspace_error: None,
             open_children: BTreeMap::new(),
             focus: Focus::Composer,
@@ -2656,6 +2664,10 @@ impl RootView {
                 self.open_terminal_history();
                 Ok(())
             }
+            "agentProject.add" => {
+                self.edit_agent_project(None);
+                Ok(())
+            }
             "thread.new" => {
                 self.repo_message = None;
                 self.open_new_thread()
@@ -2877,6 +2889,7 @@ impl RootView {
     pub(crate) fn close_overlays(&mut self) {
         self.close_schedule_dialog();
         self.workspace_editor = None;
+        self.project_editor = None;
         self.composer_menu = None;
         self.plugins.bookmarks_open = false;
         self.plugins.page_editing = None;
@@ -3340,7 +3353,7 @@ impl RootView {
         if stroke == "escape" && self.thread_info_open {
             return root_key(self.handle_key(stroke).is_ok());
         }
-        if self.workspace_editor_key(stroke) {
+        if self.project_editor_key(stroke) || self.workspace_editor_key(stroke) {
             return (true, true);
         }
         if let Some(result) = self.terminal_search_key(stroke) {
@@ -3380,7 +3393,7 @@ impl RootView {
         if self.composer_menu.is_some() && self.composer_menu_key(stroke) {
             return (true, true);
         }
-        if self.workspace_editor.is_some() {
+        if self.folder_editor_open() && self.pending_confirm.is_none() {
             return (false, false);
         }
         if self.terminal_input_focused() {
@@ -6851,7 +6864,14 @@ impl RootView {
                     (count + next_count, attention || (self.workspaces.all_collapsed && *next_attention))
                 })
         }).filter(|_| !self.workspaces.workspaces.is_empty());
-        list = list.child(self.workspace_sidebar_heading(workspace_summary, unread.workspaces, theme, cx));
+        let (project_count, project_attention) = group_summaries.iter()
+            .filter(|(name, _)| projects::is_group(name))
+            .fold((0, false), |(count, attention), (_, (next_count, next_attention))|
+                (count + next_count, attention || *next_attention));
+        let project_unread = unread.groups.iter().filter(|(name, _)| projects::is_group(name))
+            .map(|(_, count)| count).sum();
+        list = list.child(self.projects_sidebar_heading(project_count, project_attention, project_unread, theme, cx));
+        let mut workspace_heading_pending = true;
         let reveal = self.reveal_sidebar_selection.replace(false);
         let reveal_archive = self.reveal_sidebar_archive.replace(false);
         let mut item_index = 1 + before.len();
@@ -6869,6 +6889,11 @@ impl RootView {
             let selected_key = self.displayed_key();
             let selected_workspace = self.current_workspace().map(|workspace| workspace.id);
             for (name, label, keys) in section_list {
+                if workspace_heading_pending && !projects::is_group(name) {
+                    list = list.child(self.workspace_sidebar_heading(workspace_summary, unread.workspaces, theme, cx));
+                    item_index += 1;
+                    workspace_heading_pending = false;
+                }
                 let archived = name == ARCHIVE_SECTION;
                 let bottom_section = name == DONE_SECTION || archived;
                 if name == DONE_SECTION && keys.is_empty() {
@@ -7005,6 +7030,9 @@ impl RootView {
                 }
             }
         }
+        if workspace_heading_pending {
+            list = list.child(self.workspace_sidebar_heading(workspace_summary, unread.workspaces, theme, cx));
+        }
         if !self.initial_list_pending() || !current_rows.is_empty() {
             *previous_rows = Some(current_rows);
         }
@@ -7083,13 +7111,14 @@ impl RootView {
     }
 
     fn sidebar_section_visible(&self, name: &str) -> bool {
-        !(name.starts_with("workspace:") && self.workspaces.all_collapsed)
+        !(name.starts_with("workspace:") && self.workspaces.all_collapsed
+            || projects::is_group(name) && self.workspaces.collapsed_sections.contains(projects::PROJECTS_SECTION))
             && workspaces::sidebar_group(name).is_none_or(|group| group == name || self.sidebar_group_open(group))
     }
 
     fn sidebar_section_heading(&self, name: &str, open: bool) -> bool {
         let status = name.rsplit_once('/').map_or(name, |(_, status)| status);
-        name.starts_with("workspace:") || status != "working" || self.fill.prefs.show_working || !open
+        name.starts_with("workspace:") || projects::is_group(name) || status != "working" || self.fill.prefs.show_working || !open
     }
 
     fn sidebar_thread_subtitle(
@@ -8345,6 +8374,7 @@ impl RootView {
             return self.archive_keys_now(&pending.thread_keys);
         }
         if pending.command == project_git::DISCARD_CONFIRM { return self.confirm_diff_discard(); }
+        if pending.command == projects::REMOVE_CONFIRM { return self.confirm_project_remove(); }
         if pending.command == "worktree.inspect" {
             return Ok(());
         }
@@ -13903,6 +13933,7 @@ impl Render for RootView {
                 ))
             })
             .child(self.render_workspace_editor(window, cx))
+            .children(self.render_project_editor(window, cx))
             .child(self.render_sidebar_context(cx))
             .child(self.render_confirm(cx))
             .children(self.render_guest_dialog(theme, cx))
@@ -14131,7 +14162,7 @@ impl RootView {
                 .items_center()
                 .justify_center()
                 .child(crate::ui::scrim("confirm-scrim-motion", theme).absolute().inset_0()
-                    .when(matches!(pending.command.as_str(), project_git::DISCARD_CONFIRM | "thread.archive" | github_panel::AUTO_MERGE_CONFIRM
+                    .when(matches!(pending.command.as_str(), projects::REMOVE_CONFIRM | project_git::DISCARD_CONFIRM | "thread.archive" | github_panel::AUTO_MERGE_CONFIRM
                         | github_panel::STACK_REBASE_CONFIRM | github_panel::STACK_MERGE_CONFIRM), |scrim| scrim.occlude()))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     let _ = this.dispatch("palette.close");
@@ -14200,7 +14231,7 @@ impl RootView {
                                         "thread.rollback" => "巻き戻す",
                                         "thread.archive" => "アーカイブ",
                                         project_git::DISCARD_CONFIRM => "破棄",
-                                        "worktree.remove" => "削除",
+                                        "worktree.remove" | projects::REMOVE_CONFIRM => "削除",
                                         github_panel::AUTO_MERGE_CONFIRM => "設定",
                                         _ => "実行",
                                     }))
@@ -14256,6 +14287,7 @@ pub fn open(cx: &mut App, cwd: Option<String>, urls: Rc<RefCell<Vec<String>>>) {
             fill: crate::fill::FillState::load(), pairing_file, theme, lan_ips, connection,
             remotes: links::remotes(), sidebar: Sidebar::load_from(home.clone()),
             project_terminals: ProjectTerminals::load(&home), workspaces: Workspaces::load(&home),
+            agent_projects: projects::Projects::load(&home),
             remote_delegations: delegate::remote_delegations(&home).map(|links| {
                 let native_ids = child_controls_ui::saved_delegation_native_ids(&home, &links);
                 (links, native_ids)
@@ -14294,6 +14326,7 @@ struct StartupData {
     sidebar: Sidebar,
     project_terminals: ProjectTerminals,
     workspaces: Result<hisyocode_core::workspaces::Workspaces, String>,
+    agent_projects: Result<projects::Projects, String>,
     remote_delegations: Result<(Vec<delegate::RemoteDelegation>, BTreeMap<String, String>), String>,
     recent_folders: Result<hisyocode_core::workspaces::RecentFolders, String>,
     hermes: hisyocode_core::hermes::Config,
@@ -14376,6 +14409,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 }).detach();
                 root.refresh_system_motion(cx);
                 root.apply_workspaces(startup.workspaces, startup.recent_folders);
+                root.apply_agent_projects(startup.agent_projects);
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
                 cx.on_app_quit(|root, cx| {

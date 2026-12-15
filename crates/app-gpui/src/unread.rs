@@ -541,6 +541,16 @@ impl RootView {
         if self.workspaces.muted_groups.is_empty() {
             return false;
         }
+        if self.workspaces.muted_groups.iter().any(|group| super::projects::is_group(group)) {
+            let project_group = |index: &super::sidebar_index::SidebarIndex| {
+                index.agent_project_group(key).map(|group| self.workspaces.muted_groups.contains(group))
+            };
+            if let Some(muted) = self.sidebar_layout_cache.as_deref().map_or_else(
+                || project_group(&self.compute_sidebar_index()), project_group,
+            ) {
+                return muted;
+            }
+        }
         let project = self.sidebar_session(key)
             .map(|session| format!("project-{}", hisyocode_core::threads::project_label(session)));
         let folder = match self.sidebar_session(key).filter(|_| !key.0.starts_with('@')) {
@@ -568,6 +578,7 @@ impl RootView {
         let mut keys: Vec<_> = sections.into_iter()
             .filter(|(name, _, _)| section.is_none_or(|id| {
                 id == name || super::workspaces::sidebar_group(name) == Some(id)
+                    || (id == super::projects::PROJECTS_SECTION && super::projects::is_group(name))
             }))
             .flat_map(|(_, _, keys)| keys)
             .filter(|key| !parents.contains_key(key))
@@ -584,7 +595,7 @@ impl RootView {
 
     pub(super) fn open_section_read_menu(&mut self, section: Option<&str>, position: gpui::Point<gpui::Pixels>) {
         let workspace = section.and_then(super::workspaces::workspace_section_id);
-        let group = section.filter(|id| id.starts_with("project-")).map(str::to_owned);
+        let group = section.filter(|id| id.starts_with("project-") || super::projects::is_group(id)).map(str::to_owned);
         self.show_sidebar_context(
             SidebarContext::Unread { keys: self.section_read_keys(section), web: Vec::new(), workspace, group },
             position,

@@ -243,7 +243,7 @@ impl RootView {
     pub(super) fn can_paint_over_main_view(&self) -> bool {
         self.lightbox.is_none()
             && !self.palette.open
-            && self.workspace_editor.is_none()
+            && !self.folder_editor_open()
             && self.sidebar_context.is_none()
             && self.pending_confirm.is_none()
             && self.settings.mcp.pending.is_none()

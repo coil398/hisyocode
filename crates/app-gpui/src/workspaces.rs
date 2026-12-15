@@ -10,7 +10,7 @@ use hisyocode_core::{
     workspaces::{RecentFolders, Workspace, Workspaces},
 };
 
-use super::{disclosure_icon, ComposerMenu, Focus, PendingConfirm, RootView, RowStatus, SidebarContext};
+use super::{projects, disclosure_icon, ComposerMenu, Focus, PendingConfirm, RootView, RowStatus, SidebarContext};
 use super::sidebar_reorder::{drag_handle, reorder_handle, reorder_target, SidebarItem};
 use crate::{
     root::text_input::{input_field, InputField},
@@ -23,7 +23,7 @@ use crate::{
 pub(super) type Sections = Vec<(String, String, Vec<ThreadKey>)>;
 
 pub(super) fn sidebar_group(section: &str) -> Option<&str> {
-    (section.starts_with("workspace:") || section.starts_with("folder:"))
+    (section.starts_with("workspace:") || section.starts_with("folder:") || projects::is_group(section))
         .then(|| section.split('/').next().unwrap_or(section))
 }
 
@@ -217,6 +217,7 @@ impl RootView {
 
     pub(super) fn grouped_sidebar_sections(
         workspaces: &Workspaces,
+        projects: &projects::Projects,
         sections: Sections,
         membership: &BTreeMap<ThreadKey, (String, String)>,
         parents: &mut BTreeMap<ThreadKey, ThreadKey>,
@@ -233,6 +234,11 @@ impl RootView {
         type StatusBuckets = BTreeMap<&'static str, Vec<ThreadKey>>;
         let mut groups: Vec<(String, String, StatusBuckets)> = Vec::new();
         let mut indices = BTreeMap::new();
+        for project in &projects.entries {
+            let (group, name) = projects::Projects::group(project);
+            indices.insert(group.clone(), groups.len());
+            groups.push((group, name, Default::default()));
+        }
         if workspaces.grouped() {
             for workspace in &workspaces.workspaces {
                 let group = format!("workspace:{}", workspace.id);
@@ -252,8 +258,9 @@ impl RootView {
                     groups.push((group.clone(), name.clone(), Default::default()));
                     groups.len() - 1
                 });
-                let status = match (group.starts_with("workspace:"), section.as_str()) {
+                let status = match (group.starts_with("workspace:") || projects::is_group(group), section.as_str()) {
                     (_, "pinned") => "pinned",
+                    (_, "settled") => "settled",
                     (false, "snoozed") => "snoozed",
                     _ => match statuses.get(&key) {
                         RowStatus::Attention(_) => "active",
@@ -265,10 +272,10 @@ impl RootView {
             }
         }
         let mut result = Vec::new();
-        groups.sort_by_key(|(group, _, _)| group_order(group));
+        groups.sort_by_key(|(group, _, _)| (!projects::is_group(group), group_order(group)));
         for (group, label, mut buckets) in groups {
             result.push((group.clone(), label, Vec::new()));
-            let order: &[&str] = if group.starts_with("workspace:") {
+            let order: &[&str] = if group.starts_with("workspace:") || projects::is_group(&group) {
                 &["pinned", "working", "active", "settled"]
             } else {
                 &["pinned", "active", "working", "settled", "snoozed"]
@@ -291,6 +298,7 @@ impl RootView {
             !self.workspaces.all_collapsed && !self.workspaces.collapsed.contains(&id)
         } else {
             !self.workspaces.collapsed_sections.contains(group)
+                && (!projects::is_group(group) || !self.workspaces.collapsed_sections.contains(projects::PROJECTS_SECTION))
         }
     }
 
@@ -319,6 +327,7 @@ impl RootView {
             }
             if let Some(group) = sidebar_group(section) {
                 workspaces.collapsed_sections.remove(group);
+                if projects::is_group(group) { workspaces.collapsed_sections.remove(projects::PROJECTS_SECTION); }
             }
             workspaces.collapsed_sections.remove(section);
         })
@@ -401,6 +410,40 @@ impl RootView {
         reorder_target(header, item, theme, cx)
     }
 
+    pub(super) fn projects_sidebar_heading(
+        &self, count: usize, attention: bool, unread: u64, theme: Theme, cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = !self.workspaces.collapsed_sections.contains(projects::PROJECTS_SECTION);
+        let heading = if self.agent_projects.entries.is_empty() {
+            div().id("projects-heading").flex_1().child(self.label("プロジェクト"))
+        } else {
+            disclosure_header("projects-heading", theme, self.keyboard_navigation, cx,
+                |root| root.toggle_sidebar_section(projects::PROJECTS_SECTION))
+                .flex().flex_1().items_center().gap_1()
+                .child(disclosure_icon(open, theme))
+                .child(div().flex_1().child(self.label("プロジェクト")))
+                .when(!open && attention, |row| row.child(attention_dot(projects::PROJECTS_SECTION, theme)))
+                .when(count > 0, |row| row.child(sidebar_count(count, theme)))
+        };
+        div().id("projects-read-menu").flex().justify_between().items_center().gap_1().px_2()
+            .py(crate::theme::SP_HALF).flex_shrink_0().text_size(crate::theme::TEXT_XS)
+            .text_color(rgb(theme.fg[1]))
+            .child(heading.debug_selector(|| "projects-heading".into()))
+            .when(!open, |row| row.children(crate::ui::unread_badge(unread, theme)))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|root, event: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                root.open_section_read_menu(Some(projects::PROJECTS_SECTION), event.position);
+                cx.notify();
+            }))
+            .child(workspace_button("project-create", Icon::Plus, self.label("プロジェクトを追加"), theme)
+                .debug_selector(|| "project-create".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.edit_agent_project(None);
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                })))
+    }
+
     pub(super) fn sidebar_group_header(
         &self,
         group: String,
@@ -412,6 +455,10 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = workspace_section_id(&group);
+        let project = group.strip_prefix("agent-project:").and_then(|id| {
+            hisyocode_core::work_split::UuidString::try_from(id.to_owned()).ok()
+        });
+        let project_group = project.is_some();
         let open = self.section_open(&group);
         let hover_group = SharedString::from(group.clone());
         let selector = format!("section-{group}");
@@ -437,14 +484,16 @@ impl RootView {
                     .when(!open, |heading| heading.children(crate::ui::unread_badge(unread, theme)))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        if id.is_some() {
+                        if id.is_some() || project_group {
                             root.open_section_read_menu(Some(&menu_group), event.position);
                         } else {
                             root.show_sidebar_context(SidebarContext::Folder(menu_group.clone()), event.position);
                         }
                         cx.notify();
                     }));
-        let heading = reorder_handle(heading, SidebarItem::Project { id: group.clone(), pinned }, name, theme, cx);
+        let heading = if project_group { heading.into_any_element() } else {
+            reorder_handle(heading, SidebarItem::Project { id: group.clone(), pinned }, name, theme, cx).into_any_element()
+        };
         div()
             .id(hover_group.clone())
             .group(hover_group.clone())
@@ -454,38 +503,37 @@ impl RootView {
             .min_w_0()
             .px_1()
             .child(heading)
-            .when_some(id, |row, id| row.child(
-                div().id("workspace-actions").flex().flex_shrink_0().gap_1()
-                    .child(
-                        reveal_workspace_action(workspace_button(
-                            SharedString::from(format!("workspace-new-{id}")),
-                            Icon::Plus,
-                            "ここで新規スレッド",
-                            theme,
-                        ), selected_workspace == Some(id), &hover_group, theme)
-                        .debug_selector(move || format!("workspace-new-{id}"))
+            .when(id.is_some() || project_group, |row| {
+                let selected = id.is_some() && id == selected_workspace
+                    || project.as_ref().is_some_and(|id| self.new_thread.open && self.new_thread.project.as_ref() == Some(id));
+                let new_selector = id.map_or_else(|| format!("project-new-{}", project.as_ref().unwrap()), |id| format!("workspace-new-{id}"));
+                let edit_selector = id.map_or_else(|| format!("project-edit-{}", project.as_ref().unwrap()), |id| format!("workspace-edit-{id}"));
+                let edit_label = self.label(if project_group { "プロジェクトを編集" } else { "ワークスペースを編集" });
+                let new_project = project.clone();
+                row.child(div().id("workspace-actions").flex().flex_shrink_0().gap_1()
+                    .child(reveal_workspace_action(workspace_button(
+                        SharedString::from(new_selector.clone()), Icon::Plus, self.label("ここで新規スレッド"), theme,
+                    ), selected, &hover_group, theme)
+                        .debug_selector(move || new_selector)
                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.last_error = root.open_workspace_thread(id).err();
+                            root.last_error = if let Some(id) = &new_project {
+                                root.open_project_thread(id.clone()).err()
+                            } else { root.open_workspace_thread(id.unwrap()).err() };
                             root.ensure_focus(cx).focus(window);
                             cx.notify();
-                        })),
-                    )
-                    .child(
-                        reveal_workspace_action(workspace_button(
-                            SharedString::from(format!("workspace-edit-{id}")),
-                            Icon::Ellipsis,
-                            self.label("ワークスペースを編集"),
-                            theme,
-                        ), selected_workspace == Some(id), &hover_group, theme)
-                        .debug_selector(move || format!("workspace-edit-{id}"))
+                        })))
+                    .child(reveal_workspace_action(workspace_button(
+                        SharedString::from(edit_selector.clone()), Icon::Ellipsis, edit_label, theme,
+                    ), selected, &hover_group, theme)
+                        .debug_selector(move || edit_selector)
                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.edit_workspace(Some(id));
+                            if let Some(id) = &project { root.edit_agent_project(Some(id.clone())); }
+                            else { root.edit_workspace(id); }
                             root.ensure_focus(cx).focus(window);
                             cx.notify();
-                        })),
-                    ),
-            ))
-            .when(id.is_none(), |row| row.child(
+                        }))))
+            })
+            .when(id.is_none() && !project_group, |row| row.child(
                 reveal_workspace_action(
                     workspace_button("folder-actions", Icon::Ellipsis, "フォルダの操作", theme),
                     false, &hover_group, theme,
@@ -498,8 +546,7 @@ impl RootView {
                         cx.notify();
                     })),
             ))
-            .child(div().flex_shrink_0().px_2().text_size(crate::theme::TEXT_MICRO)
-                .text_color(rgb(theme.fg[1])).child(count.to_string()))
+            .when(count > 0, |row| row.child(sidebar_count(count, theme).px_2()))
     }
 
     pub(super) fn folder_menu(&self, group: String, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {

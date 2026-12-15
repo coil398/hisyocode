@@ -2996,6 +2996,7 @@ mod tests {
         let mut backend = Loopback::new(backend);
         let mut prefs = hisyocode_core::ui_prefs::UiPrefs::default();
         prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
+            project: None,
             account_profile: None,
             location: Location::Native,
             remote: None,

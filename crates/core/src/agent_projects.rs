@@ -19,7 +19,6 @@ pub struct AgentProject {
     pub goal: String,
     pub instructions: String,
     pub folders: Vec<ProjectFolder>,
-    pub archived: bool,
     pub revision: u64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -104,7 +103,6 @@ pub fn create(
             goal,
             instructions,
             folders,
-            archived: false,
             revision: 1,
             created_at: now,
             updated_at: now,
@@ -166,7 +164,30 @@ pub fn set_project(
     thread: &ThreadKey,
     project: Option<UuidString>,
 ) -> Result<(), String> {
-    update_member(home, thread, |member| member.project = project)
+    set_projects(home, std::slice::from_ref(thread), project)
+}
+
+pub fn set_projects(
+    home: &Path,
+    threads: &[ThreadKey],
+    project: Option<UuidString>,
+) -> Result<(), String> {
+    transact(home, |dir| {
+        let mut members = members(home)?;
+        let mut changed = false;
+        for thread in threads {
+            let member = members.entry(thread.clone()).or_default();
+            changed |= member.project != project;
+            member.project.clone_from(&project);
+            if *member == Member::default() {
+                members.remove(thread);
+            }
+        }
+        if changed {
+            save_json(dir, "members.json", &members)?;
+        }
+        Ok(())
+    })
 }
 
 pub fn launch_for_thread(home: &Path, thread: &ThreadKey) -> Option<ProjectLaunch> {
@@ -303,7 +324,6 @@ mod tests {
                 remote: None,
                 path: "/docs".into(),
             });
-            project.archived = true;
         })
         .unwrap();
         assert_eq!(saved.revision, revision + 3);

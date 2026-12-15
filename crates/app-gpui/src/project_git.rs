@@ -2878,6 +2878,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn project_launch_preserves_membership_after_preparing_the_worktree(cx: &mut gpui::TestAppContext) {
+        use crate::live::LivePanel;
+        use hisyocode_core::{agent::{FakeScript, location::Location}, agent_projects, event_replay};
+
+        let (_repo, cwd) = git_fixture();
+        fixture_git(&cwd, &["commit", "--allow-empty", "-qm", "initial"]);
+        let home = tempfile::tempdir().unwrap();
+        let project = agent_projects::create(home.path(), "Release".into(), String::new(), "Review".into(), vec![
+            agent_projects::ProjectFolder { location: Location::Native, remote: None, path: cwd.to_string_lossy().into_owned() },
+        ]).unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![]);
+            root.refresh.home = Some(home.path().to_owned());
+            root.term_base = Some(home.path().to_owned());
+            let mut script = FakeScript::new("project-worktree-native");
+            script.provider_id = Some("codex".into());
+            root.live = LivePanel::fake(script);
+            event_replay::persist_supervised(home.path().to_owned(), &root.live.supervisor_handle().unwrap());
+            root.apply_agent_projects(super::super::projects::Projects::load(home.path()));
+            root.open_project_thread(project.id.clone()).unwrap();
+            root.project_git.fresh_primary = Some((root.primary_project().unwrap(), true));
+            root.new_thread.worktree = Some(true);
+            root
+        });
+        view.update(cx, |root, _| {
+            assert!(root.fresh_worktree());
+            root.type_text("Launch in worktree");
+            root.dispatch("composer.send").unwrap();
+            let threads = root.live.supervisor_handle().unwrap().list();
+            assert_eq!(threads.len(), 1);
+            let actual = PathBuf::from(&root.live.cwd);
+            assert_ne!(actual, cwd);
+            assert_eq!(fixture_git(&actual, &["rev-parse", "HEAD"]), fixture_git(&cwd, &["rev-parse", "HEAD"]));
+            assert_eq!(agent_projects::project_of(home.path(), &ThreadKey::of_agent(&threads[0])).unwrap(), Some(project.id));
+        });
+    }
+
+    #[gpui::test]
     fn project_git_tracking_uses_closed_interval_and_honors_dirty(cx: &mut gpui::TestAppContext) {
         let (_dir, cwd) = git_fixture();
         let view = cx.new(|_| {

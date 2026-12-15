@@ -570,7 +570,8 @@ function drawSidebar(sections, query) {
     }
   }
   const runningKeys = new Set(sections.find(section => section.id === "working")?.threads.map(thread => thread.key));
-  const workspaces = new Set(sections.map(section => section.group).filter(Boolean));
+  const workspaces = new Set(sections.map(section => section.group)
+    .filter(group => group && !group.startsWith("agent-project:")));
   const parent = sections.find(section => workspaces.has(section.id) && section.name === "ワークスペース");
   const loneWorkspace = workspaces.size === 1 ? parent?.id : null;
   sections = sections.filter(section => section.id !== loneWorkspace || section.threads.length)

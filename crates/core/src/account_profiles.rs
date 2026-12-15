@@ -541,6 +541,7 @@ mod tests {
     fn saved_codex_choice() -> crate::ui_prefs::UiPrefs {
         let mut prefs = crate::ui_prefs::UiPrefs::default();
         prefs.new_thread = Some(crate::ui_prefs::NewThreadChoice {
+            project: None,
             service_tier: None,
             account_profile: Some("new-codex".into()),
             location: Location::Native,

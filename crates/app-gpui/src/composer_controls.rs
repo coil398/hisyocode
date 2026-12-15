@@ -35,6 +35,7 @@ pub(super) enum ComposerMenu {
     Overflow,
     Folder,
     WorkspaceFolders,
+    Project,
     Location,
     Stashes,
 }
@@ -49,6 +50,7 @@ pub(super) struct FreshThread {
     pub(super) plan_mode: bool,
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
+    pub(super) project: Option<hisyocode_core::work_split::UuidString>,
     pub(super) provider: Option<ProviderId>,
     pub(super) location: Location,
     pub(super) remote: Option<String>,
@@ -78,6 +80,7 @@ enum FreshWorktree {
 
 pub(super) struct FreshLaunch {
     pub(super) preview: Session,
+    pub(super) project: Option<hisyocode_core::work_split::UuidString>,
     pub(super) workspace: Option<u64>,
     state: FreshLaunchState,
 }
@@ -1936,6 +1939,22 @@ impl RootView {
         if menu == ComposerMenu::WorkspaceFolders {
             return self.workspace_folder_picker_key(key);
         }
+        if menu == ComposerMenu::Project {
+            let entries = &self.agent_projects.entries;
+            let row = self.picker.highlight.unwrap_or_else(|| entries.iter()
+                .position(|project| Some(&project.id) == self.new_thread.project.as_ref())
+                .map_or(0, |index| index + 1));
+            match key {
+                "up" => self.picker.highlight = Some(row.saturating_sub(1)),
+                "down" => self.picker.highlight = Some((row + 1).min(entries.len())),
+                "enter" => {
+                    let id = row.checked_sub(1).and_then(|index| entries.get(index)).map(|project| project.id.clone());
+                    self.select_fresh_project(id);
+                }
+                _ => return false,
+            }
+            return true;
+        }
         if menu == ComposerMenu::Model && self.picker.focus == PickerFocus::Search {
             match key {
                 "ctrl-a" | "cmd-a" => {
@@ -2285,6 +2304,7 @@ impl RootView {
         self.new_thread = FreshThread {
             account_profile,
             provider_accounts,
+            project: saved.filter(|_| remote_id.is_none()).and_then(|choice| choice.project.clone()),
             open, cwd, provider: provider.clone(), location, remote: remote_id,
             previous_composer: open.then_some(previous_composer), empty_initialized: !open,
             waiting_default_permission,
@@ -2339,6 +2359,26 @@ impl RootView {
         }
     }
 
+    pub(super) fn open_project_thread(&mut self, id: hisyocode_core::work_split::UuidString) -> Result<(), String> {
+        let folder = self.agent_projects.get(&id).and_then(|project| project.folders.first()).cloned();
+        self.open_new_thread()?;
+        if let Some(folder) = folder {
+            self.set_fresh_target(None, folder.location);
+            self.set_fresh_folder(folder.path);
+        } else if self.new_thread.remote.is_some() {
+            self.set_fresh_target(None, Location::Native);
+        }
+        self.apply_fresh_defaults();
+        self.select_fresh_project(Some(id));
+        Ok(())
+    }
+
+    pub(super) fn select_fresh_project(&mut self, project: Option<hisyocode_core::work_split::UuidString>) {
+        self.new_thread.project = project;
+        self.remember_fresh_choice();
+        self.focus_composer();
+    }
+
     pub(super) fn open_workspace_thread(&mut self, id: u64) -> Result<(), String> {
         let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つかりません")?;
         if workspace.remote.as_ref().is_some_and(|id| !self.remotes.iter().any(|remote| &remote.remote.id == id)) {
@@ -2364,6 +2404,7 @@ impl RootView {
             }
         }
         self.new_thread.workspace = Some(id);
+        self.new_thread.project = None;
         self.apply_fresh_defaults();
         self.remember_fresh_folder();
         Ok(())
@@ -2529,6 +2570,7 @@ impl RootView {
 
     fn remember_fresh_choice(&mut self) {
         let choice = hisyocode_core::ui_prefs::NewThreadChoice {
+            project: self.new_thread.project.clone(),
             account_profile: self.new_thread.account_profile.clone(),
             location: self.composer_location(),
             remote: self.new_thread.remote.clone(),
@@ -2557,6 +2599,7 @@ impl RootView {
             self.new_thread.workspace = None;
             self.new_thread.account_profile = None;
             self.new_thread.provider_accounts.clear();
+            if remote.is_some() { self.new_thread.project = None; }
             self.new_thread.remote = remote;
             self.new_thread.location = location;
             self.new_thread.provider = provider;
@@ -2634,7 +2677,7 @@ impl RootView {
             model = self.current_model().map(|model| model.id.clone());
         }
         let params = StartParams {
-            project: None,
+            project: self.fresh_project_launch(),
             side_session: false,
             account_profile: if provider.as_str() == "claude" {
                 self.fresh_claude_account()
@@ -2786,7 +2829,7 @@ impl RootView {
         if let Some(on) = ultracode {
             self.save_thread_ultracode(key.clone(), on);
         }
-        self.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, state: FreshLaunchState::Starting });
+        self.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, project: self.new_thread.project.clone(), state: FreshLaunchState::Starting });
         self.remember_fresh_folder();
         if batch.is_some() {
             self.claim_thread_draft();
@@ -3392,6 +3435,7 @@ mod tests {
         let mut after = RootView::with_sessions(vec![session]);
         after.list.select(0);
         after.fill.prefs.new_thread = Some(NewThreadChoice {
+            project: None,
             account_profile: None, location: Location::Native, remote: None,
             provider: Some(ProviderId("claude".into())), model: None, effort: None, service_tier: None, ultracode: false,
             permission: PermissionMode::Auto,
@@ -3534,6 +3578,7 @@ mod tests {
             ..root.live.providers[0].clone()
         });
         root.fill.prefs.new_thread = Some(NewThreadChoice {
+            project: None,
             service_tier: None,
             account_profile: Some("work".into()),
             location: Location::Native,
@@ -4437,6 +4482,7 @@ mod tests {
         let mut root = RootView::with_sessions(Vec::new());
         root.fill.prefs.last_permissions.clear();
         root.fill.prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
+            project: None,
             account_profile: None,
             location: Location::Native,
             remote: None,
@@ -4523,6 +4569,7 @@ mod tests {
         let mut root = RootView::with_sessions(Vec::new());
         root.fill.prefs.last_permissions.clear();
         root.fill.prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
+            project: None,
             account_profile: None,
             location: Location::Native,
             remote: None,
