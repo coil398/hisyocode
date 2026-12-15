@@ -782,8 +782,9 @@ async function openProjectLaunch(id, board = null, coordinator = false) {
   try {
     board ??= await rpc("phone.project", { id });
     if (state.route !== route) return;
-    const preferred = board.folder ? { id, name: board.name, ...board.folder } : null;
-    await openModel(true, null, null, preferred, { project: id, coordinator });
+    const preferred = board.folder ? { id, name: board.folder.cwd.split(/[\\/]/).filter(Boolean).at(-1), ...board.folder } : null;
+    const title = coordinator ? `${board.name}・調整役` : `${board.name} · 新規スレッド`;
+    await openModel(true, null, null, preferred, { title, fields: { project: id, coordinator } });
   } catch (error) {
     if (state.route === route) handleError(error);
   }
@@ -1806,7 +1807,7 @@ async function openModel(fresh, source = null, spawnQuote = null, preferred = nu
   if (project) $("launch-model").querySelector(".dialog-body").append($("model-options"));
   else $("model-submit").before($("model-options"));
   show("launch-model-button", Boolean(project));
-  $("model-title").textContent = project ? "新規スレッド" : "モデル";
+  $("model-title").textContent = projectLaunch?.title ?? (project ? "新規スレッド" : "モデル");
   const action = source ? "開く" : project ? "送信" : "選ぶ";
   $("model-submit").setAttribute("aria-label", action);
   $("model-submit").title = action;
@@ -1899,7 +1900,7 @@ $("model-form").addEventListener("submit", async event => {
   const photos = $("initial-photos").files;
   if (!current.spawnQuote && !text.trim() && !photos.length) return;
   const fields = { ...options, provider: $("provider").value, cwd: project.cwd, location: project.location,
-    repository: project.repository, ...current.projectLaunch,
+    repository: project.repository, ...current.projectLaunch?.fields,
     permissionMode: $("permission").value || "Supervised", accountProfile: $("account").value || null };
   if (fields.provider === "claude") {
     if (fields.accountProfile === "@last") delete fields.accountProfile;

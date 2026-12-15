@@ -138,7 +138,7 @@ main {
 .project-task-title { color: var(--fg-primary); overflow-wrap: anywhere; }
 .project-board-content > .error { width: 100%; margin: 0; padding-block: var(--sp-2); }
 .project-task-meta { font-size: var(--text-xs); color: var(--fg-secondary); }
-.project-task-prompt { width: 100%; }
+.project-task-prompt { width: 100%; padding-inline: var(--sp-1); }
 .project-task .state[data-status="report"] { --state-dot: var(--info); }
 .project-task .state[data-status="starting"] { --state-dot: var(--success); }
 .project-finished > summary { min-height: var(--touch-target); align-content: center; cursor: pointer; }
@@ -663,7 +663,7 @@ dialog.sheet:not(.new-thread)::before {
   order: -1;
 }
 .new-thread .model-close { grid-row: 1; grid-column: 1; }
-.new-thread #model-title { grid-column: 2; text-align: center; }
+.new-thread #model-title { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; }
 .new-thread #model-submit span { display: none; }
 .new-thread #model-submit .icon { display: block; }
 .new-thread #model-form {
