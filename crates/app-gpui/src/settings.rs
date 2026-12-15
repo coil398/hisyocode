@@ -1805,7 +1805,7 @@ fn row_available(root: &RootView, row: SettingsRow) -> bool {
     }
 }
 
-pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context<RootView>) -> impl IntoElement {
+pub(crate) fn element(root: &mut RootView, viewport_width: f32, window: &gpui::Window, cx: &mut Context<RootView>) -> impl IntoElement {
     let jump_to = root.settings.jump_to.take()
         .map(|id| match parent_row(id) {
             Some(parent) if !parent_enabled(root, id) => parent,
@@ -2172,9 +2172,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                                 .pl(SP_8)
                                 .pr(SP_6)
                                 .pb(SP_3)
-                                .max_h(SP_12 * 4.)
-                                .overflow_y_scroll()
-                                .child(root.render_login_terminal(cx)),
+                                .child(root.render_login_terminal(window, cx)),
                         )
                     },
                 ),

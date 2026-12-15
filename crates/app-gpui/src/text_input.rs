@@ -1525,7 +1525,7 @@ impl RootView {
         } else if self.palette.open {
             Some(InputField::Palette)
         } else if self.settings.open {
-            if self.focus == Focus::LoginTerminal && self.active_login_terminal_ref().is_some() {
+            if self.focus == Focus::LoginTerminal && self.login_terminal_visible() && self.active_login_terminal_ref().is_some() {
                 Some(InputField::Terminal)
             } else if self.settings.focused_filter.is_some() {
                 Some(InputField::SettingsFilter)
@@ -1593,8 +1593,7 @@ impl RootView {
             None
         } else if self.focus == Focus::HermesPanel && self.panel_tab() == Some(super::PanelTab::Hermes) {
             self.hermes.editing
-        } else if (self.focus == Focus::Terminal && self.project_terminal_open())
-            || (self.focus == Focus::LoginTerminal && self.active_login_terminal_ref().is_some()) {
+        } else if self.focus == Focus::Terminal && self.project_terminal_open() {
             Some(InputField::Terminal)
         } else if self.displaying_web_plugin() {
             self.plugins.page_editing

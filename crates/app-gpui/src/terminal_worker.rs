@@ -5,10 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use gpui::SharedString;
 use hisyocode_core::dlog;
 use hisyocode_core::terminal::{
-    display_lines, ProjectTerminal, SearchOptions, Terminal, TerminalColor, TerminalCursorShape, TerminalFlags,
+    ProjectTerminal, SearchOptions, TerminalColor, TerminalCursorShape, TerminalFlags,
     TerminalLink, TerminalMode, TerminalNamedColor,
 };
 
@@ -20,7 +19,6 @@ const INPUT_POLL_DELAY: Duration = Duration::from_millis(2);
 const PROJECT_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 const SAVE_QUIET: Duration = Duration::from_secs(2);
 const SAVE_MAX_DELAY: Duration = Duration::from_secs(10);
-const LOGIN_TICK: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -45,14 +43,16 @@ pub(super) enum Event {
     /// 検索の現在位置と一致の数。`invalid` は正規表現が正しくないとき。
     Search { status: Option<(usize, usize)>, invalid: bool },
     Link(TerminalLink),
+    LoginUrl(Option<String>),
 }
 
 pub(super) enum Started {
     Project(String, bool),
+    GitLogin(String),
     Login {
         key: String,
         note: Option<String>,
-        git: bool,
+        title: String,
     },
 }
 
@@ -75,7 +75,6 @@ pub(super) enum Command {
     /// 押したときに開けるリンクの下線。`None` で消す。
     Hover(Option<(usize, usize)>),
     OpenLink(usize, usize),
-    Persist(PathBuf),
     PersistProject { home: PathBuf, key: String },
     Poll,
     Close,
@@ -163,7 +162,7 @@ impl Workers {
     pub fn start(
         &self,
         target: Target,
-        start: impl FnOnce() -> Result<(Backend, Option<Started>), String> + Send + 'static,
+        start: impl FnOnce() -> Result<(ProjectTerminal, Option<Started>), String> + Send + 'static,
     ) -> Result<Handle, String> {
         let (commands, receiver) = mpsc::channel();
         let canceled = Arc::new(AtomicBool::new(false));
@@ -240,8 +239,7 @@ impl Worker {
         }
     }
 
-    fn post_search(&self, backend: &Backend, posted: &mut Option<(Option<(usize, usize)>, bool)>, invalid: bool) {
-        let Backend::Project(terminal) = backend else { return };
+    fn post_search(&self, terminal: &ProjectTerminal, posted: &mut Option<(Option<(usize, usize)>, bool)>, invalid: bool) {
         let status = terminal.search_status();
         // 正規表現の誤りは検索語を変えたときだけ伝える。出力が増えても同じ表示を送り直さない。
         if posted.is_some_and(|(old, was_invalid)| old == status && was_invalid == invalid) {
@@ -254,7 +252,7 @@ impl Worker {
     fn run(
         self,
         commands: Receiver<Command>,
-        start: impl FnOnce() -> Result<(Backend, Option<Started>), String>,
+        start: impl FnOnce() -> Result<(ProjectTerminal, Option<Started>), String>,
     ) {
         if self.canceled.load(Ordering::Acquire) {
             self.post(Event::Closed(Ok(())));
@@ -264,7 +262,7 @@ impl Worker {
             let _span = dlog::slow("terminal.worker.start");
             start()
         };
-        let (mut backend, started) = match launched {
+        let (mut terminal, started) = match launched {
             Ok(launched) => launched,
             Err(error) => {
                 self.post(Event::StartFailed(error));
@@ -272,28 +270,23 @@ impl Worker {
                 return;
             }
         };
+        let login = matches!(self.target, Target::Login(_));
         let mut watch_login = matches!(&started, Some(Started::Login { .. }));
         if let Some(started) = started {
             self.post(Event::Started(started));
         }
 
-        let interval = match backend {
-            Backend::Project(_) => PROJECT_TICK,
-            Backend::Login(_) => LOGIN_TICK,
-        };
-        let project = matches!(backend, Backend::Project(_));
-        let mut next_poll = Some(Instant::now() + interval);
+        let mut next_poll = terminal.running().then(|| Instant::now() + PROJECT_TICK);
         let mut next_frame = Instant::now();
         let mut active_ticks = 0u8;
         let mut view = View::default();
         let mut drawing = false;
-        let mut home: Option<PathBuf> = None;
         let mut project_save: Option<(PathBuf, String)> = None;
-        let mut save_dirty = true;
         let mut save_output: Option<(Instant, Instant)> = None;
         let saving_project = Arc::new(AtomicBool::new(false));
         let mut project_interacted = false;
-        let mut login_read_error = None;
+        let mut url_dirty = login;
+        let mut posted_url = None;
         let mut search = false;
         let mut posted_search = None;
         let mut search_invalid = false;
@@ -304,12 +297,17 @@ impl Worker {
                 let _ = self.input.send(Command::Poll);
                 next_poll = None;
             }
+            if std::mem::take(&mut url_dirty) {
+                let url = terminal.latest_url();
+                if posted_url != url {
+                    posted_url = url.clone();
+                    self.post(Event::LoginUrl(url));
+                }
+            }
             if drawing && Instant::now() >= next_frame {
-                if let Some(frame) = view.draw(&backend) {
+                if let Some(frame) = view.draw(&terminal) {
                     drawing = false;
-                    if project {
-                        next_frame = Instant::now() + PROJECT_FRAME_INTERVAL;
-                    }
+                    next_frame = Instant::now() + PROJECT_FRAME_INTERVAL;
                     self.post(Event::Frame(frame));
                 }
             }
@@ -331,13 +329,13 @@ impl Worker {
             }
             match command {
                 Command::Poll => {
-                    let result = backend.poll();
+                    let result = poll_terminal(&mut terminal);
                     let drained = matches!(result, Ok(false));
                     match result {
                         Ok(changed) => {
                             view.dirty |= changed;
-                            save_dirty |= changed;
-                            if project && changed {
+                            url_dirty |= login && changed;
+                            if changed {
                                 active_ticks = 3;
                                 if project_save.is_some() && project_interacted {
                                     let now = Instant::now();
@@ -346,41 +344,20 @@ impl Worker {
                             } else {
                                 active_ticks = active_ticks.saturating_sub(1);
                             }
-                            login_read_error = None;
                         }
-                        Err(error) => match &mut backend {
-                            Backend::Project(terminal) => {
-                                let _span = dlog::slow("terminal.worker.close");
-                                terminal.finish_with_error(&error);
-                                view.dirty = true;
-                            }
-                            Backend::Login(_) if login_read_error.as_ref() != Some(&error) => {
-                                login_read_error = Some(error.clone());
+                        Err(error) => {
+                            let _span = dlog::slow("terminal.worker.close");
+                            terminal.finish_with_error(&error);
+                            if login {
                                 self.post(Event::Error(error));
                             }
-                            Backend::Login(_) => {}
-                        },
-                    }
-                    if let (Some(home), Backend::Login(terminal)) = (&home, &backend) {
-                        if save_dirty {
-                            let _span = dlog::slow("terminal.worker.save");
-                            // Replacements can write to the same path. Once canceled,
-                            // a worker cannot start another save under this lock.
-                            let _save =
-                                self.saves.lock().unwrap_or_else(|error| error.into_inner());
-                            if !self.canceled.load(Ordering::Acquire) {
-                                match terminal.save_to(home) {
-                                    Ok(()) => save_dirty = false,
-                                    Err(error) => dlog::err("terminal.worker.save", &error),
-                                }
-                            }
+                            url_dirty |= login;
+                            view.dirty = true;
                         }
                     }
-                    if let (Some((home, key)), Some((first, latest)), Backend::Project(terminal)) =
-                        (&project_save, save_output, &backend)
-                    {
+                    if let (Some((home, key)), Some((first, latest))) = (&project_save, save_output) {
                         if terminal.is_alt_screen() {
-                            if !backend.running() {
+                            if !terminal.running() {
                                 save_output = None;
                             }
                         } else if (latest.elapsed() >= SAVE_QUIET || first.elapsed() >= SAVE_MAX_DELAY)
@@ -412,25 +389,26 @@ impl Worker {
                         }
                     }
                     if search {
-                        self.post_search(&backend, &mut posted_search, search_invalid);
+                        self.post_search(&terminal, &mut posted_search, search_invalid);
                     }
-                    if drained && backend.running() {
-                        match backend.exit_code() {
+                    if drained && terminal.running() {
+                        match terminal.exit_code() {
                             Ok(Some(code)) => {
                                 // 空の読み出しの後に書いて終了した分を、閉じる前に読み切る。
-                                while matches!(backend.poll(), Ok(true)) {
+                                while matches!(poll_terminal(&mut terminal), Ok(true)) {
                                     view.dirty = true;
-                                    save_dirty = true;
-                                    if project && project_save.is_some() && project_interacted {
+                                    url_dirty |= login;
+                                    if project_save.is_some() && project_interacted {
                                         let now = Instant::now();
                                         save_output.get_or_insert((now, now)).1 = now;
                                     }
                                 }
-                                if let Backend::Project(terminal) = &mut backend {
+                                if !login || code != 0 {
                                     terminal.announce_exit(code);
+                                    url_dirty |= login;
                                     view.dirty = true;
                                 }
-                                if let Err(error) = backend.close() {
+                                if let Err(error) = terminal.close() {
                                     self.post(Event::Error(error));
                                 }
                                 if std::mem::take(&mut watch_login) {
@@ -443,54 +421,41 @@ impl Worker {
                             _ => {}
                         }
                     }
-                    let tick = if active_ticks > 0 { ACTIVE_PROJECT_TICK } else { interval };
-                    next_poll = (backend.running() || home.is_some() && save_dirty || save_output.is_some())
+                    let tick = if active_ticks > 0 { ACTIVE_PROJECT_TICK } else { PROJECT_TICK };
+                    next_poll = (terminal.running() || save_output.is_some())
                         .then(|| Instant::now() + tick);
                 }
                 Command::Draw => drawing = true,
                 Command::Copy => {
                     let _span = dlog::slow("terminal.worker.selection");
-                    self.post(Event::Selection(match &backend {
-                        Backend::Project(terminal) => terminal.selection(),
-                        Backend::Login(_) => None,
-                    }));
+                    self.post(Event::Selection(terminal.selection()));
                 }
                 Command::Cite(destination, fallback) => {
                     let _span = dlog::slow("terminal.worker.excerpt");
-                    let result = match &backend {
-                        Backend::Project(terminal) => match terminal.selection().filter(|selected| !selected.trim().is_empty()) {
-                            Some(selected) => excerpt_selected(&selected),
-                            None => excerpt_tail(&terminal.text(), &fallback),
-                        },
-                        Backend::Login(terminal) => {
-                            let text = display_lines(&terminal.snapshot().lines).map(|(line, _)| line).collect::<Vec<_>>().join("\n");
-                            excerpt_tail(&text, &fallback)
-                        }
+                    let result = match terminal.selection().filter(|selected| !selected.trim().is_empty()) {
+                        Some(selected) => excerpt_selected(&selected),
+                        None => excerpt_tail(&terminal.text(), &fallback),
                     };
                     self.post(Event::Excerpt((destination, result)));
                 }
                 Command::Search(query, options) => {
-                    let Backend::Project(terminal) = &mut backend else { continue };
                     search_invalid = terminal.set_search(&query, options).is_err();
                     search = true;
                     view.dirty = true;
-                    self.post_search(&backend, &mut posted_search, search_invalid);
+                    self.post_search(&terminal, &mut posted_search, search_invalid);
                 }
                 Command::SearchStep(forward) => {
-                    let Backend::Project(terminal) = &mut backend else { continue };
                     terminal.step_search(forward);
                     view.dirty = true;
-                    self.post_search(&backend, &mut posted_search, search_invalid);
+                    self.post_search(&terminal, &mut posted_search, search_invalid);
                 }
                 Command::SearchClear => {
-                    let Backend::Project(terminal) = &mut backend else { continue };
                     terminal.clear_search();
                     search = false;
                     posted_search = None;
                     view.dirty = true;
                 }
                 Command::Hover(cell) => {
-                    let Backend::Project(terminal) = &backend else { continue };
                     let spans = cell.and_then(|(row, col)| terminal.link_at(row, col)).map(|hit| hit.spans).unwrap_or_default();
                     if spans != view.link {
                         view.link = spans;
@@ -498,29 +463,23 @@ impl Worker {
                     }
                 }
                 Command::OpenLink(row, col) => {
-                    let Backend::Project(terminal) = &backend else { continue };
                     if let Some(hit) = terminal.link_at(row, col) {
                         self.post(Event::Link(hit.link));
-                    }
-                }
-                Command::Persist(path) => {
-                    home = Some(path);
-                    if !backend.running() && save_dirty {
-                        next_poll = Some(Instant::now());
                     }
                 }
                 Command::PersistProject { home, key } => { project_save = Some((home, key)); }
                 command => {
                     let _span = dlog::slow("terminal.worker.input");
-                    let writes = project && matches!(command, Command::Key(_) | Command::Write(_) | Command::Paste(_));
-                    let resets_view = matches!(&backend, Backend::Project(terminal) if writes && terminal.input_resets_view());
-                    match backend.input(command) {
-                        Ok(()) => view.dirty |= project && (!writes || resets_view),
+                    let writes = matches!(command, Command::Key(_) | Command::Write(_) | Command::Paste(_));
+                    let resets_view = writes && terminal.input_resets_view();
+                    url_dirty |= login && matches!(command, Command::Layout { size: Some(_), .. });
+                    match terminal_input(&mut terminal, command) {
+                        Ok(()) => view.dirty |= !writes || resets_view,
                         Err(error) => self.post(Event::Error(error)),
                     }
                     if writes {
                         project_interacted |= project_save.is_some();
-                        if backend.running() {
+                        if terminal.running() {
                             let soon = Instant::now() + INPUT_POLL_DELAY;
                             next_poll = Some(next_poll.map_or(soon, |deadline| deadline.min(soon)));
                         }
@@ -531,7 +490,7 @@ impl Worker {
 
         let _span = dlog::slow("terminal.worker.close");
         if project_interacted {
-            if let (Some((home, key)), Backend::Project(terminal)) = (&project_save, &backend) {
+            if let Some((home, key)) = &project_save {
                 let _save = self.saves.lock().unwrap_or_else(|error| error.into_inner());
                 if !terminal.is_alt_screen() {
                     if let Err(error) = hisyocode_core::terminal::save_project_scrollback(home, key, &terminal.text()) {
@@ -540,7 +499,7 @@ impl Worker {
                 }
             }
         }
-        self.post(Event::Closed(backend.close()));
+        self.post(Event::Closed(terminal.close()));
     }
 }
 
@@ -576,90 +535,49 @@ fn excerpt_selected(text: &str) -> Result<String, String> {
     Ok(format!("端末抜粋:\n{selected}"))
 }
 
-pub(super) enum Backend {
-    Project(Box<ProjectTerminal>),
-    Login(Terminal),
+fn poll_terminal(terminal: &mut ProjectTerminal) -> Result<bool, String> {
+    let _span = dlog::slow("terminal.worker.pty_ansi");
+    terminal.poll_changed()
 }
 
-impl Backend {
-    fn running(&self) -> bool {
-        match self {
-            Self::Project(terminal) => terminal.running(),
-            Self::Login(terminal) => terminal.running(),
+fn terminal_input(terminal: &mut ProjectTerminal, command: Command) -> Result<(), String> {
+    match command {
+        Command::Key(mut bytes) => {
+            if terminal.application_cursor()
+                && matches!(bytes.as_slice(), [27, b'[', b'A'..=b'D' | b'F' | b'H'])
+            {
+                bytes[1] = b'O';
+            }
+            terminal.write(&bytes)
         }
-    }
-
-    fn exit_code(&mut self) -> Result<Option<i32>, String> {
-        match self {
-            Self::Project(terminal) => terminal.exit_code(),
-            Self::Login(terminal) => terminal.exit_code(),
+        Command::Write(bytes) => terminal.write(&bytes),
+        Command::Paste(text) => terminal.paste(&text),
+        Command::Layout { colors, size } => {
+            terminal.set_default_colors(colors.0, colors.1);
+            if let Some((cols, rows, width, height)) = size {
+                terminal.resize(cols, rows, width, height)?;
+            }
+            Ok(())
         }
-    }
-
-    fn poll(&mut self) -> Result<bool, String> {
-        match self {
-            Self::Project(terminal) => {
-                let _span = dlog::slow("terminal.worker.pty_ansi");
-                terminal.poll_changed()
-            }
-            Self::Login(terminal) => {
-                let _span = dlog::slow("terminal.worker.pty_buffer");
-                terminal.poll_changed()
-            }
+        Command::Scroll(lines) => {
+            terminal.scroll(lines);
+            Ok(())
         }
-    }
-
-    fn close(&mut self) -> Result<(), String> {
-        match self {
-            Self::Project(terminal) => terminal.close(),
-            Self::Login(terminal) => terminal.close(),
+        Command::Select(row, col, right, extend) => {
+            terminal.select(row, col, right, extend);
+            Ok(())
         }
-    }
-
-    fn input(&mut self, command: Command) -> Result<(), String> {
-        match (self, command) {
-            (Self::Project(terminal), Command::Key(mut bytes)) => {
-                if terminal.application_cursor()
-                    && matches!(bytes.as_slice(), [27, b'[', b'A'..=b'D' | b'F' | b'H'])
-                {
-                    bytes[1] = b'O';
-                }
-                terminal.write(&bytes)
-            }
-            (Self::Project(terminal), Command::Write(bytes)) => terminal.write(&bytes),
-            (Self::Login(terminal), Command::Key(bytes) | Command::Write(bytes)) => {
-                terminal.write(&bytes)
-            }
-            (Self::Project(terminal), Command::Paste(text)) => terminal.paste(&text),
-            (Self::Project(terminal), Command::Layout { colors, size }) => {
-                terminal.set_default_colors(colors.0, colors.1);
-                if let Some((cols, rows, width, height)) = size {
-                    terminal.resize(cols, rows, width, height)?;
-                }
-                Ok(())
-            }
-            (Self::Project(terminal), Command::Scroll(lines)) => {
-                terminal.scroll(lines);
-                Ok(())
-            }
-            (Self::Project(terminal), Command::Select(row, col, right, extend)) => {
-                terminal.select(row, col, right, extend);
-                Ok(())
-            }
-            _ => unreachable!("command does not apply to this terminal"),
-        }
+        _ => unreachable!("command does not apply to this terminal"),
     }
 }
 
 pub(super) enum Frame {
     Grid(GridPatch),
-    Login(LoginPatch),
 }
 
 struct View {
     dirty: bool,
     grid: Grid,
-    login: Vec<SharedString>,
     /// 下線を引くリンクの範囲（表示行・開始列・終了列）。
     link: Vec<(usize, usize, usize)>,
 }
@@ -669,61 +587,18 @@ impl Default for View {
         Self {
             dirty: true,
             grid: Grid::default(),
-            login: Vec::new(),
             link: Vec::new(),
         }
     }
 }
 
 impl View {
-    fn draw(&mut self, terminal: &Backend) -> Option<Frame> {
+    fn draw(&mut self, terminal: &ProjectTerminal) -> Option<Frame> {
         if !std::mem::take(&mut self.dirty) {
             return None;
         }
         let _span = dlog::slow("terminal.worker.frame");
-        match terminal {
-            Backend::Project(terminal) => self.grid.diff(terminal, &self.link).map(Frame::Grid),
-            Backend::Login(terminal) => self.login_diff(terminal).map(Frame::Login),
-        }
-    }
-
-    fn login_diff(&mut self, terminal: &Terminal) -> Option<LoginPatch> {
-        let snapshot = terminal.snapshot();
-        let mut lines = display_lines(&snapshot.lines)
-            .map(|(line, _)| line)
-            .enumerate();
-        // Keep the existing prefix, including a partial last line until it changes.
-        let changed = lines.find(|(index, line)| {
-            self.login
-                .get(*index)
-                .is_none_or(|old| old.as_ref() != line)
-        });
-        let from = changed
-            .as_ref()
-            .map_or(snapshot.lines.len(), |(index, _)| *index);
-        let replacement: Vec<SharedString> = changed
-            .into_iter()
-            .chain(lines)
-            .map(|(_, line)| line.into())
-            .collect();
-        if replacement.is_empty() && from == self.login.len() {
-            return None;
-        }
-        self.login.truncate(from);
-        self.login.extend(replacement.iter().cloned());
-        Some(LoginPatch { from, replacement })
-    }
-}
-
-pub(super) struct LoginPatch {
-    from: usize,
-    replacement: Vec<SharedString>,
-}
-
-impl LoginPatch {
-    pub fn apply(self, lines: &mut Vec<SharedString>) {
-        lines.truncate(self.from);
-        lines.extend(self.replacement);
+        self.grid.diff(terminal, &self.link).map(Frame::Grid)
     }
 }
 
@@ -879,7 +754,7 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hisyocode_core::terminal::{MemoryShell, ShellIo, MAX_LINES};
+    use hisyocode_core::terminal::{MemoryShell, ShellIo};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -892,7 +767,7 @@ mod tests {
         let workers = Workers::default();
         let worker = workers.start(Target::Panel(None, 0), || {
             let shell = MemoryShell { incoming: b"first line\r\nselected phrase\r\nlast line".to_vec(), ..Default::default() };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+            Ok((ProjectTerminal::new(Box::new(shell)), None))
         }).unwrap();
         worker.send(Command::Poll);
         worker.send(Command::Select(1, 0, false, false));
@@ -908,7 +783,7 @@ mod tests {
         let _ = workers.events.recv_timeout(WAIT);
         let mut worker = workers.start(Target::Panel(None, 1), || {
             let shell = MemoryShell { incoming: b"first line\r\nselected phrase\r\nlast line".to_vec(), ..Default::default() };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+            Ok((ProjectTerminal::new(Box::new(shell)), None))
         }).unwrap();
         worker.send(Command::Poll);
         worker.draw();
@@ -931,7 +806,7 @@ mod tests {
         let workers = Workers::default();
         let mut worker = workers.start(Target::Panel(None, 2), move || {
             let shell = MemoryShell { incoming: output.into_bytes(), ..Default::default() };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+            Ok((ProjectTerminal::new(Box::new(shell)), None))
         }).unwrap();
         worker.send(Command::Poll);
         worker.draw();
@@ -953,7 +828,7 @@ mod tests {
         let workers = Workers::default();
         let mut worker = workers.start(Target::Panel(None, 3), move || {
             let shell = MemoryShell { incoming: output.into_bytes(), ..Default::default() };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+            Ok((ProjectTerminal::new(Box::new(shell)), None))
         }).unwrap();
         worker.send(Command::Poll);
         worker.draw();
@@ -978,7 +853,7 @@ mod tests {
         let workers = Workers::default();
         let mut worker = workers.start(Target::Panel(Some("project-key".into()), 0), || {
             let shell = MemoryShell { incoming: b"restored output".to_vec(), ..Default::default() };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+            Ok((ProjectTerminal::new(Box::new(shell)), None))
         }).unwrap();
         worker.send(Command::PersistProject { home: home.path().into(), key: "project-key".into() });
         worker.send(Command::Write(b"run\r".to_vec()));
@@ -1003,7 +878,7 @@ mod tests {
         let workers = Workers::default();
         let mut worker = workers.start(Target::Panel(Some("project-key".into()), 0), || {
             let shell = MemoryShell { incoming: b"prompt$ ".to_vec(), ..Default::default() };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+            Ok((ProjectTerminal::new(Box::new(shell)), None))
         }).unwrap();
         worker.send(Command::PersistProject { home: home.path().into(), key: "project-key".into() });
         worker.send(Command::Poll);
@@ -1021,7 +896,7 @@ mod tests {
         let workers = Workers::default();
         let mut worker = workers.start(Target::Panel(Some("project-key".into()), 0), || {
             let shell = MemoryShell { incoming: b"\x1b[?1049hfull screen".to_vec(), ..Default::default() };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+            Ok((ProjectTerminal::new(Box::new(shell)), None))
         }).unwrap();
         worker.send(Command::PersistProject { home: home.path().into(), key: "project-key".into() });
         worker.send(Command::Write(b"input\r".to_vec()));
@@ -1052,7 +927,7 @@ mod tests {
         let workers = Workers::default();
         let mut worker = workers.start(Target::Panel(None, 0), move || {
             let shell = Box::new(ExitedShell { output: b"finished".to_vec(), closed });
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(shell))), None))
+            Ok((ProjectTerminal::new(shell), None))
         }).unwrap();
         released.recv_timeout(WAIT).unwrap();
         worker.draw();
@@ -1070,7 +945,7 @@ mod tests {
         let workers = Workers::default();
         let worker = workers.start(Target::Panel(None, 0), || {
             let shell = MemoryShell { incoming: b"see Needle at https://example.com/x now\r\n".to_vec(), ..Default::default() };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+            Ok((ProjectTerminal::new(Box::new(shell)), None))
         }).unwrap();
         worker.send(Command::Search("needle".into(), SearchOptions::default()));
         loop {
@@ -1146,7 +1021,7 @@ mod tests {
                     unblock,
                 };
                 Ok((
-                    Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))),
+                    ProjectTerminal::new(Box::new(shell)),
                     None,
                 ))
             })
@@ -1225,7 +1100,7 @@ mod tests {
                     closed,
                 };
                 Ok((
-                    Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))),
+                    ProjectTerminal::new(Box::new(shell)),
                     None,
                 ))
             })
@@ -1278,84 +1153,26 @@ mod tests {
     }
 
     #[test]
-    fn login_polls_and_saves_raw_output_without_a_view_request() {
-        let home = tempfile::tempdir().unwrap();
-        let mut terminal = Terminal::new("login:test", None);
-        terminal.attach(Box::new(MemoryShell {
-            incoming: b"\x1b[32mfirst\x1b[0m\r\nsecond".to_vec(),
-            ..MemoryShell::default()
-        }));
+    fn login_detects_url_without_a_draw_request_and_uses_grid_selection() {
         let workers = Workers::default();
-        let mut worker = workers
-            .start(Target::Login(0), move || {
-                Ok((Backend::Login(terminal), None))
-            })
-            .unwrap();
-        worker.send(Command::Persist(home.path().into()));
-        let deadline = Instant::now() + WAIT;
-        let saved = loop {
-            if let Some(saved) = hisyocode_core::terminal::load(home.path(), "login:test").unwrap()
-            {
-                break saved;
-            }
-            assert!(Instant::now() < deadline, "login snapshot timed out");
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(saved.lines, ["\x1b[32mfirst\x1b[0m\r", "second"]);
+        let mut worker = workers.start(Target::Login(0), || {
+            let shell = MemoryShell {
+                incoming: b"open https://example.test/oauth?code=abc\r\n".to_vec(),
+                ..MemoryShell::default()
+            };
+            Ok((ProjectTerminal::new(Box::new(shell)), None))
+        }).unwrap();
 
+        let message = workers.events.recv_timeout(WAIT).unwrap();
+        assert_eq!(message.target, Target::Login(0));
+        assert!(matches!(message.event, Event::LoginUrl(Some(url)) if url == "https://example.test/oauth?code=abc"));
         worker.draw();
-        let Message { target, event } = workers.events.recv_timeout(WAIT).unwrap();
-        assert_eq!(target, Target::Login(0));
-        let Event::Frame(Frame::Login(patch)) = event else {
-            panic!("missing login frame")
-        };
-        let mut lines = Vec::new();
-        patch.apply(&mut lines);
-        assert_eq!(
-            lines,
-            [SharedString::from("first"), SharedString::from("second")]
-        );
-    }
-
-    #[gpui::test]
-    fn login_terminal_ui_timing(cx: &mut gpui::TestAppContext) {
-        let body =
-            "\x1b[32m\x1b[1m0123456789 abcdefghijklmnopqrstuvwxyz\x1b[0m\r\n".repeat(MAX_LINES - 1);
-        let mut terminal = Terminal::new("login:timing", None);
-        terminal.feed(body.as_bytes());
-        terminal.feed(b"line before\r");
-        let mut view = View::default();
-        let mut visible = Vec::new();
-        view.login_diff(&terminal).unwrap().apply(&mut visible);
-
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        for n in 0..15 {
-            terminal.feed(format!("line {n:02}\r").as_bytes());
-            let patch = view.login_diff(&terminal).unwrap();
-            assert_eq!(patch.from, MAX_LINES - 1);
-            cx.update(|_| {
-                let start = Instant::now();
-                let saved = std::hint::black_box(terminal.saved());
-                let snapshot = terminal.snapshot();
-                let lines: Vec<SharedString> = display_lines(&snapshot.lines)
-                    .map(|(line, _)| line.into())
-                    .collect();
-                before.push(start.elapsed());
-
-                let start = Instant::now();
-                patch.apply(&mut visible);
-                after.push(start.elapsed());
-
-                assert_eq!(saved.lines.len(), MAX_LINES);
-                assert_eq!(visible, lines);
-            });
-        }
-        before.sort_unstable();
-        after.sort_unstable();
-        eprintln!(
-            "login terminal UI work, {MAX_LINES} lines (15 samples), before p50={:?} p95={:?}, after p50={:?} p95={:?}",
-            before[7], before[14], after[7], after[14]
-        );
+        let message = workers.events.recv_timeout(WAIT).unwrap();
+        assert!(matches!(message.event, Event::Frame(Frame::Grid(_))));
+        worker.send(Command::Select(0, 0, false, false));
+        worker.send(Command::Select(0, 3, true, true));
+        worker.send(Command::Copy);
+        let message = workers.events.recv_timeout(WAIT).unwrap();
+        assert!(matches!(message.event, Event::Selection(Some(text)) if text == "open"));
     }
 }

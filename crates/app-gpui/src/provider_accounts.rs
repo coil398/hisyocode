@@ -268,7 +268,6 @@ impl RootView {
                 command.launch,
                 command.remove_env,
                 false,
-                false,
             )
         })?;
         if let Some(pending) = &self.pending_login {

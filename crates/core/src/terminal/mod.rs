@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agent::location::HostOs;
 
-pub use links::{find_link, LinkMatch, TerminalLink};
+pub use links::{find_last_url, find_link, LinkMatch, TerminalLink};
 pub use persist::{SavedTerminal, load, persist_path, save};
 pub use project::{load_project_scrollback, save_project_scrollback, LinkHit, ProjectDirectory, ProjectTerminal, SearchOptions};
 pub use render::{display_lines, TerminalStyle};
@@ -300,13 +300,21 @@ pub(crate) fn spawn_failure(error: &std::io::Error, program: &str, cwd: Option<&
 
 /// シェルを通さず `launch` のコマンドを直接 PTY で動かす。
 pub fn spawn_command(launch: &crate::agent::location::LaunchSpec) -> Result<Box<dyn ShellIo + Send>, String> {
+    spawn_command_with_env(launch, &[])
+}
+
+/// シェルを通さず、指定した環境変数を子プロセスから除いて起動する。
+pub fn spawn_command_with_env(
+    launch: &crate::agent::location::LaunchSpec,
+    remove_env: &[&str],
+) -> Result<Box<dyn ShellIo + Send>, String> {
     #[cfg(unix)]
-    return Ok(Box::new(unix::UnixPty::spawn_launch(launch, &[], false)?));
+    return Ok(Box::new(unix::UnixPty::spawn_launch(launch, remove_env, false)?));
     #[cfg(windows)]
-    return Ok(Box::new(windows::WinPty::spawn_launch(launch, &[], false)?));
+    return Ok(Box::new(windows::WinPty::spawn_launch(launch, remove_env, false)?));
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = launch;
+        let _ = (launch, remove_env);
         Err("このホストでは端末を起動できません".into())
     }
 }
