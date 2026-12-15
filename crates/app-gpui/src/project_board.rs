@@ -49,7 +49,7 @@ impl Status {
                 RowStatus::Attention(_) => Self::Attention,
                 RowStatus::Running => Self::Running,
                 RowStatus::Completed if interrupted || task.reports.last().is_some_and(|report| {
-                    matches!(report.outcome, ReportOutcome::Failed | ReportOutcome::Interrupted)
+                    matches!(report.outcome, ReportOutcome::Failed | ReportOutcome::UsageLimit | ReportOutcome::Interrupted)
                 }) => Self::Attention,
                 RowStatus::Completed if !task.reports.is_empty() => Self::Report,
                 RowStatus::Completed => Self::Idle,

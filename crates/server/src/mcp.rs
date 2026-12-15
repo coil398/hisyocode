@@ -1646,7 +1646,7 @@ fn launch(
             side_session: false,
             account_profile: spec.account.clone(),
             cwd: spec.folder,
-            location: spec.location,
+            location: spec.location.clone(),
             additional_folders: spec.additional_folders,
             model: spec.model,
             effort: spec.effort,
@@ -1660,6 +1660,9 @@ fn launch(
         args.title.as_deref(),
         None,
     )?;
+    hisyocode_core::account_profiles::remember_launch(
+        home, spec.provider.as_str(), &spec.location, spec.account.as_deref(),
+    );
     Ok(json!({"thread_id":id,"after_seq":0,"account":spec.account}))
 }
 

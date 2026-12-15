@@ -49,6 +49,7 @@ pub struct Report {
 pub enum ReportOutcome {
     Completed,
     Failed,
+    UsageLimit,
     Interrupted,
 }
 
