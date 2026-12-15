@@ -3792,7 +3792,11 @@ mod tests {
         let (status, listed) = http_mcp(port, &ticket, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         assert_eq!(status, 200);
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
+        assert!(tools.iter().any(|tool| tool["name"] == "hisyocode_project_status"));
+        for name in ["hisyocode_project_task_start", "hisyocode_project_task_send", "hisyocode_project_task_close"] {
+            assert!(!tools.iter().any(|tool| tool["name"] == name));
+        }
         assert!(tools.iter().any(|tool| tool["name"] == "hisyocode_project_memory_read"));
         assert!(!tools.iter().any(|tool| tool["name"] == "hisyocode_project_memory_save"));
         assert!(!tools.iter().any(|tool| tool["name"] == "hisyocode_project_memory_delete"));

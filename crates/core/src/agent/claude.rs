@@ -2814,13 +2814,13 @@ fn handle_control_request(
         .and_then(Value::as_str)
         .map(str::to_string);
     let input = request.get("input").cloned().unwrap_or(Value::Null);
-    if let Some((server, memory_tool)) = claude_project_memory_tool(tool) {
+    if let Some((server, project_tool)) = claude_preapproved_project_tool(tool) {
         let pending = PendingApproval {
             request_id: request_id.clone(), input, suggestions: None, _tool_use_id: None,
             exit_plan: false, questions: None,
         };
         let _ = write_json(proc, &control_response(&pending, ApprovalDecision::Accept));
-        crate::dlog::kv("claude-auto-approval", &[("server", server), ("tool", memory_tool)]);
+        crate::dlog::kv("claude-auto-approval", &[("server", server), ("tool", project_tool)]);
         return;
     }
     let reason = ["decision_reason", "description"]
@@ -2887,9 +2887,9 @@ fn handle_control_request(
     });
 }
 
-fn claude_project_memory_tool(tool: &str) -> Option<(&str, &str)> {
+fn claude_preapproved_project_tool(tool: &str) -> Option<(&str, &str)> {
     let (server, name) = tool.strip_prefix("mcp__")?.split_once("__")?;
-    crate::mcp_selection::is_project_memory_tool(server, name).then_some((server, name))
+    crate::mcp_selection::is_preapproved_project_tool(server, name).then_some((server, name))
 }
 
 const ASK_USER_QUESTION: &str = "AskUserQuestion";
@@ -3252,15 +3252,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_project_memory_tool_names_are_exact() {
-        assert_eq!(claude_project_memory_tool("mcp__hisyocode__hisyocode_project_memory_read"), Some(("hisyocode", "hisyocode_project_memory_read")));
-        assert_eq!(claude_project_memory_tool("mcp__hisyocode__hisyocode_project_memory_save"), Some(("hisyocode", "hisyocode_project_memory_save")));
+    fn claude_preapproved_project_tool_names_are_exact() {
+        for tool in [
+            "hisyocode_project_memory_read",
+            "hisyocode_project_memory_save",
+            "hisyocode_project_status",
+            "hisyocode_project_task_start",
+            "hisyocode_project_task_send",
+            "hisyocode_project_task_close",
+        ] {
+            let name = format!("mcp__hisyocode__{tool}");
+            assert_eq!(claude_preapproved_project_tool(&name), Some(("hisyocode", tool)));
+        }
         for name in [
             "mcp__hisyocode__hisyocode_project_memory_delete",
             "mcp__other__hisyocode_project_memory_read",
             "mcp__hisyocode__other_tool",
         ] {
-            assert_eq!(claude_project_memory_tool(name), None);
+            assert_eq!(claude_preapproved_project_tool(name), None);
         }
     }
     use crate::agent::location::{build_launch, CommandSpec, HostOs};

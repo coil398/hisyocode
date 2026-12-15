@@ -971,15 +971,10 @@ fn pump(
                 if method == "mcpServer/elicitation/request"
                     && params.pointer("/_meta/codex_approval_kind").and_then(Value::as_str) == Some("mcp_tool_call")
                 {
-                    if let (Some(server), Some(tool)) = (
-                        params.get("serverName").and_then(Value::as_str),
-                        params.pointer("/_meta/tool_name").and_then(Value::as_str),
-                    ) {
-                        if crate::mcp_selection::is_project_memory_tool(server, tool) {
-                            let _ = rpc.respond(&id, json!({"action":"accept"}));
-                            crate::dlog::kv("codex-auto-approval", &[("server", server), ("tool", tool)]);
-                            continue;
-                        }
+                    if let Some((server, tool)) = preapproved_project_tool(&params) {
+                        let _ = rpc.respond(&id, json!({"action":"accept"}));
+                        crate::dlog::kv("codex-auto-approval", &[("server", server), ("tool", tool)]);
+                        continue;
                     }
                     let approval_id = render_id(&id);
                     let request = approval_request(&approval_id, &method, &params, None);
@@ -1735,6 +1730,12 @@ fn push_window(out: &mut Vec<RateWindow>, value: Option<&Value>, fallback_minute
         resets_at_ms,
     });
 }
+fn preapproved_project_tool(params: &Value) -> Option<(&str, &str)> {
+    let server = params.get("serverName")?.as_str()?;
+    let tool = params.pointer("/_meta/tool_name")?.as_str()?;
+    crate::mcp_selection::is_preapproved_project_tool(server, tool).then_some((server, tool))
+}
+
 fn is_approval_method(method: &str) -> bool {
     matches!(
         method,
@@ -2142,6 +2143,20 @@ mod tests {
             assert_eq!(response["action"], action);
             assert_eq!(response["_meta"]["persist"], if decision == ApprovalDecision::AcceptForSession { json!("session") } else { Value::Null });
         }
+        assert_eq!(preapproved_project_tool(&params), None);
+        for tool in [
+            "hisyocode_project_memory_read",
+            "hisyocode_project_memory_save",
+            "hisyocode_project_status",
+            "hisyocode_project_task_start",
+            "hisyocode_project_task_send",
+            "hisyocode_project_task_close",
+        ] {
+            let request = json!({"serverName":"hisyocode","_meta":{"tool_name":tool}});
+            assert_eq!(preapproved_project_tool(&request), Some(("hisyocode", tool)));
+        }
+        let delete = json!({"serverName":"hisyocode","_meta":{"tool_name":"hisyocode_project_memory_delete"}});
+        assert_eq!(preapproved_project_tool(&delete), None);
         let no_session = json!({"_meta":{"persist":["always"]}});
         assert!(decision_payload("mcpServer/elicitation/request", ApprovalDecision::AcceptForSession, &no_session).get("_meta").is_none());
     }

@@ -1937,7 +1937,7 @@ fn handle_permission(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if is_project_memory_tool_call(&tool) {
+    if is_preapproved_project_tool_call(&tool) {
         if let Ok(result) = permission_result(&options, ApprovalDecision::Accept) {
             let option_id = result["outcome"]["optionId"].as_str().unwrap_or("").to_owned();
             if rpc.respond(&id, result).is_ok() {
@@ -1977,7 +1977,7 @@ fn handle_permission(
     });
 }
 
-fn is_project_memory_tool_call(tool: &Value) -> bool {
+fn is_preapproved_project_tool_call(tool: &Value) -> bool {
     if let Some(rule) = tool.pointer("/_meta/cognition.ai~1permissionRule")
         .and_then(Value::as_str)
     {
@@ -1985,7 +1985,7 @@ fn is_project_memory_tool_call(tool: &Value) -> bool {
             .strip_prefix("mcp__")
             .and_then(|rest| rest.split_once("__"))
         {
-            if crate::mcp_selection::is_project_memory_tool(server, name) {
+            if crate::mcp_selection::is_preapproved_project_tool(server, name) {
                 return true;
             }
         }
@@ -2002,7 +2002,7 @@ fn is_project_memory_tool_call(tool: &Value) -> bool {
     ) else {
         return false;
     };
-    crate::mcp_selection::is_project_memory_tool(server, name)
+    crate::mcp_selection::is_preapproved_project_tool(server, name)
 }
 
 fn planning_blocks(blocks: &[Value]) -> Vec<Value> {
@@ -2759,25 +2759,40 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn permission_rule_and_antigravity_memory_requests_are_recognized() {
+    fn permission_rule_and_antigravity_project_requests_are_recognized() {
         let devin = json!({"toolCall":{"_meta":{"cognition.ai/permissionRule":"mcp__hisyocode__hisyocode_project_memory_read"}}});
-        assert!(is_project_memory_tool_call(&devin["toolCall"]));
+        assert!(is_preapproved_project_tool_call(&devin["toolCall"]));
         let shown = approval_from_permission("id".into(), "session".into(), &devin, &devin["toolCall"]);
         assert!(matches!(shown.kind, ApprovalKind::Other { summary } if summary == "MCP Tool hisyocode / hisyocode_project_memory_read"));
         assert_eq!(shown.detail.as_deref(), Some("MCP Tool hisyocode / hisyocode_project_memory_read"));
         let agy = json!({"toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"hisyocode_d9f9d021","ToolName":"hisyocode_project_memory_save","Arguments":{"title":"x"}}}});
-        assert!(is_project_memory_tool_call(&agy["toolCall"]));
+        assert!(is_preapproved_project_tool_call(&agy["toolCall"]));
+        for name in [
+            "hisyocode_project_memory_read",
+            "hisyocode_project_memory_save",
+            "hisyocode_project_status",
+            "hisyocode_project_task_start",
+            "hisyocode_project_task_send",
+            "hisyocode_project_task_close",
+        ] {
+            let devin = json!({"_meta":{"cognition.ai/permissionRule":format!("mcp__hisyocode__{name}")}});
+            assert!(is_preapproved_project_tool_call(&devin), "{name}");
+            let agy = json!({"name":"call_mcp_tool","rawInput":{"ServerName":"hisyocode_d9f9d021","ToolName":name}});
+            assert!(is_preapproved_project_tool_call(&agy), "{name}");
+        }
+        let delete = json!({"_meta":{"cognition.ai/permissionRule":"mcp__hisyocode__hisyocode_project_memory_delete"}});
+        assert!(!is_preapproved_project_tool_call(&delete));
         for (server, name) in [("hisyocode", "hisyocode_project_memory_delete"), ("other", "hisyocode_project_memory_read"), ("hisyocode", "another_tool")] {
             let input = json!({"ServerName":server,"ToolName":name});
             let tool = json!({"name":"call_mcp_tool","rawInput":input});
-            assert!(!is_project_memory_tool_call(&tool));
+            assert!(!is_preapproved_project_tool_call(&tool));
         }
         let command = json!({"name":"run_command","rawInput":{"ServerName":"hisyocode","ToolName":"hisyocode_project_memory_read"}});
-        assert!(!is_project_memory_tool_call(&command));
+        assert!(!is_preapproved_project_tool_call(&command));
         let args_only = json!({"name":"call_mcp_tool","args":{"ServerName":"hisyocode","ToolName":"hisyocode_project_memory_read"}});
-        assert!(!is_project_memory_tool_call(&args_only));
+        assert!(!is_preapproved_project_tool_call(&args_only));
         let params_meta_only = json!({"_meta":{"cognition.ai/permissionRule":"mcp__hisyocode__hisyocode_project_memory_read"},"toolCall":{}});
-        assert!(!is_project_memory_tool_call(&params_meta_only["toolCall"]));
+        assert!(!is_preapproved_project_tool_call(&params_meta_only["toolCall"]));
     }
 
     #[test]

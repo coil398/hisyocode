@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use hisyocode_core::{
     agent::{
-        location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+        location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, Availability,
         ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
     },
-    agent_projects::{self, memory},
+    agent_projects::{self, memory, tasks},
     app_control::{self, Action},
     event_replay::{self, ThreadMeta, live_meta},
-    session::{PermissionMode, Session},
+    session::{PermissionMode, Session, TurnItem},
     threads::ThreadKey,
     work_split::UuidString,
     workspaces::Workspaces,
@@ -26,6 +26,7 @@ pub const VERSION: &str = "2025-11-25";
 const CURRENT: &str = "2026-07-28";
 const VERSIONS: [&str; 4] = [CURRENT, VERSION, "2025-06-18", "2025-03-26"];
 const PROJECT_MEMORY_CALLER: &str = "プロジェクトに入っているスレッドから使ってください";
+const PROJECT_COORDINATOR_CALLER: &str = "調整役のスレッドから使ってください";
 pub type RemoteCall = Arc<dyn Fn(&str, Scope, &str, Value) -> Result<Value, String> + Send + Sync>;
 pub fn supports_version(version: &str) -> bool {
     VERSIONS.contains(&version)
@@ -87,6 +88,26 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "project_memory_delete",
         description: "同じプロジェクトの記憶を削除する。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "project_status",
+        description: "調整役のプロジェクトと仕事の状況を読む。AI のモデルとアカウントは providers_list で見られる。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "project_task_start",
+        description: "仕事を別のスレッドで始める。確認する設定なら提案として残す。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "project_task_send",
+        description: "仕事のスレッドに続きを頼む。終わりにした仕事は再開する。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "project_task_close",
+        description: "仕事を終わりにして、まだ届いていない報告を消す。",
         scope: Scope::Supervised,
     },
     Tool {
@@ -227,6 +248,11 @@ fn call_app(
 fn schema(name: &str) -> Value {
     let thread = json!({"type":"string", "description":"thread_list / thread_launch の thread_id"});
     let note = json!({"type":"string","description":"project_memory_read の id"});
+    let task = json!({"type":"string","description":"project_status / project_task_start の仕事の ID"});
+    let location = json!({"oneOf":[
+        {"type":"object","properties":{"type":{"const":"native"}},"required":["type"]},
+        {"type":"object","properties":{"type":{"const":"wsl"},"distro":{"type":"string"}},"required":["type","distro"]}
+    ]});
     let limit = json!({"type":"integer","minimum":1,"maximum":200});
     const PERMISSION_MODES: [&str; 5] = ["supervised", "auto_edits", "auto_review", "auto", "full_access"];
     let from = json!({"type":"string","description":"送り主の名前。受け手に依頼の送り主として伝わる"});
@@ -240,6 +266,20 @@ fn schema(name: &str) -> Value {
             "body":{"type":"string","description":"記憶の本文"}
         }), &["title", "body"][..]),
         "project_memory_delete" => (json!({"id":note}), &["id"][..]),
+        "project_status" => (json!({}), &[][..]),
+        "project_task_start" => (json!({
+            "title":{"type":"string"},
+            "prompt":{"type":"string","minLength":1},
+            "provider":{"type":"string","description":"省略時は調整役と同じ"},
+            "model":{"type":"string"}, "effort":{"type":"string"},
+            "account":{"type":"string","description":"アカウント名。空文字で既定アカウント"},
+            "folder":{"type":"string","description":"省略時はプロジェクトの最初のフォルダ"},
+            "location":location,
+            "permission_mode":{"enum":PERMISSION_MODES,"description":"省略時は調整役と同じ"},
+            "worktree":{"type":"boolean","default":false}
+        }), &["title", "prompt"][..]),
+        "project_task_send" => (json!({"id":task,"prompt":{"type":"string","minLength":1}}), &["id", "prompt"][..]),
+        "project_task_close" => (json!({"id":task}), &["id"][..]),
         "app_observe" => (json!({
             "id":{"type":"integer","minimum":1}, "pid":{"type":"integer","minimum":1}
         }), &["id", "pid"][..]),
@@ -298,10 +338,7 @@ fn schema(name: &str) -> Value {
                 "workspace":{"type":"integer","minimum":1},
                 "folder":{"type":"string"},
                 "remote":{"type":"string","description":"workspace_list の computers にある ID"},
-                "location":{"oneOf":[
-                    {"type":"object","properties":{"type":{"const":"native"}},"required":["type"]},
-                    {"type":"object","properties":{"type":{"const":"wsl"},"distro":{"type":"string"}},"required":["type","distro"]}
-                ]},
+                "location":location,
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
                 "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は親スレッド、なければ同じプロバイダーで前回使ったアカウント、なければ設定の既定"},
                 "parent_thread_id":{"type":"string","description":"このスレッドと同じアカウントで起動する。account を指定したときはそちらを使う"},
@@ -512,6 +549,8 @@ pub(crate) fn rpc(
                 call_external(supervisor, home, scope, tool.name, args, remotes, active, caller, settings.sidebar)
             } else if tool.name.starts_with("project_memory_") {
                 Err(PROJECT_MEMORY_CALLER.into())
+            } else if tool.name.starts_with("project_") {
+                Err(PROJECT_COORDINATOR_CALLER.into())
             } else {
                 Err("スレッドに接続できません".into())
             };
@@ -768,7 +807,7 @@ fn call_external(
     caller: Option<&str>,
     sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
-    if name.starts_with("project_memory_") {
+    if name.starts_with("project_") {
         return call(supervisor, home, scope, name, args, active, caller);
     }
     let explicit_remote = args["remote"].as_str().map(str::to_owned);
@@ -886,6 +925,9 @@ fn call(
         "project_memory_read" | "project_memory_save" | "project_memory_delete" => {
             call_project_memory(supervisor, home, name, args, caller)
         }
+        "project_status" | "project_task_start" | "project_task_send" | "project_task_close" => {
+            call_project_task(supervisor, home, scope, name, args, caller)
+        }
         "workspace_list" => Ok(json!({"workspaces": Workspaces::load(home)?.workspaces})),
         "thread_list" => list(supervisor, home, parse(args)?),
         "thread_read" => read(supervisor, home, parse(args)?),
@@ -911,53 +953,7 @@ fn call(
             let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
             let SendPrompt { thread_id, prompt, from } = parse(args)?;
             let thread_id = ThreadId(thread_id);
-            if prompt.trim().is_empty() {
-                return Err("メッセージを入力".into());
-            }
-            let prompt = with_sender(prompt, from.as_deref());
-            let info = live_thread(supervisor, &thread_id);
-            let meta = supervisor.start_meta(&thread_id);
-            if info.as_ref().is_none_or(|info| info.status.is_exited()) {
-                let saved = session(supervisor, home, &thread_id, info.as_ref())?.session;
-                let provider = event_replay::load_meta(home, &thread_id.0)
-                    .map(|meta| ProviderId(meta.agent))
-                    .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
-                    .ok_or("プロバイダーが見つかりません")?;
-                let saved_mode = visible_thread_permission(home, &saved, Some(&thread_id))?;
-                check_send_permission(scope, saved_mode.as_ref(), caller_mode.as_ref())?;
-                let permission = resumed_permission(scope, saved_mode, caller_mode.as_ref());
-                if permission == PermissionMode::Supervised { require_approvals(supervisor, &provider)?; }
-                hisyocode_core::dlog::kv("mcp.send_resume", &[
-                    ("thread", &thread_id.0),
-                    ("scope", scope.as_str()),
-                    ("mode", &format!("{permission:?}")),
-                ]);
-                let (params, seq) = event_replay::owned_start_params(
-                    home,
-                    &thread_id,
-                    &saved,
-                    permission,
-                    &Default::default(),
-                    true,
-                )?;
-                supervisor
-                    .resume_owned(&provider, params, thread_id.clone(), seq)
-                    .map_err(|e| e.to_string())?;
-            } else if let Some((provider, params, _)) = meta {
-                let target_mode = current_permission(supervisor, home, &thread_id, info.as_ref())
-                    .unwrap_or(params.permission_mode);
-                check_send_permission(scope, Some(&target_mode), caller_mode.as_ref())?;
-                if target_mode == PermissionMode::Supervised {
-                    require_approvals(supervisor, &provider)?;
-                }
-            }
-            let after = supervisor
-                .events_since(&thread_id, 0)
-                .map_err(|e| e.to_string())?
-                .events
-                .last()
-                .map_or(0, |event| event.seq);
-            send_prompt(supervisor, home, &thread_id, scope, &prompt, caller_mode.as_ref())?;
+            let after = send_to_thread(supervisor, home, scope, &thread_id, &prompt, from.as_deref(), caller_mode.as_ref())?;
             Ok(json!({"thread_id":thread_id,"after_seq":after}))
         }
         "thread_wait" => wait(supervisor, home, parse(args)?, active),
@@ -1202,6 +1198,194 @@ fn call_project_memory(
     Ok(result)
 }
 
+fn call_project_task(
+    supervisor: &Supervisor,
+    home: &Path,
+    scope: Scope,
+    name: &str,
+    args: Value,
+    caller: Option<&str>,
+) -> Result<Value, String> {
+    let (coordinator, _) = caller
+        .and_then(|key| supervisor.thread_for_mcp_caller(key))
+        .ok_or(PROJECT_COORDINATOR_CALLER)?;
+    let (provider, params, _) = supervisor
+        .start_meta(&coordinator)
+        .ok_or(PROJECT_COORDINATOR_CALLER)?;
+    let key = ThreadKey::for_runtime(provider.as_str(), coordinator.as_str());
+    let members = agent_projects::members(home)?;
+    let project_id = members.get(&key)
+        .filter(|member| member.coordinator)
+        .and_then(|member| member.project.as_ref())
+        .ok_or(PROJECT_COORDINATOR_CALLER)?;
+    let project = agent_projects::load(home, project_id)?.ok_or(PROJECT_COORDINATOR_CALLER)?;
+
+    let task = match name {
+        "project_status" => {
+            let providers = supervisor.providers().into_iter()
+                .filter(|provider| matches!(provider.availability, Availability::Ready { .. }))
+                .map(|provider| provider.id)
+                .collect::<Vec<_>>();
+            let folders = project.folders.iter().map(|folder| {
+                json!({"path":folder.path,"location":folder.location})
+            }).collect::<Vec<_>>();
+            let live = supervisor.list();
+            let rows = tasks::load(home, project_id)?.tasks.iter().map(|task| {
+                project_task_row(supervisor, home, &live, task)
+            }).collect::<Result<Vec<_>, _>>()?;
+            hisyocode_core::dlog::kv("mcp.project_status", &[
+                ("project", &project_id.to_string()),
+                ("thread", coordinator.as_str()),
+                ("count", &rows.len().to_string()),
+            ]);
+            return Ok(json!({
+                "name":project.name,"goal":project.goal,"folders":folders,
+                "confirm_tasks":project.confirm_tasks,"providers":providers,"tasks":rows
+            }));
+        }
+        "project_task_start" => {
+            #[derive(Deserialize)]
+            struct Start {
+                title: String,
+                prompt: String,
+                provider: Option<String>,
+                model: Option<String>,
+                effort: Option<String>,
+                account: Option<String>,
+                folder: Option<PathBuf>,
+                location: Option<Location>,
+                permission_mode: Option<LaunchPermission>,
+                #[serde(default)]
+                worktree: bool,
+            }
+            let start: Start = parse(args)?;
+            let target_provider = start.provider.unwrap_or_else(|| provider.0.clone());
+            let folder = start.folder
+                .or_else(|| project.folders.first().map(|folder| PathBuf::from(&folder.path)))
+                .unwrap_or(params.cwd);
+            let location = start.location.unwrap_or_else(|| {
+                project.folders.iter().find(|entry| Path::new(&entry.path) == folder)
+                    .map_or(params.location, |entry| entry.location.clone())
+            });
+            let additional_folders = project.folders.iter()
+                .filter(|entry| entry.remote.is_none() && entry.location == location
+                    && !hisyocode_core::workspaces::same_folder(
+                        &entry.path, &folder.to_string_lossy(), &location,
+                    ))
+                .map(|entry| entry.path.clone())
+                .collect();
+            let launch_args = Launch {
+                workspace: None,
+                folder: Some(folder),
+                location: Some(location),
+                parent_thread_id: (target_provider == provider.0).then_some(coordinator.0.clone()),
+                provider: target_provider,
+                account: start.account,
+                model: start.model,
+                effort: start.effort,
+                permission_mode: start.permission_mode,
+                prompt: start.prompt,
+                title: None,
+                from: None,
+                additional_folders,
+            };
+            let mode = caller.and_then(|key| caller_permission(supervisor, home, key));
+            let mut launch = resolve_launch(supervisor, home, scope, &launch_args, mode.as_ref())?;
+            launch.worktree = start.worktree;
+            let request = tasks::TaskRequest { title: start.title, prompt: launch_args.prompt, launch };
+            if project.confirm_tasks {
+                tasks::propose(home, project_id, request)?
+            } else {
+                tasks::start(supervisor, home, project_id, tasks::StartTask::New(request))?
+            }
+        }
+        "project_task_send" => {
+            #[derive(Deserialize)]
+            struct Send {
+                id: UuidString,
+                prompt: String,
+            }
+            let Send { id, prompt } = parse(args)?;
+            let mode = caller.and_then(|key| caller_permission(supervisor, home, key));
+            let (thread, reopened) = tasks::reopen_for_send(supervisor, home, project_id, &id)?;
+            if let Err(error) = send_to_thread(supervisor, home, scope, &thread, &prompt, None, mode.as_ref()) {
+                hisyocode_core::dlog::kv("mcp.project_task_send_failed", &[
+                    ("project", &project_id.to_string()), ("task", &id.to_string()),
+                    ("thread", thread.as_str()), ("reopened", &reopened.to_string()),
+                ]);
+                if reopened {
+                    tasks::close(home, project_id, &id).map_err(|rollback| {
+                        format!("{error}（仕事の記録を戻せませんでした: {rollback}）")
+                    })?;
+                }
+                return Err(error);
+            }
+            hisyocode_core::dlog::kv("mcp.project_task_send", &[
+                ("project", &project_id.to_string()), ("task", &id.to_string()),
+                ("thread", thread.as_str()), ("reopened", &reopened.to_string()),
+            ]);
+            return Ok(json!({"id":id,"state":tasks::TaskState::Open,"thread_id":thread}));
+        }
+        "project_task_close" => {
+            #[derive(Deserialize)]
+            struct Close {
+                id: UuidString,
+            }
+            let Close { id } = parse(args)?;
+            tasks::close(home, project_id, &id)?
+        }
+        _ => unreachable!(),
+    };
+    hisyocode_core::dlog::kv("mcp.project_task", &[
+        ("tool", name), ("project", &project_id.to_string()),
+        ("task", &task.id.to_string()), ("state", &format!("{:?}", task.state)),
+    ]);
+    let mut result = json!({"id":task.id,"state":task.state});
+    if let Some(thread) = task.thread {
+        result["thread_id"] = json!(thread);
+    }
+    Ok(result)
+}
+
+fn project_task_row(
+    supervisor: &Supervisor,
+    home: &Path,
+    live: &[ThreadInfo],
+    task: &tasks::Task,
+) -> Result<Value, String> {
+    let mut state = None;
+    let mut waiting_approval = false;
+    let mut waiting_question = false;
+    let mut last_reply = None;
+    if let Some(thread) = &task.thread {
+        let info = live.iter().find(|info| &info.thread_id == thread);
+        let status = info.map_or(SessionStatus::Exited { code: None }, display_status);
+        state = Some(state_with_error(status, last_error(supervisor, home, thread.as_str(), info).is_some()));
+        for request in supervisor.pending_requests(thread) {
+            if matches!(request.kind, ApprovalKind::UserInput { .. }) {
+                waiting_question = true;
+            } else {
+                waiting_approval = true;
+            }
+        }
+        if info.is_some() || event_replay::load_meta(home, thread.as_str()).is_some() {
+            let history = session(supervisor, home, thread, info)?;
+            last_reply = history.session.turns.iter().rev().flat_map(|turn| turn.items.iter().rev())
+                .find_map(|item| match item {
+                    TurnItem::AssistantMessage { text } if !text.trim().is_empty() => {
+                        Some(text.trim_start().chars().take(240).collect::<String>())
+                    }
+                    _ => None,
+                });
+        }
+    }
+    Ok(json!({
+        "id":task.id,"title":task.title,"state":task.state,"provider":task.launch.provider,
+        "account":task.launch.account,"thread_id":task.thread,"thread_state":state,
+        "waiting_approval":waiting_approval,"waiting_question":waiting_question,"last_reply":last_reply
+    }))
+}
+
 fn live_thread(supervisor: &Supervisor, id: &ThreadId) -> Option<ThreadInfo> {
     supervisor
         .list()
@@ -1399,7 +1583,7 @@ fn launch(
     supervisor: &Supervisor,
     home: &Path,
     scope: Scope,
-    mut args: Launch,
+    args: Launch,
     caller: Option<&str>,
 ) -> Result<Value, String> {
     let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
@@ -1408,16 +1592,51 @@ fn launch(
         let info = live_thread(supervisor, &thread)?;
         hisyocode_core::agent_projects::launch_for_thread(home, &ThreadKey::of_agent(&info))
     });
+    let spec = resolve_launch(supervisor, home, scope, &args, caller_mode.as_ref())?;
+    let prompt = with_sender(args.prompt, args.from.as_deref());
+    let id = hisyocode_core::agent::launch::start_thread(
+        supervisor,
+        home,
+        &spec.provider,
+        StartParams {
+            project,
+            side_session: false,
+            account_profile: spec.account.clone(),
+            cwd: spec.folder,
+            location: spec.location,
+            additional_folders: spec.additional_folders,
+            model: spec.model,
+            effort: spec.effort,
+            permission_mode: spec.permission,
+            initial_prompt: None,
+            resume_native_id: None,
+            service_tier: None,
+            fork_from_native_id: None,
+        },
+        prompt,
+        args.title.as_deref(),
+        None,
+    )?;
+    Ok(json!({"thread_id":id,"after_seq":0,"account":spec.account}))
+}
+
+fn resolve_launch(
+    supervisor: &Supervisor,
+    home: &Path,
+    scope: Scope,
+    args: &Launch,
+    caller_mode: Option<&PermissionMode>,
+) -> Result<tasks::TaskLaunch, String> {
     let provider = ProviderId(args.provider.clone());
-    let requested_permission = args.permission_mode.map(PermissionMode::from).or_else(|| caller_mode.clone());
+    let requested_permission = args.permission_mode.map(PermissionMode::from).or_else(|| caller_mode.cloned());
     let allowed_permissions = hisyocode_core::mode_filter::allowed(
         hisyocode_core::mode_filter::declared_for(&provider.0).as_deref(),
     );
     let permission = requested_permission
         .filter(|mode| allowed_permissions.contains(mode))
         .unwrap_or(PermissionMode::Supervised);
-    check_permission_scope(scope, &permission, caller_mode.as_ref())?;
-    let (cwd, location, additional_folders) = match (args.workspace, args.folder) {
+    check_permission_scope(scope, &permission, caller_mode)?;
+    let (cwd, location, additional_folders) = match (args.workspace, args.folder.as_ref()) {
         (Some(id), None) => {
             let workspaces = Workspaces::load(home)?;
             let ws = workspaces.get(id).ok_or("ワークスペースが見つかりません")?;
@@ -1431,16 +1650,15 @@ fn launch(
             )
         }
         (None, Some(cwd)) => (
-            cwd,
-            args.location.unwrap_or_default(),
-            args.additional_folders,
+            cwd.clone(),
+            args.location.clone().unwrap_or_default(),
+            args.additional_folders.clone(),
         ),
         _ => return Err("workspace か folder を指定".into()),
     };
     if cwd.as_os_str().is_empty() || args.prompt.trim().is_empty() {
         return Err("フォルダとメッセージを入力".into());
     }
-    args.prompt = with_sender(std::mem::take(&mut args.prompt), args.from.as_deref());
     if permission == PermissionMode::Supervised {
         require_approvals(supervisor, &provider)?;
     }
@@ -1450,8 +1668,8 @@ fn launch(
     } else {
         Vec::new()
     };
-    let account_profile = if let Some(name) = args.account {
-        (!name.trim().is_empty()).then_some(name)
+    let account_profile = if let Some(name) = args.account.as_ref() {
+        (!name.trim().is_empty()).then(|| name.clone())
     } else if let Some(parent_thread_id) = args.parent_thread_id.as_deref() {
         let meta = event_replay::load_meta(home, parent_thread_id)
             .ok_or("親スレッドが見つかりません")?;
@@ -1462,35 +1680,74 @@ fn launch(
     } else {
         hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
     };
-    let id = hisyocode_core::agent::launch::start_thread(
-        supervisor,
-        home,
-        &provider,
-        StartParams {
-            project,
-            side_session: false,
-            account_profile: account_profile.clone(),
-            cwd,
-            location,
-            additional_folders,
-            model: args.model,
-            effort: args.effort,
-            permission_mode: permission,
-            initial_prompt: None,
-            resume_native_id: None,
-            service_tier: None,
-            fork_from_native_id: None,
-        },
-        args.prompt,
-        args.title.as_deref(),
-        None,
-    )?;
-    Ok(json!({"thread_id":id,"after_seq":0,"account":account_profile}))
+    Ok(tasks::TaskLaunch {
+        provider, account: account_profile, model: args.model.clone(), effort: args.effort.clone(),
+        permission, location, folder: cwd, additional_folders, worktree: false,
+    })
 }
 
 #[cfg(test)]
 pub(crate) fn thread_session(supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>) -> Result<Session, String> {
     session(supervisor, home, id, info).map(|history| history.session)
+}
+
+fn send_to_thread(
+    supervisor: &Supervisor,
+    home: &Path,
+    scope: Scope,
+    thread_id: &ThreadId,
+    prompt: &str,
+    from: Option<&str>,
+    caller_mode: Option<&PermissionMode>,
+) -> Result<u64, String> {
+    if prompt.trim().is_empty() {
+        return Err("メッセージを入力".into());
+    }
+    let prompt = with_sender(prompt.to_owned(), from);
+    let info = live_thread(supervisor, thread_id);
+    let meta = supervisor.start_meta(thread_id);
+    if info.as_ref().is_none_or(|info| info.status.is_exited()) {
+        let saved = session(supervisor, home, thread_id, info.as_ref())?.session;
+        let provider = event_replay::load_meta(home, thread_id.as_str())
+            .map(|meta| ProviderId(meta.agent))
+            .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
+            .ok_or("プロバイダーが見つかりません")?;
+        let saved_mode = visible_thread_permission(home, &saved, Some(thread_id))?;
+        check_send_permission(scope, saved_mode.as_ref(), caller_mode)?;
+        let permission = resumed_permission(scope, saved_mode, caller_mode);
+        if permission == PermissionMode::Supervised { require_approvals(supervisor, &provider)?; }
+        hisyocode_core::dlog::kv("mcp.send_resume", &[
+            ("thread", thread_id.as_str()),
+            ("scope", scope.as_str()),
+            ("mode", &format!("{permission:?}")),
+        ]);
+        let (params, seq) = event_replay::owned_start_params(
+            home,
+            thread_id,
+            &saved,
+            permission,
+            &Default::default(),
+            true,
+        )?;
+        supervisor
+            .resume_owned(&provider, params, thread_id.clone(), seq)
+            .map_err(|e| e.to_string())?;
+    } else if let Some((provider, params, _)) = meta {
+        let target_mode = current_permission(supervisor, home, thread_id, info.as_ref())
+            .unwrap_or(params.permission_mode);
+        check_send_permission(scope, Some(&target_mode), caller_mode)?;
+        if target_mode == PermissionMode::Supervised {
+            require_approvals(supervisor, &provider)?;
+        }
+    }
+    let after = supervisor
+        .events_since(thread_id, 0)
+        .map_err(|e| e.to_string())?
+        .events
+        .last()
+        .map_or(0, |event| event.seq);
+    send_prompt(supervisor, home, thread_id, scope, &prompt, caller_mode)?;
+    Ok(after)
 }
 
 fn send_prompt(
@@ -1687,6 +1944,251 @@ mod project_memory_tests {
         assert_eq!(invoke("delete", Scope::Supervised, Some(reader.as_str()), json!({"id":id}))["isError"], false);
         assert_eq!(read(json!({}))["structuredContent"]["notes"], json!([]));
         assert_eq!(read(json!({"ids":[id]}))["content"][0]["text"], "記憶が見つかりません");
+    }
+}
+
+#[cfg(test)]
+mod project_task_tests {
+    use super::*;
+    use hisyocode_core::agent::{FakeAdapter, FakeRule, FakeScript, ItemKind, ItemPhase, ProjectLaunch};
+    use hisyocode_core::agent_projects::{runner::Runner, AgentProject, ProjectFolder};
+
+    struct Fixture {
+        supervisor: Supervisor,
+        home: tempfile::TempDir,
+        project: AgentProject,
+        coordinator: String,
+    }
+
+    impl Fixture {
+        fn new(folders: bool) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let project_folders = if folders {
+                ["primary", "additional"].into_iter().map(|name| {
+                    let path = home.path().join(name);
+                    std::fs::create_dir(&path).unwrap();
+                    ProjectFolder {
+                        path: path.to_string_lossy().into_owned(),
+                        location: Location::Native,
+                        remote: None,
+                    }
+                }).collect()
+            } else {
+                Vec::new()
+            };
+            let project = agent_projects::create(
+                home.path(), "課題".into(), "目標".into(), String::new(), project_folders,
+            ).unwrap();
+            let mut script = FakeScript::new("native-task");
+            script.provider_id = Some("codex".into());
+            script.rules = [
+                ("/hold", None),
+                ("/one", Some("最初の返答")),
+                ("/two", Some("別の仕事の返答")),
+                ("/next", Some("続きの返答")),
+                ("/closed", Some("閉じている間の返答")),
+            ].into_iter().map(|(text, reply)| {
+                let mut events = vec![AgentEvent::TurnStarted { turn_id: text.into() }];
+                if let Some(reply) = reply {
+                    events.push(AgentEvent::Item {
+                        turn_id: text.into(), item_id: "reply".into(),
+                        kind: ItemKind::AgentMessage, phase: ItemPhase::Completed,
+                        text: reply.into(), exit_code: None, outcome: None,
+                    });
+                    events.push(AgentEvent::TurnCompleted {
+                        turn_id: text.into(), outcome: TurnOutcome::Completed,
+                    });
+                }
+                FakeRule { text: text.into(), events }
+            }).collect();
+            let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+            event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+            let mut fixture = Self { supervisor, home, project, coordinator: String::new() };
+            let (thread, caller) = fixture.member(&fixture.project, true);
+            fixture.supervisor.send(&thread, "/hold").unwrap();
+            fixture.coordinator = caller;
+            fixture
+        }
+
+        fn member(&self, project: &AgentProject, coordinator: bool) -> (ThreadId, String) {
+            let thread = self.supervisor.start(&ProviderId("codex".into()), StartParams {
+                project: Some(ProjectLaunch { id: project.id.to_string(), instructions: None, coordinator }),
+                side_session: false, account_profile: Some("project-account".into()),
+                cwd: self.home.path().to_owned(), location: Location::Native,
+                additional_folders: Vec::new(), model: None, effort: None,
+                permission_mode: PermissionMode::Supervised, initial_prompt: None,
+                resume_native_id: None, service_tier: None, fork_from_native_id: None,
+            }).unwrap();
+            let caller = self.supervisor.mcp_caller(&thread).unwrap();
+            (thread, caller)
+        }
+
+        fn invoke(&self, name: &str, caller: &str, args: Value) -> Result<Value, String> {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":format!("hisyocode_project_{name}"),"arguments":args
+            }});
+            let scope = if name == "status" { Scope::Read } else { Scope::Supervised };
+            let auth = crate::mcp_auth::Authorization::memory();
+            let remote: RemoteCall = Arc::new(|_, _, _, _| panic!("project tool was forwarded"));
+            let (status, value) = rpc(
+                Some(&self.supervisor), self.home.path(), scope, request.to_string().as_bytes(),
+                Some(&remote), crate::mcp_settings::Context {
+                    auth: &auth, sidebar: None, now: std::time::SystemTime::now(),
+                }, None, || true, Some(caller),
+            ).unwrap();
+            assert_eq!(status, 200);
+            let result = &value["result"];
+            if result["isError"] == true {
+                Err(result["content"][0]["text"].as_str().unwrap().to_owned())
+            } else {
+                Ok(result["structuredContent"].clone())
+            }
+        }
+
+        fn call(&self, name: &str, args: Value) -> Value {
+            self.invoke(name, &self.coordinator, args).unwrap()
+        }
+
+        fn board(&self) -> tasks::Board {
+            tasks::load(self.home.path(), &self.project.id).unwrap()
+        }
+
+        fn runner(&self) -> Runner {
+            Runner::start(self.home.path().to_owned(), &self.supervisor, Default::default()).unwrap()
+        }
+
+        fn wait_for(&self, ready: impl Fn(&tasks::Board) -> bool) -> tasks::Board {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let board = self.board();
+                if ready(&board) {
+                    return board;
+                }
+                assert!(Instant::now() < deadline, "project board did not settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn coordinator_starts_sends_and_closes_tasks_through_mcp() {
+        let fixture = Fixture::new(true);
+        let _runner = fixture.runner();
+        let one = fixture.call("task_start", json!({"title":"一件目","prompt":"/one","remote":"other"}));
+        let two = fixture.call("task_start", json!({"title":"二件目","prompt":"/two","account":""}));
+        let board = fixture.wait_for(|board| board.tasks.iter().all(|task| task.reports.len() == 1));
+        assert_eq!(board.tasks.len(), 2);
+        let spec = &board.tasks[0].launch;
+        assert_eq!(spec.folder, PathBuf::from(&fixture.project.folders[0].path));
+        assert_eq!(spec.location, Location::Native);
+        assert_eq!(spec.additional_folders, [fixture.project.folders[1].path.clone()]);
+        assert_eq!(spec.permission, PermissionMode::Supervised);
+        assert_eq!(spec.account.as_deref(), Some("project-account"));
+        assert_eq!(board.tasks[1].launch.account, None);
+        assert_eq!(one["state"], "Open");
+        assert_eq!(two["state"], "Open");
+
+        fixture.call("task_send", json!({"id":one["id"],"prompt":"/next"}));
+        fixture.call("task_close", json!({"id":two["id"]}));
+        let board = fixture.wait_for(|board| board.tasks[0].reports.len() == 2);
+        assert_eq!(board.tasks[0].reports[0].body, "最初の返答");
+        assert_eq!(board.tasks[0].reports[1].body, "続きの返答");
+        assert_eq!(board.tasks[1].state, tasks::TaskState::Closed);
+        assert!(board.tasks[1].reports.is_empty());
+
+        let status = fixture.call("status", json!({}));
+        assert_eq!(status["name"], "課題");
+        assert_eq!(status["goal"], "目標");
+        assert_eq!(status["confirm_tasks"], false);
+        assert_eq!(status["providers"], json!(["codex"]));
+        assert_eq!(status["folders"], json!(fixture.project.folders.iter()
+            .map(|folder| json!({"path":folder.path,"location":folder.location})).collect::<Vec<_>>()));
+        assert_eq!(status["tasks"], json!([
+            {
+                "id":one["id"],"title":"一件目","state":"Open","provider":"codex",
+                "account":"project-account","thread_id":one["thread_id"],"thread_state":"完了",
+                "waiting_approval":false,"waiting_question":false,"last_reply":"続きの返答"
+            },
+            {
+                "id":two["id"],"title":"二件目","state":"Closed","provider":"codex",
+                "account":null,"thread_id":two["thread_id"],"thread_state":"完了",
+                "waiting_approval":false,"waiting_question":false,"last_reply":"別の仕事の返答"
+            }
+        ]));
+    }
+
+    #[test]
+    fn reopening_reports_only_the_new_reply_and_recloses_on_send_failure() {
+        let fixture = Fixture::new(false);
+        let _runner = fixture.runner();
+        let started = fixture.call("task_start", json!({"title":"仕事","prompt":"/one"}));
+        let args = |prompt| json!({"id":started["id"],"prompt":prompt});
+        let board = fixture.wait_for(|board| board.tasks[0].reports.len() == 1);
+        let task = &board.tasks[0];
+        let thread = task.thread.as_ref().unwrap();
+        assert_eq!(task.launch.folder, fixture.home.path());
+        fixture.call("task_close", json!({"id":started["id"]}));
+        fixture.supervisor.send(thread, "/closed").unwrap();
+        let wait_after = |after_seq| wait(
+            &fixture.supervisor, fixture.home.path(),
+            Wait { thread_id: thread.0.clone(), after_seq: Some(after_seq), timeout_ms: Some(5000) },
+            || true,
+        ).unwrap();
+        let closed_reply = wait_after(task.seen);
+        assert_eq!(closed_reply["reason"], "turn_end");
+        let cursor = closed_reply["next_seq"].as_u64().unwrap();
+        fixture.supervisor.stop(thread).unwrap();
+        assert_eq!(wait_after(cursor)["reason"], "exited");
+
+        let error = fixture.invoke("task_send", &fixture.coordinator, args(" ")).unwrap_err();
+        assert_eq!(error, "メッセージを入力");
+        assert_eq!(fixture.board().tasks[0].state, tasks::TaskState::Closed);
+        let resumed = fixture.call("task_send", args("/next"));
+        assert_eq!(resumed["state"], "Open");
+        assert_eq!(resumed["thread_id"], started["thread_id"]);
+        let board = fixture.wait_for(|board| !board.tasks[0].reports.is_empty());
+        assert_eq!(board.tasks[0].state, tasks::TaskState::Open);
+        assert_eq!(board.tasks[0].reports.len(), 1);
+        assert_eq!(board.tasks[0].reports[0].body, "続きの返答");
+    }
+
+    #[test]
+    fn proposals_and_project_boundaries_are_enforced_through_mcp() {
+        let fixture = Fixture::new(false);
+        agent_projects::update(fixture.home.path(), &fixture.project.id, |project| {
+            project.confirm_tasks = true;
+        }).unwrap();
+        let before = fixture.supervisor.list().len();
+        let proposal = fixture.call("task_start", json!({"title":"提案","prompt":"/one"}));
+        assert_eq!(proposal["state"], "Proposed");
+        assert!(proposal.get("thread_id").is_none());
+        assert_eq!(fixture.supervisor.list().len(), before);
+        let status = fixture.call("status", json!({}));
+        assert_eq!(status["confirm_tasks"], true);
+        assert_eq!(status["tasks"][0]["id"], proposal["id"]);
+        assert_eq!(status["tasks"][0]["thread_state"], Value::Null);
+        let send = json!({"id":proposal["id"],"prompt":"/next"});
+        assert_eq!(fixture.invoke("task_send", &fixture.coordinator, send.clone()).unwrap_err(), "まだ始めていません");
+
+        let (_, member) = fixture.member(&fixture.project, false);
+        for (name, args) in [
+            ("status", json!({})),
+            ("task_start", json!({"title":"仕事","prompt":"/one"})),
+            ("task_send", send.clone()),
+            ("task_close", json!({"id":proposal["id"]})),
+        ] {
+            assert_eq!(fixture.invoke(name, &member, args).unwrap_err(), PROJECT_COORDINATOR_CALLER);
+        }
+
+        let other = agent_projects::create(
+            fixture.home.path(), "別の課題".into(), String::new(), String::new(), vec![],
+        ).unwrap();
+        let (_, outsider) = fixture.member(&other, true);
+        assert_eq!(fixture.invoke("status", &outsider, json!({})).unwrap()["tasks"], json!([]));
+        for (name, args) in [("task_send", send), ("task_close", json!({"id":proposal["id"]}))] {
+            assert_eq!(fixture.invoke(name, &outsider, args).unwrap_err(), "仕事が見つかりません");
+        }
+        assert_eq!(fixture.board().tasks[0].state, tasks::TaskState::Proposed);
     }
 }
 

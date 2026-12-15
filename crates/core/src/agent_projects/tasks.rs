@@ -187,11 +187,34 @@ pub fn close(home: &Path, project: &UuidString, id: &UuidString) -> Result<Task,
             .iter_mut()
             .find(|task| &task.id == id)
             .ok_or(TASK_NOT_FOUND)?;
-        if task.state != TaskState::Closed {
+        if task.state != TaskState::Closed || !task.reports.is_empty() {
             task.state = TaskState::Closed;
+            task.reports.clear();
             task.updated_at = crate::storage::now_ms();
         }
         Ok(task.clone())
+    })
+}
+
+pub fn reopen_for_send(
+    supervisor: &Supervisor,
+    home: &Path,
+    project: &UuidString,
+    id: &UuidString,
+) -> Result<(ThreadId, bool), String> {
+    edit_if_changed(home, project, |board| {
+        let task = board.tasks.iter_mut().find(|task| &task.id == id).ok_or(TASK_NOT_FOUND)?;
+        let thread = task.thread.clone().ok_or("まだ始めていません")?;
+        let reopened = task.state == TaskState::Closed;
+        if reopened {
+            task.seen = match supervisor.last_event_seq(&thread) {
+                Some(seq) => seq,
+                None => crate::events::load(home, thread.as_str())?.last().map_or(0, |event| event.seq),
+            };
+            task.state = TaskState::Open;
+            task.updated_at = crate::storage::now_ms();
+        }
+        Ok(((thread, reopened), reopened))
     })
 }
 
