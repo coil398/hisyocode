@@ -146,6 +146,8 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "サンドボックスと承認確認なしで実行" => "Run without sandbox or approval prompts",
         "日本語" => "Japanese",
         "ログイン" => "Sign in",
+        "ログアウト" => "Sign out",
+        "ログアウト中…" => "Signing out…",
         "まとめて更新" => "Update all",
         "確認中…" => "Checking…",
         "再確認" => "Check again",
@@ -1503,6 +1505,9 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
     if message == "指定された会話が見つかりませんでした" {
         return format!("{prefix}The requested conversation could not be found");
     }
+    if message == "ログアウトできませんでした" {
+        return format!("{prefix}Could not sign out");
+    }
     if let Some(model) = message.strip_prefix("モデル「")
         .and_then(|text| text.strip_suffix("」はこのセッションで選べません"))
     {
@@ -1790,6 +1795,9 @@ mod tests {
             ("このプロバイダーにはテキストだけ添えられます", "This provider only accepts text"),
             ("この入力欄にはウィンドウを添えられません", "Windows cannot be attached in this input"),
             ("この環境ではウィンドウを添えられません", "Window capture is unavailable in this environment"),
+            ("ログイン", "Sign in"),
+            ("ログアウト", "Sign out"),
+            ("ログアウト中…", "Signing out…"),
             ("ウィンドウ一覧を取得できませんでした", "Could not list windows"),
             ("ウィンドウの画像を取得できませんでした", "Could not capture the window image"),
             ("ウィンドウのテキストを取得できませんでした", "Could not capture the window text"),
@@ -1820,6 +1828,7 @@ mod tests {
             assert_eq!(ui_label(UiLanguage::En, ja), en);
         }
         for (ja, en) in [
+            ("ログアウトできませんでした", "Could not sign out"),
             ("CSS を適用できませんでした", "Could not apply CSS"),
             ("起動コマンドを停止できませんでした", "Could not stop the launch command"),
             ("アプリ内でプレビューを開けませんでした", "Could not open the preview in the app"),

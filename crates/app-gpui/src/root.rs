@@ -1033,6 +1033,7 @@ impl RootView {
         if self.settings.provider_status_loading > 0 || self.settings.provider_updates.values().any(provider_updates::UpdateRow::pending) { return; }
         self.settings.provider_checked = Some(std::time::Instant::now());
         self.settings.provider_status.clear();
+        self.settings.provider_logout_errors.clear();
         model_catalog::request_refresh(true);
         for remote in self.remotes.iter_mut().filter(|remote| remote.connected()) {
             remote.refresh_models();
@@ -1053,8 +1054,8 @@ impl RootView {
                     continue;
                 }
                 self.settings.provider_status_loading += 1;
-                let index = self.settings.provider_status.len();
                 self.settings.provider_status.push((name, location.clone(), None));
+                let seq = self.settings.next_provider_status_seq();
                 self.settings.request_accounts(name, &location);
                 let location = location.clone();
                 let result = cx.background_executor().spawn(async move {
@@ -1066,7 +1067,7 @@ impl RootView {
                     let place = status.location.clone();
                     let installed = status.version.clone();
                     let _ = this.update(cx, |root, cx| {
-                        root.settings.provider_status[index].2 = Some(status);
+                        root.apply_provider_status_seq(status, seq);
                         cx.notify();
                     });
                     let latest = match installed {
@@ -1113,29 +1114,24 @@ impl RootView {
 
     /// ログイン端末の裏で、導入とログインの状態を見に行く。
     fn poll_provider_auth(&mut self, kind: hisyocode_core::provider_login::ProviderLogin, probe_location: Location, attempts: usize, cx: &mut Context<Self>) {
+        self.poll_provider_auth_target(kind, probe_location, hisyocode_core::provider_status::AuthState::Authenticated, attempts, cx);
+    }
+
+    fn poll_provider_auth_target(&mut self, kind: hisyocode_core::provider_login::ProviderLogin, probe_location: Location, target: hisyocode_core::provider_status::AuthState, attempts: usize, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             for _ in 0..attempts {
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                let Some(seq) = this.update(cx, |root, _| root.settings.next_provider_status_seq()).ok() else { break; };
                 let probe_location = probe_location.clone();
                 let status = cx.background_executor().spawn(async move {
                     hisyocode_core::provider_status::probe(kind, &probe_location)
                 }).await;
-                let authenticated = status.auth == hisyocode_core::provider_status::AuthState::Authenticated;
+                let reached = status.auth == target;
                 let _ = this.update(cx, |root, cx| {
-                    if let Some((_, _, current)) = root.settings.provider_status.iter_mut().find(|(name, location, _)| *name == status.provider && *location == status.location) {
-                        match current {
-                            Some(current) if status.installed != Some(true) || current.installed == Some(true) => {
-                                current.auth = status.auth;
-                                if current.installed == Some(true) {
-                                    current.message = status.message;
-                                }
-                            }
-                            current => *current = Some(status),
-                        }
-                    }
+                    root.apply_provider_status_seq(status, seq);
                     cx.notify();
                 });
-                if authenticated {
+                if reached {
                     model_catalog::request_refresh(true);
                     break;
                 }
@@ -1143,33 +1139,107 @@ impl RootView {
         }).detach();
     }
 
+    fn apply_provider_status_seq(&mut self, status: hisyocode_core::provider_status::ProviderStatus, seq: u64) {
+        let key = provider_updates::terminal_key(&status.provider, &status.location);
+        if self.settings.provider_status_applied_seq.get(&key).is_some_and(|applied| seq < *applied) { return; }
+        self.settings.provider_status_applied_seq.insert(key, seq);
+        if let Some((_, _, current)) = self.settings.provider_status.iter_mut().find(|(name, location, _)| *name == status.provider && *location == status.location) {
+            match current {
+                Some(current) if status.installed == Some(false) => *current = status,
+                Some(current) if status.installed.is_none() => current.auth = status.auth,
+                Some(current) if status.installed == Some(true) && current.installed == Some(true) => {
+                    current.auth = status.auth;
+                    current.message = status.message;
+                    if status.version.is_some() { current.version = status.version; }
+                }
+                current => *current = Some(status),
+            }
+        }
+    }
+
     pub(crate) fn start_provider_login(&mut self, name: &str, location: Location, announce: bool) -> Result<(), String> {
         use hisyocode_core::provider_login;
         let kind = provider_login::from_name(name).ok_or("プロバイダーが分かりません")?;
         let name = name.to_ascii_lowercase();
+        self.start_provider_terminal("login", &name, location, provider_login::login_cmd(kind), announce)
+    }
+
+    fn start_provider_terminal(&mut self, prefix: &str, name: &str, location: Location, cmd: hisyocode_core::provider_login::LoginCmd, announce: bool) -> Result<(), String> {
+        let name = name.to_ascii_lowercase();
+        let prefix = prefix.to_owned();
         let cwd = self.active_cwd();
         self.start_login_worker(move || {
-            let cmd = provider_login::login_cmd(kind);
             let (launch, loc) = match &location {
                 Location::Native => {
-                    if !provider_login::available(&cmd) {
-                        return Err(format!("{} がありません", cmd.official_name));
-                    }
                     let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    (hisyocode_core::agent::location::LaunchSpec {
-                        program: cmd.program, args: cmd.args, cwd: Some(cwd), env: Vec::new(),
-                    }, "native".to_string())
+                    (hisyocode_core::provider_login::native_launch(&cmd, cwd)?, "native".to_string())
                 }
                 Location::Wsl { distro } => {
-                    let cwd = cwd.as_ref().map_or_else(|| "~".into(), |path| path.to_string_lossy());
-                    let spec = provider_login::wsl_launch(distro, &cwd, &cmd)?;
-                    (spec, distro.clone())
+                    let cwd = cwd.as_ref().map_or_else(|| hisyocode_core::agent::location::wsl_home(distro).unwrap_or_else(|_| "/".into()), |path| path.to_string_lossy().into_owned());
+                    (hisyocode_core::provider_login::wsl_launch(distro, &cwd, &cmd)?, distro.clone())
                 }
             };
-            Self::open_login_terminal(
-                format!("login:{name}:{loc}"), cmd.label, launch, &[], announce, false,
-            )
+            Self::open_login_terminal(format!("{prefix}:{name}:{loc}"), cmd.label, launch, &[], announce, false)
         })
+    }
+
+    pub(crate) fn logout_provider_at(&mut self, name: &str, location: Location, cx: &mut Context<Self>) -> Result<(), String> {
+        let kind = hisyocode_core::provider_login::from_name(name).ok_or("プロバイダーが分かりません")?;
+        if hisyocode_core::provider_login::logout_interactive(kind) {
+            let display_name = hisyocode_core::provider_status::providers().find(|(_, provider)| *provider == kind).map(|(display, _)| display).ok_or("プロバイダーが分かりません")?;
+            let key = provider_updates::terminal_key(display_name, &location);
+            self.settings.provider_logout_errors.remove(&key);
+            let cmd = hisyocode_core::provider_login::logout_cmd(kind);
+            self.start_provider_terminal("logout", name, location.clone(), cmd, false)?;
+            if let Some(pending) = &self.pending_login {
+                self.settings.provider_logout_terminals.insert(pending.terminal.id, (kind, location.clone()));
+            }
+            self.poll_provider_auth_target(kind, location, hisyocode_core::provider_status::AuthState::Unauthenticated, 40, cx);
+            return Ok(());
+        }
+        let display_name = hisyocode_core::provider_status::providers().find(|(_, provider)| *provider == kind).map(|(display, _)| display).ok_or("プロバイダーが分かりません")?;
+        let key = provider_updates::terminal_key(display_name, &location);
+        self.settings.provider_logout_errors.remove(&key);
+        *self.settings.provider_logging_out.entry(key.clone()).or_default() += 1;
+        let place = location.clone();
+        cx.spawn(async move |this, cx| {
+            let logout_place = place.clone();
+            let result = cx.background_executor().spawn(async move {
+                hisyocode_core::provider_status::logout(kind, &logout_place)
+            }).await;
+            let seq = this.update(cx, |root, _| root.settings.next_provider_status_seq()).ok();
+            let status = cx.background_executor().spawn(async move {
+                hisyocode_core::provider_status::probe(kind, &place)
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                if let Some(count) = root.settings.provider_logging_out.get_mut(&key) {
+                    *count -= 1;
+                    if *count == 0 { root.settings.provider_logging_out.remove(&key); }
+                }
+                if let Some(seq) = seq { root.apply_provider_status_seq(status, seq); }
+                match result {
+                    Ok(()) => { root.settings.provider_logout_errors.remove(&key); model_catalog::request_refresh(true); }
+                    Err(err) => { root.settings.provider_logout_errors.insert(key, err); }
+                }
+                cx.notify();
+            });
+        }).detach();
+        Ok(())
+    }
+
+    fn drain_provider_logout_reprobes(&mut self, cx: &mut Context<Self>) {
+        let reprobes = std::mem::take(&mut self.settings.provider_logout_reprobes);
+        for (kind, location) in reprobes {
+            let seq = self.settings.next_provider_status_seq();
+            cx.spawn(async move |this, cx| {
+                let status = cx.background_executor().spawn(async move { hisyocode_core::provider_status::probe(kind, &location) }).await;
+                let _ = this.update(cx, |root, cx| {
+                    root.apply_provider_status_seq(status, seq);
+                    model_catalog::request_refresh(true);
+                    cx.notify();
+                });
+            }).detach();
+        }
     }
 
     fn open_login_terminal(
@@ -18797,6 +18867,106 @@ mod tests {
         root.wait_for_terminal_test(|root| root.pending_login.is_none() && !root.login_terminals.contains_key(key));
         assert_eq!(root.active_login_terminal, None);
         assert!(root.last_error.is_none());
+    }
+
+    #[test]
+    fn apply_provider_status_updates_authentication_state() {
+        let mut root = RootView::new();
+        let location = Location::Native;
+        root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::provider_status::ProviderStatus {
+            provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
+            auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        })));
+        root.apply_provider_status_seq(hisyocode_core::provider_status::ProviderStatus {
+            provider: "Claude".into(), location, installed: Some(true), version: Some("1".into()),
+            auth: hisyocode_core::provider_status::AuthState::Unauthenticated, message: "未ログイン".into(),
+        }, 2);
+        assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth, hisyocode_core::provider_status::AuthState::Unauthenticated);
+    }
+
+    #[test]
+    fn apply_provider_status_rejects_older_result() {
+        let mut root = RootView::new();
+        let location = Location::Native;
+        root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::provider_status::ProviderStatus {
+            provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
+            auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        })));
+        let status = |auth| hisyocode_core::provider_status::ProviderStatus {
+            provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
+            auth, message: "状態".into(),
+        };
+        root.apply_provider_status_seq(status(hisyocode_core::provider_status::AuthState::Unauthenticated), 5);
+        root.apply_provider_status_seq(status(hisyocode_core::provider_status::AuthState::Authenticated), 4);
+        assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth, hisyocode_core::provider_status::AuthState::Unauthenticated);
+    }
+
+    #[test]
+    fn apply_provider_status_replaces_confirmed_missing_provider() {
+        let mut root = RootView::new();
+        let location = Location::Native;
+        root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::provider_status::ProviderStatus {
+            provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
+            auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        })));
+        root.apply_provider_status_seq(hisyocode_core::provider_status::ProviderStatus {
+            provider: "Claude".into(), location, installed: Some(false), version: None,
+            auth: hisyocode_core::provider_status::AuthState::Unknown, message: "未導入".into(),
+        }, 1);
+        let status = root.settings.provider_status[0].2.as_ref().unwrap();
+        assert_eq!(status.installed, Some(false));
+        assert_eq!(status.version, None);
+    }
+
+    #[test]
+    fn logout_probe_sequence_is_allocated_after_intervening_refresh() {
+        let mut root = RootView::new();
+        let location = Location::Native;
+        root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::provider_status::ProviderStatus {
+            provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
+            auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        })));
+        let refresh_seq = root.settings.next_provider_status_seq();
+        root.apply_provider_status_seq(hisyocode_core::provider_status::ProviderStatus {
+            provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
+            auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        }, refresh_seq);
+        let logout_probe_seq = root.settings.next_provider_status_seq();
+        root.apply_provider_status_seq(hisyocode_core::provider_status::ProviderStatus {
+            provider: "Claude".into(), location, installed: Some(true), version: Some("1".into()),
+            auth: hisyocode_core::provider_status::AuthState::Unauthenticated, message: "未ログイン".into(),
+        }, logout_probe_seq);
+        assert!(logout_probe_seq > refresh_seq);
+        assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth, hisyocode_core::provider_status::AuthState::Unauthenticated);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn opencode_logout_runs_in_the_owned_terminal(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "HISYOCODE_OPENCODE_LOGOUT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("hisyocode-opencode-logout-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let cli = dir.join("opencode");
+            std::fs::write(&cli, "#!/bin/sh\n[ \"$*\" = 'auth logout' ] || exit 9\nexit 0\n").unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let output = hisyocode_core::sys::cmd(std::env::current_exe().unwrap())
+                .args(["--exact", concat!(module_path!(), "::opencode_logout_runs_in_the_owned_terminal").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::"))])
+                .env(CHILD, "1")
+                .env("HISYOCODE_OPENCODE", &cli)
+                .env("PATH", &dir)
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let (view, cx) = cx.add_window_view(|_, _| RootView::new());
+        view.update(cx, |root, cx| root.logout_provider_at("opencode", Location::Native, cx).unwrap());
+        let key = "logout:opencode:native";
+        view.update(cx, |root, _| root.wait_for_terminal_test(|root| root.pending_login.is_none() && !root.login_terminals.contains_key(key)));
+        view.read_with(cx, |root, _| assert!(root.last_error.is_none()));
     }
 
     use hisyocode_core::session::{
