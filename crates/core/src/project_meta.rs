@@ -152,20 +152,6 @@ pub fn label(meta: Option<&ProjectMeta>, fallback: &str) -> String {
 mod tests {
     use super::*;
 
-    fn tmp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hisyocode-pmeta-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn project_meta_default_permission_round_trips_and_clears() {
         use crate::session::PermissionMode;
@@ -185,7 +171,8 @@ mod tests {
 
     #[test]
     fn writes_name_pin_archive_icon() {
-        let home = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
         let project = home.join("proj");
         fs::create_dir_all(&project).unwrap();
         set_name(&home, &project, "仕事").unwrap();

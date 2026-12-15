@@ -873,23 +873,10 @@ pub fn parse_local_datetime(date: &str, hour: u8, minute: u8) -> Option<u64> {
 mod tests {
     use super::*;
 
-    fn tmp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hisyocode-sched-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn add_due_advance() {
-        let dir = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
         let job = add(&dir, &dir, "a1", 10, 1_000).unwrap();
         assert_eq!(job.next_ms, 1_000 + 10 * 60_000);
         assert!(due(&load(&dir, &dir), 1_000).is_empty());
@@ -1313,7 +1300,8 @@ mod tests {
 
     #[test]
     fn rejects_bad_input() {
-        let dir = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
         assert_eq!(
             add(&dir, &dir, "", 10, 0).unwrap_err(),
             "アクションを入力してください"

@@ -816,8 +816,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolves_a_symlinked_executable_to_its_app_bundle() {
-        let dir = std::env::temp_dir().join(format!("hisyocode-resolve-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let macos = dir.join("x.app/Contents/MacOS");
         fs::create_dir_all(&macos).unwrap();
         fs::write(macos.join("hisyocode"), "").unwrap();
@@ -827,7 +827,6 @@ mod tests {
         assert_eq!(mac_bundle(&link), None);
         let bundle = mac_bundle(&resolve(link)).unwrap();
         assert_eq!(bundle, fs::canonicalize(dir.join("x.app")).unwrap());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// テスト用の署名要件。鍵がなくても仮署名に要件を明示して付けられる。

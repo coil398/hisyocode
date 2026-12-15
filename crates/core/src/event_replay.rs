@@ -3069,7 +3069,8 @@ mod tests {
             TurnItem::AssistantMessage { text: message },
         ] if reasoning == "考えています。" && message == "回答の本文です。"));
 
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         for event in &events {
             append(&base, event).unwrap();
         }
@@ -3146,7 +3147,8 @@ mod tests {
                 kind: ItemKind::FileChange, text: "a.rs".into(), exit_code: None, outcome: None,
             }),
         ];
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         for event in &events {
             append(&base, event).unwrap();
         }
@@ -3241,7 +3243,8 @@ mod tests {
             TurnItem::AssistantMessage { text: a3 },
         ] if u1 == "最初の指示" && a1 == "途中報告" && a2 == "調査完了" && u2 == "割り込み質問" && a3 == "結論"));
 
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         for event in &events {
             append(&base, event).unwrap();
         }
@@ -3306,7 +3309,8 @@ mod tests {
             TurnItem::AssistantMessage { text: second },
         ] if bg == "cargo check" && first == "前半" && cmd == "git status" && second == "後半"));
 
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         for event in &events {
             append(&base, event).unwrap();
         }
@@ -3362,7 +3366,8 @@ mod tests {
             TurnItem::AssistantMessage { text: second },
         ] if first == "前半" && second == "後半"));
 
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         for event in &split_events {
             append(&base, event).unwrap();
         }
@@ -3539,7 +3544,8 @@ mod tests {
 
     #[test]
     fn dead_owned_thread_releases_approval_even_without_exit() {
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let events = [
             ev(1, AgentEvent::TurnStarted { turn_id: "turn".into() }),
             ev(2, AgentEvent::Approval {
@@ -3573,7 +3579,8 @@ mod tests {
 
     #[test]
     fn copied_windows_claude_log_recovers_title_and_merges_legacy_deltas_then_reverts() {
-        let home = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
         let raw = include_str!("../tests/fixtures/claude/windows-owned-stream.jsonl");
         let first: ThreadEvent = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
         let AgentEvent::Started { native_session_id, .. } = &first.event else { panic!() };
@@ -3627,7 +3634,8 @@ mod tests {
         use crate::agent::location::{build_launch, CommandSpec, HostOs};
         use crate::session::PermissionMode;
 
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let id = ThreadId("h-1".into());
         let place = Location::Wsl { distro: "Ubuntu".into() };
         persist(&base, &ev(1, AgentEvent::Started {
@@ -3672,7 +3680,8 @@ mod tests {
 
     #[test]
     fn legacy_codex_location_uses_native_session_id() {
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let id = "h-1";
         let events = [ev(1, AgentEvent::Started {
             native_session_id: "native-id".into(), model: "gpt-6.2-sol".into(),
@@ -3728,7 +3737,8 @@ mod tests {
 
     #[test]
     fn thread_id_is_found_from_the_provider_session_id() {
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let started = |thread: &str, native: &str| ThreadEvent {
             thread_id: ThreadId(thread.into()),
             seq: 1,
@@ -3774,20 +3784,6 @@ mod tests {
     use crate::agent::{ApprovalDecision, ItemKind, ItemOutcome, ItemPhase, ThreadId};
     use std::path::{Path, PathBuf};
 
-    fn tmp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hisyocode-replay-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn goal_replay_updates_and_clears_the_session_and_header() {
         use crate::session::{GoalStatus, ThreadGoal};
@@ -3817,7 +3813,8 @@ mod tests {
 
     #[test]
     fn old_claude_open_command_is_visible_after_windowed_history_restore() {
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let images_dir = tempfile::tempdir().unwrap();
         let id = "h-open-images";
         let meta = ThreadMeta {
@@ -4164,7 +4161,8 @@ mod tests {
 
     #[test]
     fn rebuilds_messages_tools_approvals_and_survives_restart() {
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let meta = ThreadMeta {
             side_session: false,
             account_profile: None,
@@ -4317,7 +4315,8 @@ mod tests {
 
     #[test]
     fn list_sessions_resolves_delegate_parent_thread_to_native_session() {
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let parent = ThreadMeta { side_session: false, account_profile: None, thread_id: "h-parent".into(), agent: "codex".into(), cwd: None, location: None, title: None, native_session_id: Some("parent-native".into()), model: None, parent: None };
         let child = ThreadMeta { side_session: false, account_profile: None, thread_id: "h-child".into(), agent: "codex".into(), cwd: None, location: None, title: None, native_session_id: Some("child-native".into()), model: None, parent: Some("h-parent".into()) };
         save_meta(&base, &parent).unwrap(); save_meta(&base, &child).unwrap();
@@ -4381,7 +4380,8 @@ mod tests {
 
     #[test]
     fn old_completed_command_is_unknown_not_exit_zero() {
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         // 古い履歴と同じ形（終了コードも outcome も無い）をそのまま読む。
         let raw = r#"{"threadId":"h-old","seq":1,"atMs":1001,"event":{"type":"started","native_session_id":"h-old","model":"m"}}
 {"threadId":"h-old","seq":2,"atMs":1002,"event":{"type":"turn_started","turn_id":"t1"}}
@@ -4407,7 +4407,8 @@ mod tests {
 
     #[test]
     fn new_command_events_keep_exit_code_rejection_and_failure() {
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         started(&base, "h-ok");
         append_item(&base, "h-ok", 3, command_item(ItemPhase::Completed, Some(0), None));
         match command_of(&replay(&base, "h-ok").unwrap()) {
@@ -4556,7 +4557,8 @@ mod tests {
 
     #[test]
     fn truncate_before_drops_later_turns() {
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         append(&base, &ev(1, AgentEvent::TurnStarted { turn_id: "t1".into() })).unwrap();
         append(
             &base,
@@ -4655,7 +4657,8 @@ mod tests {
         assert_eq!(done.turns[0].status, TurnStatus::Running);
         assert!(done.pending_approvals.is_empty());
 
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         for event in &events {
             append(&base, event).unwrap();
         }
@@ -4752,7 +4755,8 @@ mod tests {
                 && second == Path::new("/tmp/steer.png")
         ));
 
-        let base = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         for event in &events { append(&base, event).unwrap(); }
         let mut history = History::new(&base, "h-1");
         history.refresh().unwrap();

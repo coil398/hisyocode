@@ -72,23 +72,14 @@ mod tests {
 
     #[test]
     fn save_load_and_reset() {
-        let home = std::env::temp_dir().join(format!(
-            "hisyocode-kbind-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&home);
-        fs::create_dir_all(&home).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
         let mut keys = UserKeys::default();
         keys.unassign.push("ctrl-k".into());
-        save(&home, &keys).unwrap();
-        assert_eq!(load(&home).unassign, vec!["ctrl-k".to_string()]);
-        reset(&home).unwrap();
-        assert!(load(&home).unassign.is_empty());
-        let _ = fs::remove_dir_all(&home);
+        save(home, &keys).unwrap();
+        assert_eq!(load(home).unassign, vec!["ctrl-k".to_string()]);
+        reset(home).unwrap();
+        assert!(load(home).unassign.is_empty());
     }
 
     #[test]

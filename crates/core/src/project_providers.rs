@@ -62,23 +62,10 @@ fn path(base: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "hisyocode-pp-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
     #[test]
     fn default_is_enabled_and_persists() {
-        let dir = tmp("store");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
         let mut store = ProjectProviders::default();
         assert!(store.is_enabled("docs", "claude"));
         store.set("docs", "claude", false);

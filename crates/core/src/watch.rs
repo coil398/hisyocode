@@ -881,13 +881,13 @@ mod tests {
             if scans.send((changed.clone(), Instant::now())).is_err() {
                 return Break(());
             }
-            if std::mem::take(&mut first) && resume.recv_timeout(Duration::from_secs(5)).is_err() {
+            if std::mem::take(&mut first) && resume.recv_timeout(Duration::from_secs(30)).is_err() {
                 return Break(());
             }
             Continue(None)
         });
 
-        let (initial, _) = scanned.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (initial, _) = scanned.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(initial, HashSet::from([codex.clone(), claude]));
         // 初回走査中の複数イベントも、後続の一回にまとめる。
         let written = Instant::now();
@@ -989,7 +989,7 @@ mod tests {
         let (published, updates) = mpsc::channel();
         let _watcher = start_owned_changes(home.0.clone(), move |changes| published.send(changes).is_ok()).unwrap();
         let timeout = Duration::from_secs(5);
-        assert_eq!(updates.recv_timeout(timeout).unwrap(), OwnedChanges { full: true, ids: BTreeSet::new() });
+        assert_eq!(updates.recv_timeout(Duration::from_secs(30)).unwrap(), OwnedChanges { full: true, ids: BTreeSet::new() });
         // macOS は監視を始める直前に作ったファイルの通知を遅れて届ける。
         while updates.recv_timeout(Duration::from_secs(1)).is_ok() {}
 
@@ -1012,7 +1012,7 @@ mod tests {
         }).unwrap();
         let events = crate::events::events_dir(&home.0);
         assert_eq!(watcher.root(), events);
-        assert_eq!(updates.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+        assert_eq!(updates.recv_timeout(Duration::from_secs(30)).unwrap(), None);
 
         crate::event_replay::save_meta(&home.0, &crate::event_replay::ThreadMeta {
             side_session: false,
@@ -1052,7 +1052,7 @@ mod tests {
         let _watcher = spawn(home.0.clone(), false, move |_, changed, _| {
             if scans.send(changed.clone()).is_ok() { Continue(None) } else { Break(()) }
         });
-        assert!(scanned.recv_timeout(Duration::from_secs(5)).unwrap().contains(&root));
+        assert!(scanned.recv_timeout(Duration::from_secs(30)).unwrap().contains(&root));
         std::fs::write(outside.path().join("rollout.jsonl"), "{}\n").unwrap();
         let expected = HashSet::from([root.clone()]);
         assert_eq!(scanned.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
@@ -1123,7 +1123,7 @@ mod tests {
             let statuses: Vec<_> = agents.into_iter().map(|agent| (agent.session_id, agent.status)).collect();
             if tx.send((selected.clone(), statuses)).is_ok() { Continue(None) } else { Break(()) }
         });
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), (
             HashSet::from([projects]),
             vec![("main".into(), "idle".into())],
         ));

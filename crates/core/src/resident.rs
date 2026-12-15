@@ -454,20 +454,6 @@ mod tests {
         }
     }
 
-    fn tmp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hisyocode-resident-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn systemd_unit_has_exec_restart_and_user_target() {
         let text = render_systemd(&spec());
@@ -536,7 +522,8 @@ mod tests {
     fn install_writes_files_without_applying_and_remove_clears() {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let home = tmp();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
         let prev = std::env::var_os("HISYOCODE_RESIDENT_APPLY");
         unsafe { std::env::set_var("HISYOCODE_RESIDENT_APPLY", "0") };
         assert!(!apply_enabled());
