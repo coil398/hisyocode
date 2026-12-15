@@ -41,9 +41,11 @@ struct Change {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GrantScopeChange {
+struct GrantChange {
     grant_id: String,
-    scope: Scope,
+    scope: Option<Scope>,
+    #[serde(default)]
+    revoke: bool,
 }
 
 fn workspace(home: &Path, id: Option<u64>) -> Result<Option<(PathBuf, String)>, String> {
@@ -191,19 +193,27 @@ pub(crate) fn call(
             if change.workspace.is_some() {
                 return Err("この設定にフォルダーは指定できません".into());
             }
-            let update: GrantScopeChange =
-                serde_json::from_value(change.value).map_err(invalid)?;
+            let update: GrantChange = serde_json::from_value(change.value).map_err(invalid)?;
             if !active() {
                 return Err("権限がありません".into());
             }
-            if !context.auth.set_grant_scope(&update.grant_id, update.scope, SystemTime::now())
-                .map_err(|_| "接続の権限を保存できませんでした".to_owned())?
-            {
-                return Err("接続が見つかりません".into());
-            }
-            return Ok(json!({"workspace":null,"setting":{"id":"mcp","value":{
-                "grant_id":update.grant_id,"scope":update.scope.as_str()
-            }},"saved":true}));
+            let value = match (update.scope, update.revoke) {
+                (Some(scope), false) => {
+                    if !context.auth.set_grant_scope(&update.grant_id, scope, SystemTime::now())
+                        .map_err(|_| "接続の権限を保存できませんでした".to_owned())?
+                    {
+                        return Err("接続が見つかりません".into());
+                    }
+                    json!({"grant_id":update.grant_id,"scope":scope.as_str()})
+                }
+                (None, true) => {
+                    context.auth.revoke(&update.grant_id)
+                        .map_err(|_| "接続を取り消せませんでした".to_owned())?;
+                    json!({"grant_id":update.grant_id,"revoked":true})
+                }
+                _ => return Err("権限の変更か接続の取り消しを指定してください".into()),
+            };
+            return Ok(json!({"workspace":null,"setting":{"id":"mcp","value":value},"saved":true}));
         }
         (
             Query {

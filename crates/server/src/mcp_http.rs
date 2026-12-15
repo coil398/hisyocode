@@ -1474,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn full_access_can_change_only_the_selected_mcp_connection_scope() {
+    fn full_access_can_manage_only_the_selected_mcp_connection() {
         let _home = crate::backend::IsolatedHome::new();
         let home = hisyocode_core::sys::home_dir();
         let client = Client::start(Authorization::persisted(&home), FakeScript::new("native"));
@@ -1495,9 +1495,14 @@ mod tests {
         let grant_id = inventory.as_array().unwrap().iter()
             .find(|row| row["name"] == "operator").unwrap()["grant_id"].as_str().unwrap();
         let patch = |scope| json!({"id":"mcp","value":{"grant_id":grant_id,"scope":scope}});
+        let revoke = json!({"id":"mcp","value":{"grant_id":grant_id,"revoke":true}});
         for token in [&reader, &operator] {
             assert_eq!(rpc(token, "hisyocode_settings_set", patch("full"))["isError"], true);
+            assert_eq!(rpc(token, "hisyocode_settings_set", revoke.clone())["isError"], true);
         }
+        assert_eq!(rpc(&owner, "hisyocode_settings_set", json!({"id":"mcp","value":{
+            "grant_id":grant_id,"scope":"full","revoke":true
+        }}))["isError"], true);
         assert_eq!(rpc(&owner, "hisyocode_settings_set", json!({"id":"mcp","value":{
             "grant_id":"missing","scope":"full"
         }}))["isError"], true);
@@ -1509,6 +1514,10 @@ mod tests {
         let result = rpc(&owner, "hisyocode_settings_set", patch("supervised"));
         assert_eq!(result["isError"], false);
         assert_eq!(rpc(&operator, "hisyocode_settings_set", patch("full"))["isError"], true);
+        let removed = rpc(&owner, "hisyocode_settings_set", revoke);
+        assert_eq!(removed["structuredContent"]["setting"]["value"]["revoked"], true);
+        client.rpc(&operator, json!({"jsonrpc":"2.0","id":32,"method":"tools/list"})).ok(401);
+        assert!(!connections(&owner).as_array().unwrap().iter().any(|row| row["grant_id"] == grant_id));
         assert!(connections(&owner).as_array().unwrap().iter().any(|row| {
             row["name"] == "reader" && row["scope"] == "read"
         }));
