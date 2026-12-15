@@ -12,6 +12,8 @@ use crate::session::Timestamp;
 use crate::threads::ThreadKey;
 use crate::work_split::UuidString;
 
+pub mod memory;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProject {
     pub id: UuidString,
@@ -41,6 +43,8 @@ pub struct Member {
 pub struct Delivered {
     pub project: UuidString,
     pub revision: u64,
+    #[serde(default)]
+    pub memory: u64,
 }
 
 impl From<&AgentProject> for Delivered {
@@ -48,6 +52,7 @@ impl From<&AgentProject> for Delivered {
         Self {
             project: project.id.clone(),
             revision: project.revision,
+            memory: 0,
         }
     }
 }
@@ -264,7 +269,7 @@ fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), Strin
 }
 
 pub fn instructions_text(project: &AgentProject) -> String {
-    [
+    let project_text = [
         ("プロジェクト", &project.name),
         ("目的", &project.goal),
         ("指示", &project.instructions),
@@ -273,7 +278,10 @@ pub fn instructions_text(project: &AgentProject) -> String {
     .filter(|(_, text)| !text.trim().is_empty())
     .map(|(label, text)| format!("# {label}\n{text}"))
     .collect::<Vec<_>>()
-    .join("\n\n")
+    .join("\n\n");
+    format!(
+        "hisyocode のプロジェクトの指示です。このスレッドのこれから先のすべての依頼に適用してください。\n後の依頼に <hisyocode_project> が付いていたら、そこに書かれた内容が利用者の最新の指示です。プロジェクトの指示が書き直されていたら、開始時のものを含む以前の指示はすべて無効になり、最新のものだけに従ってください。\n\n{project_text}"
+    )
 }
 
 pub fn wrap_prompt(body: &str, user_text: &str) -> String {

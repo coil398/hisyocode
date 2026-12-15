@@ -9,10 +9,12 @@ use hisyocode_core::{
         location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
         ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
     },
+    agent_projects::{self, memory},
     app_control::{self, Action},
     event_replay::{self, ThreadMeta},
     session::{PermissionMode, Session},
     threads::ThreadKey,
+    work_split::UuidString,
     workspaces::Workspaces,
 };
 use serde::{de::DeserializeOwned, Deserialize};
@@ -23,6 +25,7 @@ use crate::mcp_auth::Scope;
 pub const VERSION: &str = "2025-11-25";
 const CURRENT: &str = "2026-07-28";
 const VERSIONS: [&str; 4] = [CURRENT, VERSION, "2025-06-18", "2025-03-26"];
+const PROJECT_MEMORY_CALLER: &str = "プロジェクトに入っているスレッドから使ってください";
 pub type RemoteCall = Arc<dyn Fn(&str, Scope, &str, Value) -> Result<Value, String> + Send + Sync>;
 pub fn supports_version(version: &str) -> bool {
     VERSIONS.contains(&version)
@@ -70,6 +73,21 @@ const TOOLS: &[Tool] = &[
         name: "thread_read",
         description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。pinned と archived も返す。",
         scope: Scope::Read,
+    },
+    Tool {
+        name: "project_memory_read",
+        description: "同じプロジェクトの記憶を読む。ids を省略すると見出しを一覧する。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "project_memory_save",
+        description: "同じプロジェクトに記憶を保存する。id があれば上書きする。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "project_memory_delete",
+        description: "同じプロジェクトの記憶を削除する。",
+        scope: Scope::Supervised,
     },
     Tool {
         name: "thread_launch",
@@ -208,10 +226,20 @@ fn call_app(
 
 fn schema(name: &str) -> Value {
     let thread = json!({"type":"string", "description":"thread_list / thread_launch の thread_id"});
+    let note = json!({"type":"string","description":"project_memory_read の id"});
     let limit = json!({"type":"integer","minimum":1,"maximum":200});
     const PERMISSION_MODES: [&str; 5] = ["supervised", "auto_edits", "auto_review", "auto", "full_access"];
     let from = json!({"type":"string","description":"送り主の名前。受け手に依頼の送り主として伝わる"});
     let (properties, required) = match name {
+        "project_memory_read" => (json!({
+            "ids":{"type":"array","items":{"type":"string"},"description":"本文を読む記憶の ID"}
+        }), &[][..]),
+        "project_memory_save" => (json!({
+            "id":note,
+            "title":{"type":"string","description":"1 行の見出し"},
+            "body":{"type":"string","description":"記憶の本文"}
+        }), &["title", "body"][..]),
+        "project_memory_delete" => (json!({"id":note}), &["id"][..]),
         "app_observe" => (json!({
             "id":{"type":"integer","minimum":1}, "pid":{"type":"integer","minimum":1}
         }), &["id", "pid"][..]),
@@ -482,6 +510,8 @@ pub(crate) fn rpc(
                 browser_call(home, tool.name, args, &active)
             } else if let Some(supervisor) = supervisor {
                 call_external(supervisor, home, scope, tool.name, args, remotes, active, caller, settings.sidebar)
+            } else if tool.name.starts_with("project_memory_") {
+                Err(PROJECT_MEMORY_CALLER.into())
             } else {
                 Err("スレッドに接続できません".into())
             };
@@ -738,6 +768,9 @@ fn call_external(
     caller: Option<&str>,
     sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
+    if name.starts_with("project_memory_") {
+        return call(supervisor, home, scope, name, args, active, caller);
+    }
     let explicit_remote = args["remote"].as_str().map(str::to_owned);
     let remote_thread = args["thread_id"]
         .as_str()
@@ -850,6 +883,9 @@ fn call(
     caller: Option<&str>,
 ) -> Result<Value, String> {
     match name {
+        "project_memory_read" | "project_memory_save" | "project_memory_delete" => {
+            call_project_memory(supervisor, home, name, args, caller)
+        }
         "workspace_list" => Ok(json!({"workspaces": Workspaces::load(home)?.workspaces})),
         "thread_list" => list(supervisor, home, parse(args)?),
         "thread_read" => read(supervisor, home, parse(args)?),
@@ -1099,6 +1135,87 @@ fn display_status(info: &ThreadInfo) -> SessionStatus {
     } else {
         info.status
     }
+}
+
+fn call_project_memory(
+    supervisor: &Supervisor,
+    home: &Path,
+    name: &str,
+    args: Value,
+    caller: Option<&str>,
+) -> Result<Value, String> {
+    let (thread, _) = caller
+        .and_then(|key| supervisor.thread_for_mcp_caller(key))
+        .ok_or(PROJECT_MEMORY_CALLER)?;
+    let (provider, _, _) = supervisor.start_meta(&thread).ok_or(PROJECT_MEMORY_CALLER)?;
+    let source = ThreadKey::for_runtime(provider.as_str(), &thread.0);
+    let project = agent_projects::project_of(home, &source)?.ok_or(PROJECT_MEMORY_CALLER)?;
+    agent_projects::load(home, &project)?.ok_or(PROJECT_MEMORY_CALLER)?;
+
+    let result = match name {
+        "project_memory_read" => {
+            #[derive(Deserialize)]
+            struct ReadMemory {
+                ids: Option<Vec<UuidString>>,
+            }
+            let ReadMemory { ids } = parse(args)?;
+            let memory = memory::load(home, &project)?;
+            let row = |note: &memory::Note| {
+                let mut row = json!({
+                    "id": note.id,
+                    "title": note.title,
+                    "thread_id": note.source.as_ref().and_then(|key| key.0.split_once('/').map(|(_, id)| id)),
+                    "updated_at": note.updated_at,
+                });
+                if ids.is_some() {
+                    row["body"] = json!(note.body);
+                }
+                row
+            };
+            let notes = if let Some(ids) = &ids {
+                ids.iter()
+                    .map(|id| {
+                        memory.notes.iter().find(|note| &note.id == id)
+                            .map(&row).ok_or("記憶が見つかりません")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                memory.notes.iter().map(row).collect()
+            };
+            hisyocode_core::dlog::kv("mcp.project_memory_read", &[
+                ("project", &project.to_string()), ("thread", &thread.0), ("count", &notes.len().to_string()),
+            ]);
+            json!({"notes": notes})
+        }
+        "project_memory_save" => {
+            #[derive(Deserialize)]
+            struct SaveMemory {
+                id: Option<UuidString>,
+                title: String,
+                body: String,
+            }
+            let SaveMemory { id, title, body } = parse(args)?;
+            let id = memory::save(home, &project, id, title, body, Some(source))?;
+            hisyocode_core::dlog::kv("mcp.project_memory_save", &[
+                ("project", &project.to_string()), ("thread", &thread.0), ("note", &id.to_string()),
+            ]);
+            json!({"id": id})
+        }
+        "project_memory_delete" => {
+            #[derive(Deserialize)]
+            struct DeleteMemory {
+                id: UuidString,
+            }
+            let DeleteMemory { id } = parse(args)?;
+            memory::delete(home, &project, &id)?;
+            hisyocode_core::dlog::kv("mcp.project_memory_delete", &[
+                ("project", &project.to_string()), ("thread", &thread.0), ("note", &id.to_string()),
+            ]);
+            json!({"id": id})
+        }
+        _ => unreachable!(),
+    };
+    Ok(result)
 }
 
 fn live_thread(supervisor: &Supervisor, id: &ThreadId) -> Option<ThreadInfo> {
@@ -1546,6 +1663,90 @@ fn restore_permission_on_send<'a>(
         Scope::Supervised => **mode == PermissionMode::Supervised || Some(*mode) == caller,
         Scope::Read => false,
     })
+}
+
+#[cfg(test)]
+mod project_memory_tests {
+    use super::*;
+    use hisyocode_core::agent::{FakeAdapter, FakeScript};
+
+    #[test]
+    fn claude_and_codex_share_memory_only_inside_their_project() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let adapter = |provider: &str| {
+            let mut script = FakeScript::new(provider);
+            script.provider_id = Some(provider.into());
+            Arc::new(FakeAdapter::new(script))
+        };
+        let supervisor = Supervisor::new(vec![adapter("claude"), adapter("codex")]);
+        event_replay::persist_supervised(home.to_owned(), &supervisor);
+        let project = agent_projects::create(home, "課題".into(), String::new(), String::new(), vec![]).unwrap();
+        let start = |provider: &str, member: bool| {
+            let id = supervisor.start(&ProviderId(provider.into()), StartParams {
+                project: member.then(|| hisyocode_core::agent::ProjectLaunch { id: project.id.to_string(), instructions: None }),
+                side_session: false, account_profile: None, cwd: home.to_owned(), location: Location::Native,
+                additional_folders: Vec::new(), model: None, effort: None,
+                permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+                service_tier: None, fork_from_native_id: None,
+            }).unwrap();
+            let caller = supervisor.mcp_caller(&id).unwrap();
+            (id, caller)
+        };
+        let (claude, author) = start("claude", true);
+        let (_, reader) = start("codex", true);
+        let (_, outsider) = start("codex", false);
+        let auth = crate::mcp_auth::Authorization::memory();
+        let remote: RemoteCall = Arc::new(|_, _, _, _| panic!("project memory was forwarded"));
+        let invoke = |name: &str, scope, caller, args: Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":format!("hisyocode_project_memory_{name}"),"arguments":args
+            }});
+            let (status, value) = rpc(Some(&supervisor), home, scope, request.to_string().as_bytes(),
+                Some(&remote), crate::mcp_settings::Context {auth: &auth, sidebar: None}, None, || true, caller).unwrap();
+            assert_eq!(status, 200);
+            value["result"].clone()
+        };
+        let read = |args| invoke("read", Scope::Read, Some(reader.as_str()), args);
+        assert_eq!(read(json!({}))["structuredContent"]["notes"], json!([]));
+        let saved = invoke("save", Scope::Supervised, Some(author.as_str()), json!({
+            "title":"  決定\r\n理由  ", "body":"今後のスレッドへの決定", "remote":"another-pc"
+        }));
+        assert_eq!(saved["isError"], false, "{saved}");
+        let id = &saved["structuredContent"]["id"];
+        let listed = &read(json!({}))["structuredContent"]["notes"][0];
+        assert_eq!(listed["id"], *id);
+        assert_eq!(listed["title"], "決定 理由");
+        assert!(listed.get("body").is_none());
+        let detail = &read(json!({"ids":[id]}))["structuredContent"]["notes"][0];
+        assert_eq!(detail["body"], "今後のスレッドへの決定");
+        assert_eq!(detail["thread_id"], json!(claude));
+        assert!(detail["updated_at"].is_u64());
+
+        for caller in [Some(outsider.as_str()), None] {
+            let denied = invoke("read", Scope::Read, caller, json!({"ids":[id]}));
+            assert_eq!(denied["isError"], true);
+            assert_eq!(denied["content"][0]["text"], PROJECT_MEMORY_CALLER);
+        }
+        let no_change = invoke("save", Scope::Supervised, Some(reader.as_str()), json!({
+            "id":id, "title":"決定 理由", "body":"今後のスレッドへの決定"
+        }));
+        assert_eq!(no_change["structuredContent"]["id"], *id);
+        assert_eq!(memory::load(home, &project.id).unwrap().revision, 1);
+        assert_eq!(read(json!({"ids":[id]}))["structuredContent"]["notes"][0]["thread_id"], json!(claude));
+
+        let updated = invoke("save", Scope::Supervised, Some(reader.as_str()), json!({
+            "id":id, "title":"決定 理由", "body":"更新した決定"
+        }));
+        assert_eq!(updated["structuredContent"]["id"], *id);
+        assert_eq!(memory::load(home, &project.id).unwrap().revision, 2);
+        assert_eq!(read(json!({"ids":[id]}))["structuredContent"]["notes"][0]["body"], "更新した決定");
+
+        assert_eq!(invoke("delete", Scope::Read, Some(reader.as_str()), json!({"id":id}))["isError"], true);
+        assert_eq!(invoke("delete", Scope::Supervised, Some(reader.as_str()), json!({"id":id}))["isError"], false);
+        assert_eq!(read(json!({}))["structuredContent"]["notes"], json!([]));
+        assert_eq!(read(json!({"ids":[id]}))["content"][0]["text"], "記憶が見つかりません");
+    }
 }
 
 #[cfg(test)]

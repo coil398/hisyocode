@@ -19,7 +19,7 @@ use super::{
     RateLimitSnapshot, RateWindow, SessionStatus, SlashCommand,
     StartParams, ThreadEvent, ThreadId, UsageState, EVENT_RING,
 };
-use crate::agent_projects::{self, Delivered, Member};
+use crate::agent_projects::{self, Delivered, Member, memory};
 use crate::provider_login::{self, ProviderLogin};
 use crate::session::{PermissionMode, Timestamp};
 use crate::threads::ThreadKey;
@@ -544,7 +544,7 @@ impl Supervisor {
     pub fn send(&self, thread_id: &ThreadId, text: &str) -> Result<(), AgentError> {
         let (provider, live) = self.running_with_provider(thread_id)?;
         let delivery = self.project_delivery(thread_id, &provider, text);
-        live.send(delivery.as_ref().map_or(text, |delivery| delivery.prompt.as_str()))?;
+        live.send(delivery.as_ref().and_then(|delivery| delivery.prompt.as_deref()).unwrap_or(text))?;
         if let Some(delivery) = delivery {
             delivery.commit();
         }
@@ -574,13 +574,15 @@ impl Supervisor {
             super::PromptPart::Text(text) => Some((index, text)),
             _ => None,
         }).and_then(|(index, text)| self.project_delivery(thread_id, &provider, text).map(|delivery| (index, delivery)));
-        if let Some((index, delivery)) = delivery {
+        if let Some((index, Some(prompt))) = delivery.as_ref().map(|(index, delivery)| (*index, delivery.prompt.as_ref())) {
             let mut wrapped = parts.to_vec();
-            wrapped[index] = super::PromptPart::Text(delivery.prompt.clone());
+            wrapped[index] = super::PromptPart::Text(prompt.clone());
             live.send_prompt_with_options(&wrapped, options)?;
-            delivery.commit();
         } else {
             live.send_prompt_with_options(parts, options)?;
+        }
+        if let Some((_, delivery)) = delivery {
+            delivery.commit();
         }
         if let Some(text) = parts.iter().find_map(|part| match part {
             super::prompt::PromptPart::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
@@ -615,18 +617,27 @@ impl Supervisor {
             Some(id) => project_result("agent_projects.send", agent_projects::load(&home, &id))?,
             None => None,
         };
-        let delivered = project.as_ref().map(Delivered::from);
-        if member.delivered == delivered {
-            return None;
-        }
-        let body = match project {
-            Some(project) => format!(
-                "現在のプロジェクト情報です。以前のプロジェクト指示より、以下を優先してください。\n\n{}",
-                agent_projects::instructions_text(&project),
-            ),
-            None => "このプロジェクトから外れました。以前のプロジェクトの指示には従わなくてかまいません。".into(),
+        let (body, delivered) = match project {
+            Some(project) => {
+                let memory = project_result("agent_projects.memory", memory::load(&home, &project.id))?;
+                let delivered = Delivered { memory: memory.revision, ..Delivered::from(&project) };
+                let body = match member.delivered {
+                    Some(previous) if previous == delivered => return None,
+                    Some(previous) if previous.project == delivered.project && previous.revision == delivered.revision => {
+                        memory::updates(&memory, previous.memory, &key)
+                    }
+                    _ => Some(format!(
+                        "プロジェクトの指示が変わりました。以下が最新です。\n\n{}",
+                        memory::instructions(&project, &memory),
+                    )),
+                };
+                (body, Some(delivered))
+            }
+            None if member.delivered.is_none() => return None,
+            None => (Some("このプロジェクトから外れました。以前のプロジェクトの指示には従わなくてかまいません。".into()), None),
         };
-        Some(ProjectDelivery { home, key, prompt: agent_projects::wrap_prompt(&body, text), delivered })
+        let prompt = body.map(|body| agent_projects::wrap_prompt(&body, text));
+        Some(ProjectDelivery { home, key, prompt, delivered })
     }
 
     pub fn send_prompt_resuming_delegated(
@@ -943,7 +954,7 @@ impl Supervisor {
 
     /// 同じスレッドで新しいプロバイダセッションを始める。ログファイルは消さない。
     pub fn clear(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
-        let (provider, mut params, previous, old_live, home) = {
+        let (provider, mut params, previous, old_live, mcp_caller, home) = {
             let guard = self.lock();
             if guard.closed {
                 return Err(AgentError::Rejected {
@@ -964,7 +975,7 @@ impl Supervisor {
             params.resume_native_id = None;
             params.fork_from_native_id = None;
             let old_live = Arc::clone(&session.live);
-            (provider, params, session.native_session_id.clone(), old_live, guard.history_home.clone())
+            (provider, params, session.native_session_id.clone(), old_live, session.mcp_caller.clone(), guard.history_home.clone())
         };
         old_live.stop()?;
         let old_pump = self.lock().sessions.iter_mut()
@@ -988,8 +999,8 @@ impl Supervisor {
         let (tx, rx) = mpsc::channel();
         let location = params.location.clone();
         let stored = params.clone();
-        let live: Arc<dyn Live> = Arc::from(reg.adapter.start(params, tx)
-            .map_err(|error| error.for_launch(&reg.id, &stored))?);
+        let started = crate::mcp_selection::with_mcp_caller(&mcp_caller, || reg.adapter.start(params, tx));
+        let live: Arc<dyn Live> = Arc::from(started.map_err(|error| error.for_launch(&reg.id, &stored))?);
         {
             let mut guard = self.lock();
             if guard.closed {
@@ -1681,16 +1692,22 @@ fn prepare_project(
 ) -> Option<Delivered> {
     params.project = project.as_ref().map(|id| super::ProjectLaunch { id: id.to_string(), instructions: None });
     let project = project_result("agent_projects.load", agent_projects::load(home, &project?))??;
+    let initial_prompt = if !native && fresh {
+        Some(params.initial_prompt.as_mut().filter(|prompt| !prompt.starts_with('/'))?)
+    } else {
+        None
+    };
+    let memory = project_result("agent_projects.memory", memory::load(home, &project.id))?;
+    let instructions = memory::instructions(&project, &memory);
     if native {
         params.project = Some(super::ProjectLaunch {
             id: project.id.to_string(),
-            instructions: Some(agent_projects::instructions_text(&project)),
+            instructions: Some(instructions),
         });
-    } else if fresh {
-        let prompt = params.initial_prompt.as_mut().filter(|prompt| !prompt.starts_with('/'))?;
-        *prompt = agent_projects::wrap_prompt(&agent_projects::instructions_text(&project), prompt);
+    } else if let Some(prompt) = initial_prompt {
+        *prompt = agent_projects::wrap_prompt(&instructions, prompt);
     }
-    fresh.then(|| Delivered::from(&project))
+    fresh.then_some(Delivered { memory: memory.revision, ..Delivered::from(&project) })
 }
 
 fn prepare_replacement_project<'a>(
@@ -1712,7 +1729,7 @@ fn prepare_replacement_project<'a>(
 struct ProjectDelivery {
     home: std::path::PathBuf,
     key: ThreadKey,
-    prompt: String,
+    prompt: Option<String>,
     delivered: Option<Delivered>,
 }
 
@@ -1938,6 +1955,62 @@ mod tests {
     }
 
     #[test]
+    fn prepare_project_delivers_memory_instructions_when_resuming() {
+        let home = tempfile::tempdir().unwrap();
+        let project = agent_projects::create(home.path(), "課題".into(), String::new(), "指示".into(), vec![]).unwrap();
+        let note = memory::save(home.path(), &project.id, None, "再開時の記憶".into(), "本文".into(), None).unwrap();
+        let mut params = params();
+
+        assert_eq!(prepare_project(home.path(), &mut params, Some(project.id), true, false), None);
+        let instructions = params.project.unwrap().instructions.unwrap();
+        assert!(instructions.contains("# 記憶\n"));
+        assert!(instructions.contains(&format!("- 再開時の記憶 (id: {note})")));
+    }
+
+    struct McpCallerAdapter {
+        inner: FakeAdapter,
+        tokens: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Adapter for McpCallerAdapter {
+        fn id(&self) -> ProviderId { self.inner.id() }
+        fn capabilities(&self) -> Capabilities { self.inner.capabilities() }
+        fn probe(&self) -> Availability { self.inner.probe() }
+        fn start(&self, params: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+            self.tokens.lock().unwrap().push(
+                crate::mcp_selection::agent_endpoint(&params).unwrap().token,
+            );
+            self.inner.start(params, events)
+        }
+    }
+
+    #[test]
+    fn clear_restarts_with_the_same_mcp_caller() {
+        crate::mcp_selection::set_hisyocode_endpoint(Some(crate::mcp_selection::Endpoint {
+            url: "http://127.0.0.1:17475/mcp".into(),
+            supervised_token: "hym_fixture".into(),
+            full_token: "hym_full_fixture".into(),
+        }));
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(McpCallerAdapter {
+            inner: FakeAdapter::new(FakeScript::new("native-1")),
+            tokens: Arc::clone(&tokens),
+        });
+        let sup = Supervisor::new(vec![adapter]);
+        let id = sup.start(&provider(), params()).unwrap();
+        let caller = sup.mcp_caller(&id).unwrap();
+
+        sup.clear(&id).unwrap();
+
+        assert_eq!(
+            *tokens.lock().unwrap(),
+            [format!("hym_fixture.{caller}"), format!("hym_fixture.{caller}")],
+        );
+        sup.shutdown();
+        crate::mcp_selection::set_hisyocode_endpoint(None);
+    }
+
+    #[test]
     fn project_updates_are_delivered_once_and_user_history_keeps_the_original_text() {
         let home = tempfile::tempdir().unwrap();
         let project = agent_projects::create(home.path(), "課題".into(), "".into(), "最初の指示".into(), vec![]).unwrap();
@@ -1998,6 +2071,51 @@ mod tests {
             AgentEvent::Item { kind: super::super::ItemKind::UserMessage, text, .. } if text == "最初の依頼")));
         assert!(!events.iter().any(|event| matches!(&event.event,
             AgentEvent::Item { kind: super::super::ItemKind::UserMessage, text, .. } if text.contains("<hisyocode_project>"))));
+    }
+
+    #[test]
+    fn project_memory_delivers_headings_at_start_and_only_new_peer_notes_on_send() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let project = agent_projects::create(home, "課題".into(), String::new(), "共通の指示".into(), vec![]).unwrap();
+        let initial = memory::save(home, &project.id, None, "既存の判断".into(), "目次に載せない本文".into(), None).unwrap();
+        let (fake, sup) = boot(FakeScript::new("native-project"));
+        sup.subscribe_to_history(home.to_owned());
+        let launch = StartParams {
+            project: Some(super::super::ProjectLaunch { id: project.id.to_string(), instructions: None }),
+            ..params()
+        };
+        let author = sup.start(&provider(), launch.clone()).unwrap();
+        let reader = sup.start(&provider(), StartParams {
+            initial_prompt: Some("開始".into()),
+            ..launch
+        }).unwrap();
+        let key = |id: &ThreadId| ThreadKey::for_runtime(provider().as_str(), &id.0);
+        let start = fake.calls().into_iter().find_map(|op| match op {
+            FakeOp::StartPrompt(prompt) => Some(prompt),
+            _ => None,
+        }).unwrap();
+        assert!(start.contains("# 記憶\n"));
+        assert!(start.contains(&format!("- 既存の判断 (id: {initial})")));
+        assert!(start.contains("hisyocode_project_memory_read"));
+        assert!(!start.contains("目次に載せない本文"));
+        memory::save(home, &project.id, None, "自分の判断".into(), String::new(), Some(key(&reader))).unwrap();
+        sup.send(&reader, "自分だけの更新").unwrap();
+        assert_eq!(fake.calls().last(), Some(&FakeOp::Send("自分だけの更新".into())));
+
+        let peer = memory::save(home, &project.id, None, "他のスレッドの判断".into(), "更新に載せない本文".into(), Some(key(&author))).unwrap();
+        sup.send(&reader, "/context").unwrap();
+        assert_eq!(fake.calls().last(), Some(&FakeOp::Send("/context".into())));
+        sup.send(&reader, "更新後").unwrap();
+        assert_eq!(fake.calls().last(), Some(&FakeOp::Send(agent_projects::wrap_prompt(
+            &format!("プロジェクトの指示は変わっていません。プロジェクトの記憶が増えました。\n\n# 記憶の更新\n- 他のスレッドの判断 (id: {peer})"), "更新後"
+        ))));
+        sup.send(&reader, "次の依頼").unwrap();
+        assert_eq!(fake.calls().last(), Some(&FakeOp::Send("次の依頼".into())));
+
+        memory::delete(home, &project.id, &peer).unwrap();
+        sup.send(&reader, "削除後").unwrap();
+        assert_eq!(fake.calls().last(), Some(&FakeOp::Send("削除後".into())));
     }
 
     #[test]
