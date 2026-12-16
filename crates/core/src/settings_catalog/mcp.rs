@@ -361,9 +361,6 @@ impl Snapshot<'_> {
                     continue;
                 };
                 for &row in *settings {
-                    if row.0 == "finish-archive-key" {
-                        continue;
-                    }
                     let mut children = Vec::new();
                     if let Some(field) = shared.remove(row.0) {
                         children.push(shared_field(page, group, field));
@@ -436,6 +433,12 @@ impl Snapshot<'_> {
                             "status",
                             DesktopOnly,
                             json!({"configured":!prefs.editor.is_empty()}),
+                            Some(CONFIDENTIAL),
+                        ),
+                        "finish-archive-key" => (
+                            "status",
+                            DesktopOnly,
+                            json!({"configured":prefs.finish_archive.judge.has_env_key() || prefs.finish_archive.judge.has_saved_key(self.home)}),
                             Some(CONFIDENTIAL),
                         ),
                         "workspace.toggleGrouping" => (
@@ -704,10 +707,14 @@ mod tests {
         let mut desktop: UiPrefs = serde_json::from_str("{}").unwrap();
         assert_eq!(desktop.finish_archive, crate::finish_judge::Prefs::default());
         Provider::Google.save_key(home.path(), "fixture-credential").unwrap();
-        assert!(snapshot.mcp_fields(None).iter().all(|field| field.id != "finish-archive-key"));
         assert!(snapshot.mcp_set("finish-archive-key", json!("replacement")).is_err());
         assert_eq!(snapshot.mcp_set("features.toggleFinishArchive", json!(true)).unwrap().value, json!(true));
         assert_eq!(snapshot.mcp_set("finish-archive-judge", json!("Google")).unwrap().value, json!("Google"));
+        let fields = snapshot.mcp_fields(None);
+        let key = fields.iter().find(|field| field.id == "finish-archive-key").unwrap();
+        assert_eq!(key.access, McpAccess::DesktopOnly);
+        assert_eq!(key.value["configured"], json!(true));
+        assert!(!serde_json::to_string(&fields).unwrap().contains("fixture-credential"));
         assert!(snapshot.mcp_set("finish-archive-judge", json!("other")).is_err());
         assert!(sync_mcp_ui_prefs(&mut desktop, &ui_prefs::load(home.path())));
         assert!(desktop.finish_archive.enabled);
