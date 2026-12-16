@@ -341,6 +341,11 @@ impl RootView {
                 self.fill.prefs.strip_ai_coauthors ^= true;
                 self.save_ui_preferences()
             }
+            "features.toggleFinishArchive" => {
+                self.fill.prefs.finish_archive.enabled ^= true;
+                self.finish_archive.clear();
+                self.save_ui_preferences()
+            }
             "features.toggleCacheCompact" => {
                 self.fill.prefs.cache_compact.enabled ^= true;
                 self.save_ui_preferences()

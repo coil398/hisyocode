@@ -35,6 +35,7 @@ pub mod hook_edit;
 pub mod hermes;
 pub mod instances;
 pub mod file_view;
+pub mod finish_judge;
 pub mod project_files;
 pub mod project_git;
 pub mod transfer;

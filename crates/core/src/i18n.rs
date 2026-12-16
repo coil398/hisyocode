@@ -421,6 +421,17 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "再起動前の作業を自動で続ける" => "Resume work on startup",
         "待機が続いた AI のプロセスを止める" => "Stop idle AI processes",
         "待機の時間" => "Idle timeout",
+        "作業が終わったスレッドを自動でアーカイブ" => "Archive finished threads automatically",
+        "AI の返答が終わるたびに、直近の依頼と最後の返答を下の判定サービスへ送って確かめます" =>
+            "After each reply, send recent requests and the last reply to the service below to check whether the work is finished",
+        "作業が終わったかの判定に使うサービス" => "Service that checks whether work is finished",
+        "無料枠では送った内容が Google の製品改善に使われます" => "On the free tier, Google uses submitted content to improve its products",
+        "判定サービスの API キー" => "Judgment service API key",
+        "環境変数 {name} を使用中" => "Using the {name} environment variable",
+        "保存したキーを使用中" => "Using the saved key",
+        "キーがないため判定しません" => "A key is required to check whether work is finished",
+        "判定サービスの API キーを保存できませんでした" => "Could not save the judgment service API key",
+        "「{title}」をアーカイブしました" => "Archived “{title}”",
         "放置したスレッドを自動でアーカイブ" => {
             "Archive inactive threads automatically"
         }
@@ -808,6 +819,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "指定時間スヌーズ" => "Snooze for a duration",
         "次の入力の提案を切り替え" => "Toggle next-message suggestions",
         "自動完了を切り替え" => "Toggle automatic completion",
+        "作業が終わったスレッドの自動アーカイブを切り替え" => "Toggle automatic archiving of finished threads",
         "自動アーカイブを切り替え" => "Toggle automatic archiving",
         "自動アーカイブまでの時間を設定" => "Set time before auto-archiving",
         "次の提案を使う" => "Use next suggestion",

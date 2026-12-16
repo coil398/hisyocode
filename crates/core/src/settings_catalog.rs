@@ -155,6 +155,9 @@ impl Page {
                 Group::Settings(
                     "自動アーカイブ",
                     &[
+                        Row("features.toggleFinishArchive", "作業が終わったスレッドを自動でアーカイブ", "AI の返答が終わるたびに、直近の依頼と最後の返答を下の判定サービスへ送って確かめます"),
+                        Row("finish-archive-judge", "作業が終わったかの判定に使うサービス", ""),
+                        Row("finish-archive-key", "判定サービスの API キー", ""),
                         Row("features.toggleAutoArchive", "放置したスレッドを自動でアーカイブ", ""),
                         Row("auto-archive-after", "アーカイブするまでの時間", ""),
                     ],

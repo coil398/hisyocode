@@ -364,6 +364,7 @@ pub(crate) enum InputField {
     TerminalHistory,
     SettingsSearch,
     SettingsFilter,
+    FinishArchiveKey,
     ProviderAccountName,
     AgentMcp(crate::agent_mcp_settings::Field),
     HermesHost,
@@ -1296,8 +1297,8 @@ pub(crate) fn plugin_url_field(
     )
 }
 
-fn mcp_secret_field(field: InputField) -> bool {
-    matches!(field, InputField::AgentMcp(crate::agent_mcp_settings::Field::SecretValue))
+fn private_settings_field(field: InputField) -> bool {
+    matches!(field, InputField::FinishArchiveKey | InputField::AgentMcp(crate::agent_mcp_settings::Field::SecretValue))
 }
 
 #[test]
@@ -1308,7 +1309,7 @@ fn agent_mcp_secret_rendering_masks_every_byte() {
 }
 
 fn field_display_text(field: InputField, text: &str, secret: bool) -> Cow<'_, str> {
-    let secret = secret || mcp_secret_field(field)
+    let secret = secret || private_settings_field(field)
         || match field {
             InputField::NativePlugin(id, key) => super::plugin_host::native_plugin(id).is_some_and(|plugin| plugin.secret_field(key)),
             InputField::GithubDraft(key) => key == "svc-secret",
@@ -1504,7 +1505,7 @@ fn input_field_with_id(
 }
 
 impl RootView {
-    pub(super) fn input_target(&self) -> Option<InputField> {
+    pub(crate) fn input_target(&self) -> Option<InputField> {
         if self.terminal_history.is_some() {
             Some(InputField::TerminalHistory)
         } else if self.automation_open() && self.pending_confirm.is_none() {
@@ -1855,6 +1856,7 @@ impl RootView {
             InputField::TerminalHistory => self.terminal_history.as_ref().map_or("", |dialog| &dialog.query),
             InputField::SettingsSearch => &self.settings.query,
             InputField::SettingsFilter => self.settings.filter_text(),
+            InputField::FinishArchiveKey => &self.settings.finish_archive_key,
             InputField::AgentMcp(field) => self.settings.agent_mcp.text(field),
             InputField::ProviderAccountName => self.settings.account_form.as_ref().map_or("", |form| &form.name),
             InputField::HermesHost => &self.hermes.host,
@@ -1957,7 +1959,7 @@ impl RootView {
             let (text, selection, marked) = self.current_input(field);
             (Some(utf16_range(text, selection.range())), marked.map(|range| utf16_range(text, range)))
         });
-        if target.is_some_and(mcp_secret_field) { return; }
+        if target.is_some_and(private_settings_field) { return; }
         let (classes, symbols) = ime_text_profile(inserted);
         let target = format!("{target:?}");
         let range = format!("{range:?}");
@@ -2147,7 +2149,7 @@ impl RootView {
     }
 
     fn record_text_history(&mut self, field: InputField, old_text: String, old_caret: usize, new_text: &str) {
-        if field == InputField::Terminal || mcp_secret_field(field) || old_text == new_text
+        if field == InputField::Terminal || private_settings_field(field) || old_text == new_text
             || (field == InputField::Composer && self.composer_secret())
             || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
             || field == InputField::Automation(super::automation_ui::Field::Secret)
@@ -2169,7 +2171,7 @@ impl RootView {
     }
 
     pub(super) fn apply_text_history(&mut self, field: InputField, redo: bool) -> bool {
-        if field == InputField::Terminal || mcp_secret_field(field) || !self.input_editable(field) {
+        if field == InputField::Terminal || private_settings_field(field) || !self.input_editable(field) {
             return false;
         }
         let key = self.history_key(field);
@@ -2262,6 +2264,7 @@ impl RootView {
             InputField::TerminalHistory => self.edit_terminal_history_query(text),
             InputField::SettingsSearch => self.settings.set_query(text),
             InputField::SettingsFilter => self.settings.set_filter_text(text),
+            InputField::FinishArchiveKey => self.settings.finish_archive_key = text,
             InputField::AgentMcp(field) => self.settings.agent_mcp.set_text(field, text),
             InputField::ProviderAccountName => {
                 if let Some(form) = &mut self.settings.account_form {
@@ -2513,6 +2516,7 @@ impl RootView {
             }
             InputField::PluginSettingsUrl
             | InputField::BundleSource
+            | InputField::FinishArchiveKey
             | InputField::NativePlugin(..)
             | InputField::CustomPluginName
             | InputField::CustomPluginUrl => self.focus_plugin_settings_input(field, filter),
@@ -2895,7 +2899,7 @@ impl RootView {
         match action {
             EditMenuAction::SelectAll => self.set_input_selection(field, Selection::all(self.committed_input(field)), None),
             EditMenuAction::Copy | EditMenuAction::Cut => {
-                if mcp_secret_field(field) || (field == InputField::Composer && self.composer_secret())
+                if private_settings_field(field) || (field == InputField::Composer && self.composer_secret())
                     || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
                     || field == InputField::Automation(super::automation_ui::Field::Secret)
                 {
@@ -2978,7 +2982,7 @@ impl EntityInputHandler for RootView {
         let (text, _, _) = self.current_input(field);
         let bytes = byte_range(text, range);
         *actual = Some(utf16_range(text, bytes.clone()));
-        if mcp_secret_field(field) {
+        if private_settings_field(field) {
             return Some("*".repeat(text[bytes].encode_utf16().count()));
         }
         Some(text[bytes].to_owned())

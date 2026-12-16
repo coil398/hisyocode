@@ -470,6 +470,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.snoozeFor", "指定時間スヌーズ"),
         ("features.toggleSuggest", "次の入力の提案を切り替え"),
         ("features.toggleAutoSettle", "自動完了を切り替え"),
+        ("features.toggleFinishArchive", "作業が終わったスレッドの自動アーカイブを切り替え"),
         ("features.toggleAutoArchive", "自動アーカイブを切り替え"),
         ("features.setArchiveAfter", "自動アーカイブまでの時間を設定"),
         ("prompt.use", "次の提案を使う"),

@@ -941,7 +941,7 @@ fn credential_path(path: &str) -> bool {
     })
 }
 
-fn redact(text: &str) -> String {
+pub(crate) fn redact(text: &str) -> String {
     static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?s)-----BEGIN [^\r\n-]*PRIVATE KEY-----.*?(?:-----END [^\r\n-]*PRIVATE KEY-----|\z)",

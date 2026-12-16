@@ -114,6 +114,14 @@ fn scoped_ui_field(id: &str, prefs: &UiPrefs) -> Option<(&'static str, Value, Ve
                 .map(|lang| Choice::new(lang.code(), lang.native_label()))
                 .collect(),
         )),
+        "features.toggleFinishArchive" => Some(("toggle", json!(prefs.finish_archive.enabled), Vec::new())),
+        "finish-archive-judge" => Some((
+            "select",
+            json!(prefs.finish_archive.judge),
+            crate::finish_judge::Provider::ALL.into_iter().map(|provider| {
+                Choice::new(json!(provider).as_str().unwrap(), provider.label())
+            }).collect(),
+        )),
         "closed-pr-action" => Some((
             "select",
             json!(prefs.closed_pr_action),
@@ -190,6 +198,7 @@ pub fn sync_mcp_ui_prefs(target: &mut UiPrefs, saved: &UiPrefs) -> bool {
     let previous = target.clone();
     target.language = saved.language;
     target.closed_pr_action = saved.closed_pr_action;
+    target.finish_archive = saved.finish_archive;
     target.text_size = saved.text_size;
     target.chat_width = saved.chat_width;
     target.transcript_detail = saved.transcript_detail;
@@ -235,6 +244,8 @@ fn patch_ui(id: &str, value: Value, prefs: &mut UiPrefs) -> Result<(), String> {
                 .and_then(ui_prefs::UiLanguage::from_code)
                 .ok_or(invalid)?;
         }
+        "features.toggleFinishArchive" => prefs.finish_archive.enabled = flag()?,
+        "finish-archive-judge" => prefs.finish_archive.judge = serde_json::from_value(value).map_err(|_| invalid)?,
         "closed-pr-action" => prefs.closed_pr_action = serde_json::from_value(value).map_err(|_| invalid)?,
         "text-size" => prefs.text_size = serde_json::from_value(value).map_err(|_| invalid)?,
         "chat-width" => prefs.chat_width = serde_json::from_value(value).map_err(|_| invalid)?,
@@ -350,6 +361,9 @@ impl Snapshot<'_> {
                     continue;
                 };
                 for &row in *settings {
+                    if row.0 == "finish-archive-key" {
+                        continue;
+                    }
                     let mut children = Vec::new();
                     if let Some(field) = shared.remove(row.0) {
                         children.push(shared_field(page, group, field));
@@ -679,6 +693,25 @@ mod tests {
         assert_eq!(desktop.language, UiLanguage::En);
         assert_eq!(snapshot.mcp_set("language", json!("ja")).unwrap().value, json!("ja"));
         assert_eq!(ui_prefs::load(home.path()).language, UiLanguage::Ja);
+    }
+
+    #[test]
+    fn finish_archive_preferences_are_writable_without_exposing_keys() {
+        use crate::finish_judge::Provider;
+
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = Snapshot { home: home.path(), project: None, providers: &[], models: &Default::default() };
+        let mut desktop: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(desktop.finish_archive, crate::finish_judge::Prefs::default());
+        Provider::Google.save_key(home.path(), "fixture-credential").unwrap();
+        assert!(snapshot.mcp_fields(None).iter().all(|field| field.id != "finish-archive-key"));
+        assert!(snapshot.mcp_set("finish-archive-key", json!("replacement")).is_err());
+        assert_eq!(snapshot.mcp_set("features.toggleFinishArchive", json!(true)).unwrap().value, json!(true));
+        assert_eq!(snapshot.mcp_set("finish-archive-judge", json!("Google")).unwrap().value, json!("Google"));
+        assert!(snapshot.mcp_set("finish-archive-judge", json!("other")).is_err());
+        assert!(sync_mcp_ui_prefs(&mut desktop, &ui_prefs::load(home.path())));
+        assert!(desktop.finish_archive.enabled);
+        assert_eq!(desktop.finish_archive.judge, Provider::Google);
     }
 
     #[test]

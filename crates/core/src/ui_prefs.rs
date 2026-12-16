@@ -410,6 +410,8 @@ pub struct UiPrefs {
     pub screen_reader_announce: bool,
     #[serde(default)]
     pub cache_compact: CacheCompactPrefs,
+    #[serde(default)]
+    pub finish_archive: crate::finish_judge::Prefs,
     /// Claude の自動圧縮。オフなら hisyocode が起動する Claude にだけ止める設定を渡す。
     #[serde(default = "claude_auto_compact_by_default")]
     pub claude_auto_compact: bool,
@@ -481,6 +483,7 @@ impl Default for UiPrefs {
             notify_sound: String::new(),
             screen_reader_announce: false,
             cache_compact: CacheCompactPrefs::default(),
+            finish_archive: Default::default(),
             claude_auto_compact: claude_auto_compact_by_default(),
             composer_wysiwyg: composer_wysiwyg_by_default(),
             mcp: crate::mcp_selection::Preferences::default(),
