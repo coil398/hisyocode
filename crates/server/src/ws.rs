@@ -128,6 +128,7 @@ struct Shared<I, B> {
     pair: Mutex<PairState<I>>,
     guest_fails: Mutex<PairFails>,
     link_nonces: UsedNonces,
+    desktop_link: Option<hisyocode_core::links::Link>,
     automation_rate: Mutex<crate::automation_http::IngressRate>,
     rpc: mpsc::SyncSender<Job<B>>,
     phone_list: Arc<(Mutex<PhoneList>, Condvar)>,
@@ -263,7 +264,16 @@ where
         clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
         mcp_auth: crate::mcp_auth::Authorization,
     ) -> Result<Self, &'static str> {
-        if !address_allowed(addr) {
+        Self::bind_with_links(addr, issuer, backend, clock, mcp_auth, None)
+    }
+
+    pub(crate) fn bind_with_links(
+        addr: SocketAddr, issuer: I, backend: B,
+        clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+        mcp_auth: crate::mcp_auth::Authorization,
+        desktop_link: Option<hisyocode_core::links::Link>,
+    ) -> Result<Self, &'static str> {
+        if !address_allowed(addr) || (desktop_link.is_some() && !addr.ip().is_loopback()) {
             return Err(REFUSED_ADDRESS);
         }
         let listener = match TcpListener::bind(addr) {
@@ -284,6 +294,7 @@ where
             }),
             guest_fails: Mutex::default(),
             link_nonces: UsedNonces::default(),
+            desktop_link,
             automation_rate: Mutex::default(),
             rpc,
             phone_list: Arc::default(),
@@ -605,7 +616,7 @@ where
                     None => {
                         let request = serde_json::from_str::<RpcRequest>(text.as_str());
                         match request {
-                            Ok(request) if link_id.as_deref().is_some_and(|id| !linked_id_active(id)) => {
+                            Ok(request) if link_id.as_deref().is_some_and(|id| !linked_id_active(&shared, id)) => {
                                 crate::fail(request.id, UNAUTHORIZED)
                             }
                             Ok(request) if request.method == "agent.delegate" && scope.allows_write() => {
@@ -667,14 +678,24 @@ fn linked_id<I, B>(shared: &Shared<I, B>, request: &HttpRequest) -> Option<Strin
         if request.is_websocket_upgrade() && !request.body.is_empty() {
             return None;
         }
-        return shared.link_nonces.authenticate(signature, request, (shared.clock)());
+        return shared.link_nonces.authenticate(signature, request, (shared.clock)(), &links_for_listener(shared)?);
+    }
+    if shared.desktop_link.is_some() {
+        return None;
     }
     let token = request.header("authorization")?.strip_prefix("Bearer ")?;
     hisyocode_core::links::verify(token).ok().flatten()
 }
 
-fn linked_id_active(id: &str) -> bool {
-    hisyocode_core::links::list().is_ok_and(|links| links.iter().any(|link| link.id == id))
+fn links_for_listener<I, B>(shared: &Shared<I, B>) -> Option<Vec<hisyocode_core::links::Link>> {
+    match shared.desktop_link.as_ref() {
+        Some(link) => Some(vec![link.clone()]),
+        None => hisyocode_core::links::list().ok(),
+    }
+}
+
+fn linked_id_active<I, B>(shared: &Shared<I, B>, id: &str) -> bool {
+    links_for_listener(shared).is_some_and(|links| links.iter().any(|link| link.id == id))
 }
 
 fn handle_terminal<I, B>(mut stream: TcpStream, shared: &Shared<I, B>, request: HttpRequest, stop: &AtomicBool) {
@@ -686,7 +707,7 @@ fn handle_terminal<I, B>(mut stream: TcpStream, shared: &Shared<I, B>, request: 
     if let Ok(socket) = socket {
         let _span = hisyocode_core::dlog::slow("project_terminal.stream");
         let result = crate::terminal_tunnel::serve(socket, |stream| crate::port_tunnel::prepare_tcp(&stream.inner),
-            || !stop.load(Ordering::Relaxed), || linked_id_active(&link_id));
+            || !stop.load(Ordering::Relaxed), || linked_id_active(shared, &link_id));
         if let Err(error) = result {
             hisyocode_core::dlog::err("project_terminal.stream", &error);
         }
@@ -1001,7 +1022,7 @@ fn handle_plain_http<I, B>(
         ("POST", crate::link_identity::PATH) => {
             let proof = serde_json::from_slice::<crate::link_identity::Challenge>(&request.body)
                 .ok()
-                .and_then(|challenge| challenge.prove(&hisyocode_core::links::list().ok()?))
+                .and_then(|challenge| challenge.prove(&links_for_listener(shared)?))
                 .and_then(|proof| serde_json::to_vec(&proof).ok());
             if let Some(proof) = proof {
                 let _ = http::write_response_headers(stream, 200, "ok", JSON, &[("Cache-Control", "no-store")], &proof);
@@ -1211,7 +1232,7 @@ fn handle_http_rpc<I, B: Backend + 'static>(
     let response = if request.method == "mcp.call" {
         let output = match shared.supervisor.as_ref() {
             Some(supervisor) => crate::mcp::call_linked(supervisor, &hisyocode_core::sys::home_dir(), request.body,
-                || !stop.load(Ordering::Relaxed) && linked_id_active(&link_id), shared.phone_sidebar.as_ref()),
+                || !stop.load(Ordering::Relaxed) && linked_id_active(shared, &link_id), shared.phone_sidebar.as_ref()),
             None => Err("スレッドに接続できません".into()),
         };
         match output {
@@ -1219,7 +1240,7 @@ fn handle_http_rpc<I, B: Backend + 'static>(
             Err(error) => crate::fail(request.id, error),
         }
     } else if request.method == "app.update" {
-        crate::app_update(request.id)
+        update_linked_app(shared, request.id)
     } else if request.method == "agent.delegate" {
         delegate_rpc(shared.supervisor.as_ref(), request)
     } else if request.method == "agent.projectGit" {
@@ -1399,9 +1420,16 @@ fn on_request<I, B: Backend + 'static>(
         };
     }
     if request.method == "app.update" {
-        return crate::app_update(request.id);
+        return update_linked_app(shared, request.id);
     }
     call_loopback(shared, request)
+}
+
+fn update_linked_app<I, B>(shared: &Shared<I, B>, id: String) -> RpcResponse {
+    if shared.desktop_link.is_some() {
+        return crate::fail(id, "バックグラウンドは画面と別に更新してください");
+    }
+    crate::app_update(id)
 }
 
 fn delegate_rpc(supervisor: Option<&hisyocode_core::agent::Supervisor>, request: RpcRequest) -> RpcResponse {
@@ -3929,6 +3957,184 @@ mod tests {
         let delegated = read_response(&mut socket);
         assert_eq!(delegated.id, "delegate");
         assert!(delegated.error.is_none(), "{:?}", delegated.error);
+    }
+
+    #[test]
+    fn a_new_websocket_reconnects_to_the_same_approval_and_turn() {
+        use crate::agent_rpc::AgentEventsResult;
+        use crate::backend::{CoreBackend, IsolatedHome};
+        use crate::link_identity::{authorization_at, Challenge, Proof};
+        use hisyocode_core::agent::{
+            Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+            Availability, Capabilities, EventWindow, FakeAdapter, FakeRule, FakeScript, ItemKind,
+            Live, ProviderId, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
+        };
+        use serde_json::json;
+
+        struct CountStarts {
+            fake: FakeAdapter,
+            starts: Arc<AtomicU64>,
+        }
+
+        impl Adapter for CountStarts {
+            fn id(&self) -> ProviderId { self.fake.id() }
+            fn capabilities(&self) -> Capabilities { self.fake.capabilities() }
+            fn probe(&self) -> Availability { self.fake.probe() }
+
+            fn start(
+                &self, params: StartParams, events: mpsc::Sender<AgentEvent>,
+            ) -> Result<Box<dyn Live>, AgentError> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                self.fake.start(params, events)
+            }
+        }
+
+        let _home = IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let starts = Arc::new(AtomicU64::new(0));
+        let mut script = FakeScript::new("same-native-session");
+        script.rules.push(FakeRule {
+            text: "run once".into(),
+            events: vec![
+                AgentEvent::TurnStarted { turn_id: "one-turn".into() },
+                AgentEvent::Approval { request: ApprovalRequest {
+                    id: "same-approval".into(),
+                    turn_id: "one-turn".into(),
+                    item_id: None,
+                    kind: ApprovalKind::Command { command: "echo fixture".into(), cwd: home.display().to_string() },
+                    detail: None, reason: None, diff: None,
+                } },
+                AgentEvent::ApprovalResolved {
+                    approval_id: "same-approval".into(),
+                    decision: Some(ApprovalDecision::Accept),
+                },
+                AgentEvent::TurnCompleted { turn_id: "one-turn".into(), outcome: TurnOutcome::Completed },
+            ],
+        });
+        let supervisor = Supervisor::new(vec![Arc::new(CountStarts {
+            fake: FakeAdapter::new(script), starts: Arc::clone(&starts),
+        })]);
+        let (link, token) = hisyocode_core::links::background_credential().unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let server = Server::bind_with_links(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), OsIssuer,
+            CoreBackend::with_supervisor(supervisor), Arc::new(move || now),
+            crate::mcp_auth::Authorization::memory(), Some(link),
+        ).unwrap();
+        let port = server.local_addr().port();
+        let connect = || {
+            let signed = authorization_at(&token, "GET", "/ws", b"", now).unwrap();
+            dial(port, "/ws", Some(header_value(&signed))).unwrap()
+        };
+        type Client<'a> = dyn FnMut(&str, serde_json::Value) -> RpcResponse + 'a;
+        let checked = |client: &mut Client<'_>, method: &str, body| {
+            let response = client(method, body);
+            assert_eq!(response.id, method);
+            assert_eq!(response.error, None, "{response:?}");
+            response.body.unwrap()
+        };
+        let events = |client: &mut Client<'_>, id: &ThreadId, since_seq| {
+            let body = checked(client, "agent.eventsBatch", json!({
+                "threads": [{"threadId": id, "sinceSeq": since_seq}]
+            }));
+            let result: AgentEventsResult = serde_json::from_value(body[id.as_str()].clone()).unwrap();
+            match result {
+                AgentEventsResult::Window(window) => window,
+                AgentEventsResult::Error(error) => panic!("{error}"),
+            }
+        };
+        let until = |client: &mut Client<'_>, id: &ThreadId, since_seq, predicate: &dyn Fn(&EventWindow) -> bool| {
+            let deadline = Instant::now() + IO_TIMEOUT;
+            loop {
+                let window = events(client, id, since_seq);
+                assert!(!window.truncated);
+                if predicate(&window) {
+                    break window;
+                }
+                assert!(Instant::now() < deadline, "agent events did not arrive: {window:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let approval = |window: &EventWindow| window.events.iter().any(|entry| {
+            matches!(&entry.event, AgentEvent::Approval { request }
+                if request.id == "same-approval" && request.turn_id == "one-turn")
+        });
+        let mut a = connect();
+        let (id, cursor) = {
+            let mut client = |method: &str, body| {
+                send_text(&mut a, &frame(method, method, body));
+                read_response(&mut a)
+            };
+            let started = checked(&mut client, "agent.start", json!({
+                "provider": "fake", "cwd": home, "location": { "type": "native" }
+            }));
+            let id = ThreadId(started["threadId"].as_str().unwrap().into());
+            checked(&mut client, "agent.send", json!({"threadId": id, "text": "run once"}));
+            let waiting = until(&mut client, &id, 0, &approval);
+            (id, waiting.events.last().unwrap().seq)
+        };
+        a.close(None).unwrap();
+        drop(a);
+
+        // A new desktop client verifies the saved link, then signs each request
+        // to /rpc. No new pairing, start, or resume request is made.
+        let challenge = Challenge::new(&token).unwrap();
+        let body = serde_json::to_string(&challenge).unwrap();
+        let identity_path = crate::link_identity::PATH;
+        let (status, response) = http_exchange(port, &format!(
+            "POST {identity_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+        ));
+        assert_eq!(status, 200);
+        let proof: Proof = serde_json::from_slice(&response).unwrap();
+        assert!(challenge.verifies(&token, &proof));
+        let mut fresh_ws = connect();
+        send_text(&mut fresh_ws, &frame("fresh", "agent.list", json!({})));
+        assert_eq!(read_response(&mut fresh_ws).error, None);
+        fresh_ws.close(None).unwrap();
+        drop(fresh_ws);
+
+        let mut b = |method: &str, args| {
+            let body = frame(method, method, args);
+            let signed = authorization_at(&token, "POST", "/rpc", body.as_bytes(), now).unwrap();
+            let (status, response) = http_exchange(port, &format!(
+                "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {signed}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+            ));
+            assert_eq!(status, 200, "{method}");
+            serde_json::from_slice::<RpcResponse>(&response).unwrap()
+        };
+        let threads: Vec<ThreadInfo> =
+            serde_json::from_value(checked(&mut b, "agent.list", json!({}))).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].thread_id, id);
+        assert_eq!(threads[0].native_session_id.as_deref(), Some("same-native-session"));
+        assert_eq!(threads[0].pending_approvals_count, 1);
+        let replay = events(&mut b, &id, 0);
+        assert!(approval(&replay));
+        assert!(replay.events.iter().any(|entry| entry.seq == cursor));
+        assert!(events(&mut b, &id, cursor).events.iter().all(|entry| entry.seq > cursor));
+
+        let decision = json!({
+            "threadId": id, "approvalId": "same-approval", "decision": ApprovalDecision::Accept
+        });
+        checked(&mut b, "agent.approve", decision.clone());
+        let completed = until(&mut b, &id, cursor, &|window| window.events.iter().any(|entry| {
+            matches!(&entry.event, AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed }
+                if turn_id == "one-turn")
+        }));
+        assert!(completed.events.iter().all(|entry| entry.seq > cursor));
+        assert!(b("agent.approve", decision).error.is_some());
+
+        let final_window = events(&mut b, &id, 0);
+        let count = |predicate: &dyn Fn(&AgentEvent) -> bool| {
+            final_window.events.iter().filter(|entry| predicate(&entry.event)).count()
+        };
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(count(&|event| matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, text, .. }
+            if text == "run once")), 1);
+        assert_eq!(count(&|event| matches!(event, AgentEvent::TurnStarted { .. })), 1);
+        assert_eq!(count(&|event| matches!(event, AgentEvent::Approval { .. })), 1);
+        assert_eq!(count(&|event| matches!(event, AgentEvent::ApprovalResolved { .. })), 1);
+        assert_eq!(count(&|event| matches!(event, AgentEvent::TurnCompleted { .. })), 1);
     }
 
     #[test]

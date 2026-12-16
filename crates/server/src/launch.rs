@@ -37,6 +37,7 @@ const PAIRING_FILE: &str = "pairing file";
 /// Resolved listen address, pairing file, and optional relay join.
 pub struct Launch {
     addr: SocketAddr,
+    desktop_background: bool,
     loopback: bool,
     pairing_file: PathBuf,
     relay: Option<RelayJoin>,
@@ -44,6 +45,14 @@ pub struct Launch {
 }
 
 impl Launch {
+    #[cfg(target_os = "macos")]
+    pub fn desktop_background() -> Self {
+        Self {
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)), desktop_background: true,
+            loopback: false, pairing_file: PathBuf::new(), relay: None, e2e_base: PathBuf::new(),
+        }
+    }
+
     pub fn with_loopback(mut self, loopback: bool) -> Self {
         self.loopback = loopback;
         self
@@ -140,6 +149,7 @@ pub fn parse(
     };
     Ok(Launch {
         addr: parse_bind(&bind_text)?,
+        desktop_background: false,
         loopback: false,
         pairing_file: PathBuf::from(pairing_file),
         relay,
@@ -160,6 +170,15 @@ pub fn room_id(hex: &str) -> Result<[u8; 16], &'static str> {
         raw[index] = (hi << 4) | lo;
     }
     Ok(raw)
+}
+
+#[cfg(target_os = "macos")]
+struct DesktopPublication(PathBuf);
+#[cfg(target_os = "macos")]
+impl Drop for DesktopPublication {
+    fn drop(&mut self) {
+        hisyocode_core::links::unpublish_background_remote(&self.0);
+    }
 }
 
 /// Bind `launch`, write one pairing code, and emit `listening <addr>`.
@@ -203,20 +222,42 @@ where
 {
     let Launch {
         addr,
+        desktop_background,
         loopback,
         pairing_file,
         relay,
         e2e_base,
     } = launch;
     let clock: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(SystemTime::now);
-    let mut server = ws::Server::bind_with_mcp(addr, issuer, backend(), clock, mcp_auth)?;
+    let background_link = if desktop_background {
+        Some(hisyocode_core::links::background_credential().map_err(|_| "could not issue desktop credentials")?)
+    } else {
+        None
+    };
+    let mut server = ws::Server::bind_with_links(
+        addr, issuer, backend(), clock, mcp_auth, background_link.as_ref().map(|(link, _)| link.clone()),
+    )?;
     if loopback {
         if let Err(error) = server.listen_on_loopback() {
             hisyocode_core::dlog::err("server.loopback", &error.to_string());
         }
     }
     let code = server.issue_code(CODE_TTL);
-    write_pairing_file(&pairing_file, code.as_bytes())?;
+    if !desktop_background {
+        write_pairing_file(&pairing_file, code.as_bytes())?;
+    }
+    #[cfg(target_os = "macos")]
+    let _background = match background_link {
+        Some((_, secret)) => {
+            let home = hisyocode_core::sys::home_dir();
+            if let Err(error) = hisyocode_core::links::publish_background_remote(&home, server.local_addr(), secret) {
+                hisyocode_core::dlog::err("server.desktop_background", &error);
+                return Err("could not publish the desktop background connection");
+            }
+            Some(DesktopPublication(home))
+        }
+        None => None,
+    };
     let claimer = server.relay_claimer();
     thread::scope(|scope| {
         // Unwind in `on_listen` still has to release the relay thread.

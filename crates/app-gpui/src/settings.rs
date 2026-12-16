@@ -3419,7 +3419,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .flex()
                 .flex_col()
                 .child(section_label(label, theme))
-                .children(root.remotes.iter().map(|remote| {
+                .children(root.remotes.iter().filter(|remote| remote.remote.id != hisyocode_core::links::BACKGROUND_REMOTE_ID).map(|remote| {
                     let id = remote.remote.id.clone();
                     let connection = remote.connection_summary(lang);
                     let state = match (&remote.app_version, remote.is_updating()) {
@@ -3472,7 +3472,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             div().flex().items_center().gap_2()
                 .child(setting_value(service.label().trim_start_matches("常駐: ").to_owned(), theme))
                 .child(toggle(cx, "settings-login-startup", label, service.registered, theme,
-                    if service.registered { "service.remove" } else { "service.install" })).into_any_element()
+                    if service.registered { "service.remove" } else { "service.install" }))
+                .when(cfg!(target_os = "macos"), |row| row.child(toggle(
+                    cx, "settings-desktop-background", "画面更新中もAIを続ける",
+                    root.desktop_background_enabled, theme, "service.toggleDesktopBackground",
+                ))).into_any_element()
         }
         "history" => {
             if let Some(dropped) = root.last_prune {

@@ -2986,7 +2986,7 @@ impl RemotePanel {
 
     /// この PC より古いバージョンで動いているか。
     pub(crate) fn outdated(&self) -> bool {
-        self.app_version.as_ref().is_some_and(|(version, updatable)| *updatable && hisyocode_core::release_update::is_older(version, hisyocode_core::version()))
+        self.remote.id != hisyocode_core::links::BACKGROUND_REMOTE_ID && self.app_version.as_ref().is_some_and(|(version, updatable)| *updatable && hisyocode_core::release_update::is_older(version, hisyocode_core::version()))
     }
 
     pub(crate) fn is_updating(&self) -> bool {

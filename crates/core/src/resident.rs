@@ -200,14 +200,62 @@ pub fn render_systemd(spec: &Spec) -> String {
     )
 }
 
+pub const DESKTOP_LABEL: &str = "com.hisyocode.desktop-background";
+
 pub fn render_launchd(spec: &Spec) -> String {
-    let args = [
-        spec.program.display().to_string(),
-        "--bind".into(),
-        spec.bind.clone(),
-        "--pairing-file".into(),
-        spec.pairing_file.display().to_string(),
-    ];
+    render_launchd_unit(LAUNCH_LABEL, vec![
+        spec.program.display().to_string(), "--bind".into(), spec.bind.clone(),
+        "--pairing-file".into(), spec.pairing_file.display().to_string(),
+    ])
+}
+
+pub fn desktop_installed(home: &Path) -> bool {
+    cfg!(target_os = "macos") && desktop_unit(home).is_file()
+}
+
+fn desktop_unit(home: &Path) -> PathBuf {
+    home.join("Library/LaunchAgents").join(format!("{DESKTOP_LABEL}.plist"))
+}
+
+pub fn install_desktop(home: &Path, program: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "macos") || !program.is_file() {
+        return Err("バックグラウンドサーバーを起動できません".into());
+    }
+    let path = desktop_unit(home);
+    if desktop_installed(home) {
+        return Ok(());
+    }
+    let mut args = vec![program.display().to_string(), "--desktop-background".into()];
+    // launchd starts with a short system PATH; use the same provider CLI locations
+    // as the desktop that enables this service.
+    if let Ok(path) = std::env::var("PATH") {
+        if !path.is_empty() {
+            args.splice(..0, ["/usr/bin/env".into(), format!("PATH={path}")]);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&path, render_launchd_unit(DESKTOP_LABEL, args)).map_err(|e| e.to_string())?;
+    if apply_enabled() {
+        if let Err(error) = launchctl_load(&path) {
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_desktop(home: &Path) -> Result<(), String> {
+    let path = desktop_unit(home);
+    if desktop_installed(home) && apply_enabled() {
+        launchctl_unload(&path)?;
+    }
+    remove_if_present(&path)?;
+    crate::links::clear_background_remote(home)
+}
+
+fn render_launchd_unit(label: &str, args: Vec<String>) -> String {
     let args = args
         .iter()
         .map(|a| format!("    <string>{}</string>", xml_escape(a)))
@@ -234,7 +282,7 @@ pub fn render_launchd(spec: &Spec) -> String {
 </dict>
 </plist>
 "#,
-        label = xml_escape(LAUNCH_LABEL),
+        label = xml_escape(label),
         args = args
     )
 }

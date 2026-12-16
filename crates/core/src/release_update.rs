@@ -839,7 +839,7 @@ mod tests {
         r#"identifier "com.hisyocode.app" and certificate leaf = H"ce959d319471aa87a461162a0359709a734b5e9d""#;
 
     #[cfg(target_os = "macos")]
-    fn write_bundle(bundle: &Path, body: &str, requirement: Option<&str>) {
+    fn write_bundle(bundle: &Path, body: &str, requirement: Option<&str>, helper: Option<&Path>) {
         use std::os::unix::fs::PermissionsExt;
         let macos = bundle.join("Contents/MacOS");
         fs::create_dir_all(&macos).unwrap();
@@ -857,6 +857,9 @@ mod tests {
         }
         // 同梱の実行ファイルを先に署名し、要件は .app 本体にだけ付ける（--deep だと同梱物にも付いて検証に落ちる）。
         let server = macos.join(Platform::MacOs.binaries()[0]);
+        if let Some(helper) = helper {
+            fs::copy(helper, &server).unwrap();
+        }
         assert!(crate::sys::cmd("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(&server).status().unwrap().success());
         let mut cmd = crate::sys::cmd("/usr/bin/codesign");
         cmd.args(["--force", "--sign", "-"]);
@@ -878,11 +881,21 @@ mod tests {
         installed: Option<&str>,
         built: Option<&str>,
     ) -> (tempfile::TempDir, PathBuf, Vec<u8>, String) {
+        mac_fixture_with_helper(contents, installed, built, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_fixture_with_helper(
+        contents: &str,
+        installed: Option<&str>,
+        built: Option<&str>,
+        helper: Option<&Path>,
+    ) -> (tempfile::TempDir, PathBuf, Vec<u8>, String) {
         let root = tempfile::tempdir().unwrap();
         let install = root.path().join("Applications/hisyocode.app");
-        write_bundle(&install, "old executable", installed);
+        write_bundle(&install, "old executable", installed, helper);
         let dist = root.path().join("dist/hisyocode.app");
-        write_bundle(&dist, contents, built);
+        write_bundle(&dist, contents, built, None);
         let zip = root.path().join("dist").join(Platform::MacOs.asset());
         assert!(crate::sys::cmd("/usr/bin/ditto")
             .args(["-c", "-k", "--keepParent"]).arg(&dist).arg(&zip)
@@ -921,6 +934,94 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with(".hisyocode-update-"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "run after building the real hisyocode-server executable"]
+    fn mac_bundle_update_leaves_background_helper_running() {
+        use std::io::Write as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Child, Stdio};
+
+        struct Helper(Child);
+        impl Drop for Helper {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        // The test process cannot depend on hisyocode-server (it depends on this crate).
+        // Prove the live link using the public identity protocol with a fresh nonce.
+        fn verify_helper(route: &crate::links::Remote, home: &Path) {
+            let script = r#"
+import base64, hashlib, hmac, json, secrets, sys, urllib.request
+route = json.load(sys.stdin)
+key = hashlib.sha256(route['token'].encode()).hexdigest().encode()
+nonce = secrets.token_urlsafe(32)
+def tag(purpose):
+    message = f'hisyocode/link-identity/v1/{purpose}/{nonce}'.encode()
+    value = hmac.digest(key, message, 'sha256')
+    return base64.urlsafe_b64encode(value).decode().rstrip('=')
+data = json.dumps({'nonce': nonce, 'selector': tag('selector')}).encode()
+request = urllib.request.Request(route['origin'] + '/link/identity', data=data,
+                                 headers={'Content-Type': 'application/json'})
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with client.open(request, timeout=2) as response:
+    assert hmac.compare_digest(json.load(response)['tag'], tag('proof'))
+"#;
+            let mut check = crate::sys::cmd("/usr/bin/python3")
+                .args(["-I", "-c", script]).env_clear().env("HOME", home)
+                .stdin(Stdio::piped()).spawn().expect("start loopback identity check");
+            let mut stdin = check.stdin.take().unwrap();
+            let result = serde_json::to_writer(&mut stdin, &serde_json::json!({
+                "origin": route.origin,
+                "token": route.token,
+            })).map_err(io::Error::other).and_then(|()| stdin.flush());
+            drop(stdin);
+            let status = check.wait().expect("wait for identity check");
+            result.expect("write identity input over stdin");
+            assert!(status.success(), "background helper did not prove its link identity");
+        }
+
+        let helper = std::env::var_os("HISYOCODE_TEST_SERVER").expect("set the built server path");
+        let (root, exe, bytes, sums) = mac_fixture_with_helper(
+            "new executable", Some(SAME_SIGNER), Some(SAME_SIGNER), Some(Path::new(&helper)),
+        );
+        let home = root.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let server = exe.with_file_name("hisyocode-server");
+        let mut child = Helper(crate::sys::cmd(&server)
+            .arg("--desktop-background").env_clear().env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").current_dir(&home)
+            .process_group(0).stdin(Stdio::null()).stdout(Stdio::null())
+            .spawn().expect("start the old bundle's real server"));
+        let pid = child.0.id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let route = loop {
+            if let Some(route) = crate::links::background_remote_at(&home).unwrap() {
+                break route;
+            }
+            assert!(child.0.try_wait().unwrap().is_none(), "old helper exited at startup");
+            assert!(Instant::now() < deadline, "old helper did not publish its route");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let birth = crate::agent::process_start(pid).unwrap().expect("live helper");
+        verify_helper(&route, &home);
+
+        // Exercise the same verified bundle swap; inject only the GUI's final exec.
+        apply(Platform::MacOs, &exe, bytes, &sums, |_| {}, |path| {
+            assert_eq!(path, exe);
+            Ok(())
+        }).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), executable("new executable"));
+        assert_eq!(fs::read(&server).unwrap(), executable("new executable"));
+        assert!(child.0.try_wait().unwrap().is_none(), "the old helper exited during the swap");
+        assert_eq!(crate::agent::process_start(pid).unwrap().as_deref(), Some(birth.as_str()));
+        let resumed = crate::links::background_remote_at(&home).unwrap().expect("same helper is discoverable");
+        assert_eq!(resumed.origin, route.origin);
+        verify_helper(&route, &home);
     }
 
     #[cfg(target_os = "macos")]

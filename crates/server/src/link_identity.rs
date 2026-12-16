@@ -114,6 +114,7 @@ pub(crate) struct UsedNonces(Mutex<HashMap<[u8; 32], u64>>);
 impl UsedNonces {
     pub(crate) fn authenticate(
         &self, signature: &str, request: &crate::http::HttpRequest, now: SystemTime,
+        links: &[Link],
     ) -> Option<String> {
         let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
         let (timestamp, rest) = signature.split_once('.')?;
@@ -127,7 +128,7 @@ impl UsedNonces {
         let selector = URL_SAFE_NO_PAD.decode(selector).ok()?;
         let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
         let selection = input("selector", nonce);
-        let (link, key) = hisyocode_core::links::list().ok()?.into_iter().find_map(|link| {
+        let (link, key) = links.iter().find_map(|link| {
             let key = key(link.digest.as_bytes());
             hmac::verify(&key, selection.as_bytes(), &selector).ok()?;
             Some((link, key))
@@ -143,7 +144,7 @@ impl UsedNonces {
         used.retain(|_, expires| *expires >= now);
         if let Entry::Vacant(entry) = used.entry(nonce_bytes) {
             entry.insert(seconds.saturating_add(WINDOW_SECS));
-            Some(link.id)
+            Some(link.id.clone())
         } else {
             None
         }
