@@ -10749,6 +10749,23 @@ impl RootView {
                             }
                         }
                     }
+                    session_list::TranscriptRow::JoinedAssistant { turn, first, last } => {
+                        let data = &session.turns[*turn];
+                        let key = (data.index, *last);
+                        (
+                            7u8,
+                            hit.is_some_and(|hit| row.matches(session, hit)),
+                            finding,
+                            session_list::joined_assistant_text(data, *first, *last),
+                            cache.row_versions(&thread_key, key),
+                        ).hash(&mut hasher);
+                        self.conversation_preview.as_ref().and_then(|panel| panel.stamp(key)).hash(&mut hasher);
+                        if let Some(attribution) = attributions.and_then(|turns| turns.get(*turn))
+                            .filter(|_| session_list::first_assistant_message(data, *first))
+                        {
+                            (&attribution.provider, &attribution.model).hash(&mut hasher);
+                        }
+                    }
                     session_list::TranscriptRow::Attachments { turn, range } => {
                         (4u8, range.len(), cache.row_versions(&thread_key, (session.turns[*turn].index, range.start)))
                             .hash(&mut hasher);
@@ -11005,7 +11022,9 @@ impl RootView {
                     let replace_pending = old.get(top.item_ix.saturating_sub(1)).is_some_and(|row|
                         matches!(row, session_list::TranscriptRow::Pending(_)))
                         && rows.get(top.item_ix.saturating_sub(1)).is_some_and(|row|
-                            matches!(row, session_list::TranscriptRow::Item(..) | session_list::TranscriptRow::Attachments { .. }));
+                            matches!(row, session_list::TranscriptRow::Item(..)
+                                | session_list::TranscriptRow::JoinedAssistant { .. }
+                                | session_list::TranscriptRow::Attachments { .. }));
                     self.detail_list.splice(range.clone(), rows.len() - prefix - suffix);
                     if replace_pending && range.contains(&top.item_ix) {
                         self.detail_list.scroll_to(top);

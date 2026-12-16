@@ -250,6 +250,7 @@ pub(crate) fn session_detail_header(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TranscriptRow {
     Item(usize, usize),
+    JoinedAssistant { turn: usize, first: usize, last: usize },
     Pending(usize),
     Attachments { turn: usize, range: Range<usize> },
     WorkLog { key: WorkLogKey, turn: usize, range: Range<usize>, open: bool },
@@ -264,6 +265,11 @@ pub(crate) type TranscriptAppearance = (usize, usize, bool);
 impl TranscriptRow {
     pub(crate) fn same_slot(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::JoinedAssistant { turn, first, .. }, Self::Item(other_turn, other_first))
+            | (Self::Item(other_turn, other_first), Self::JoinedAssistant { turn, first, .. })
+            | (Self::JoinedAssistant { turn, first, .. },
+                Self::JoinedAssistant { turn: other_turn, first: other_first, .. }) =>
+                turn == other_turn && first == other_first,
             (Self::Attachments { turn, range }, Self::Attachments { turn: other_turn, range: other_range }) =>
                 turn == other_turn && range.start == other_range.start,
             (Self::WorkLog { key, .. }, Self::WorkLog { key: other_key, .. })
@@ -277,6 +283,7 @@ impl TranscriptRow {
     pub(crate) fn turn_pos(&self) -> usize {
         match self {
             Self::Item(turn, _) | Self::WorkItem(turn, _, _) | Self::History(turn)
+            | Self::JoinedAssistant { turn, .. }
             | Self::Attachments { turn, .. } | Self::WorkLog { turn, .. }
             | Self::WorkMore { turn, .. } | Self::WorkImages { turn, .. } => *turn,
             Self::Pending(_) => usize::MAX,
@@ -287,13 +294,15 @@ impl TranscriptRow {
         match self {
             Self::Item(turn, item) | Self::WorkItem(turn, item, _) =>
                 (session.turns[*turn].index, *item) == hit,
+            Self::JoinedAssistant { turn, first, last } =>
+                session.turns[*turn].index == hit.0 && (*first..=*last).contains(&hit.1),
             _ => false,
         }
     }
 
     pub(super) fn is_navigation_anchor(&self, session: &Session) -> bool {
         match *self {
-            Self::History(_) | Self::Pending(_) => true,
+            Self::History(_) | Self::Pending(_) | Self::JoinedAssistant { .. } => true,
             Self::Item(turn, item) => matches!(
                 session.turns.get(turn).and_then(|turn| turn.items.get(item)),
                 Some(TurnItem::UserMessage { .. } | TurnItem::AssistantMessage { .. })
@@ -313,7 +322,8 @@ impl TranscriptRow {
 
     pub(crate) fn appearance_key(&self) -> Option<TranscriptAppearance> {
         match self {
-            Self::Item(turn, item) => Some((*turn, *item, false)),
+            Self::Item(turn, item) | Self::JoinedAssistant { turn, first: item, .. } =>
+                Some((*turn, *item, false)),
             Self::WorkItem(turn, item, _) => Some((*turn, *item, true)),
             Self::Pending(item) => Some((usize::MAX, *item, false)),
             Self::Attachments { turn, range } => Some((*turn, range.start, false)),
@@ -457,6 +467,8 @@ fn turn_parts(turn_index: usize, turn: &Turn) -> impl Iterator<Item = Transcript
     let mut work = work_item_keys(turn).peekable();
     timeline_segments(&turn.items).map(move |segment| match segment {
         TimelineSegment::Item(index) => TranscriptPart::Row(TranscriptRow::Item(turn_index, index)),
+        TimelineSegment::JoinedAssistant { first, last } =>
+            TranscriptPart::Row(TranscriptRow::JoinedAssistant { turn: turn_index, first, last }),
         TimelineSegment::Attachments(range) =>
             TranscriptPart::Row(TranscriptRow::Attachments { turn: turn_index, range }),
         TimelineSegment::Work(range) => {
@@ -510,10 +522,18 @@ pub(crate) fn render_rows(
     }
     for (position, row) in rows.iter().enumerate() {
         let content = match row {
-            TranscriptRow::Item(turn_index, index) => {
+            TranscriptRow::Item(turn_index, first) | TranscriptRow::JoinedAssistant { turn: turn_index, first, .. } => {
                 let turn = &session.turns[*turn_index];
-                let index = *index;
-                let item = &turn.items[index];
+                // The last fragment owns completion metadata. The first identifies the
+                // visual row so streaming continuations don't replace its scroll slot.
+                let joined;
+                let (index, item) = match row {
+                    TranscriptRow::JoinedAssistant { last, .. } => {
+                        joined = TurnItem::AssistantMessage { text: joined_assistant_text(turn, *first, *last) };
+                        (*last, &joined)
+                    }
+                    _ => (*first, &turn.items[*first]),
+                };
                 let key = (turn.index, index);
                 let (document, attachments) = match item {
                     TurnItem::AssistantMessage { text } => (
@@ -531,13 +551,13 @@ pub(crate) fn render_rows(
                     _ => (None, None),
                 };
                 let attribution = turn_attributions.and_then(|attributions| attributions.get(*turn_index))
-                    .filter(|_| first_assistant_message(turn, index));
+                    .filter(|_| first_assistant_message(turn, *first));
                 let row = div().when_some(attribution, |row, attribution| row.child(
                     crate::root::provider_switch_ui::provider_badge(&attribution.provider, attribution.model.as_deref(), theme)
                         .debug_selector(|| "turn-provider-badge".into()),
                 ));
                 append_turn_item(row, turn.index, index, item, attachments.as_deref().unwrap_or_default(),
-                    theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
+                    theme, find_hit.is_some_and(|hit| row.matches(session, hit)), find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), false, tool_view::compaction_running(session.compacting_since, turn, index),
                     auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), lang, approval_review_thread, previews, cx)
             }
@@ -1001,6 +1021,7 @@ fn message_bubble(
 #[derive(Debug, PartialEq, Eq)]
 enum TimelineSegment {
     Item(usize),
+    JoinedAssistant { first: usize, last: usize },
     Attachments(Range<usize>),
     Work(Range<usize>),
 }
@@ -1017,8 +1038,31 @@ fn is_attachment(item: &TurnItem) -> bool {
     matches!(item, TurnItem::Attachment { .. })
 }
 
-fn timeline_segments(items: &[TurnItem]) -> impl Iterator<Item = TimelineSegment> + '_ {
-    let mut items = items.iter().enumerate()
+pub(super) fn joined_assistant_text(turn: &Turn, first: usize, last: usize) -> String {
+    turn.items[first..=last].iter().filter_map(|item| match item {
+        TurnItem::AssistantMessage { text } => Some(text.as_str()),
+        _ => None,
+    }).collect()
+}
+
+// Require a literal run of blank reasoning items between two reply fragments.
+// Other hidden items still end the run, as do visible reasoning and tools.
+fn last_joined_assistant(items: &[TurnItem], first: usize) -> usize {
+    let mut last = first;
+    loop {
+        let mut next = last + 1;
+        while matches!(items.get(next), Some(TurnItem::Reasoning { text }) if text.trim().is_empty()) {
+            next += 1;
+        }
+        if next == last + 1 || !matches!(items.get(next), Some(TurnItem::AssistantMessage { .. })) {
+            return last;
+        }
+        last = next;
+    }
+}
+
+fn timeline_segments(all_items: &[TurnItem]) -> impl Iterator<Item = TimelineSegment> + '_ {
+    let mut items = all_items.iter().enumerate()
         .filter(|(_, item)| is_work(item) || shows_in_detail(item) || is_attachment(item))
         .peekable();
     let mut prev_user = false;
@@ -1041,6 +1085,13 @@ fn timeline_segments(items: &[TurnItem]) -> impl Iterator<Item = TimelineSegment
         }
         if !is_work(item) {
             prev_user = matches!(item, TurnItem::UserMessage { .. });
+            if matches!(item, TurnItem::AssistantMessage { .. }) {
+                let last = last_joined_assistant(all_items, first);
+                if last > first {
+                    while items.next_if(|&(index, _)| index <= last).is_some() {}
+                    return Some(TimelineSegment::JoinedAssistant { first, last });
+                }
+            }
             return Some(TimelineSegment::Item(first));
         }
         prev_user = false;
@@ -2598,6 +2649,48 @@ mod tool_filter_tests {
         turn.status = TurnStatus::Interrupted;
         turn.items.pop();
         assert_eq!(interrupted_message_index(turn), Some(1));
+    }
+
+    #[test]
+    fn reply_fragments_across_blank_reasoning_render_as_one_message() {
+        let mut session = crate::root::test_session("blank-reasoning", "reply", TurnStatus::Completed);
+        let answer = |text: &str| TurnItem::AssistantMessage { text: text.into() };
+        let reasoning = |text: &str| TurnItem::Reasoning { text: text.into() };
+        let prefix = "コードを見";
+        let suffix = "て、本当にその動きになっているか確かめてから答えます。";
+        let turn = &mut session.turns[0];
+        turn.items = vec![
+            answer(prefix), reasoning(""), answer(suffix),
+            reasoning("確認する。"), answer("次の発言"),
+            reasoning(" "), TurnItem::OtherTool { name: "読込".into() }, answer("ツールの結果"),
+            reasoning("\t"), answer("\n\nここは元から別の段落。"),
+            TurnItem::Plan { steps: Vec::new() }, reasoning(""), answer("計画の後"),
+        ];
+        let index = turn.index;
+        let joined = TranscriptRow::JoinedAssistant { turn: 0, first: 0, last: 2 };
+        let after_tool = TranscriptRow::JoinedAssistant { turn: 0, first: 7, last: 9 };
+        let plan = TranscriptPlan::prepare(&session, None);
+
+        for mode in [TranscriptDetail::Replies, TranscriptDetail::Thinking, TranscriptDetail::Tools] {
+            let rows = windowed_rows(&session, mode, None, None, None, Some(&plan));
+            let direct = transcript_rows(&session, mode, None, None);
+            assert_eq!(rows, direct);
+            assert_eq!(rows.first(), Some(&joined));
+            assert!(!rows.contains(&TranscriptRow::Item(0, 2)));
+            assert!(rows.contains(&TranscriptRow::Item(0, 4)));
+            assert!(rows.contains(&after_tool));
+            assert!(rows.contains(&TranscriptRow::Item(0, 12)));
+            assert!(rows.iter().any(|row| matches!(row, TranscriptRow::WorkLog { range, .. } if range.contains(&6))));
+            assert_eq!(rows.iter().any(|row| matches!(row, TranscriptRow::WorkItem(0, 3, _))),
+                mode != TranscriptDetail::Replies);
+        }
+        let turn = &session.turns[0];
+        assert_eq!(joined_assistant_text(turn, 0, 2), format!("{prefix}{suffix}"));
+        assert_eq!(joined_assistant_text(turn, 7, 9), "ツールの結果\n\nここは元から別の段落。");
+        assert_eq!(turn.items[0], answer(prefix));
+        assert_eq!(turn.items[2], answer(suffix));
+        assert!(joined.matches(&session, (index, 2)));
+        assert!(joined.same_slot(&TranscriptRow::Item(0, 0)));
     }
 
     #[test]
