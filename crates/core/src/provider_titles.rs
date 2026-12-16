@@ -161,6 +161,7 @@ pub(crate) fn owned_title(home: &Path, session: &Session) -> Option<String> {
                 )
             })
         }
+        AgentKind::DeepSeek => None,
         AgentKind::Devin => database_title(
             &paths.home.join(".local/share/devin/cli/sessions.db"),
             "SELECT title FROM sessions WHERE id=?1",

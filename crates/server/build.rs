@@ -110,6 +110,7 @@ fn main() {
         ("claude", "claude-color"),
         ("codex", "codex-color"),
         ("cursor", "cursor"),
+        ("deepseek", "deepseek"),
         ("devin", "devin"),
         ("grok", "grok"),
         ("opencode", "opencode"),

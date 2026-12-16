@@ -30,15 +30,18 @@ mod claude_commands;
 mod approval_diff;
 pub mod acp;
 mod acp_config;
+mod command_approval;
 pub mod opencode;
 pub mod agy;
 pub mod grok;
+pub mod deepseek;
 
 pub use codex::CodexAdapter;
 pub use claude::ClaudeAdapter;
 pub use opencode::OpenCodeAdapter;
 pub use agy::AgyAdapter;
 pub use grok::GrokAdapter;
+pub use deepseek::DeepSeekAdapter;
 #[cfg(test)]
 pub(crate) use fake::FakeOp;
 pub use fake::{FakeAdapter, FakeRule, FakeScript};

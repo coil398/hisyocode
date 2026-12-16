@@ -202,6 +202,7 @@ impl Page {
                         Row("provider-defaults", "既定のモデル・思考量", ""),
                         Row("model-visibility", "一覧に出すモデル", ""),
                         Row("model-prices", "モデルの独自価格", ""),
+                        Row("deepseek-harness", "DeepSeek ハーネス", ""),
                     ],
                 ),
             ],
@@ -470,8 +471,8 @@ impl Field {
     }
 }
 
-pub const PROVIDERS: [&str; 7] = [
-    "codex", "claude", "opencode", "agy", "grok", "cursor", "devin",
+pub const PROVIDERS: [&str; 8] = [
+    "codex", "claude", "opencode", "agy", "grok", "cursor", "devin", "deepseek",
 ];
 
 pub fn provider_label(id: &str) -> &str {
@@ -483,6 +484,7 @@ pub fn provider_label(id: &str) -> &str {
         "grok" => "Grok",
         "cursor" => "Cursor",
         "devin" => "Devin",
+        "deepseek" => "DeepSeek",
         other => crate::acp_agents::label(other).unwrap_or(other),
     }
 }
@@ -497,6 +499,10 @@ pub fn provider_permission_text(provider: Option<&str>, mode: &crate::session::P
         (Some("claude" | "agy"), Auto) => (label, "危険な操作だけ確認"),
         (Some("claude"), FullAccess) => (label, "操作を確認なしで実行"),
         (Some("agy"), FullAccess) => (label, "許可できる操作を自動で承認"),
+        (Some("deepseek"), Supervised) => (label, "許可フォルダ内の読み取りは自動、編集とコマンドは確認"),
+        (Some("deepseek"), AutoEdits) => (label, "許可フォルダ内の読み取りと編集は自動、コマンドは確認"),
+        (Some("deepseek"), Auto) => (label, "許可フォルダ内の編集と読み取り専用のコマンドは自動"),
+        (Some("deepseek"), FullAccess) => (label, "すべての操作を確認なしで実行"),
         (Some("codex"), Supervised) => (label, "読み取りは自動、編集と通信は確認"),
         (Some("codex"), AutoEdits) => (label, "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
         (Some("codex"), Auto) => (label, "フォルダ内で編集・実行、範囲外の編集と通信は制限"),

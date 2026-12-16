@@ -61,6 +61,7 @@ impl Query {
             AgentKind::OpenCode => Some(Provider::OpenCode),
             AgentKind::Grok => Some(Provider::Grok),
             AgentKind::Devin => Some(Provider::Devin),
+            AgentKind::DeepSeek => None,
             AgentKind::Other(id) => Provider::for_id(id),
         }
     }

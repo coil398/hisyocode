@@ -2080,6 +2080,7 @@ pub fn agent_label(kind: &AgentKind) -> String {
         AgentKind::Grok => "Grok".into(),
         AgentKind::OpenCode => "OpenCode".into(),
         AgentKind::Devin => "Devin".into(),
+        AgentKind::DeepSeek => "DeepSeek".into(),
         AgentKind::Other(name) => crate::live::provider_label(name).to_owned(),
     }
 }

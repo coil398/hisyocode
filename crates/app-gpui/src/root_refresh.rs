@@ -1620,7 +1620,7 @@ impl RootView {
         let writes = self.state_writer.as_ref().map(StateWriter::file_revision);
         let saved = self.state_writer.as_ref().and_then(StateWriter::after_pending_files);
         cx.spawn(async move |this, cx| {
-            let (mut frame, compact_projects, agent_projects, project_memory) = cx
+            let (mut frame, compact_projects, agent_projects, project_memory, deepseek) = cx
                 .background_executor()
                 .spawn(async move {
                     if let Some(saved) = saved {
@@ -1672,6 +1672,7 @@ impl RootView {
                         let _span = hisyocode_core::dlog::slow("settings.model_prefs.load");
                         (prefs_generation, Arc::new(hisyocode_core::model_prefs::load_from(&home)))
                     });
+                    let deepseek = request.is_some().then(|| crate::settings::Settings::load_deepseek_config(&home));
                     let settings = request.zip(model_prefs.as_ref()).map_or_else(Default::default, |(request, (_, prefs))| {
                         let summary = usage.map_or_else(String::new, |(input, models)| {
                             let _span = hisyocode_core::dlog::slow("settings.usage");
@@ -1702,7 +1703,7 @@ impl RootView {
                         accounts,
                         phone_settings_revision,
                         shared_settings,
-                    }, compact_projects, projects::Projects::load(&home), project_memory)
+                    }, compact_projects, projects::Projects::load(&home), project_memory, deepseek)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
@@ -1798,6 +1799,14 @@ impl RootView {
                 }) {
                     frame.model_prefs = previous.model_prefs.clone();
                 }
+                let deepseek_changed = prefs_generation == root.settings.data_generation
+                    && deepseek.is_some_and(|(config, key_status)| {
+                        let changed = root.settings.deepseek_config != config
+                            || root.settings.deepseek_key_status != key_status;
+                        root.settings.deepseek_config = config;
+                        root.settings.deepseek_key_status = key_status;
+                        changed
+                    });
                 let changed = agent_projects_changed || shared_changed || *previous != frame;
                 let memory_changed = project_memory.is_some_and(|(project, revision, loaded)| {
                     root.apply_project_memory(&project, revision, loaded)
@@ -1816,7 +1825,7 @@ impl RootView {
                 if changed {
                     root.refresh_suggestions();
                 }
-                if changed || memory_changed {
+                if changed || memory_changed || deepseek_changed {
                     cx.notify();
                 }
             });

@@ -2134,6 +2134,27 @@ impl RootView {
     }
 
     fn dispatch_inner(&mut self, command: &str) -> Result<(), String> {
+        if let Some(backend) = command.strip_prefix("deepseek.backend:") {
+            if !hisyocode_core::deepseek_config::BACKENDS.iter().any(|(id, _)| *id == backend) {
+                return Err("DeepSeek の接続先を選んでください".into());
+            }
+            self.update_deepseek_config(|config| { config.active_backend = backend.to_owned(); Ok(()) })?;
+            self.fill.note("DeepSeek の接続先を切り替えました");
+            return Ok(());
+        }
+        if let Some(model) = command.strip_prefix("deepseek.default:") {
+            let model = model.to_owned();
+            self.update_deepseek_config(|config| {
+                let backend = config.backends.get_mut(&config.active_backend).ok_or("DeepSeek の接続先がありません")?;
+                if !backend.models.iter().any(|candidate| candidate == &model) {
+                    backend.models.push(model.clone());
+                }
+                backend.default_model = model;
+                Ok(())
+            })?;
+            self.fill.note("DeepSeek の既定モデルを変更しました");
+            return Ok(());
+        }
         if let Some(code) = command.strip_prefix("language.set:") {
             return self.change_language(UiLanguage::from_code(code).ok_or("表示言語を選んでください")?);
         }
@@ -2635,6 +2656,10 @@ impl RootView {
                 Ok(())
             }
             "models.setPrice" => self.set_model_price(),
+            "deepseek.setBaseUrl" => self.set_deepseek_base_url(),
+            "deepseek.setModels" => self.set_deepseek_models(),
+            "deepseek.setApiKey" => self.set_deepseek_api_key(),
+            "deepseek.clearApiKey" => self.clear_deepseek_api_key(),
             "models.clearPrice" => self.clear_model_price(),
             "models.hide" => self.hide_model(),
             "models.show" => self.show_model(),
@@ -3680,7 +3705,7 @@ impl RootView {
         let draft = self.composer.draft.as_str();
         let provider_end = draft.find(char::is_whitespace).unwrap_or(draft.len());
         let provider = &draft[..provider_end];
-        let provider_id = match provider { "claude"|"codex"|"opencode"|"grok"|"cursor"|"devin" => ProviderId(provider.into()), _ => return self.open_delegate_dialog() };
+        let provider_id = match provider { "claude"|"codex"|"opencode"|"grok"|"cursor"|"devin"|"deepseek" => ProviderId(provider.into()), _ => return self.open_delegate_dialog() };
         let mut model = None;
         let mut branch = None;
         let mut use_worktree = false;
@@ -7611,6 +7636,7 @@ impl RootView {
                 "opencode".into(),
                 "agy".into(),
                 "grok".into(),
+                "deepseek".into(),
             ]
         } else {
             ids
@@ -7769,6 +7795,68 @@ impl RootView {
             root.palette.close();
             Ok(())
         })
+    }
+
+    fn update_deepseek_config(&mut self, edit: impl FnOnce(&mut hisyocode_core::deepseek_config::DeepSeekConfig) -> Result<(), String>) -> Result<(), String> {
+        let home = hisyocode_core::sys::home_dir();
+        let mut config = hisyocode_core::deepseek_config::load(&home)?;
+        edit(&mut config)?;
+        hisyocode_core::deepseek_config::save(&home, &config)?;
+        self.settings.deepseek_key_status = config.api_key_status(&home, &Location::Native);
+        self.settings.deepseek_config = config;
+        hisyocode_core::model_catalog::refresh_deepseek_from_config(&home);
+        self.models = hisyocode_core::model_catalog::snapshot(None).unwrap_or_default();
+        self.settings.data_generation += 1;
+        Ok(())
+    }
+
+    fn set_deepseek_base_url(&mut self) -> Result<(), String> {
+        let value = self.palette_query();
+        hisyocode_core::deepseek_config::chat_completions_url(&value)?;
+        self.update_deepseek_config(|config| {
+            config.backends.get_mut(&config.active_backend).ok_or("DeepSeek の接続先がありません")?.base_url = value;
+            Ok(())
+        })?;
+        self.fill.note("DeepSeek の接続先を保存しました");
+        self.palette.close();
+        Ok(())
+    }
+
+    fn set_deepseek_models(&mut self) -> Result<(), String> {
+        let value = self.palette_query();
+        let mut seen = std::collections::HashSet::new();
+        let models: Vec<String> = value.split(|c: char| c == ',' || c.is_whitespace()).map(str::trim)
+            .filter(|model| !model.is_empty() && seen.insert((*model).to_owned())).map(str::to_owned).collect();
+        self.update_deepseek_config(|config| {
+            let backend = config.backends.get_mut(&config.active_backend).ok_or("DeepSeek の接続先がありません")?;
+            backend.default_model = models.first().cloned().unwrap_or_default();
+            backend.models = models;
+            Ok(())
+        })?;
+        self.fill.note("DeepSeek のモデルを保存しました");
+        self.palette.close();
+        Ok(())
+    }
+
+    fn set_deepseek_api_key(&mut self) -> Result<(), String> {
+        let value = self.palette_query();
+        let deleting = value.trim().is_empty();
+        self.update_deepseek_config(|config| {
+            config.backends.get_mut(&config.active_backend).ok_or("DeepSeek の接続先がありません")?.api_key = value.trim().to_owned();
+            Ok(())
+        })?;
+        self.fill.note(if deleting { "DeepSeek の API キーを削除しました" } else { "DeepSeek の API キーを保存しました" });
+        self.palette.close();
+        Ok(())
+    }
+
+    fn clear_deepseek_api_key(&mut self) -> Result<(), String> {
+        self.update_deepseek_config(|config| {
+            config.backends.get_mut(&config.active_backend).ok_or("DeepSeek の接続先がありません")?.api_key.clear();
+            Ok(())
+        })?;
+        self.fill.note("DeepSeek の API キーを削除しました");
+        Ok(())
     }
 
     fn clear_model_price(&mut self) -> Result<(), String> {

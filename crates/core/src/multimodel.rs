@@ -52,7 +52,7 @@ pub fn parse_targets(
         match id.as_str() {
             "antigravity" => Some("agy".to_owned()),
             "cursor-agent" => Some("cursor".to_owned()),
-            "claude" | "codex" | "opencode" | "cursor" | "agy" | "grok" | "devin" => Some(id),
+            "claude" | "codex" | "opencode" | "cursor" | "agy" | "grok" | "devin" | "deepseek" => Some(id),
             _ if id == default_provider => Some(id),
             _ => None,
         }

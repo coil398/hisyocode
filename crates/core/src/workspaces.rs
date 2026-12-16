@@ -219,7 +219,7 @@ fn path_parts(path: &str, location: &Location) -> Option<Vec<String>> {
 }
 
 pub fn supports_additional_folders(provider: &str) -> bool {
-    matches!(provider, "claude" | "codex" | "cursor" | "agy" | "opencode" | "devin")
+    matches!(provider, "claude" | "codex" | "cursor" | "agy" | "opencode" | "devin" | "deepseek")
 }
 
 #[cfg(test)]
