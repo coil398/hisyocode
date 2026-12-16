@@ -216,12 +216,9 @@ impl RootView {
                         else {
                             return false;
                         };
-                        let older_requests = histories
-                            .iter()
-                            .flat_map(items)
-                            .filter(|item| matches!(item, TurnItem::UserMessage { .. }));
+                        let older_items = histories.iter().flat_map(items);
                         let Some(state) =
-                            finish_judge::conversation(older_requests.chain(items(&active)))
+                            finish_judge::conversation(older_items.chain(items(&active)))
                         else {
                             return false;
                         };
