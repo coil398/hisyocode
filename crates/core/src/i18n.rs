@@ -425,8 +425,8 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "待機が続いた AI のプロセスを止める" => "Stop idle AI processes",
         "待機の時間" => "Idle timeout",
         "作業が終わったスレッドを自動でアーカイブ" => "Archive finished threads automatically",
-        "AI の返答が終わるたびに、直近の依頼と最後の返答を下の判定サービスへ送って確かめます" =>
-            "After each reply, send recent requests and the last reply to the service below to check whether the work is finished",
+        "AI の返答が終わるたびに、直近のやり取りを下の判定サービスへ送って確かめます" =>
+            "After each reply, send recent messages to the service below to check whether the work is finished",
         "作業が終わったかの判定に使うサービス" => "Service that checks whether work is finished",
         "無料枠では送った内容が Google の製品改善に使われます" => "On the free tier, Google uses submitted content to improve its products",
         "判定サービスの API キー" => "Judgment service API key",
