@@ -227,8 +227,125 @@ pub fn revoke_at(path: &Path, id: &str) -> Result<(), String> {
     rows.retain(|row| row.id != id);
     write_rows(path, &rows)
 }
+pub const BACKGROUND_REMOTE_ID: &str = "local-background";
+const BACKGROUND_NAME: &str = "このMacのバックグラウンド";
+
+#[derive(Serialize, Deserialize)]
+struct BackgroundEndpoint {
+    remote: Remote,
+    pid: u32,
+    started: String,
+}
+
+fn background_remote_path(home: &Path) -> PathBuf {
+    home.join(".hisyocode/resident/desktop.json")
+}
+
+pub fn background_credential() -> Result<(Link, String), String> {
+    let secret = token()?;
+    Ok((Link {
+        id: BACKGROUND_REMOTE_ID.into(), name: BACKGROUND_NAME.into(),
+        digest: digest(&secret), created_ms: now_ms(),
+    }, secret))
+}
+
+/// Publish only after binding the dedicated, authenticated loopback host.
+#[cfg(target_os = "macos")]
+pub fn publish_background_remote(home: &Path, addr: std::net::SocketAddr, secret: String) -> Result<(), String> {
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err("バックグラウンド接続はこのPC内のみ".into());
+    }
+    let pid = std::process::id();
+    let started = crate::agent::process_start(pid).map_err(|e| e.to_string())?
+        .ok_or("バックグラウンドの起動を確認できません")?;
+    let origin = format!("http://{addr}");
+    write_rows(&background_remote_path(home), &[BackgroundEndpoint {
+        remote: Remote {
+            id: BACKGROUND_REMOTE_ID.into(), name: BACKGROUND_NAME.into(), origin: origin.clone(),
+            token: secret, routes: vec![Route::direct(origin)],
+        },
+        pid, started,
+    }])
+}
+
+pub fn background_remote_at(home: &Path) -> Result<Option<Remote>, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = home;
+        Ok(None)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path = background_remote_path(home);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err("バックグラウンド接続ファイルの所有者と権限を確認".into());
+        }
+        let mut rows: Vec<BackgroundEndpoint> = read_rows(&path)?;
+        let Some(endpoint) = rows.pop() else { return Ok(None) };
+        let r = &endpoint.remote;
+        if !rows.is_empty() || r.id != BACKGROUND_REMOTE_ID || r.name != BACKGROUND_NAME
+            || r.routes != vec![Route::direct(r.origin.clone())]
+            || r.token.len() != 64 || !r.token.bytes().all(|b| b.is_ascii_hexdigit())
+            || !r.origin.strip_prefix("http://").and_then(|host| host.parse::<std::net::SocketAddr>().ok())
+                .is_some_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
+        {
+            return Err("バックグラウンド接続の設定を確認".into());
+        }
+        let live = crate::agent::process_start(endpoint.pid).ok().flatten();
+        Ok((live.as_deref() == Some(endpoint.started.as_str())).then_some(endpoint.remote))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn unpublish_background_remote(home: &Path) {
+    let path = background_remote_path(home);
+    if let Ok(rows) = read_rows::<BackgroundEndpoint>(&path) {
+        let pid = std::process::id();
+        let started = crate::agent::process_start(pid).ok().flatten();
+        if rows.len() == 1 && rows[0].pid == pid && started.as_deref() == Some(rows[0].started.as_str()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn background_view_path(home: &Path) -> PathBuf {
+    home.join(".hisyocode/resident/desktop-view.json")
+}
+
+pub fn save_background_view(home: &Path, thread: &str) -> Result<(), String> {
+    write_rows(&background_view_path(home), &[thread])
+}
+
+pub fn load_background_view(home: &Path) -> Option<String> {
+    read_rows::<String>(&background_view_path(home)).ok()?.into_iter().next()
+}
+
+pub fn clear_background_view(home: &Path) {
+    let _ = fs::remove_file(background_view_path(home));
+}
+
+pub fn clear_background_remote(home: &Path) -> Result<(), String> {
+    clear_background_view(home);
+    match fs::remove_file(background_remote_path(home)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.map_err(|error| error.to_string()),
+    }
+}
+
 pub fn remotes() -> Result<Vec<Remote>, String> {
-    remotes_at_home(&crate::sys::home_dir())
+    let home = crate::sys::home_dir();
+    let mut rows = remotes_at_home(&home)?;
+    if let Some(background) = background_remote_at(&home).ok().flatten() {
+        rows.retain(|r| r.id != BACKGROUND_REMOTE_ID);
+        rows.push(background);
+    }
+    Ok(rows)
 }
 pub fn remotes_at_home(home: &Path) -> Result<Vec<Remote>, String> {
     // Writers publish atomically, so readers can load the last complete list without a lease.
@@ -362,6 +479,41 @@ mod tests {
         assert_eq!(verify_at(&path, &secret).unwrap(), None);
         let _ = fs::remove_dir_all(dir);
     }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn desktop_endpoint_is_private_and_not_reused_for_another_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let (credential, secret) = background_credential().unwrap();
+        let endpoint = background_remote_path(home.path());
+        assert_eq!(credential.id, BACKGROUND_REMOTE_ID);
+        assert_eq!(credential.digest, digest(&secret));
+        assert!(publish_background_remote(home.path(), "192.0.2.1:17475".parse().unwrap(), secret.clone()).is_err());
+        publish_background_remote(home.path(), "127.0.0.1:17477".parse().unwrap(), secret).unwrap();
+        assert_eq!(fs::metadata(&endpoint).unwrap().permissions().mode() & 0o777, 0o600);
+        let remote = background_remote_at(home.path()).unwrap().unwrap();
+        assert!(!remote.routes.is_empty(), "the client must use signed link authentication");
+        assert!(!home.path().join(".hisyocode/links.json").exists());
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(background_remote_at(home.path()).is_err());
+        let mut stale: Vec<BackgroundEndpoint> = read_rows(&endpoint).unwrap();
+        stale[0].started.push_str(":different");
+        write_rows(&endpoint, &stale).unwrap();
+        assert!(background_remote_at(home.path()).unwrap().is_none());
+        unpublish_background_remote(home.path());
+        assert!(endpoint.exists(), "the process does not clear another publication");
+    }
+
+    #[test]
+    fn desktop_view_is_kept_until_the_window_consumes_it() {
+        let home = tempfile::tempdir().unwrap();
+        save_background_view(home.path(), "running").unwrap();
+        assert_eq!(load_background_view(home.path()).as_deref(), Some("running"));
+        assert_eq!(load_background_view(home.path()).as_deref(), Some("running"));
+        clear_background_view(home.path());
+        assert!(load_background_view(home.path()).is_none());
+    }
+
     #[test]
     fn loads_legacy_remote_and_persists_ordered_routes_with_the_same_identity() {
         let home = tempfile::tempdir().unwrap();

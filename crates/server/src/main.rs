@@ -25,6 +25,15 @@ fn main() {
 
 fn serve(stop: &AtomicBool) -> Result<(), &'static str> {
     let args = args()?;
+    #[cfg(target_os = "macos")]
+    if args.as_slice() == ["--desktop-background"] {
+        let backend = hisyocode_server::backend::CoreBackend::new();
+        return hisyocode_server::launch::run_with_mcp(
+            hisyocode_server::launch::Launch::desktop_background(),
+            hisyocode_server::pairing::OsIssuer, move || backend.clone(), stop, &mut io::stdout(),
+            |_| {}, hisyocode_server::mcp_auth::Authorization::memory(),
+        );
+    }
     let bind = env_opt("HISYOCODE_SERVER_BIND")?;
     let pairing_file = env_opt("HISYOCODE_SERVER_PAIRING_FILE")?;
     let relay = env_opt("HISYOCODE_SERVER_RELAY")?;

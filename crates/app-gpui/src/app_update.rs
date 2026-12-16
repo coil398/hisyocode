@@ -168,6 +168,18 @@ impl RootView {
         });
         let (tx, rx) = mpsc::channel();
         state.phases = install.then_some(rx);
+        let home = hisyocode_core::sys::home_dir();
+        if install {
+            hisyocode_core::links::clear_background_view(&home);
+            if let Some((_, thread)) = self.remote_selected.as_ref()
+                .filter(|(id, _)| id == hisyocode_core::links::BACKGROUND_REMOTE_ID)
+            {
+                if let Err(error) = hisyocode_core::links::save_background_view(&home, &thread.0) {
+                    dlog::err("app.update.background_view", &error);
+                }
+            }
+            self.persist_thread_drafts();
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -210,6 +222,7 @@ impl RootView {
                     }
                     Err(error) => {
                         if install {
+                            hisyocode_core::links::clear_background_view(&home);
                             root.last_error = Some(error.clone());
                         }
                         dlog::err("app.update", &error);
