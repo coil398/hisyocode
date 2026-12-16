@@ -193,6 +193,7 @@ struct LoadedPreview {
 enum PreviewTarget {
     File(LoadedPreview),
     Directory(PathBuf),
+    External(PathBuf),
 }
 
 impl PreviewTarget {
@@ -205,6 +206,9 @@ impl PreviewTarget {
         let path = hisyocode_core::checkpoint::strip_verbatim(path);
         if path.is_dir() {
             return Ok(Self::Directory(path));
+        }
+        if file_view::needs_external(&path) {
+            return Ok(Self::External(path));
         }
         let file = file_view::load(&path)?;
         let document = Document::load(&file)?;
@@ -493,6 +497,10 @@ impl RootView {
                     hisyocode_core::sys::open_directory(&path).map(|()| None)
                 }).await,
                 Ok(PreviewTarget::Directory(_)) => Ok(None),
+                Ok(PreviewTarget::External(path)) if still_selected() => worker.spawn(async move {
+                    file_view::open_outside(&path).map(|()| None)
+                }).await,
+                Ok(PreviewTarget::External(_)) => Ok(None),
                 Ok(PreviewTarget::File(loaded)) => Ok(Some(loaded)),
                 Err(error) => Err(error),
             };
@@ -1931,6 +1939,15 @@ mod tests {
             if path == hisyocode_core::checkpoint::strip_verbatim(folder.canonicalize().unwrap())));
         assert!(matches!(PreviewTarget::load(&file), Ok(PreviewTarget::File(preview))
             if preview.file.kind == Kind::Image));
+    }
+
+    #[test]
+    fn large_audio_is_an_external_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("audio.m4a");
+        std::fs::File::create(&file).unwrap().set_len(file_view::MAX_BYTES + 1).unwrap();
+        assert!(matches!(PreviewTarget::load(&file), Ok(PreviewTarget::External(path))
+            if path == hisyocode_core::checkpoint::strip_verbatim(file.canonicalize().unwrap())));
     }
 
     #[gpui::test]
