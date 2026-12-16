@@ -1421,11 +1421,13 @@ mod tests {
         let values = &list["structuredContent"];
         assert_eq!(values["categories"].as_array().unwrap().len(), 11);
         let settings = values["settings"].as_array().unwrap();
+        const LOCAL_SECRET: &str = "finish-archive-key";
         for page in hisyocode_core::settings_catalog::Page::ALL {
             for group in page.groups() {
                 if let hisyocode_core::settings_catalog::Group::Settings(_, entries) = group {
                     for row in *entries {
-                        assert!(settings.iter().any(|setting| setting["id"] == row.0), "missing {}", row.0);
+                        let present = settings.iter().any(|setting| setting["id"] == row.0);
+                        assert_eq!(present, row.0 != LOCAL_SECRET, "unexpected visibility for {}", row.0);
                     }
                 }
             }
@@ -1434,6 +1436,8 @@ mod tests {
         let full_inventory = rpc(&full, "hisyocode_settings_list", json!({}));
         let values = &full_inventory["structuredContent"];
         let full_settings = values["settings"].as_array().unwrap();
+        assert!(full_settings.iter().all(|row| row["id"] != LOCAL_SECRET));
+        assert_eq!(rpc(&full, "hisyocode_settings_set", json!({"id":LOCAL_SECRET,"value":"replacement"}))["isError"], true);
         let writable = full_settings.iter().filter(|row| row["access"] == "writable").count();
         eprintln!("settings: {} rows, {writable} writable; {}", full_settings.len(), values["coverage"]);
         assert!(writable >= 30);
