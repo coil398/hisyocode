@@ -552,11 +552,11 @@ pub(crate) fn render_rows(
                 };
                 let attribution = turn_attributions.and_then(|attributions| attributions.get(*turn_index))
                     .filter(|_| first_assistant_message(turn, *first));
-                let row = div().when_some(attribution, |row, attribution| row.child(
+                let container = div().when_some(attribution, |row, attribution| row.child(
                     crate::root::provider_switch_ui::provider_badge(&attribution.provider, attribution.model.as_deref(), theme)
                         .debug_selector(|| "turn-provider-badge".into()),
                 ));
-                append_turn_item(row, turn.index, index, item, attachments.as_deref().unwrap_or_default(),
+                append_turn_item(container, turn.index, index, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit.is_some_and(|hit| row.matches(session, hit)), find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), false, tool_view::compaction_running(session.compacting_since, turn, index),
                     auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), lang, approval_review_thread, previews, cx)
