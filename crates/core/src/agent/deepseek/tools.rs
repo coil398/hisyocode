@@ -408,6 +408,15 @@ impl Workspace {
                 vec!["-c".into(), format!("exec </dev/null 2>&1\n{command}")],
             )
         };
+        #[cfg(windows)]
+        let native_cwd;
+        #[cfg(windows)]
+        let path = if self.location == Location::Native {
+            native_cwd = cmd_working_directory(path)?;
+            native_cwd.as_path()
+        } else {
+            path
+        };
         let path = path.to_string_lossy();
         let unc;
         let path = if matches!(self.location, Location::Wsl { .. }) {
@@ -792,8 +801,53 @@ fn append_output(
     }
 }
 
+#[cfg(windows)]
+fn cmd_working_directory(path: &Path) -> Result<PathBuf, String> {
+    use std::path::{Component, Prefix};
+
+    let unsupported = || "cmd.exe で使えるローカルドライブの作業フォルダが必要です".to_string();
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(unsupported());
+    };
+    if !path.is_absolute() {
+        return Err(unsupported());
+    }
+    let raw = path.to_str().ok_or_else(unsupported)?;
+    let normal = match prefix.kind() {
+        Prefix::Disk(_) => raw,
+        Prefix::VerbatimDisk(_) => raw.strip_prefix(r"\\?\").ok_or_else(unsupported)?,
+        _ => return Err(unsupported()),
+    };
+    let converted = Path::new(normal);
+    // A verbatim path can name a different directory after Win32 normalization.
+    // Never let cmd.exe silently switch to its fallback directory in that case.
+    if normal.encode_utf16().count() >= 260
+        || !matches!((converted.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    {
+        return Err(unsupported());
+    }
+    Ok(converted.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn cmd_cwd_converts_only_equivalent_local_drive_paths() {
+        use std::path::{Component, Path, Prefix};
+        let home = tempfile::tempdir().unwrap();
+        let approved = home.path().canonicalize().unwrap();
+        let cwd = super::cmd_working_directory(&approved).unwrap();
+        assert!(matches!(cwd.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))));
+        assert_eq!(cwd.canonicalize().unwrap(), approved);
+        for unsupported in [r"\\?\UNC\server\share\folder", r"\\server\share\folder",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\folder", r"C:relative"]
+        {
+            assert!(super::cmd_working_directory(Path::new(unsupported)).is_err());
+        }
+    }
+
     use super::*;
 
     #[test]
