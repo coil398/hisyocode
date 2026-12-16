@@ -2919,6 +2919,7 @@ mod tests {
         let grandchild = descendant("grandchild");
         let exited = descendant("exited");
         sup.stop(&exited).unwrap();
+        wait_until(|| sup.status(&exited).unwrap().is_exited());
         let peer = test_peer("peer", "Child PC", &sup, |_| None);
         root.set_remotes(vec![peer.remote.clone()]);
         refresh_peer(&mut root.remotes[0], 1_000);

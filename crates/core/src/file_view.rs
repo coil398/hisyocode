@@ -92,6 +92,27 @@ pub fn kind_for(path: &Path) -> Kind {
     }
 }
 
+fn opens_in_default_app(path: &Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    matches!(ext.to_ascii_lowercase().as_str(),
+        "m4a" | "mp3" | "wav" | "aac" | "flac" | "ogg" | "oga" | "opus" | "aif" | "aiff"
+        | "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi"
+        | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
+        | "pages" | "numbers" | "epub" | "heic" | "heif" | "tif" | "tiff" | "avif")
+}
+
+pub fn needs_external(path: &Path) -> bool {
+    if kind_for(path) != Kind::Text {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let Ok(file) = fs::File::open(path) else { return false };
+    if file.take(8192).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    opens_in_default_app(path) || bytes.contains(&0)
+}
+
 impl Kind {
     pub fn editable(self) -> bool {
         matches!(self, Self::Text | Self::Table | Self::Html)
@@ -454,6 +475,25 @@ pub fn open_html_in_browser(path: &Path) -> Result<(), String> {
     crate::sys::open_url(url.as_str()).map_err(|error| format!("ブラウザで開けませんでした: {error}"))
 }
 
+pub fn open_outside(path: &Path) -> Result<(), String> {
+    if opens_in_default_app(path) {
+        #[cfg(target_os = "macos")]
+        let opened = crate::sys::opener(path.as_os_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        #[cfg(not(target_os = "macos"))]
+        let opened = open_external(path).is_ok();
+        if opened {
+            return Ok(());
+        }
+    }
+    // 不明なバイナリは実行ファイルの可能性があるため、場所だけ表示する。
+    crate::sys::reveal(path)
+}
+
 /// PDF を OS のビューアで開く。認証ファイルは読まない。
 pub fn open_external(path: &Path) -> Result<String, String> {
     if !path.is_file() {
@@ -554,6 +594,22 @@ mod tests {
         assert_eq!(file.text, "hello 外");
         assert_eq!(file.kind, Kind::Text);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn routes_external_files_without_changing_preview_kinds() {
+        let audio = temp_file("audio.M4A", b"audio");
+        let binary = temp_file("binary.dat", b"\0binary");
+        fs::OpenOptions::new().write(true).open(&binary).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        assert!(needs_external(&audio));
+        assert!(needs_external(&binary));
+        for name in ["note.txt", "code.ts", "document.pdf", "image.png", "server.key"] {
+            let path = temp_file(name, b"text");
+            assert!(!needs_external(&path), "{}", path.display());
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_file(audio).unwrap();
+        fs::remove_file(binary).unwrap();
     }
 
     #[test]

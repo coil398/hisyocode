@@ -92,7 +92,7 @@ impl RootView {
         self.focus_composer();
     }
 
-    fn project_board_thread(&self, key: &ThreadKey) -> Option<ThreadKey> {
+    pub(super) fn project_board_thread(&self, key: &ThreadKey) -> Option<ThreadKey> {
         let key = self.thread_anchor(key);
         if self.sidebar_session(&key).is_some() {
             return (!threads::is_deleted(self.sidebar.store.threads.get(&key))).then_some(key);

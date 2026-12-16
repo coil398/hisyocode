@@ -12,6 +12,7 @@ use hisyocode_core::threads::{
 
 const DAY_MS: u64 = 86_400_000;
 pub(super) const TOAST_MS: u64 = 4_000;
+const FINISH_ARCHIVE_TOAST_MS: u64 = 10_000;
 pub(crate) const ARCHIVE_SECTION: &str = "archive";
 pub(crate) const DONE_SECTION: &str = "done";
 
@@ -21,7 +22,21 @@ pub struct Toast {
     pub expires_at: u64,
     pub revision: u64,
     pub(crate) undoable: bool,
+    pub(crate) open_thread: Option<ThreadKey>,
+    hovered: bool,
     paused_at: Option<u64>,
+}
+
+impl Toast {
+    fn set_paused(&mut self, now: u64, paused: bool) {
+        if paused {
+            if self.paused_at.is_none() && now < self.expires_at {
+                self.paused_at = Some(now);
+            }
+        } else if let Some(paused_at) = self.paused_at.take() {
+            self.expires_at = self.expires_at.saturating_add(now.saturating_sub(paused_at));
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +65,7 @@ impl DropTarget {
 enum MetadataUpdate {
     Changes { edits: Vec<(Undo, Option<ThreadMeta>)>, undo: bool },
     Snapshot(MetaStore),
-    AutoPlacement { candidates: Vec<AutoPlacementCandidate>, archive: bool, closed_pr: bool },
+    AutoPlacement { candidates: Vec<AutoPlacementCandidate>, archive: bool, closed_pr: bool, finished_reply: bool },
     PinChange { key: ThreadKey, change: threads::ThreadPin },
     ConfirmArchive { key: ThreadKey, reply: hisyocode_server::phone_sidebar::EditReply },
 }
@@ -59,6 +74,7 @@ enum MetadataUpdate {
 struct AutoPlacementResult {
     keys: Vec<ThreadKey>,
     archived: Vec<ThreadKey>,
+    finished_reply: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +227,8 @@ impl Sidebar {
                 expires_at: now_ms.saturating_add(TOAST_MS),
                 revision: 0,
                 undoable: false,
+                open_thread: None,
+                hovered: false,
                 paused_at: None,
             }),
             toast_revision: 0,
@@ -246,18 +264,20 @@ impl Sidebar {
                     SidebarRequest::Save(update, ops, now) => {
                     let _span = hisyocode_core::dlog::slow("sidebar.metadata.save");
                     let saved = match update {
-                        MetadataUpdate::AutoPlacement { candidates, archive, closed_pr } => {
-                            let result = MetaStore::save_auto_placement(&base, &candidates, archive, closed_pr, now);
-                            let archived = match result {
-                                Ok(applied) if archive => applied,
-                                Ok(_) => Vec::new(),
-                                Err(error) => {
+                        MetadataUpdate::AutoPlacement { candidates, archive, closed_pr, finished_reply } => {
+                            let applied = MetaStore::save_auto_placement(&base, &candidates, archive, closed_pr, now)
+                                .unwrap_or_else(|error| {
                                     hisyocode_core::dlog::err("sidebar.auto_placement", error);
                                     Vec::new()
-                                }
-                            };
+                                });
+                            if !applied.is_empty() {
+                                let stamp = DiskStamp::read(&base);
+                                let disk = MetaStore::load(&base).ok();
+                                let _ = results.send(DiskResult { checked: false, stamp, disk });
+                            }
+                            let archived = if archive { applied } else { Vec::new() };
                             let _ = auto_reply.send(AutoPlacementResult {
-                                keys: candidates.into_iter().map(|candidate| candidate.key).collect(), archived,
+                                keys: candidates.into_iter().map(|candidate| candidate.key).collect(), archived, finished_reply,
                             });
                             finished.fetch_add(1, Ordering::Release);
                             continue;
@@ -330,7 +350,9 @@ impl Sidebar {
         )
     }
 
-    pub(super) fn apply_auto_placement(&mut self, candidates: &[AutoPlacementCandidate], archive: bool, closed_pr: bool) -> Vec<ThreadKey> {
+    pub(super) fn apply_auto_placement(
+        &mut self, candidates: &[AutoPlacementCandidate], archive: bool, closed_pr: bool, finished_reply: bool,
+    ) -> Vec<ThreadKey> {
         if candidates.is_empty() {
             return Vec::new();
         }
@@ -345,7 +367,7 @@ impl Sidebar {
                 .filter(|candidate| !self.auto_pending.contains(&candidate.key)).cloned().collect();
             if !candidates.is_empty() {
                 let keys: Vec<_> = candidates.iter().map(|candidate| candidate.key.clone()).collect();
-                let update = MetadataUpdate::AutoPlacement { candidates, archive, closed_pr };
+                let update = MetadataUpdate::AutoPlacement { candidates, archive, closed_pr, finished_reply };
                 if sender.send(SidebarRequest::Save(update, Vec::new(), self.now_ms)).is_ok() {
                     self.auto_pending.extend(keys);
                     self.sent += 1;
@@ -367,19 +389,24 @@ impl Sidebar {
         }
     }
 
-    pub(super) fn poll_auto_placement(&mut self) -> Option<Vec<ThreadKey>> {
+    pub(super) fn poll_auto_placement(&mut self) -> Option<(Vec<ThreadKey>, Vec<ThreadKey>)> {
         let writer = self.writer.as_ref().filter(|writer|
             !self.auto_pending.is_empty() && writer.done.load(Ordering::Acquire) == self.sent
         )?;
         let mut archived = Vec::new();
+        let mut finished = Vec::new();
         for result in writer.auto_results.lock().unwrap().try_iter() {
             for key in result.keys {
                 self.auto_pending.remove(&key);
             }
-            archived.extend(result.archived);
+            if result.finished_reply {
+                finished.extend(result.archived);
+            } else {
+                archived.extend(result.archived);
+            }
         }
         self.absorb_disk();
-        Some(archived)
+        Some((archived, finished))
     }
 
     pub fn pin(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
@@ -715,20 +742,43 @@ impl Sidebar {
             expires_at: self.now_ms.saturating_add(TOAST_MS),
             revision: self.toast_revision,
             undoable,
+            open_thread: None,
+            hovered: false,
             paused_at: None,
         });
+    }
+
+    pub(super) fn show_finish_archive_toast(&mut self, message: String, key: ThreadKey, hidden: bool) {
+        self.sync_clock();
+        self.toast_revision = self.toast_revision.wrapping_add(1);
+        self.toast = Some(Toast {
+            message,
+            expires_at: self.now_ms.saturating_add(FINISH_ARCHIVE_TOAST_MS),
+            revision: self.toast_revision,
+            undoable: false,
+            open_thread: Some(key),
+            hovered: false,
+            paused_at: hidden.then_some(self.now_ms),
+        });
+    }
+
+    pub(super) fn sync_finish_toast_visibility(&mut self, hidden: bool) {
+        if self.toast.as_ref().is_none_or(|toast| toast.open_thread.is_none()) {
+            return;
+        }
+        self.sync_clock();
+        let Some(toast) = self.toast.as_mut().filter(|toast| toast.open_thread.is_some()) else { return };
+        if hidden {
+            toast.hovered = false;
+        }
+        toast.set_paused(self.now_ms, hidden || toast.hovered);
     }
 
     pub fn set_toast_hovered(&mut self, revision: u64, hovered: bool) {
         self.sync_clock();
         let Some(toast) = self.toast.as_mut().filter(|toast| toast.revision == revision) else { return };
-        if hovered {
-            if toast.paused_at.is_none() && self.now_ms < toast.expires_at {
-                toast.paused_at = Some(self.now_ms);
-            }
-        } else if let Some(paused_at) = toast.paused_at.take() {
-            toast.expires_at = toast.expires_at.saturating_add(self.now_ms.saturating_sub(paused_at));
-        }
+        toast.hovered = hovered;
+        toast.set_paused(self.now_ms, hovered);
     }
 
     pub fn dismiss_toast(&mut self) {
@@ -933,6 +983,58 @@ mod tests {
     };
 
     #[test]
+    fn writer_applies_archives_before_reporting_finish_archive_notices() {
+        let home = tempfile::tempdir().unwrap();
+        let finished = session("finished", "finished", TurnStatus::Completed);
+        let inactive = session("inactive", "inactive", TurnStatus::Completed);
+        let finished_key = ThreadKey::of(&finished);
+        let inactive_key = ThreadKey::of(&inactive);
+        let mut sidebar = Sidebar::load_from(home.path().to_owned());
+        sidebar.pending.enqueue(PendingOp::Pin { key: ThreadKey("codex/unsaved-pin".into()) }, 1);
+        let expected_pending = sidebar.pending.clone();
+        expected_pending.save(home.path()).unwrap();
+        sidebar.start_background_saves();
+
+        for (session, key, finished_reply) in [
+            (&finished, &finished_key, true),
+            (&inactive, &inactive_key, false),
+        ] {
+            let candidate = AutoPlacementCandidate::new(key.clone(), session, &sidebar.store);
+            assert!(sidebar.apply_auto_placement(&[candidate], true, false, finished_reply).is_empty());
+            assert!(!threads::is_archived(sidebar.store.threads.get(key)));
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let (archived, noticed) = loop {
+            if let Some(result) = sidebar.poll_auto_placement() {
+                break result;
+            }
+            assert!(std::time::Instant::now() < until, "archive writer did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(archived, [inactive_key.clone()]);
+        assert_eq!(noticed, [finished_key.clone()]);
+        assert_eq!(PendingQueue::load(home.path()).unwrap(), expected_pending);
+        for key in [&finished_key, &inactive_key] {
+            assert!(threads::is_archived(sidebar.store.threads.get(key)));
+            assert!(threads::is_archived(MetaStore::load(home.path()).unwrap().threads.get(key)));
+        }
+    }
+
+    #[test]
+    fn finish_archive_toast_keeps_its_display_time_while_hidden() {
+        let mut sidebar = Sidebar { now_ms: 100, ..Default::default() };
+        let key = ThreadKey("codex/finished".into());
+        sidebar.show_finish_archive_toast("archived".into(), key, true);
+        sidebar.now_ms = 20_000;
+        assert!(sidebar.visible_toast().is_some());
+        sidebar.sync_finish_toast_visibility(false);
+        sidebar.now_ms += 9_999;
+        assert!(sidebar.visible_toast().is_some());
+        sidebar.now_ms += 1;
+        assert!(sidebar.visible_toast().is_none());
+    }
+
+    #[test]
     fn absorb_disk_picks_up_a_length_change_at_the_same_mtime() {
         let home = tempfile::tempdir().unwrap();
         let base = home.path();
@@ -965,7 +1067,7 @@ mod tests {
         let rename = sidebar.store.set_title(key.clone(), "新しい名前", sidebar.now_ms);
         sidebar.commit_all(vec![rename], Vec::new(), "名前を変更");
         let candidate = AutoPlacementCandidate::new(key.clone(), &session("h-undo", "元の名前", TurnStatus::Completed), &sidebar.store);
-        assert_eq!(sidebar.apply_auto_placement(&[candidate], true, false), [key.clone()]);
+        assert_eq!(sidebar.apply_auto_placement(&[candidate], true, false, false), [key.clone()]);
         sidebar.undo().unwrap();
         let saved = MetaStore::load(home.path()).unwrap();
         assert!(threads::is_archived(saved.threads.get(&key)));

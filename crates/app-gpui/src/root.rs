@@ -325,6 +325,8 @@ use sidebar_filter::{SidebarFilter, SidebarMenu, ThreadRename};
 use hisyocode_core::sidebar_plugins::SidebarBlock;
 #[path = "unread.rs"]
 pub(crate) mod unread;
+#[path = "finish_archive.rs"]
+mod finish_archive;
 use sidebar_index::{SidebarIndex, SidebarRequest, SidebarStatuses};
 #[path = "hermes.rs"]
 mod hermes;
@@ -699,6 +701,12 @@ struct WorktreeCandidates {
     protected_folders: WorktreePaths,
 }
 
+#[derive(PartialEq, Eq)]
+enum WorktreeArchiveWait {
+    Close,
+    ReadAndClose,
+}
+
 enum WorktreeCheck {
     Archive {
         manual: Option<ThreadKey>,
@@ -789,7 +797,7 @@ pub struct RootView {
     pub(crate) archived_worktrees: BTreeMap<String, ArchivedWorktree>,
     archived_worktree_previews: BTreeMap<ThreadKey, std::path::PathBuf>,
     worktree_checks: (mpsc::Sender<WorktreeCheck>, mpsc::Receiver<WorktreeCheck>),
-    deferred_worktree_archives: BTreeSet<ThreadKey>,
+    deferred_worktree_archives: BTreeMap<ThreadKey, WorktreeArchiveWait>,
     pending_archive_checks: VecDeque<(Vec<ThreadKey>, BTreeMap<ThreadKey, String>)>,
     local_jobs: Vec<(&'static str, RemoteJob)>,
     manual_jobs: VecDeque<(&'static str, RemoteJob)>,
@@ -943,6 +951,7 @@ pub struct RootView {
     pub last_pr: Option<String>,
     pr_watches: BTreeMap<(std::path::PathBuf, u64), refresh::WatchedPull>,
     deferred_pr_actions: BTreeSet<ThreadKey>,
+    pub(crate) finish_archive: finish_archive::FinishArchive,
     pr_watch_generation: u64,
     last_review_threads: Vec<hisyocode_core::pr_open::ReviewThread>,
     last_review_threads_cwd: Option<std::path::PathBuf>,
@@ -1312,7 +1321,7 @@ impl RootView {
             archived_worktrees: BTreeMap::new(),
             archived_worktree_previews: BTreeMap::new(),
             worktree_checks: mpsc::channel(),
-            deferred_worktree_archives: BTreeSet::new(),
+            deferred_worktree_archives: BTreeMap::new(),
             pending_archive_checks: VecDeque::new(),
             local_jobs: Vec::new(),
             manual_jobs: VecDeque::new(),
@@ -1498,6 +1507,7 @@ impl RootView {
             last_pr: None,
             pr_watches: BTreeMap::new(),
             deferred_pr_actions: BTreeSet::new(),
+            finish_archive: Default::default(),
             pr_watch_generation: 0,
             last_review_threads: Vec::new(),
             last_review_threads_cwd: None,
@@ -2461,6 +2471,7 @@ impl RootView {
                     return Err("この画面では検索できません".into());
                 }
                 self.palette.close();
+                self.settings.finish_archive_key.clear();
                 self.settings.open = false;
                 self.find.open = true;
                 self.refresh_find();
@@ -2958,6 +2969,7 @@ impl RootView {
     }
 
     fn close_settings(&mut self) {
+        self.settings.finish_archive_key.clear();
         self.hermes.editing = None;
         self.settings.account_form = None;
         self.plugins.settings_editing = None;
@@ -3032,6 +3044,7 @@ impl RootView {
         // Esc で詳細カードを閉じる。計画カードは本文の代わりなので残す。
         self.fill.cards_for = None;
         self.palette.close();
+        self.settings.finish_archive_key.clear();
         self.settings.open = false;
         self.pending_confirm = None;
         self.pending_child_worktree = None;
@@ -4374,6 +4387,15 @@ impl RootView {
     }
 
     fn send_composer_inner(&mut self, open_new: bool) -> Result<(), String> {
+        let key = self.selected_key();
+        self.submit_local_composer(open_new)?;
+        if let Some(key) = key {
+            self.unarchive_for_desktop_send(&key);
+        }
+        Ok(())
+    }
+
+    fn submit_local_composer(&mut self, open_new: bool) -> Result<(), String> {
         if self.showing_external_thread() {
             return Err("この会話には送信できません".into());
         }
@@ -9444,7 +9466,7 @@ impl RootView {
             return;
         }
         let archive = action == ClosedPrAction::Archive;
-        let applied = self.apply_auto_placement(&ready, archive, true);
+        let applied = self.apply_auto_placement(&ready, archive, true, false);
         if !applied.is_empty() {
             hisyocode_core::dlog::kv("thread.closed_pr", &[("action", action.label()), ("count", &applied.len().to_string())]);
         }
@@ -9464,7 +9486,9 @@ impl RootView {
             || self.has_working_children(&key)
     }
 
-    fn apply_auto_placement(&mut self, keys: &[ThreadKey], archive: bool, closed_pr: bool) -> Vec<ThreadKey> {
+    fn apply_auto_placement(
+        &mut self, keys: &[ThreadKey], archive: bool, closed_pr: bool, finished_reply: bool,
+    ) -> Vec<ThreadKey> {
         let candidates: Vec<_> = keys.iter().filter_map(|key| {
             self.sidebar_session(key).map(|session| {
                 if archive || closed_pr {
@@ -9476,13 +9500,13 @@ impl RootView {
                 }
             })
         }).collect();
-        self.sidebar.apply_auto_placement(&candidates, archive, closed_pr)
+        self.sidebar.apply_auto_placement(&candidates, archive, closed_pr, finished_reply)
     }
 
     fn auto_archive_threads(&mut self) {
         let keys = threads::due_for_archive_with(&self.list.sessions, &self.sidebar.store, self.sidebar.auto_archive,
             self.sidebar.now_ms, |session| self.auto_placement_blocked(session));
-        let applied = self.apply_auto_placement(&keys, true, false);
+        let applied = self.apply_auto_placement(&keys, true, false, false);
         self.finish_auto_archive(&applied);
     }
 
@@ -9505,7 +9529,7 @@ impl RootView {
             if self.sidebar_session(&key).and_then(|session| session.cwd.as_ref())
                 .is_some_and(|path| hisyocode_core::checkpoint::strip_verbatim(path.clone()).starts_with(&root))
             {
-                self.deferred_worktree_archives.insert(key);
+                self.deferred_worktree_archives.entry(key).or_insert(WorktreeArchiveWait::Close);
             }
         }
         self.queue_worktree_archive(Some(keys), false)
@@ -9589,7 +9613,9 @@ impl RootView {
             let placement = threads::resolved(session, meta, self.sidebar.now_ms);
             let eligible = manual == Some(&key) || matches!(placement, threads::Placement::Archived { .. } | threads::Placement::Settled { .. });
             let protected = self.worktree_session_busy(session, &key) || meta.is_some_and(|meta| meta.pin.is_some())
-                || (selected.as_ref() == Some(&key) && manual != Some(&key));
+                || (manual != Some(&key) && (selected.as_ref() == Some(&key)
+                    || (self.deferred_worktree_archives.get(&key) == Some(&WorktreeArchiveWait::ReadAndClose)
+                        && self.unread.thread(&key))));
             if protected || !eligible {
                 protected_threads.insert(self.supervisor_worktree_id(session));
                 protected_folders.extend(self.saved_worktree_folders(session, &key));
@@ -9627,9 +9653,19 @@ impl RootView {
     fn drive_worktree_checks(&mut self) {
         if !self.deferred_worktree_archives.is_empty() {
             let selected = self.displayed_key();
-            let due: Vec<_> = self.deferred_worktree_archives.iter()
-                .filter(|key| selected.as_ref() != Some(key)).cloned().collect();
-            self.deferred_worktree_archives.retain(|key| selected.as_ref() == Some(key));
+            let mut due = Vec::new();
+            self.deferred_worktree_archives.retain(|key, wait| {
+                if !threads::is_archived(self.sidebar.store.threads.get(key)) {
+                    return false;
+                }
+                if selected.as_ref() == Some(key)
+                    || (*wait == WorktreeArchiveWait::ReadAndClose && self.unread.thread(key))
+                {
+                    return true;
+                }
+                due.push(key.clone());
+                false
+            });
             if let Err(error) = self.archive_thread_worktrees(&due) {
                 self.last_error = Some(error);
             }
@@ -10801,6 +10837,23 @@ impl RootView {
                             }
                         }
                     }
+                    session_list::TranscriptRow::JoinedAssistant { turn, first, last } => {
+                        let data = &session.turns[*turn];
+                        let key = (data.index, *last);
+                        (
+                            7u8,
+                            hit.is_some_and(|hit| row.matches(session, hit)),
+                            finding,
+                            session_list::joined_assistant_text(data, *first, *last),
+                            cache.row_versions(&thread_key, key),
+                        ).hash(&mut hasher);
+                        self.conversation_preview.as_ref().and_then(|panel| panel.stamp(key)).hash(&mut hasher);
+                        if let Some(attribution) = attributions.and_then(|turns| turns.get(*turn))
+                            .filter(|_| session_list::first_assistant_message(data, *first))
+                        {
+                            (&attribution.provider, &attribution.model).hash(&mut hasher);
+                        }
+                    }
                     session_list::TranscriptRow::Attachments { turn, range } => {
                         (4u8, range.len(), cache.row_versions(&thread_key, (session.turns[*turn].index, range.start)))
                             .hash(&mut hasher);
@@ -11057,7 +11110,9 @@ impl RootView {
                     let replace_pending = old.get(top.item_ix.saturating_sub(1)).is_some_and(|row|
                         matches!(row, session_list::TranscriptRow::Pending(_)))
                         && rows.get(top.item_ix.saturating_sub(1)).is_some_and(|row|
-                            matches!(row, session_list::TranscriptRow::Item(..) | session_list::TranscriptRow::Attachments { .. }));
+                            matches!(row, session_list::TranscriptRow::Item(..)
+                                | session_list::TranscriptRow::JoinedAssistant { .. }
+                                | session_list::TranscriptRow::Attachments { .. }));
                     self.detail_list.splice(range.clone(), rows.len() - prefix - suffix);
                     if replace_pending && range.contains(&top.item_ix) {
                         self.detail_list.scroll_to(top);
@@ -12550,12 +12605,24 @@ impl RootView {
             }))
             .when_some(self.sidebar.visible_toast(), |parent, toast| {
                 let revision = toast.revision;
+                let finished_reply = toast.open_thread.is_some();
                 let body = crate::ui::toast("undo-toast", theme)
                     .on_hover(cx.listener(move |root, hovered: &bool, _, _| {
-                        root.sidebar.set_toast_hovered(revision, *hovered);
+                        if !finished_reply || !root.finish_toast_hidden() {
+                            root.sidebar.set_toast_hovered(revision, *hovered);
+                        }
                     }))
                     .debug_selector(|| "undo-toast".into())
                     .child(SharedString::from(toast.message.clone()))
+                    .when_some(toast.open_thread.as_ref().filter(|key| self.finish_toast_has_open(key)), |body, key| {
+                        let key = key.clone();
+                        body.child(crate::ui::compact_button("finish-archive-open", self.label("開く"),
+                            crate::ui::ButtonVariant::Secondary, false, true, theme)
+                            .debug_selector(|| "finish-archive-open".into())
+                            .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                root.open_finish_archive_toast(&key, window, cx);
+                            })))
+                    })
                     .when(toast.undoable && !self.sidebar.last_undos.is_empty(), |body| {
                         body.child(command_button(cx, "thread.undo", "取り消す", theme))
                     });
@@ -13471,6 +13538,7 @@ impl Render for RootView {
         }
         let (pane_title, pane_status) = self.window_title_parts();
         self.sync_unread_visibility(window);
+        self.sidebar.sync_finish_toast_visibility(self.finish_toast_hidden());
         let theme = Theme::current();
         if self.focus != Focus::List {
             self.clear_child_input_list_focus();
@@ -14780,6 +14848,9 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 {
                     let _span = ui_diagnostics::span("refresh.tick.live");
                     root.flush_queue_background(cx);
+                    if root.finish_archive.has_waiting() {
+                        root.recheck_finish_archive(cx);
+                    }
                     if root.poll_child_prompt_jobs() | root.flush_remote_child_queue()
                         | root.drive_delegation_watches() | root.drive_pending_remote_stops() | root.drive_work_splits()
                     {
@@ -14934,8 +15005,9 @@ fn start_terminal_tick(root: &mut RootView, window: &mut Window, monitor: std::s
                     }
                     cx.notify();
                 }
-                if let Some(archived) = root.sidebar.poll_auto_placement() {
+                if let Some((archived, finished)) = root.sidebar.poll_auto_placement() {
                     root.finish_auto_archive(&archived);
+                    root.finish_reply_archives(&finished);
                     cx.notify();
                 }
                 if root.poll_agent_jobs() {
@@ -21568,7 +21640,7 @@ mod tests {
         assert_eq!(root.sidebar.sections(&root.list.sessions).pinned, vec![key]);
     }
 
-    fn worktree_archive_repo(home: &std::path::Path) -> std::path::PathBuf {
+    pub(super) fn worktree_archive_repo(home: &std::path::Path) -> std::path::PathBuf {
         let repo = home.join("repo");
         std::fs::create_dir(&repo).unwrap();
         for args in [

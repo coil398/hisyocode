@@ -187,10 +187,17 @@ fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStat
         };
     };
     let status = run(location, &command.program, auth_args);
-    let auth = status
+    let mut auth = status
         .as_ref()
         .map(|result| parse_auth(provider.kind, &result.output, result.success))
         .unwrap_or(AuthState::Unknown);
+    if provider.kind == ProviderLogin::Cursor
+        && status.as_ref().is_some_and(|result| cursor_needs_models(auth, &result.output))
+    {
+        auth = run(location, &command.program, &["models"])
+            .map(|result| parse_cursor_models(&result.output, result.success))
+            .unwrap_or(AuthState::Unknown);
+    }
     let message = match auth {
         AuthState::Authenticated => "ログイン中",
         AuthState::Unauthenticated => "未ログイン",
@@ -203,6 +210,21 @@ fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStat
         version: version_text,
         auth,
         message: message.into(),
+    }
+}
+
+fn cursor_needs_models(auth: AuthState, output: &str) -> bool {
+    auth == AuthState::Authenticated
+        && output.to_ascii_lowercase().contains("unable to fetch user details")
+}
+
+fn parse_cursor_models(output: &str, success: bool) -> AuthState {
+    if success {
+        AuthState::Authenticated
+    } else if output.to_ascii_lowercase().contains("authentication required") {
+        AuthState::Unauthenticated
+    } else {
+        AuthState::Unknown
     }
 }
 
@@ -925,6 +947,18 @@ mod tests {
         seed_cache();
         assert_eq!(home.create("claude", "work").unwrap().host, profile.host);
         assert_cleared();
+    }
+
+    #[test]
+    fn cursor_models_resolves_incomplete_status() {
+        let incomplete = r#"{ "isAuthenticated": true, "message": "Logged in (unable to fetch user details)" }"#;
+        let normal = r#"{ "isAuthenticated": true, "message": "Logged in" }"#;
+        assert!(cursor_needs_models(parse_auth(ProviderLogin::Cursor, incomplete, true), incomplete));
+        assert!(!cursor_needs_models(parse_auth(ProviderLogin::Cursor, normal, true), normal));
+        assert!(!cursor_needs_models(AuthState::Unauthenticated, incomplete));
+        assert_eq!(parse_cursor_models("Error: Authentication required.", false), AuthState::Unauthenticated);
+        assert_eq!(parse_cursor_models("models", true), AuthState::Authenticated);
+        assert_eq!(parse_cursor_models("network unavailable", false), AuthState::Unknown);
     }
 
     #[test]

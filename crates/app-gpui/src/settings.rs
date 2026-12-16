@@ -151,6 +151,7 @@ pub struct Settings {
     jump_to: Option<&'static str>,
     pub(crate) menu: Option<String>,
     pub(crate) key_edit: Option<(String, String)>,
+    pub(crate) finish_archive_key: String,
     pub(crate) ssh_candidates: Option<crate::root::remote_routes_ui::SshCandidates>,
     pub lan: bool,
     pub lan_ips: Vec<String>,
@@ -307,6 +308,7 @@ impl Settings {
             jump_to: None,
             menu: None,
             key_edit: None,
+            finish_archive_key: String::new(),
             lan: connection.lan,
             lan_ips,
             selected_lan,
@@ -1692,6 +1694,8 @@ fn is_child_row(id: &str) -> bool {
     matches!(
         id,
         "titles.setInstructions"
+            | "finish-archive-judge"
+            | "finish-archive-key"
             | "auto-archive-after"
             | "hibernate-after"
             | "compact-threshold"
@@ -1706,6 +1710,7 @@ fn is_child_row(id: &str) -> bool {
 fn parent_row(id: &str) -> Option<&'static str> {
     match id {
         "titles.setInstructions" => Some("features.toggleAutoTitle"),
+        "finish-archive-judge" | "finish-archive-key" => Some("features.toggleFinishArchive"),
         "auto-archive-after" => Some("features.toggleAutoArchive"),
         "hibernate-after" => Some("settings.toggleHibernate"),
         "compact-threshold" => Some("features.toggleAutoCompact"),
@@ -1738,6 +1743,7 @@ fn parent_enabled(root: &RootView, id: &str) -> bool {
         "titles.setInstructions" | "auto-archive-after" | "compact-threshold" => {
             parent_row(id).is_none_or(|parent| resolved_toggle_on(root, parent))
         }
+        "finish-archive-judge" | "finish-archive-key" => root.fill.prefs.finish_archive.enabled,
         "hibernate-after" => root.fill.prefs.hibernate,
         "cache-compact-claude-ttl" => cache.enabled,
         "cache-compact-codex-ttl" => cache.codex_enabled,
@@ -2644,6 +2650,60 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "features.toggleSendKey" => toggle(cx, id, label, root.fill.prefs.shift_enter_sends, theme, id).into_any_element(),
         "side.toggleCarryOver" => toggle(cx, id, label, root.fill.prefs.side.carry_over, theme, id).into_any_element(),
         "composer.toggleAutoCompact" => toggle(cx, id, label, root.fill.prefs.claude_auto_compact, theme, id).into_any_element(),
+        "features.toggleFinishArchive" => toggle(cx, id, label, root.fill.prefs.finish_archive.enabled, theme, id).into_any_element(),
+        "finish-archive-judge" => {
+            use hisyocode_core::finish_judge::Provider;
+            let selected = root.fill.prefs.finish_archive.judge;
+            if selected == Provider::Google {
+                subtitle = localize("無料枠では送った内容が Google の製品改善に使われます").to_owned();
+            }
+            let choices = ui::segment_control("settings-finish-archive-judge", theme);
+            choices.row(Provider::ALL.map(|provider| {
+                choices.item(("finish-archive-judge", provider as u32), provider.label(), selected == provider, true)
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        if provider != root.fill.prefs.finish_archive.judge {
+                            root.fill.prefs.finish_archive.judge = provider;
+                            root.settings.finish_archive_key.clear();
+                            root.finish_archive.clear();
+                            root.last_error = root.save_ui_preferences().err();
+                        }
+                        cx.notify();
+                    }))
+            })).into_any_element()
+        }
+        "finish-archive-key" => {
+            let field = InputField::FinishArchiveKey;
+            let provider = root.fill.prefs.finish_archive.judge;
+            let home = root.refresh_home();
+            subtitle = if provider.has_env_key() {
+                localize("環境変数 {name} を使用中").replace("{name}", provider.env_name())
+            } else if provider.has_saved_key(&home) {
+                localize("保存したキーを使用中").to_owned()
+            } else {
+                localize("キーがないため判定しません").to_owned()
+            };
+            div().flex().items_center().gap(SP_2)
+                .child(ui::input_shell("finish-archive-key-input", root.input_target() == Some(field), true, theme)
+                    .flex().items_center().w(px(128.)).h(CONTROL_H).px(SP_2)
+                    .child(div().flex_1().min_w_0().child(input_field(
+                        &root.text_input, field, &root.settings.finish_archive_key, localize("API キー"), cx,
+                    )))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |root, _, window, cx| {
+                        root.focus_plugin_settings_input(field, None);
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })))
+                .child(ui::compact_button("finish-archive-key-save", localize("保存"), ui::ButtonVariant::Secondary, false, true, theme)
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        let result = provider.save_key(&home, &root.settings.finish_archive_key);
+                        if result.is_ok() {
+                            root.settings.finish_archive_key.clear();
+                        }
+                        root.last_error = result.err().map(|error| ui_label(lang, error).to_owned());
+                        cx.notify();
+                    })))
+                .into_any_element()
+        }
         "features.toggleCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.enabled, theme, id).into_any_element(),
         "features.toggleCodexCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.codex_enabled, theme, id).into_any_element(),
         "features.toggleOpenCodeCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.opencode_enabled, theme, id).into_any_element(),
@@ -5230,6 +5290,9 @@ mod tests {
                     "settings.toggleResumeWork",
                     "settings.toggleHibernate",
                     "hibernate-after",
+                    "features.toggleFinishArchive",
+                    "finish-archive-judge",
+                    "finish-archive-key",
                     "features.toggleAutoArchive",
                     "auto-archive-after",
                     "composer.toggleAutoCompact",

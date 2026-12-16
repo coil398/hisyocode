@@ -872,6 +872,7 @@ impl RootView {
             }
         }
         self.recheck_closed_pr_actions();
+        self.recheck_finish_archive(cx);
         if first && self.term_base.is_some() {
             self.start_meta_hooks(cx);
         }
@@ -1088,7 +1089,7 @@ impl RootView {
         self.refresh.home.as_deref()
     }
 
-    pub(super) fn refresh_home(&self) -> PathBuf {
+    pub(crate) fn refresh_home(&self) -> PathBuf {
         self.refresh.home.clone().unwrap_or_else(hisyocode_core::sys::home_dir)
     }
 
@@ -1742,6 +1743,7 @@ impl RootView {
                         let old_language = root.fill.prefs.language;
                         let old_detail = root.fill.prefs.transcript_detail;
                         let old_closed_pr = root.fill.prefs.closed_pr_action;
+                        let old_finish_archive = root.fill.prefs.finish_archive;
                         let fonts_changed = root.fill.prefs.body_font != shared.prefs.body_font
                             || root.fill.prefs.code_font != shared.prefs.code_font;
                         shared_changed |= hisyocode_core::settings_catalog::sync_mcp_ui_prefs(
@@ -1749,6 +1751,10 @@ impl RootView {
                         );
                         if old_language != root.fill.prefs.language {
                             root.refresh_language(cx);
+                        }
+                        if old_finish_archive != root.fill.prefs.finish_archive {
+                            root.finish_archive.clear();
+                            root.settings.finish_archive_key.clear();
                         }
                         if old_closed_pr != root.fill.prefs.closed_pr_action {
                             root.apply_closed_pr_action();
@@ -1864,8 +1870,13 @@ impl RootView {
                 }
                 let provisional = root.refresh_provisional_owned();
                 let status_changed = root.live.pending != before || root.live.threads != threads;
-                if status_changed && !root.deferred_pr_actions.is_empty() {
-                    root.recheck_closed_pr_actions();
+                if status_changed {
+                    if !root.deferred_pr_actions.is_empty() {
+                        root.recheck_closed_pr_actions();
+                    }
+                    if root.finish_archive.has_waiting() {
+                        root.recheck_finish_archive(cx);
+                    }
                 }
                 let plan_changed = root.apply_resolved_exit_plans();
                 if root.sync_announce() || status_changed || root.live.usage != usage || provisional || plan_changed {
@@ -2866,7 +2877,7 @@ impl RootView {
                 || (self.fill.prefs.closed_pr_action == hisyocode_core::ui_prefs::ClosedPrAction::Archive
                     && self.sidebar.store.threads.get(&key).is_some_and(|meta| threads::closed_pr_pending_after(meta, session.updated_at)))
         });
-        self.apply_auto_placement(&due, false, false);
+        self.apply_auto_placement(&due, false, false, false);
     }
 
     fn apply_pr_link_refresh(&mut self, before: &threads::MetaStore, after: threads::MetaStore) {

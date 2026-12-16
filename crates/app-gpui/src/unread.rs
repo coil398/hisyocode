@@ -364,11 +364,17 @@ impl RootView {
             } else {
                 title
             };
+            let source = key;
             let key = anchor;
             let seen = visible.as_ref() == Some(&key);
             let local = self.unread.threads.0.get(&key);
             let mut previous = local.and_then(|read| read.observed);
             let mut is_new = local.is_none();
+            if let Some(activity) = activity.filter(|activity| Some(activity.marker()) > previous) {
+                if !initial && activity.at > self.unread.started_at {
+                    self.observe_finish_archive(&key, &source, activity);
+                }
+            }
             let mut kind = self.unread.observe(key.clone(), activity, initial, seen);
             if key.0.starts_with('@') {
                 // Host sidebar snapshots can arrive before or after the client catches up to the events.
@@ -425,6 +431,14 @@ impl RootView {
 
     pub(super) fn open_unread_notification(&mut self, window: gpui::AnyWindowHandle, cx: &mut gpui::Context<Self>) {
         let Some(item) = self.unread.activations.1.try_iter().last() else { return };
+        self.open_notified_item(item, window, cx);
+    }
+
+    pub(super) fn open_notified_thread(&mut self, key: ThreadKey, window: gpui::AnyWindowHandle, cx: &mut gpui::Context<Self>) {
+        self.open_notified_item(Visible::Thread(key), window, cx);
+    }
+
+    fn open_notified_item(&mut self, item: Visible, window: gpui::AnyWindowHandle, cx: &mut gpui::Context<Self>) {
         if self.settings.open {
             let _ = self.dispatch("settings.close");
         }
