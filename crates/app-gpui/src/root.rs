@@ -11181,15 +11181,10 @@ impl RootView {
                 .child(crate::ui::surface_motion("transcript-latest-motion",
                     icon_button("transcript-latest", Icon::ArrowDown, "最新へ", ButtonVariant::Secondary,
                         false, true, theme)
+                        .block_mouse_except_scroll()
                         .debug_selector(|| "transcript-latest".into())
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                            if root.detail_list_key.is_some() {
-                                root.detail_list.scroll_to(gpui::ListOffset {
-                                    item_ix: root.detail_list.item_count(), offset_in_item: px(0.),
-                                });
-                            } else {
-                                root.detail_scroll.scroll_to_bottom();
-                            }
+                            root.follow_latest_message();
                             cx.notify();
                         })),
                     crate::theme::MOTION_POP, crate::theme::MOTION_SHIFT,
@@ -16240,6 +16235,88 @@ mod tests {
     }
 
     #[gpui::test]
+    fn transcript_latest_blocks_overlapping_image_click_but_allows_scroll(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::conversation_image::ConversationImage;
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("latest-image", "画像付き会話", TurnStatus::Completed);
+            row.turns[0].items = (0..20).map(|index| TurnItem::AssistantMessage {
+                text: format!("会話の履歴 {index}。").repeat(8),
+            }).collect();
+            row.turns[0].items.push(TurnItem::OutputImages {
+                images: vec![ConversationImage::reference("/missing/chart.png", "")],
+                tool: true,
+            });
+            row.turns[0].items.extend((20..24).map(|index| TurnItem::AssistantMessage {
+                text: format!("会話の履歴 {index}。"),
+            }));
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw(cx);
+        let detail = cx.debug_bounds("detail").unwrap();
+        let wheel = |cx: &mut gpui::VisualTestContext, position, delta| {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            draw(cx);
+        };
+        // The image sits close to the end, so scrolling upward brings it underneath
+        // the bottom overlay while keeping the latest button visible.
+        wheel(cx, detail.center(), 244.);
+        assert!(cx.debug_bounds("transcript-latest").is_some());
+        let latest = cx.debug_bounds("transcript-latest").unwrap();
+        let thumbnail = cx.debug_bounds("transcript-image-thumbnail").unwrap();
+        assert!(thumbnail.contains(&latest.center()), "latest button {:?} must overlap thumbnail {:?}", latest, thumbnail);
+
+        let before_scroll = view.read_with(cx, |root, _| root.detail_scroll.offset().y);
+        wheel(cx, latest.center(), 20.);
+        assert_ne!(view.read_with(cx, |root, _| root.detail_scroll.offset().y), before_scroll,
+            "wheel over the latest button still scrolls the conversation");
+        let latest = cx.debug_bounds("transcript-latest").unwrap();
+        let thumbnail = cx.debug_bounds("transcript-image-thumbnail").unwrap();
+        assert!(thumbnail.contains(&latest.center()));
+        cx.simulate_click(latest.center(), gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.detail_scroll.max_offset().height > px(0.));
+            assert_eq!(root.detail_scroll.offset().y, -root.detail_scroll.max_offset().height);
+            assert!(root.lightbox.is_none());
+        });
+        assert!(cx.debug_bounds("transcript-image-lightbox").is_none());
+
+        view.update(cx, |root, cx| {
+            root.jump_to_message(true);
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.message_jump.is_some()));
+        let latest = cx.debug_bounds("transcript-latest").unwrap().center();
+        cx.simulate_click(latest, gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.message_jump.is_none());
+            assert_eq!(root.detail_scroll.offset().y, -root.detail_scroll.max_offset().height);
+        });
+
+        wheel(cx, detail.center(), 244.);
+        let latest = cx.debug_bounds("transcript-latest").unwrap();
+        let thumbnail = cx.debug_bounds("transcript-image-thumbnail").unwrap();
+        let outside_button = gpui::point(thumbnail.left() + px(8.), latest.center().y);
+        assert!(thumbnail.contains(&outside_button));
+        assert!(!latest.contains(&outside_button));
+        cx.simulate_click(outside_button, gpui::Modifiers::default());
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.lightbox.is_some()), "clicking exposed thumbnail opens image");
+        assert!(cx.debug_bounds("transcript-image-lightbox").is_some());
+    }
+
+    #[gpui::test]
     fn transcript_and_composer_share_the_centered_column(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = work_log_test_root(TurnStatus::Completed);
@@ -17731,8 +17808,12 @@ mod tests {
         assert_end(cx);
         wheel(cx, 5.);
         assert!(cx.debug_bounds("transcript-latest").is_some());
-        let work = cx.debug_bounds("work-log").unwrap().center();
-        cx.simulate_click(work, gpui::Modifiers::default());
+        let work = cx.debug_bounds("work-log").unwrap();
+        let latest = cx.debug_bounds("transcript-latest").unwrap();
+        let click = gpui::point(work.left() + px(12.), work.center().y);
+        assert!(work.contains(&click));
+        assert!(!latest.contains(&click));
+        cx.simulate_click(click, gpui::Modifiers::default());
         draw(cx);
         assert_end(cx);
         assert!(cx.debug_bounds("tool-row").is_some());
