@@ -22,6 +22,11 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libssl-dev pkg-config clang libzstd-dev libwebkit2gtk-4.1-dev libasound2-dev
       - run: cargo test --workspace --locked --no-fail-fast
+      - name: Check the running Mac helper survives a signed bundle replacement
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked -p hisyocode-server
+          HISYOCODE_TEST_SERVER="$PWD/target/debug/hisyocode-server" cargo test --locked -p hisyocode-core --lib mac_bundle_update_leaves_background_helper_running -- --ignored
   guard:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
