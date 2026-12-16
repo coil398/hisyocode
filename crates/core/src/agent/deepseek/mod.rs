@@ -903,6 +903,7 @@ mod tests {
                         Err(error) => panic!("mock HTTP accept: {error}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut line = String::new();
