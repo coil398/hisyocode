@@ -1053,6 +1053,7 @@ impl RootView {
                 Some("grok") => hisyocode_core::session::AgentKind::Grok,
                 Some("opencode") => hisyocode_core::session::AgentKind::OpenCode,
                 Some("devin") => hisyocode_core::session::AgentKind::Devin,
+                Some("deepseek") => hisyocode_core::session::AgentKind::DeepSeek,
                 Some(provider) => hisyocode_core::session::AgentKind::Other(provider.to_owned()),
                 None => hisyocode_core::session::AgentKind::Claude,
             });

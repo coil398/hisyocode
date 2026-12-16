@@ -159,6 +159,7 @@ pub fn agent_label(agent: &AgentKind) -> &str {
         AgentKind::Grok => "grok",
         AgentKind::OpenCode => "opencode",
         AgentKind::Devin => "devin",
+        AgentKind::DeepSeek => "deepseek",
         AgentKind::Other(name) => name.as_str(),
     }
 }

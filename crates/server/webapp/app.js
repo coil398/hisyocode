@@ -11,7 +11,7 @@ const show = (id, visible) => {
 const threadStatusName = thread => thread.statusLabel || "";
 const providers = {
   codex: "Codex", claude: "Claude", opencode: "OpenCode",
-  cursor: "Cursor", grok: "Grok", devin: "Devin", agy: "Antigravity",
+  cursor: "Cursor", grok: "Grok", devin: "Devin", agy: "Antigravity", deepseek: "DeepSeek",
 };
 const providerName = id => providers[id] || id;
 const providerId = name => ({ antigravity: "agy", "cursor-agent": "cursor" })[name.toLowerCase()] || name.toLowerCase();

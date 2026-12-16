@@ -16,7 +16,7 @@ pub fn declared_for(provider: &str) -> Option<Vec<PermissionMode>> {
             PermissionMode::Supervised, PermissionMode::AutoEdits, PermissionMode::AutoReview,
             PermissionMode::Auto, PermissionMode::FullAccess,
         ]),
-        "claude" | "agy" => Some(ALL.to_vec()),
+        "claude" | "agy" | "deepseek" => Some(ALL.to_vec()),
         "grok" | "cursor" | "devin" | "opencode" => Some(vec![
             PermissionMode::Supervised, PermissionMode::AutoEdits, PermissionMode::FullAccess,
         ]),
@@ -55,7 +55,7 @@ mod tests {
     #[test]
     fn bypass_is_available_for_each_provider_that_supports_it() {
         assert!(declared_for("codex").unwrap().contains(&PermissionMode::AutoReview));
-        for provider in ["claude", "agy"] {
+        for provider in ["claude", "agy", "deepseek"] {
             assert_eq!(allowed(declared_for(provider).as_deref()), ALL);
         }
         for provider in ["grok", "cursor", "devin", "opencode"] {

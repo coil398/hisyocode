@@ -254,16 +254,19 @@ fn refresh(first: bool, force: bool) {
 
     thread::scope(|scope| {
         for (index, target, location) in jobs {
+            let home = &home;
             scope.spawn(move || {
                 let start = Instant::now();
                 let result = match target {
-                    Target::Provider(kind) => fetch(kind, &location),
+                    Target::Provider(kind) => Some(fetch(kind, &location)),
+                    Target::DeepSeek => None,
                     Target::Registered(agent) => {
-                        crate::agent::acp::AcpAdapter::custom(&agent).discover_models(&location).and_then(finish_catalog)
+                        Some(crate::agent::acp::AcpAdapter::custom(&agent).discover_models(&location).and_then(finish_catalog))
                     }
                 };
                 let (name, count, reason) = {
                     let mut state = discovery();
+                    let result = result.unwrap_or_else(|| deepseek_models(home));
                     let entry = &mut state.catalog.entries[index];
                     let reason = match result {
                         Ok(models) => {
@@ -308,8 +311,8 @@ fn refresh(first: bool, force: bool) {
     });
 
     if probes != 0 {
-        let entries = discovery().catalog.entries.clone();
-        if let Err(error) = save_cache(&home, &entries) {
+        let state = discovery();
+        if let Err(error) = save_cache(&home, &state.catalog.entries) {
             dlog::err("models-cache-save", &error.kind().to_string());
         }
     }
@@ -323,6 +326,7 @@ fn refresh(first: bool, force: bool) {
 
 /// モデル一覧を取りに行く相手。
 enum Target {
+    DeepSeek,
     Provider(ProviderLogin),
     Registered(crate::acp_agents::AcpAgent),
 }
@@ -363,6 +367,10 @@ fn prepare_refresh(
             }
             entries.push(entry);
         }
+        jobs.push((entries.len(), Target::DeepSeek, location.clone()));
+        entries.push(catalog.get("deepseek", &location).cloned().unwrap_or_else(|| {
+            deepseek_entry(location.clone())
+        }));
         // 登録した ACP の AI は、この PC だけで探す。
         if location != Location::Native {
             continue;
@@ -390,6 +398,58 @@ fn prepare_refresh(
     catalog.entries = entries;
     catalog.revision += 1;
     (jobs, skipped)
+}
+
+fn deepseek_entry(location: Location) -> ModelList {
+    ModelList {
+        provider: "deepseek".into(),
+        location,
+        state: ModelState::Loading,
+        failure: None,
+        fetched_at_ms: None,
+        models: Vec::new(),
+    }
+}
+
+fn deepseek_models(home: &Path) -> Result<Vec<Model>, &'static str> {
+    crate::deepseek_config::load(home).map(|cfg| cfg.catalog_models())
+        .map_err(|_| "deepseek_config")
+}
+
+/// 設定保存後、CLI のモデル取得を待たずに表示を更新する。
+pub fn refresh_deepseek_from_config(home: &Path) {
+    let mut state = discovery();
+    let result = deepseek_models(home);
+    if state.catalog.get("deepseek", &Location::Native).is_none() {
+        state.catalog.entries.push(deepseek_entry(Location::Native));
+    }
+    for entry in state.catalog.entries.iter_mut().filter(|entry| entry.provider == "deepseek") {
+        match &result {
+            Ok(models) => {
+                entry.models.clone_from(models);
+                entry.state = ModelState::Ready;
+                entry.failure = None;
+                entry.fetched_at_ms = Some(epoch_ms());
+            }
+            Err(reason) => {
+                entry.state = ModelState::Unavailable;
+                entry.failure = Some((*reason).into());
+            }
+        }
+    }
+    state.catalog.revision += 1;
+    // 通常の初回モデル取得より先に設定を保存しても、他プロバイダーのキャッシュを残す。
+    let mut entries = state.catalog.entries.clone();
+    if let Ok(cached) = load_cache(home) {
+        for entry in cached {
+            if !entries.iter().any(|current| current.provider == entry.provider && current.location == entry.location) {
+                entries.push(entry);
+            }
+        }
+    }
+    if let Err(error) = save_cache(home, &entries) {
+        dlog::err("models-cache-save", &error.kind().to_string());
+    }
 }
 
 fn epoch_ms() -> u64 {
@@ -1024,6 +1084,26 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_refresh_uses_settings_on_native_and_wsl() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = crate::deepseek_config::DeepSeekConfig::default();
+        config.active_backend = "opencode-go".into();
+        crate::deepseek_config::save(home.path(), &config).unwrap();
+        let locations = vec![Location::Native, Location::Wsl { distro: "Ubuntu".into() }];
+        let mut catalog = ModelCatalog::default();
+        let (jobs, _) = prepare_refresh(&mut catalog, Ok(locations.clone()), &[], false, 123);
+        let deepseek_locations: Vec<_> = jobs.into_iter().filter_map(|(index, target, location)| {
+            matches!(target, Target::DeepSeek).then(|| {
+                assert_eq!(catalog.entries[index].provider, "deepseek");
+                location
+            })
+        }).collect();
+        assert_eq!(deepseek_locations, locations);
+        assert_eq!(deepseek_models(home.path()).unwrap().into_iter().map(|model| model.id).collect::<Vec<_>>(),
+            ["deepseek-v4-pro", "deepseek-v4.1-flash"]);
+    }
+
+    #[test]
     fn auto_refresh_skips_only_fresh_provider_entries() {
         let location = Location::Wsl { distro: "Ubuntu".into() };
         let now = 2 * AUTO_REFRESH_TTL_MS;
@@ -1045,7 +1125,7 @@ mod tests {
             let mut catalog = ModelCatalog { entries: vec![entry.clone()], ..Default::default() };
             let (jobs, skipped) = prepare_refresh(&mut catalog, Ok(vec![location.clone()]), &[], force, now);
             assert_eq!(skipped, usize::from(skip));
-            assert_eq!(jobs.len() + skipped, provider_status::providers().count());
+            assert_eq!(jobs.len() + skipped, provider_status::providers().count() + 1);
             let actual = catalog.get("Codex", &location).unwrap();
             assert_eq!(actual.state, if skip { ModelState::Ready } else { ModelState::Loading });
             assert_eq!(actual.models, entry.models);

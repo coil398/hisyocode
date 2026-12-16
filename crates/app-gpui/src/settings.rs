@@ -11,7 +11,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hisyocode_core::{
-    agent::Supervisor, i18n::{format_error, ui_label, ui_label_str}, model_prefs::ModelPrefs,
+    agent::{Supervisor, location::Location},
+    deepseek_config::{self, ApiKeyStatus, DeepSeekConfig},
+    i18n::{format_error, ui_label, ui_label_str}, model_prefs::ModelPrefs,
     session::PermissionMode, ui_prefs::UiLanguage, usage_history::ModelSummary,
 };
 use hisyocode_core::sidebar_plugins::{PluginDescriptor, PluginKind};
@@ -130,6 +132,8 @@ enum ServerTransition {
 pub struct Settings {
     pub open: bool,
     pub(crate) data_generation: u64,
+    pub(crate) deepseek_config: DeepSeekConfig,
+    pub(crate) deepseek_key_status: ApiKeyStatus,
     pub(crate) mcp: crate::mcp_settings::McpSettings,
     pub(crate) bundles: crate::bundle_settings::State,
     pub(crate) agent_mcp: crate::agent_mcp_settings::State,
@@ -252,6 +256,12 @@ impl Settings {
         Self::from_startup(pairing_file, theme, lan_ips, connection)
     }
 
+    pub(crate) fn load_deepseek_config(home: &Path) -> (DeepSeekConfig, ApiKeyStatus) {
+        let config = deepseek_config::load(home).unwrap_or_default();
+        let key_status = config.api_key_status(home, &Location::Native);
+        (config, key_status)
+    }
+
     pub(crate) fn startup_preferences(
         pairing_file: &Path,
     ) -> ((ThemeMode, ThemePreset), Vec<String>, ConnectionPreferences) {
@@ -274,9 +284,13 @@ impl Settings {
         connection: ConnectionPreferences,
     ) -> Self {
         let selected_lan = select_address(&lan_ips, connection.address.as_deref());
+        let (deepseek_config, deepseek_key_status) =
+            Self::load_deepseek_config(&hisyocode_core::sys::home_dir());
         Self {
             open: false,
             data_generation: 0,
+            deepseek_config,
+            deepseek_key_status,
             mcp: crate::mcp_settings::McpSettings::new(),
             agent_mcp: Default::default(),
             bundles: Default::default(),
@@ -3770,6 +3784,53 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "provider-config" => commands(lang, cx, &[
             ("instructions.edit", "指示ファイルを編集"), ("hooks.edit", "フックを編集"),
         ], theme).into_any_element(),
+        "deepseek-harness" => {
+            let cfg = &root.settings.deepseek_config;
+            let active = cfg.active_backend.as_str();
+            let preset = ui::segment_control("deepseek-backends", theme);
+            let choices = preset.row(hisyocode_core::deepseek_config::BACKENDS.iter().map(|(backend, label)| {
+                let backend_id = *backend;
+                preset.item(SharedString::from(format!("deepseek-{backend}")), *label, active == backend_id, true)
+                    .debug_selector(move || format!("deepseek-backend-{backend_id}"))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        let _ = root.dispatch(&format!("deepseek.backend:{backend_id}"));
+                        cx.notify();
+                    }))
+            }));
+            details = details.child(setting_row("接続先".to_owned(), "", choices, theme));
+            let empty_backend = Default::default();
+            let backend = cfg.active_backend_config().unwrap_or(&empty_backend);
+            details = details.child(setting_row("接続先 URL".to_owned(), if backend.base_url.is_empty() { "未設定" } else { &backend.base_url },
+                commands(lang, cx, &[("deepseek.setBaseUrl", "編集")], theme), theme));
+            let model_choices = div().flex().flex_wrap().items_center().justify_end().gap_1()
+                .children(backend.models.iter().cloned().map(|model| {
+                    let selected = backend.default_model == model;
+                    let command = format!("deepseek.default:{model}");
+                    control_button(format!("deepseek-model-{model}"), model.clone(), selected, theme)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            let _ = root.dispatch(&command);
+                            cx.notify();
+                        }))
+                }));
+            let models = div().flex().flex_wrap().items_center().justify_end().gap_1()
+                .child(model_choices)
+                .child(crate::root::command_button(cx, "deepseek.setModels", "編集", theme));
+            details = details.child(setting_row("モデル".to_owned(), "", models, theme));
+            let status = match root.settings.deepseek_key_status {
+                ApiKeyStatus::Configured => "設定済み".to_owned(),
+                ApiKeyStatus::Environment => format!("環境変数（{}）", if backend.api_key_env.is_empty() {
+                    if active == "custom" { "DEEPSEEK_CUSTOM_API_KEY" } else { "DEEPSEEK_API_KEY" }
+                } else { &backend.api_key_env }),
+                ApiKeyStatus::OpenCodeAuth => "OpenCode 認証".to_owned(),
+                ApiKeyStatus::Missing => "未設定".to_owned(),
+            };
+            let mut key_controls = div().flex().items_center().gap_1().child(crate::root::command_button(cx, "deepseek.setApiKey", "設定", theme));
+            if !backend.api_key.trim().is_empty() {
+                key_controls = key_controls.child(crate::root::command_button(cx, "deepseek.clearApiKey", "削除", theme));
+            }
+            details = details.child(setting_row("API キー".to_owned(), &status, key_controls, theme));
+            div().into_any_element()
+        }
         "automation" => commands(lang, cx, &[("automation.open", "自動化を管理")], theme).into_any_element(),
         "schedule" => commands(lang, cx, &[("schedule.open", "定期実行を管理")], theme).into_any_element(),
         "issues" => {
@@ -5261,6 +5322,7 @@ mod tests {
                     "provider-defaults",
                     "model-visibility",
                     "model-prices",
+                    "deepseek-harness",
                 ],
             ),
             (Page::Mcp, &["agent-mcp"]),

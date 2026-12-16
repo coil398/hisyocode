@@ -24,7 +24,7 @@ pub(super) use view::permission_icon;
 use folder_browser::FolderBrowser;
 
 pub(super) fn live_model_options(provider: &str) -> bool {
-    matches!(provider, "codex" | "claude" | "opencode" | "agy" | "grok" | "cursor" | "devin")
+    matches!(provider, "codex" | "claude" | "opencode" | "agy" | "grok" | "cursor" | "devin" | "deepseek")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3251,6 +3251,11 @@ pub(super) fn supports_ultracode(provider: &str, model: &Model) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deepseek_supports_live_model_options() {
+        assert!(live_model_options("deepseek"));
+    }
 
     /// 前回の Claude アカウントはテスト間で共有するホームに保存されるので、選び直すテストは順に流す。
     static CLAUDE_ACCOUNT_CHOICE: std::sync::Mutex<()> = std::sync::Mutex::new(());

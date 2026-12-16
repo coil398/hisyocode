@@ -135,6 +135,7 @@ provider_assets! {
     "agy" => "antigravity-color", true;
     "devin" => "devin", false;
     "opencode" => "opencode", false;
+    "deepseek" => "deepseek", false;
     "muse" => "muse", false;
     "openai" => "openai", false;
     "gemini" => "gemini-color", true;
@@ -205,6 +206,7 @@ fn provider_logos_resolve_to_embedded_assets() {
         ("antigravity", "antigravity-color"),
         ("devin", "devin"),
         ("opencode", "opencode"),
+        ("deepseek", "deepseek"),
         ("hermes", "nousresearch"),
         ("muse", "muse"),
         ("openai", "openai"),

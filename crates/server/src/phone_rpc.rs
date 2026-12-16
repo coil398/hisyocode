@@ -1097,7 +1097,7 @@ impl Phone {
                             .is_some_and(|caps| caps.resume)
                         || matches!(
                             provider_id.as_str(),
-                            "codex" | "claude" | "opencode" | "grok" | "cursor" | "devin"
+                            "codex" | "claude" | "opencode" | "grok" | "cursor" | "devin" | "deepseek"
                         )),
                     prefer_steer: hisyocode_core::ui_prefs::load(home).prefer_steer,
                     model: session.model.model,

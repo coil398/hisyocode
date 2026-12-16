@@ -592,6 +592,9 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "thread.addToChat" => Some(("thread.addToChat", "スレッド ID を入力")),
         "thread.pickFanout" => Some(("thread.pickFanout", "送り先を空白かカンマで区切って入力（例 claude:opus, codex）")),
         "models.setPrice" => Some(("models.setPrice", "モデル ID、入力価格、出力価格を空白で区切って入力")),
+        "deepseek.setBaseUrl" => Some(("deepseek.setBaseUrl", "接続先 URL を入力")),
+        "deepseek.setModels" => Some(("deepseek.setModels", "モデル ID をカンマか空白で区切って入力")),
+        "deepseek.setApiKey" => Some(("deepseek.setApiKey", "API キーを入力（空欄で削除）")),
         "models.clearPrice" => Some(("models.clearPrice", "モデル ID を入力")),
         "models.hide" => Some(("models.hide", "モデル ID を入力")),
         "models.show" => Some(("models.show", "モデル ID を入力")),
@@ -860,6 +863,13 @@ fn collect_with_unread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deepseek_settings_commands_prompt_for_values() {
+        assert_eq!(argument_prompt("deepseek.setBaseUrl").unwrap().0, "deepseek.setBaseUrl");
+        assert_eq!(argument_prompt("deepseek.setModels").unwrap().0, "deepseek.setModels");
+        assert_eq!(argument_prompt("deepseek.setApiKey").unwrap().0, "deepseek.setApiKey");
+    }
     use hisyocode_core::session::{
         AgentKind, ModelSelection, Session, SessionId, TokenUsage, Turn, TurnItem, TurnStatus,
     };

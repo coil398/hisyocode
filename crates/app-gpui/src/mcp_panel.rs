@@ -134,7 +134,7 @@ impl RootView {
                     .map(|thread| thread.thread_id.clone());
                 return Some(McpSource::Local { provider, location, cwd, selection: Some(id.clone()), live });
             }
-            if matches!(kind, "opencode" | "devin" | "cursor" | "agy" | "antigravity" | "grok") {
+            if matches!(kind, "opencode" | "devin" | "cursor" | "agy" | "antigravity" | "grok" | "deepseek") {
                 return Some(McpSource::Cli { provider: kind.into(), location, cwd, selection: Some(id.clone()) });
             }
             return None;
@@ -149,7 +149,7 @@ impl RootView {
         let location = self.composer_location();
         let cwd = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
         let Some(provider) = Provider::for_id(provider_name) else {
-            if matches!(provider_name, "opencode" | "devin" | "cursor" | "agy" | "antigravity" | "grok") {
+            if matches!(provider_name, "opencode" | "devin" | "cursor" | "agy" | "antigravity" | "grok" | "deepseek") {
                 return Some(McpSource::Cli { provider: provider_name.into(), location, cwd, selection: None });
             }
             return None;

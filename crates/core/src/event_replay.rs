@@ -2191,6 +2191,7 @@ pub(crate) fn agent_kind(runtime: &str) -> AgentKind {
         "grok" => AgentKind::Grok,
         "opencode" => AgentKind::OpenCode,
         "devin" => AgentKind::Devin,
+        "deepseek" => AgentKind::DeepSeek,
         other => AgentKind::Other(other.to_string()),
     }
 }

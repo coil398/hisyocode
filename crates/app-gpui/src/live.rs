@@ -141,6 +141,7 @@ impl LocalAgent {
             Arc::new(OpenCodeAdapter::new()),
             Arc::new(AgyAdapter::new()),
             Arc::new(GrokAdapter::new()),
+            Arc::new(hisyocode_core::agent::DeepSeekAdapter::new()),
             Arc::new(hisyocode_core::agent::acp::AcpAdapter::cursor()),
             Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
         ];
