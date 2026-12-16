@@ -3963,6 +3963,7 @@ mod tests {
     fn a_new_websocket_reconnects_to_the_same_approval_and_turn() {
         use crate::agent_rpc::AgentEventsResult;
         use crate::backend::{CoreBackend, IsolatedHome};
+        use crate::link_identity::{authorization_at, Challenge, Proof};
         use hisyocode_core::agent::{
             Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
             Availability, Capabilities, EventWindow, FakeAdapter, FakeRule, FakeScript, ItemKind,
@@ -4013,30 +4014,27 @@ mod tests {
         let supervisor = Supervisor::new(vec![Arc::new(CountStarts {
             fake: FakeAdapter::new(script), starts: Arc::clone(&starts),
         })]);
-        let (server, _) = started_with(CoreBackend::with_supervisor(supervisor));
-        let ticket = server.redeem(&server.issue_code(Duration::from_secs(120))).unwrap();
+        let (link, token) = hisyocode_core::links::background_credential().unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let server = Server::bind_with_links(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), OsIssuer,
+            CoreBackend::with_supervisor(supervisor), Arc::new(move || now),
+            crate::mcp_auth::Authorization::memory(), Some(link),
+        ).unwrap();
         let port = server.local_addr().port();
-        let connect = || dial(port, "/", Some(bearer_header(&ticket))).unwrap();
-        let rpc = |socket: &mut WebSocket<TcpStream>, method: &str, body| {
-            send_text(socket, &frame(method, method, body));
-            let response = read_response(socket);
-            assert_eq!(response.id, method);
-            response
+        let connect = || {
+            let signed = authorization_at(&token, "GET", "/ws", b"", now).unwrap();
+            dial(port, "/ws", Some(header_value(&signed))).unwrap()
         };
-        let checked = |socket: &mut WebSocket<TcpStream>, method, body| {
-            let response = rpc(socket, method, body);
+        type Client<'a> = dyn FnMut(&str, serde_json::Value) -> RpcResponse + 'a;
+        let checked = |client: &mut Client<'_>, method: &str, body| {
+            let response = client(method, body);
+            assert_eq!(response.id, method);
             assert_eq!(response.error, None, "{response:?}");
             response.body.unwrap()
         };
-
-        let mut a = connect();
-        let started = checked(&mut a, "agent.start", json!({
-            "provider": "fake", "cwd": home, "location": { "type": "native" }
-        }));
-        let id = ThreadId(started["threadId"].as_str().unwrap().into());
-        checked(&mut a, "agent.send", json!({"threadId": id, "text": "run once"}));
-        let events = |socket: &mut WebSocket<TcpStream>, since_seq| {
-            let body = checked(socket, "agent.eventsBatch", json!({
+        let events = |client: &mut Client<'_>, id: &ThreadId, since_seq| {
+            let body = checked(client, "agent.eventsBatch", json!({
                 "threads": [{"threadId": id, "sinceSeq": since_seq}]
             }));
             let result: AgentEventsResult = serde_json::from_value(body[id.as_str()].clone()).unwrap();
@@ -4045,10 +4043,10 @@ mod tests {
                 AgentEventsResult::Error(error) => panic!("{error}"),
             }
         };
-        let until = |socket: &mut WebSocket<TcpStream>, since_seq, predicate: &dyn Fn(&EventWindow) -> bool| {
+        let until = |client: &mut Client<'_>, id: &ThreadId, since_seq, predicate: &dyn Fn(&EventWindow) -> bool| {
             let deadline = Instant::now() + IO_TIMEOUT;
             loop {
-                let window = events(socket, since_seq);
+                let window = events(client, id, since_seq);
                 assert!(!window.truncated);
                 if predicate(&window) {
                     break window;
@@ -4061,35 +4059,72 @@ mod tests {
             matches!(&entry.event, AgentEvent::Approval { request }
                 if request.id == "same-approval" && request.turn_id == "one-turn")
         });
-        let waiting = until(&mut a, 0, &approval);
-        let cursor = waiting.events.last().unwrap().seq;
+        let mut a = connect();
+        let (id, cursor) = {
+            let mut client = |method: &str, body| {
+                send_text(&mut a, &frame(method, method, body));
+                read_response(&mut a)
+            };
+            let started = checked(&mut client, "agent.start", json!({
+                "provider": "fake", "cwd": home, "location": { "type": "native" }
+            }));
+            let id = ThreadId(started["threadId"].as_str().unwrap().into());
+            checked(&mut client, "agent.send", json!({"threadId": id, "text": "run once"}));
+            let waiting = until(&mut client, &id, 0, &approval);
+            (id, waiting.events.last().unwrap().seq)
+        };
         a.close(None).unwrap();
         drop(a);
 
-        let mut b = connect();
+        // A new desktop client verifies the saved link, then signs each request
+        // to /rpc. No new pairing, start, or resume request is made.
+        let challenge = Challenge::new(&token).unwrap();
+        let body = serde_json::to_string(&challenge).unwrap();
+        let identity_path = crate::link_identity::PATH;
+        let (status, response) = http_exchange(port, &format!(
+            "POST {identity_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+        ));
+        assert_eq!(status, 200);
+        let proof: Proof = serde_json::from_slice(&response).unwrap();
+        assert!(challenge.verifies(&token, &proof));
+        let mut fresh_ws = connect();
+        send_text(&mut fresh_ws, &frame("fresh", "agent.list", json!({})));
+        assert_eq!(read_response(&mut fresh_ws).error, None);
+        fresh_ws.close(None).unwrap();
+        drop(fresh_ws);
+
+        let mut b = |method: &str, args| {
+            let body = frame(method, method, args);
+            let signed = authorization_at(&token, "POST", "/rpc", body.as_bytes(), now).unwrap();
+            let (status, response) = http_exchange(port, &format!(
+                "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {signed}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+            ));
+            assert_eq!(status, 200, "{method}");
+            serde_json::from_slice::<RpcResponse>(&response).unwrap()
+        };
         let threads: Vec<ThreadInfo> =
             serde_json::from_value(checked(&mut b, "agent.list", json!({}))).unwrap();
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].thread_id, id);
         assert_eq!(threads[0].native_session_id.as_deref(), Some("same-native-session"));
         assert_eq!(threads[0].pending_approvals_count, 1);
-        let replay = events(&mut b, 0);
+        let replay = events(&mut b, &id, 0);
         assert!(approval(&replay));
         assert!(replay.events.iter().any(|entry| entry.seq == cursor));
-        assert!(events(&mut b, cursor).events.iter().all(|entry| entry.seq > cursor));
+        assert!(events(&mut b, &id, cursor).events.iter().all(|entry| entry.seq > cursor));
 
         let decision = json!({
             "threadId": id, "approvalId": "same-approval", "decision": ApprovalDecision::Accept
         });
         checked(&mut b, "agent.approve", decision.clone());
-        let completed = until(&mut b, cursor, &|window| window.events.iter().any(|entry| {
+        let completed = until(&mut b, &id, cursor, &|window| window.events.iter().any(|entry| {
             matches!(&entry.event, AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed }
                 if turn_id == "one-turn")
         }));
         assert!(completed.events.iter().all(|entry| entry.seq > cursor));
-        assert!(rpc(&mut b, "agent.approve", decision).error.is_some());
+        assert!(b("agent.approve", decision).error.is_some());
 
-        let final_window = events(&mut b, 0);
+        let final_window = events(&mut b, &id, 0);
         let count = |predicate: &dyn Fn(&AgentEvent) -> bool| {
             final_window.events.iter().filter(|entry| predicate(&entry.event)).count()
         };
