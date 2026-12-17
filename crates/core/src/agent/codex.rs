@@ -557,22 +557,30 @@ fn app_server_launch(
     })
 }
 
-pub(super) fn probe_rate_limits(location: &Location, account: Option<&str>) -> Result<Option<RateLimitSnapshot>, AgentError> {
+pub(super) fn probe_rate_limits(location: &Location, account: Option<&str>) -> Result<Option<RateLimitSnapshot>, &'static str> {
     // Use an existing directory and account RPCs only. No thread or turn is created.
     let cwd = match location {
         Location::Native => None,
         Location::Wsl { .. } => Some("/".into()),
     };
-    let profile = crate::account_profiles::selected(&crate::sys::home_dir(), location, "codex", account)?;
+    let profile = crate::account_profiles::selected(&crate::sys::home_dir(), location, "codex", account)
+        .map_err(|_| "rate_probe_failed")?;
     let overrides = if profile.is_some() {
         ["-c", crate::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from).to_vec()
     } else {
         Vec::new()
     };
-    let launch = app_server_launch(location, cwd, HostOs::current(), overrides, profile.as_ref(), Vec::new())?;
-    let rpc = RpcClient::spawn(&launch, WireStyle::Lite)?;
-    handshake(&rpc)?;
-    request_rate_limits(&rpc)
+    let launch = app_server_launch(location, cwd, HostOs::current(), overrides, profile.as_ref(), Vec::new())
+        .map_err(|_| "rate_probe_failed")?;
+    let rpc = RpcClient::spawn(&launch, WireStyle::Lite).map_err(|_| "rate_probe_failed")?;
+    handshake(&rpc).map_err(|_| "rate_probe_failed")?;
+    // 未ログインは account が null で返る。通信失敗とは区別する。
+    let signed_out = rpc.request("account/read", json!({"refreshToken": false}), INIT_TIMEOUT)
+        .is_ok_and(|reply| reply.get("account").is_some_and(Value::is_null));
+    if signed_out {
+        return Err(super::limit_probe::NOT_SIGNED_IN);
+    }
+    request_rate_limits(&rpc).map_err(|_| "rate_probe_failed")
 }
 
 fn start_live(

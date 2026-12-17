@@ -134,7 +134,8 @@ impl LimitProbe {
         self.result = Some(run(&self.location, &self.provider, self.account.as_deref()));
     }
 
-    fn finish(&mut self, now: Instant) -> Option<UsageState> {
+    /// 結果が無い・失敗のときは `None`、未ログインなど値が無いときは `Some(None)`。
+    fn finish(&mut self, now: Instant) -> Option<Option<UsageState>> {
         let result = match self.result.as_ref()?.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return None,
@@ -147,7 +148,7 @@ impl LimitProbe {
         match result {
             Ok(state) => {
                 self.failed_at = None;
-                state
+                Some(state)
             }
             Err(_) => {
                 self.failed_at = Some(now);
@@ -568,12 +569,12 @@ impl RootView {
                         let accounts = account_profiles::AccountHome::for_location(home.as_deref()?, &location).ok()?;
                         Some((location, accounts))
                     }).flat_map(|(location, accounts)| {
-                        account_profiles::PROVIDERS.into_iter().map(move |provider| {
+                        account_profiles::PROVIDERS.into_iter().filter_map(move |provider| {
                             let names = AccountNames {
                                 labels: accounts.labels(provider),
-                                names: accounts.names(provider).unwrap_or_default(),
+                                names: accounts.names(provider).ok()?,
                             };
-                            (location.clone(), ProviderId(provider.into()), names)
+                            Some((location.clone(), ProviderId(provider.into()), names))
                         })
                     }).collect();
                     let prefs = home
@@ -745,6 +746,7 @@ impl RootView {
             return;
         }
         sync_limit_probes(&mut page.limit_probes, &self.live.locations, &page.limit_providers, &page.limit_accounts);
+        page.limit_cache_dirty |= drop_removed_account_limits(&mut page.limits, &page.limit_accounts);
         let mut cache_changed = false;
         let mut fetching_changed = false;
         for event in page.limit_events.iter().flat_map(|events| events.try_iter()) {
@@ -774,10 +776,16 @@ impl RootView {
         let interval = if visible { LIMIT_VISIBLE_INTERVAL } else { LIMIT_BACKGROUND_INTERVAL };
         for probe in &mut page.limit_probes {
             let fetching = probe.result.is_some();
-            if let Some(state) = probe.finish(now) {
-                cache_changed |= page.limits.merge(
-                    None, &probe.location, probe.provider.as_str(), probe.account.as_deref(), &state,
-                );
+            match probe.finish(now) {
+                Some(Some(state)) => {
+                    cache_changed |= page.limits.merge(
+                        None, &probe.location, probe.provider.as_str(), probe.account.as_deref(), &state,
+                    );
+                }
+                Some(None) => {
+                    cache_changed |= page.limits.remove_local(&probe.location, probe.provider.as_str(), probe.account.as_deref());
+                }
+                None => {}
             }
             fetching_changed |= fetching && probe.result.is_none();
             if probe.failed_at.is_some() && !probe.failed(now) {
@@ -1062,6 +1070,11 @@ impl UsagePage {
 
     fn merge_history_limits(&mut self, sources: &[Source]) {
         for source in sources {
+            // 取得と会話中のイベントで届く provider は、記録の古い枠で消した値を戻さない。
+            let provider = if usage_history::is_agy(&source.provider) { "agy" } else { source.provider.as_str() };
+            if source.remote.is_none() && self.limit_providers.iter().any(|id| id.as_str() == provider) {
+                continue;
+            }
             if let Some(state) = source.usage.limits.as_ref() {
                 self.limit_cache_dirty |= self.limits.merge(
                     source.remote.as_deref(), &source.location, &source.provider, source.account.as_deref(), state,
@@ -2164,6 +2177,23 @@ fn sync_limit_probes(
     }));
 }
 
+/// 一覧に行があり、そこに名前が無い追加アカウントの値を消す。行が無い場所の値は残す。
+fn drop_removed_account_limits(limits: &mut LimitCache, accounts: &[(Location, ProviderId, AccountNames)]) -> bool {
+    let removed: Vec<_> = limits.local.iter()
+        .filter(|limit| limit.account.as_ref().is_some_and(|account| {
+            accounts.iter().any(|(place, id, names)| {
+                *id == limit.provider && same_limit_location(place, &limit.location) && !names.names.contains(account)
+            })
+        }))
+        .map(|limit| (limit.location.clone(), limit.provider.clone(), limit.account.clone()))
+        .collect();
+    let mut changed = false;
+    for (location, provider, account) in removed {
+        changed |= limits.remove_local(&location, provider.as_str(), account.as_deref());
+    }
+    changed
+}
+
 fn same_limit_location(left: &Location, right: &Location) -> bool {
     match (left, right) {
         (Location::Wsl { distro: left }, Location::Wsl { distro: right }) => left.eq_ignore_ascii_case(right),
@@ -2698,12 +2728,58 @@ mod limit_tests {
             let (tx, rx) = mpsc::channel();
             tx.send(Ok(Some(known_limit(5, used)))).unwrap();
             probe.start(start, LIMIT_VISIBLE_INTERVAL, |_, _, _| rx);
-            let state = probe.finish(start).unwrap();
+            let state = probe.finish(start).unwrap().unwrap();
             cache.merge(None, &probe.location, probe.provider.as_str(), probe.account.as_deref(), &state);
         }
         assert_eq!(cache.local.len(), 2);
         assert_eq!(cache.local.iter().find(|limit| limit.account.is_none()).unwrap().state, known_limit(5, 10.));
         assert_eq!(cache.local.iter().find(|limit| limit.account.as_deref() == Some("work")).unwrap().state, known_limit(5, 70.));
+    }
+
+    #[test]
+    fn removed_accounts_and_signed_out_results_drop_only_their_own_value() {
+        let codex = ProviderId("codex".into());
+        let mut cache = LimitCache::default();
+        let wsl = Location::Wsl { distro: "Ubuntu".into() };
+        for (location, account) in [(Location::Native, None), (Location::Native, Some("work")), (Location::Native, Some("gone")), (wsl.clone(), Some("gone"))] {
+            cache.merge(None, &location, "codex", account, &known_limit(5, 10.));
+        }
+        let accounts = vec![(
+            Location::Native, codex.clone(),
+            AccountNames { labels: BTreeMap::new(), names: vec!["work".into()] },
+        )];
+        assert!(drop_removed_account_limits(&mut cache, &accounts));
+        let left: Vec<_> = cache.local.iter().map(|limit| (limit.location.clone(), limit.account.clone())).collect();
+        assert_eq!(left, [(Location::Native, None), (Location::Native, Some("work".into())), (wsl, Some("gone".into()))]);
+        let mut probe = LimitProbe::new(Location::Native, codex, Some("work".into()));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("rate_probe_failed")).unwrap();
+        probe.start(Instant::now(), LIMIT_VISIBLE_INTERVAL, |_, _, _| rx);
+        assert_eq!(probe.finish(Instant::now()), None);
+        assert_eq!(cache.local.len(), 3);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(None)).unwrap();
+        probe.last_started = None;
+        probe.start(Instant::now(), LIMIT_VISIBLE_INTERVAL, |_, _, _| rx);
+        assert_eq!(probe.finish(Instant::now()), Some(None));
+        assert!(cache.remove_local(&probe.location, probe.provider.as_str(), probe.account.as_deref()));
+        assert_eq!(cache.local.len(), 2);
+    }
+
+    #[test]
+    fn local_history_does_not_restore_probed_providers() {
+        let mut page = UsagePage { limit_providers: vec![ProviderId("codex".into()), ProviderId("agy".into())], ..Default::default() };
+        let source = |provider: &str, remote: Option<&str>| {
+            Source {
+                key: ThreadKey("k".into()), title: String::new(), provider: provider.into(), tier: None, cwd: None,
+                location: Location::Native, remote: remote.map(str::to_owned), account: None,
+                usage: Arc::new(ThreadUsage { records: Vec::new(), limits: Some(known_limit(5, 10.)) }), agy_id: None,
+            }
+        };
+        page.merge_history_limits(&[source("codex", None), source("antigravity", None), source("opencode", None), source("codex", Some("pc"))]);
+        let local: Vec<_> = page.limits.local.iter().map(|limit| limit.provider.as_str().to_owned()).collect();
+        assert_eq!(local, ["opencode"]);
+        assert_eq!(page.limits.remotes["pc"].len(), 1);
     }
 
     fn known_limit(at_ms: u64, used_percent: f32) -> UsageState {
@@ -2733,7 +2809,7 @@ mod limit_tests {
         assert!(wsl.matches(&Location::Wsl { distro: "ubuntu".into() }, &ProviderId("agy".into()), None));
         let value = known_limit(9, 35.);
         native_tx.send(Ok(Some(value.clone()))).unwrap();
-        assert_eq!(native.finish(start + Duration::from_secs(1)), Some(value));
+        assert_eq!(native.finish(start + Duration::from_secs(1)), Some(Some(value)));
         assert_eq!(wsl.finish(start + Duration::from_secs(1)), None);
         native.start(start + LIMIT_BACKGROUND_INTERVAL - Duration::from_secs(1), LIMIT_BACKGROUND_INTERVAL,
             |_, _, _| panic!("too early in background"));
@@ -2744,7 +2820,7 @@ mod limit_tests {
         assert_eq!(native.last_started, Some(start + LIMIT_VISIBLE_INTERVAL));
         wsl.start(start + LIMIT_BACKGROUND_INTERVAL, LIMIT_BACKGROUND_INTERVAL, |_, _, _| panic!("probe still running"));
         wsl_tx.send(Ok(None)).unwrap();
-        assert_eq!(wsl.finish(start + LIMIT_BACKGROUND_INTERVAL), None);
+        assert_eq!(wsl.finish(start + LIMIT_BACKGROUND_INTERVAL), Some(None));
         let (_next_tx, next_rx) = mpsc::channel();
         wsl.start(start + LIMIT_BACKGROUND_INTERVAL, LIMIT_BACKGROUND_INTERVAL, |_, _, _| next_rx);
         assert_eq!(wsl.last_started, Some(start + LIMIT_BACKGROUND_INTERVAL));

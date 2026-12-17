@@ -269,6 +269,14 @@ impl LimitCache {
         crate::events::save_atomic(&dir, &dir.join("usage-limits.json"), &bytes).map_err(str::to_owned)
     }
 
+    /// local の 1 件を消す。消えたかを返す。
+    pub fn remove_local(&mut self, location: &Location, provider: &str, account: Option<&str>) -> bool {
+        let provider = if provider == "antigravity" { "agy" } else { provider };
+        let before = self.local.len();
+        self.local.retain(|limit| !limit_matches(limit, location, provider, account));
+        self.local.len() != before
+    }
+
     /// Returns true when the persisted observation changes. Unknown results only affect the UI.
     pub fn merge(&mut self, remote: Option<&str>, location: &Location, provider: &str, account: Option<&str>, state: &UsageState) -> bool {
         let limits = match remote {
@@ -277,12 +285,7 @@ impl LimitCache {
         };
         let provider = if provider == "antigravity" { "agy" } else { provider };
         let at = limit_time(state);
-        let current = limits.iter_mut().find(|limit| {
-            limit.provider.as_str() == provider && limit.account.as_deref() == account && match (&limit.location, location) {
-                (Location::Wsl { distro: saved }, Location::Wsl { distro }) => saved.eq_ignore_ascii_case(distro),
-                (saved, location) => saved == location,
-            }
-        });
+        let current = limits.iter_mut().find(|limit| limit_matches(limit, location, provider, account));
         match current {
             Some(limit) if at > limit_time(&limit.state) => {
                 let mut next = state.clone();
@@ -303,15 +306,24 @@ impl LimitCache {
     }
 }
 
+fn limit_matches(limit: &LocatedLimit, location: &Location, provider: &str, account: Option<&str>) -> bool {
+    limit.provider.as_str() == provider && limit.account.as_deref() == account && match (&limit.location, location) {
+        (Location::Wsl { distro: saved }, Location::Wsl { distro }) => saved.eq_ignore_ascii_case(distro),
+        (saved, location) => saved == location,
+    }
+}
+
 /// 会話中の `rate_limit_event` にはプラン名が無く、最初のターンが終わるまでモデル別の週間枠も無い。
 /// 取得済みの値から引き継ぐ。
 fn inherit_claude_details(previous: &UsageState, next: &mut UsageState) {
     let (UsageState::Known { snapshot: before, .. }, UsageState::Known { snapshot, .. }) = (previous, next) else {
         return;
     };
-    if snapshot.plan.is_none() {
-        snapshot.plan.clone_from(&before.plan);
+    // プラン名がある値は問い合わせの結果で、枠もそろっている。
+    if snapshot.plan.is_some() {
+        return;
     }
+    snapshot.plan.clone_from(&before.plan);
     let is_model = |window: &RateWindow| window.label.ends_with(" 週間");
     if !snapshot.windows.iter().any(is_model) {
         let scoped: Vec<_> = before.windows.iter().filter(|window| is_model(window)).cloned().collect();
@@ -873,6 +885,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn remove_local_drops_only_the_matching_entry() {
+        let known = UsageState::Known {
+            at_ms: 1,
+            snapshot: crate::agent::RateLimitSnapshot {
+                windows: vec![RateWindow { label: "7d".into(), used_percent: 1., window_minutes: None, resets_at_ms: None }],
+                plan: None,
+            },
+        };
+        let mut cache = LimitCache::default();
+        cache.merge(None, &Location::Native, "codex", None, &known);
+        cache.merge(None, &Location::Native, "codex", Some("work"), &known);
+        assert!(cache.remove_local(&Location::Native, "codex", Some("work")));
+        assert!(!cache.remove_local(&Location::Native, "codex", Some("work")));
+        assert_eq!(cache.local.len(), 1);
+        assert!(cache.local[0].account.is_none());
+    }
+
+    #[test]
     fn claude_limit_event_keeps_plan_and_model_windows_from_the_previous_value() {
         let window = |label: &str, used_percent| RateWindow { label: label.into(), used_percent, window_minutes: None, resets_at_ms: None };
         let known = |at_ms, plan: Option<&str>, windows| UsageState::Known {
@@ -885,6 +915,9 @@ mod tests {
         assert_eq!(snapshot.plan.as_deref(), Some("max"));
         let labels: Vec<_> = snapshot.windows.iter().map(|w| w.label.as_str()).collect();
         assert_eq!(labels, ["5h", "Fable 週間"]);
+        cache.merge(None, &Location::Native, "claude", None, &known(3, Some("pro"), vec![window("7d", 4.)]));
+        let UsageState::Known { snapshot, .. } = &cache.local[0].state else { panic!() };
+        assert_eq!(snapshot.windows.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["7d"]);
         cache.merge(None, &Location::Native, "codex", None, &known(1, Some("Plus"), vec![window("Weekly", 1.)]));
         cache.merge(None, &Location::Native, "codex", None, &known(2, None, vec![window("Weekly", 2.)]));
         let UsageState::Known { snapshot, .. } = &cache.local[1].state else { panic!() };

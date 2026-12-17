@@ -1518,8 +1518,7 @@ pub fn probe_limit_at(location: &Location, provider: &ProviderId, account: Optio
         Ok(Some(program)) => {
             let snapshot = match kind {
                 ProviderLogin::Claude => super::claude::probe_rate_limits(location, account),
-                ProviderLogin::Codex => super::codex::probe_rate_limits(location, account)
-                    .map_err(|_| "rate_probe_failed"),
+                ProviderLogin::Codex => super::codex::probe_rate_limits(location, account),
                 ProviderLogin::Agy => probe_agy_limits(location, program).map(Some),
                 ProviderLogin::OpenCode => super::limit_probe::opencode_go(location),
                 ProviderLogin::Cursor => super::limit_probe::cursor(location),
