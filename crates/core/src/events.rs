@@ -213,6 +213,42 @@ pub fn last_turn_error(base: &Path, thread_id: &str) -> Option<String> {
     }
 }
 
+fn is_activity(event: &AgentEvent) -> bool {
+    matches!(event,
+        AgentEvent::Item { .. } | AgentEvent::Delta { .. } | AgentEvent::TurnStarted { .. }
+        | AgentEvent::TurnCompleted { .. } | AgentEvent::Approval { .. } | AgentEvent::ApprovalResolved { .. })
+}
+
+/// 最後に会話が動いた時刻。終了・休止・使用量の通知は数えない。
+/// 会話がまだなければ最初のイベントの時刻。
+pub fn last_activity_at(records: &[ThreadEvent]) -> Option<crate::session::Timestamp> {
+    records.iter().rev().find(|record| is_activity(&record.event))
+        .or_else(|| records.first())
+        .map(|record| record.at_ms)
+}
+
+/// ログから `last_activity_at` を求める。読むのは末尾だけで、末尾に会話がなければ最初の行の時刻。
+pub fn logged_activity_at(base: &Path, thread_id: &str) -> Option<crate::session::Timestamp> {
+    const TAIL_BYTES: u64 = 256 * 1024;
+    let path = log_path(base, thread_id).ok()?;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    let tail: Vec<ThreadEvent> = bytes.split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect();
+    if start == 0 || tail.iter().any(|record| is_activity(&record.event)) {
+        return last_activity_at(&tail);
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut first = String::new();
+    BufReader::new(file).read_line(&mut first).ok()?;
+    serde_json::from_str::<ThreadEvent>(&first).ok().map(|record| record.at_ms)
+}
+
 /// `seq` より新しいイベント。窓を超えた分は切り、`truncated` を立てる。
 pub fn since(base: &Path, thread_id: &str, seq: u64) -> Result<EventWindow, &'static str> {
     Ok(window(load(base, thread_id)?, seq))
@@ -694,6 +730,27 @@ mod tests {
         let path = log_path(&tmp.0, "long").unwrap();
         assert!(fs::metadata(path).unwrap().len() > 300 * 1024);
         assert_eq!(last_turn_error(&tmp.0, "long").as_deref(), Some("tail failure"));
+    }
+
+    #[test]
+    fn logged_activity_ignores_exit_and_falls_back_to_the_first_event() {
+        let tmp = Tmp::new("activity");
+        let notice = |thread: &str, seq, at_ms, event| ThreadEvent { thread_id: ThreadId(thread.into()), seq, at_ms, event };
+        append(&tmp.0, &ev("used", 1, 10, "work")).unwrap();
+        append(&tmp.0, &notice("used", 2, 90, AgentEvent::Exited { code: Some(0) })).unwrap();
+        assert_eq!(logged_activity_at(&tmp.0, "used"), Some(10));
+
+        append(&tmp.0, &notice("fresh", 1, 20, AgentEvent::Started { native_session_id: "n".into(), model: "m".into() })).unwrap();
+        append(&tmp.0, &notice("fresh", 2, 80, AgentEvent::Exited { code: Some(0) })).unwrap();
+        assert_eq!(logged_activity_at(&tmp.0, "fresh"), Some(20));
+
+        // 末尾 256KB に会話がなければ、最初の行の時刻を使う。
+        append(&tmp.0, &notice("long", 0, 30, AgentEvent::Started { native_session_id: "n".into(), model: "m".into() })).unwrap();
+        for seq in 1..320 {
+            append(&tmp.0, &notice("long", seq, 100 + seq, AgentEvent::Warning { message: "x".repeat(1024) })).unwrap();
+        }
+        assert!(fs::metadata(log_path(&tmp.0, "long").unwrap()).unwrap().len() > 300 * 1024);
+        assert_eq!(logged_activity_at(&tmp.0, "long"), Some(30));
     }
 
     #[test]

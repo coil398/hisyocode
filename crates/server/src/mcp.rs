@@ -2741,30 +2741,23 @@ mod resume_permissions_tests {
             supervisor
         };
         let launch_with = |supervisor: &Supervisor, scope, args: Value, caller: Option<&str>| {
+            // 起動の順がイベントの時刻に表れるよう、同じミリ秒に重ねない。
+            std::thread::sleep(Duration::from_millis(5));
             let started = call(supervisor, home.path(), scope, "thread_launch", args, || true, caller).unwrap();
             let id = ThreadId(started["thread_id"].as_str().unwrap().to_owned());
             let mode = supervisor.start_meta(&id).unwrap().1.permission_mode;
-            // 起動時のイベントがログに書き終わるまで待つ。途中で時刻を変えると、あとの書き込みで上書きされる。
-            let log = hisyocode_core::events::log_path(home.path(), &id.0).unwrap();
-            let written = || {
-                let events = supervisor.events_since(&id, 0).unwrap().events.len();
-                (events, std::fs::metadata(&log).map(|meta| meta.len()).ok())
+            // 起動時のイベントが記録されてから次へ進む。「毎回確認」では最初の依頼のターンが終わるまで。
+            let settled = |event: &AgentEvent| if mode == PermissionMode::Supervised {
+                matches!(event, AgentEvent::TurnCompleted { .. })
+            } else {
+                matches!(event, AgentEvent::Started { .. })
             };
             let deadline = Instant::now() + Duration::from_secs(5);
-            let mut last = written();
-            loop {
-                std::thread::sleep(Duration::from_millis(150));
-                let now = written();
-                if now == last && now.1.is_some() { break; }
-                assert!(Instant::now() < deadline, "the launch events kept arriving");
-                last = now;
+            while !supervisor.events_since(&id, 0).unwrap().events.iter().any(|entry| settled(&entry.event)) {
+                assert!(Instant::now() < deadline, "the launch events did not arrive");
+                std::thread::sleep(Duration::from_millis(5));
             }
             (id, mode)
-        };
-        let age = |id: &ThreadId, seconds_ago: u64| {
-            let path = hisyocode_core::events::log_path(home.path(), &id.0).unwrap();
-            let file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
-            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds_ago)).unwrap();
         };
         // 画面で承認方法を変えたときと同じく、スレッドの設定に保存する。
         let save_mode = |id: &ThreadId, mode: PermissionMode| {
@@ -2779,39 +2772,43 @@ mod resume_permissions_tests {
         let args = |folder: &Path| json!({"folder":folder, "provider":"claude", "prompt":"hello"});
 
         // 前回がなければ既存の初期値。
-        let (unknown, mode) = launch_with(&claude, Scope::Full, args(&folder), None);
+        let (oldest, mode) = launch_with(&claude, Scope::Full, args(&folder), None);
         assert_eq!(mode, PermissionMode::Supervised);
-        age(&unknown, 600);
         // 本人があとから全許可に変えたスレッドが前回値になる。
-        save_mode(&unknown, PermissionMode::FullAccess);
-        let (inherited, mode) = launch_with(&claude, Scope::Full, args(&folder), None);
+        save_mode(&oldest, PermissionMode::FullAccess);
+        let (_, mode) = launch_with(&claude, Scope::Full, args(&folder), None);
         assert_eq!(mode, PermissionMode::FullAccess, "same target inherits the previous thread");
-        age(&inherited, 500);
 
         // 明示した指定が前回値より優先される。
         let mut explicit = args(&folder);
         explicit["permission_mode"] = json!("supervised");
-        let (explicit, mode) = launch_with(&claude, Scope::Full, explicit, None);
-        assert_eq!(mode, PermissionMode::Supervised);
-        age(&explicit, 400);
-        // 一番新しい1件だけを見る。古いスレッドをあとから編集しても、新しいスレッドが優先される。
-        save_mode(&unknown, PermissionMode::Auto);
-        let (_, mode) = launch_with(&claude, Scope::Full, args(&folder), None);
-        assert_eq!(mode, PermissionMode::Supervised, "the newest thread wins over an older edited one");
+        assert_eq!(launch_with(&claude, Scope::Full, explicit, None).1, PermissionMode::Supervised);
+        // 一番新しい1件だけを見る。古いスレッドの設定をあとから変えても、新しいスレッドが優先される。
+        save_mode(&oldest, PermissionMode::Auto);
+        assert_eq!(launch_with(&claude, Scope::Full, args(&folder), None).1, PermissionMode::Supervised,
+            "the newest thread wins over an older edited one");
 
         let mut full = args(&folder);
         full["permission_mode"] = json!("full_access");
-        let (latest, mode) = launch_with(&claude, Scope::Full, full, None);
-        assert_eq!(mode, PermissionMode::FullAccess);
-        let future = hisyocode_core::events::log_path(home.path(), &latest.0).unwrap();
-        std::fs::OpenOptions::new().append(true).open(future).unwrap()
-            .set_modified(std::time::SystemTime::now() + Duration::from_secs(600)).unwrap();
+        assert_eq!(launch_with(&claude, Scope::Full, full, None).1, PermissionMode::FullAccess);
+        // 古いスレッドがあとから終了しても、終了は会話の動きに数えない。
+        call(&claude, home.path(), Scope::Full, "thread_stop", json!({"thread_id":oldest}), || true, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !claude.events_since(&oldest, 0).unwrap().events.iter()
+            .any(|entry| matches!(entry.event, AgentEvent::Exited { .. }))
+        {
+            assert!(Instant::now() < deadline, "the old thread did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(launch_with(&claude, Scope::Full, args(&folder), None).1, PermissionMode::FullAccess,
+            "an old thread that exits later stays older");
 
         // 別のフォルダ・アカウントには引き継がない。
         assert_eq!(launch_with(&claude, Scope::Full, args(&other_folder), None).1, PermissionMode::Supervised);
         let mut other_account = args(&folder);
         other_account["account"] = json!("work");
         assert_eq!(launch_with(&claude, Scope::Full, other_account, None).1, PermissionMode::Supervised);
+        // 別の場所（WSL）はこの PC で起動できないので、解決だけを確かめる。
         assert_eq!(hisyocode_core::agent::launch::previous_permission(
             &claude, home.path(), "claude", &folder, &Location::Wsl { distro: "Ubuntu".into() }, None,
         ), None, "another machine location is isolated");
@@ -2819,18 +2816,27 @@ mod resume_permissions_tests {
             &claude, home.path(), "claude", &folder, &Location::Native, None,
         ), Some(PermissionMode::FullAccess));
 
-        // 「操作（承認は手動）」の接続は全許可を引き継がず、エラーにもしない。
-        assert_eq!(launch_with(&claude, Scope::Supervised, args(&folder), None).1, PermissionMode::Supervised);
-
         // 呼び出し元のスレッドがあれば、その承認方法が優先される。
-        let parent = claude.start(&ProviderId("claude".into()), StartParams {
-            project: None, side_session: false, account_profile: None, cwd: folder.clone(), location: Location::Native,
+        let start_parent = |mode: PermissionMode| claude.start(&ProviderId("claude".into()), StartParams {
+            project: None, side_session: false, account_profile: None, cwd: other_folder.clone(), location: Location::Native,
             additional_folders: Vec::new(), model: None, effort: None,
-            permission_mode: PermissionMode::Auto, initial_prompt: None, resume_native_id: None,
+            permission_mode: mode, initial_prompt: None, resume_native_id: None,
             service_tier: None, fork_from_native_id: None,
         }).unwrap();
+        let parent = start_parent(PermissionMode::Auto);
         let caller = claude.mcp_caller(&parent).unwrap();
         assert_eq!(launch_with(&claude, Scope::Full, args(&folder), Some(&caller)).1, PermissionMode::Auto);
+        // 呼び出し元の全許可が実際には効いていないときは、前回の全許可も引き継がない。
+        let withheld = start_parent(PermissionMode::Supervised);
+        save_mode(&withheld, PermissionMode::FullAccess);
+        let caller = claude.mcp_caller(&withheld).unwrap();
+        assert_eq!(launch_with(&claude, Scope::Full, args(&folder), Some(&caller)).1, PermissionMode::Supervised);
+
+        // 「操作（承認は手動）」の接続は全許可を引き継がず、エラーにもしない。
+        let mut full = args(&folder);
+        full["permission_mode"] = json!("full_access");
+        launch_with(&claude, Scope::Full, full, None);
+        assert_eq!(launch_with(&claude, Scope::Supervised, args(&folder), None).1, PermissionMode::Supervised);
         claude.shutdown();
 
         // 別のプロバイダーには引き継がない。

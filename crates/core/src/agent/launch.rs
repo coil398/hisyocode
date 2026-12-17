@@ -93,10 +93,15 @@ pub fn previous_permission(
             if !same {
                 return None;
             }
-            let active = events::log_path(home, &id)
-                .ok()
-                .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
-                .or_else(|| live.contains_key(&id).then(std::time::SystemTime::now))?;
+            // 実行中はメモリ上のイベント、止まっていればログから、最後に会話が動いた時刻を取る。
+            // 起動直後でイベントがまだなければ、いま動き始めたものとする。
+            let active = if live.contains_key(&id) {
+                supervisor.events_since(&ThreadId(id.clone()), 0).ok()
+                    .and_then(|window| events::last_activity_at(&window.events))
+                    .or_else(|| Some(storage::now_ms()))
+            } else {
+                events::logged_activity_at(home, &id)
+            }?;
             Some((active, id))
         })
         .max()?;
