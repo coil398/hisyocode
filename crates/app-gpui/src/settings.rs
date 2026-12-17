@@ -3787,10 +3787,10 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "deepseek-harness" => {
             let cfg = &root.settings.deepseek_config;
             let active = cfg.active_backend.as_str();
-            let preset = ui::segment_control("deepseek-backends", theme);
-            let choices = preset.row(hisyocode_core::deepseek_config::BACKENDS.iter().map(|(backend, label)| {
+            let choices = div().flex().flex_wrap().items_center().justify_end().gap_1()
+                .children(hisyocode_core::deepseek_config::BACKENDS.iter().map(|(backend, label)| {
                 let backend_id = *backend;
-                preset.item(SharedString::from(format!("deepseek-{backend}")), *label, active == backend_id, true)
+                control_button(format!("deepseek-{backend}"), *label, active == backend_id, theme)
                     .debug_selector(move || format!("deepseek-backend-{backend_id}"))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         let _ = root.dispatch(&format!("deepseek.backend:{backend_id}"));
@@ -3816,11 +3816,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .child(model_choices)
                 .child(crate::root::command_button(cx, "deepseek.setModels", "編集", theme));
             details = details.child(setting_row("モデル".to_owned(), "", models, theme));
-            let status = match root.settings.deepseek_key_status {
+            let status = match &root.settings.deepseek_key_status {
                 ApiKeyStatus::Configured => "設定済み".to_owned(),
-                ApiKeyStatus::Environment => format!("環境変数（{}）", if backend.api_key_env.is_empty() {
-                    if active == "custom" { "DEEPSEEK_CUSTOM_API_KEY" } else { "DEEPSEEK_API_KEY" }
-                } else { &backend.api_key_env }),
+                ApiKeyStatus::Environment(name) => format!("環境変数（{name}）"),
                 ApiKeyStatus::OpenCodeAuth => "OpenCode 認証".to_owned(),
                 ApiKeyStatus::Missing => "未設定".to_owned(),
             };
@@ -4528,6 +4526,36 @@ mod tests {
         assert!(f32::from(text.left() - banner.left()) <= 40.);
         assert!(details.right() <= close.left());
         assert!(f32::from(close.left() - details.right()) <= 16.);
+    }
+
+    #[gpui::test]
+    fn commandcode_backend_is_visible_and_selectable_at_narrow_width(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.settings.open = true;
+            root.settings.select_page(Page::Providers);
+            root.settings.provider_status_loaded = true;
+            root.set_worktree_test_home(home.path());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(900.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            root.settings.scroll().scroll_to_bottom();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let content = cx.debug_bounds("settings-scroll").unwrap();
+        for selector in ["deepseek-backend-deepseek", "deepseek-backend-deepinfra", "deepseek-backend-opencode-go", "deepseek-backend-commandcode", "deepseek-backend-custom"] {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+            assert!(bounds.size.width > px(0.));
+            assert!(bounds.left() >= content.left() && bounds.right() <= content.right(), "{selector} outside settings width: {bounds:?}");
+        }
+        let button = cx.debug_bounds("deepseek-backend-commandcode").unwrap();
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(view.read_with(cx, |root, _| root.settings.deepseek_config.active_backend.as_str().to_owned()), "commandcode");
     }
 
     #[gpui::test]
