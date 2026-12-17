@@ -14858,6 +14858,16 @@ fn observe_main_window_close(window: &mut Window, cx: &mut Context<RootView>) {
     });
 }
 
+/// App の借用中は更新できないだけなので、次の回でやり直す。
+fn tick_app_busy(error: &gpui::private::anyhow::Error, tick: &str) -> bool {
+    if error.downcast_ref::<std::cell::BorrowMutError>().is_some() {
+        hisyocode_core::dlog::err("ui.tick.busy", &format!("{tick}: {error}"));
+        true
+    } else {
+        false
+    }
+}
+
 /// バックグラウンドの更新結果を受け取る。
 fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
     let started = cx.background_executor().now();
@@ -14870,7 +14880,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 .timer(std::time::Duration::from_millis(REFRESH_TICK_MS))
                 .await;
             ticks = ticks.wrapping_add(1);
-            if this.update_in(cx, |root, window, cx| {
+            if let Err(error) = this.update_in(cx, |root, window, cx| {
                 let _span = ui_diagnostics::span("refresh.tick");
                 if !root.desktop_services {
                     return;
@@ -15054,7 +15064,10 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     root.refresh_frame_periodically(active, cx);
                 }
                 root.sync_window_title(window);
-            }).is_err() {
+            }) {
+                if tick_app_busy(&error, "refresh") {
+                    continue;
+                }
                 break;
             }
         }
@@ -15103,7 +15116,7 @@ fn start_terminal_tick(root: &mut RootView, window: &mut Window, monitor: std::s
         let mut interval = Duration::from_millis(40);
         loop {
             cx.background_executor().timer(interval).await;
-            let Ok(next) = this.update(cx, |root, cx| {
+            let next = match this.update(cx, |root, cx| {
                 ui_diagnostics::beat();
                 let _span = ui_diagnostics::span("terminal.tick");
                 root.drive_manual_jobs(cx);
@@ -15142,8 +15155,10 @@ fn start_terminal_tick(root: &mut RootView, window: &mut Window, monitor: std::s
                 } else {
                     Duration::from_millis(200)
                 }
-            }) else {
-                break;
+            }) {
+                Ok(next) => next,
+                Err(error) if tick_app_busy(&error, "terminal") => continue,
+                Err(_) => break,
             };
             interval = next;
         }
@@ -22493,6 +22508,65 @@ mod tests {
         clock.advance_clock(Duration::from_millis(REFRESH_TICK_MS));
         cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("hisyocode — 作業中 · 作業"));
+    }
+
+    #[gpui::test]
+    fn refresh_tick_continues_after_app_is_temporarily_borrowed(cx: &mut gpui::TestAppContext) {
+        let clock = cx.executor().clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut root = RootView::with_sessions(vec![session("active", "作業", TurnStatus::Completed)]);
+            root.list.select(0);
+            root.sync_window_title(window);
+            root.desktop_services = true;
+            start_refresh_tick(window, cx);
+            root
+        });
+        cx.deactivate_window();
+        view.update(cx, |root, _| root.list.selected_session_mut().unwrap().turns[0].status = TurnStatus::Running);
+        let guard = cx.app.borrow_mut();
+        clock.advance_clock(Duration::from_millis(REFRESH_TICK_MS));
+        cx.run_until_parked();
+        drop(guard);
+        clock.advance_clock(Duration::from_millis(REFRESH_TICK_MS));
+        cx.run_until_parked();
+        assert_eq!(cx.window_title().as_deref(), Some("hisyocode — 作業中 · 作業"));
+    }
+
+    #[gpui::test]
+    fn terminal_tick_resumes_mcp_archive_after_app_is_temporarily_borrowed(cx: &mut gpui::TestAppContext) {
+        let clock = cx.executor().clone();
+        let home = tempfile::tempdir().unwrap();
+        let session = session("mcp-archive-tick", "MCP archive", TurnStatus::Completed);
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.sidebar = Sidebar::load_from(home.path().to_owned());
+        root.sidebar.start_background_saves();
+        root.settings.phone_sidebar = hisyocode_server::phone_sidebar::PhoneSidebar::default();
+        let sidebar = root.settings.phone_sidebar.clone();
+        let monitor = ui_diagnostics::Monitor::start();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            start_terminal_tick(&mut root, window, monitor, cx);
+            root
+        });
+        cx.deactivate_window();
+
+        let guard = cx.app.borrow_mut();
+        clock.advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        drop(guard);
+
+        let request_key = key.clone();
+        let request = std::thread::spawn(move || sidebar.edit_mcp_archive(request_key, false));
+        let mut elapsed = Duration::ZERO;
+        while !request.is_finished() && elapsed < Duration::from_secs(30) {
+            clock.advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            std::thread::park_timeout(Duration::from_millis(1));
+            elapsed += Duration::from_millis(1);
+        }
+        assert!(request.is_finished(), "MCP archive request timed out");
+        request.join().unwrap().unwrap();
+        assert!(view.read_with(cx, |root, _| root.is_archived_thread(&key)));
     }
 
     #[test]
