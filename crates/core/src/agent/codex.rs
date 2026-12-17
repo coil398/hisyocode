@@ -557,13 +557,19 @@ fn app_server_launch(
     })
 }
 
-pub(super) fn probe_rate_limits(location: &Location) -> Result<Option<RateLimitSnapshot>, AgentError> {
+pub(super) fn probe_rate_limits(location: &Location, account: Option<&str>) -> Result<Option<RateLimitSnapshot>, AgentError> {
     // Use an existing directory and account RPCs only. No thread or turn is created.
     let cwd = match location {
         Location::Native => None,
         Location::Wsl { .. } => Some("/".into()),
     };
-    let launch = app_server_launch(location, cwd, HostOs::current(), Vec::new(), None, Vec::new())?;
+    let profile = crate::account_profiles::selected(&crate::sys::home_dir(), location, "codex", account)?;
+    let overrides = if profile.is_some() {
+        ["-c", crate::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from).to_vec()
+    } else {
+        Vec::new()
+    };
+    let launch = app_server_launch(location, cwd, HostOs::current(), overrides, profile.as_ref(), Vec::new())?;
     let rpc = RpcClient::spawn(&launch, WireStyle::Lite)?;
     handshake(&rpc)?;
     request_rate_limits(&rpc)

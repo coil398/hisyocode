@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -2588,34 +2588,23 @@ fn handle_account_response(value: &Value, state: &Arc<Mutex<LiveState>>) -> bool
     if value.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
         return true;
     }
-    let Some(name) = value
-        .pointer("/response/response/account/subscriptionType")
-        .and_then(Value::as_str)
-    else {
-        return true;
-    };
-    let name = name.strip_prefix("Claude ").unwrap_or(name);
-    if crate::usage::plan_label(name).is_some() {
-        lock(state).plan_name = Some(name.to_string());
+    if let Some(name) = account_plan_name(value) {
+        lock(state).plan_name = Some(name);
     }
     true
 }
 
-/// `get_usage` の応答なら使用量を流して true を返す。それ以外は false。
-fn handle_usage_response(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) -> bool {
-    let is_usage = value
-        .pointer("/response/request_id")
-        .and_then(Value::as_str)
-        .is_some_and(|id| id.starts_with(USAGE_REQUEST_PREFIX));
-    if !is_usage {
-        return false;
-    }
-    if value.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
-        return true;
-    }
-    let Some(response) = value.pointer("/response/response") else {
-        return true;
-    };
+/// `initialize` の応答から、プラン名として解釈できる製品名を取り出す。
+fn account_plan_name(value: &Value) -> Option<String> {
+    let name = value
+        .pointer("/response/response/account/subscriptionType")
+        .and_then(Value::as_str)?;
+    let name = name.strip_prefix("Claude ").unwrap_or(name);
+    crate::usage::plan_label(name).is_some().then(|| name.to_string())
+}
+
+/// `get_usage` の応答から (5 時間と週間の枠, モデル別の枠) を作る。
+fn usage_windows(response: &Value) -> (Vec<RateWindow>, Vec<RateWindow>) {
     let limits = response.get("rate_limits");
     let mut windows = Vec::new();
     for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
@@ -2634,6 +2623,116 @@ fn handle_usage_response(value: &Value, state: &Arc<Mutex<LiveState>>, events: &
             }
         }
     }
+    (windows, scoped)
+}
+
+/// モデルを動かさず `get_usage` だけを問い合わせて枠を取る。
+pub(super) fn probe_rate_limits(
+    location: &Location,
+    account: Option<&str>,
+) -> Result<Option<RateLimitSnapshot>, &'static str> {
+    let home = crate::sys::home_dir();
+    let profile = crate::account_profiles::selected(&home, location, "claude", account)
+        .map_err(|_| "rate_launch_failed")?;
+    let args: Vec<String> = [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--no-session-persistence", "--setting-sources=", "--strict-mcp-config",
+    ].map(String::from).into();
+    let env = match location {
+        Location::Wsl { distro } => super::location::wsl_login_path(distro)
+            .map(|path| vec![("PATH".to_string(), path)])
+            .unwrap_or_default(),
+        Location::Native => Vec::new(),
+    };
+    let (program, args) = if matches!(location, Location::Native) {
+        native_claude_command(args)
+    } else {
+        ("claude".into(), args)
+    };
+    let cwd = matches!(location, Location::Wsl { .. }).then(|| "/".to_string());
+    let mut spec = CommandSpec { program, args, cwd, env };
+    if let Some(profile) = &profile {
+        profile.configure("claude", location, &mut spec);
+    }
+    let launch = build_launch(location, &spec, HostOs::current()).map_err(|_| "rate_launch_failed")?;
+    let proc = ChildProc::spawn(&launch).map_err(|_| "rate_launch_failed")?;
+    let result = probe_over(&proc);
+    let _ = proc.stop(STOP_GRACE);
+    result
+}
+
+fn probe_over(proc: &ChildProc) -> Result<Option<RateLimitSnapshot>, &'static str> {
+    let lines = proc.take_lines().ok_or("rate_output_missing")?;
+    let requests = [
+        json!({"type": "control_request", "request_id": format!("{ACCOUNT_REQUEST_PREFIX}1"),
+            "request": {"subtype": "initialize"}}),
+        json!({"type": "control_request", "request_id": format!("{USAGE_REQUEST_PREFIX}2"),
+            "request": {"subtype": "get_usage", "skip_behaviors": true}}),
+    ];
+    for request in &requests {
+        write_json(proc, request).map_err(|_| "rate_launch_failed")?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut plan = None;
+    loop {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let line = match lines.recv_timeout(wait) {
+            Ok(ProcLine::Line(line)) => line,
+            Ok(ProcLine::Oversize { .. }) => continue,
+            Ok(ProcLine::Closed { .. }) | Err(_) => return Err("rate_output_missing"),
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("control_response") {
+            continue;
+        }
+        let id = value.pointer("/response/request_id").and_then(Value::as_str).unwrap_or("");
+        if id.starts_with(ACCOUNT_REQUEST_PREFIX) {
+            plan = account_plan_name(&value).or(plan);
+        } else if id.starts_with(USAGE_REQUEST_PREFIX) {
+            return usage_snapshot(&value, plan);
+        }
+    }
+}
+
+/// `get_usage` の応答から snapshot を作る。未ログインは `NOT_SIGNED_IN`。
+fn usage_snapshot(value: &Value, plan: Option<String>) -> Result<Option<RateLimitSnapshot>, &'static str> {
+    if value.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
+        return Err("rate_output_missing");
+    }
+    let response = value.pointer("/response/response").ok_or("rate_output_missing")?;
+    if response.get("rate_limits_available").and_then(Value::as_bool) == Some(false) {
+        return Err(super::limit_probe::NOT_SIGNED_IN);
+    }
+    let (mut windows, scoped) = usage_windows(response);
+    windows.extend(scoped);
+    let plan = plan.or_else(|| {
+        response
+            .get("subscription_type")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+    });
+    Ok(Some(RateLimitSnapshot { windows, plan }))
+}
+
+/// `get_usage` の応答なら使用量を流して true を返す。それ以外は false。
+fn handle_usage_response(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) -> bool {
+    let is_usage = value
+        .pointer("/response/request_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with(USAGE_REQUEST_PREFIX));
+    if !is_usage {
+        return false;
+    }
+    if value.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
+        return true;
+    }
+    let Some(response) = value.pointer("/response/response") else {
+        return true;
+    };
+    let (mut windows, scoped) = usage_windows(response);
     windows.extend(scoped.iter().cloned());
     lock(state).model_scoped_limits = scoped;
     if windows.is_empty() {
@@ -3933,6 +4032,25 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         }
         assert_eq!(lock(&state).model_scoped_limits.len(), 1);
         assert_eq!(lock(&state).unknown.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn probe_snapshot_uses_account_plan_and_reports_signed_out() {
+        let usage = json!({"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-usage-2","response":{
+            "subscription_type":"max","rate_limits_available":true,
+            "rate_limits":{"five_hour":{"utilization":10},"seven_day":{"utilization":42},
+                "model_scoped":[{"display_name":"Fable","utilization":22}]}}}});
+        let account = json!({"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-account-1","response":{"account":{"subscriptionType":"Claude Ultra"}}}});
+        let snapshot = usage_snapshot(&usage, account_plan_name(&account)).unwrap().unwrap();
+        assert_eq!(snapshot.plan.as_deref(), Some("Ultra"));
+        let labels: Vec<_> = snapshot.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h", "7d", "Fable 週間"]);
+        let signed_out = json!({"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-usage-2","response":{
+            "subscription_type":null,"rate_limits_available":false,"rate_limits":null}}});
+        assert_eq!(usage_snapshot(&signed_out, None), Err(super::super::limit_probe::NOT_SIGNED_IN));
+        let empty = json!({"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-usage-2","response":{
+            "rate_limits_available":true,"rate_limits":{}}}});
+        assert!(usage_snapshot(&empty, None).unwrap().unwrap().windows.is_empty());
     }
 
     #[test]

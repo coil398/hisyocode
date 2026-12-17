@@ -97,12 +97,13 @@ type LimitResult = Result<Option<UsageState>, &'static str>;
 #[derive(PartialEq)]
 struct AccountNames {
     labels: BTreeMap<String, String>,
-    has_profiles: bool,
+    names: Vec<String>,
 }
 
 struct LimitProbe {
     location: Location,
     provider: ProviderId,
+    account: Option<String>,
     last_started: Option<Instant>,
     result: Option<mpsc::Receiver<LimitResult>>,
     failed_at: Option<Instant>,
@@ -110,19 +111,19 @@ struct LimitProbe {
 }
 
 impl LimitProbe {
-    fn new(location: Location, provider: ProviderId) -> Self {
-        Self { location, provider, last_started: None, result: None, failed_at: None, turn_pending: false }
+    fn new(location: Location, provider: ProviderId, account: Option<String>) -> Self {
+        Self { location, provider, account, last_started: None, result: None, failed_at: None, turn_pending: false }
     }
 
     fn matches(&self, location: &Location, provider: &ProviderId, account: Option<&str>) -> bool {
-        account.is_none() && self.provider == *provider && same_limit_location(&self.location, location)
+        self.account.as_deref() == account && self.provider == *provider && same_limit_location(&self.location, location)
     }
 
     fn start(
         &mut self,
         now: Instant,
         interval: Duration,
-        run: impl FnOnce(&Location, &ProviderId) -> mpsc::Receiver<LimitResult>,
+        run: impl FnOnce(&Location, &ProviderId, Option<&str>) -> mpsc::Receiver<LimitResult>,
     ) {
         let interval = if self.turn_pending { LIMIT_TURN_INTERVAL } else { interval };
         if self.result.is_some() || self.last_started.is_some_and(|last| now - last < interval) {
@@ -130,7 +131,7 @@ impl LimitProbe {
         }
         self.last_started = Some(now);
         self.turn_pending = false;
-        self.result = Some(run(&self.location, &self.provider));
+        self.result = Some(run(&self.location, &self.provider, self.account.as_deref()));
     }
 
     fn finish(&mut self, now: Instant) -> Option<UsageState> {
@@ -570,7 +571,7 @@ impl RootView {
                         account_profiles::PROVIDERS.into_iter().map(move |provider| {
                             let names = AccountNames {
                                 labels: accounts.labels(provider),
-                                has_profiles: accounts.names(provider).is_ok_and(|names| !names.is_empty()),
+                                names: accounts.names(provider).unwrap_or_default(),
                             };
                             (location.clone(), ProviderId(provider.into()), names)
                         })
@@ -734,19 +735,16 @@ impl RootView {
         let show_thread_info = self.thread_limits_can_appear();
         let selected = (self.remote_selected.is_none() && show_thread_info)
             .then(|| self.list.selected_session()).flatten()
-            .filter(|session| self.thread_account_profile(session).is_none())
-            .map(|session| (runtime_name(&session.agent), self.live.session_location(session)));
+            .map(|session| (
+                runtime_name(&session.agent),
+                self.live.session_location(session),
+                self.thread_account_profile(session).map(str::to_owned),
+            ));
         let page = &mut self.usage_page;
         if !page.limit_cache_loaded {
             return;
         }
-        for location in &self.live.locations {
-            for provider in &page.limit_providers {
-                if !page.limit_probes.iter().any(|probe| probe.matches(location, provider, None)) {
-                    page.limit_probes.push(LimitProbe::new(location.clone(), provider.clone()));
-                }
-            }
-        }
+        sync_limit_probes(&mut page.limit_probes, &self.live.locations, &page.limit_providers, &page.limit_accounts);
         let mut cache_changed = false;
         let mut fetching_changed = false;
         for event in page.limit_events.iter().flat_map(|events| events.try_iter()) {
@@ -757,13 +755,14 @@ impl RootView {
                     );
                 }
                 LimitEvent::TurnCompleted { location, provider, account } => {
-                    if account.is_some() || !page.limit_providers.contains(&provider) {
+                    // Claude の会話は毎ターン get_usage を送る。
+                    if provider.as_str() == "claude" || !page.limit_providers.contains(&provider) {
                         continue;
                     }
                     if let Some(probe) = page.limit_probes.iter_mut().find(|probe| probe.matches(&location, &provider, account.as_deref())) {
                         probe.turn_pending = true;
                     } else {
-                        let mut probe = LimitProbe::new(location, provider);
+                        let mut probe = LimitProbe::new(location, provider, account);
                         probe.turn_pending = true;
                         page.limit_probes.push(probe);
                     }
@@ -777,7 +776,7 @@ impl RootView {
             let fetching = probe.result.is_some();
             if let Some(state) = probe.finish(now) {
                 cache_changed |= page.limits.merge(
-                    None, &probe.location, probe.provider.as_str(), None, &state,
+                    None, &probe.location, probe.provider.as_str(), probe.account.as_deref(), &state,
                 );
             }
             fetching_changed |= fetching && probe.result.is_none();
@@ -790,19 +789,20 @@ impl RootView {
         if active {
             start_stale_limit_probes(
                 page.limit_probes.iter_mut().filter(|probe| {
-                    visible || probe.turn_pending || selected.as_ref().is_some_and(|(provider, location)|
-                        probe.provider.as_str() == *provider && same_limit_location(&probe.location, location))
+                    visible || probe.turn_pending || selected.as_ref().is_some_and(|(provider, location, account)|
+                        probe.provider.as_str() == *provider && same_limit_location(&probe.location, location)
+                            && probe.account == *account)
                 }),
                 &page.limits.local,
                 now,
                 self.sidebar.now_ms,
                 interval,
-                |location, provider| {
+                |location, provider, account| {
                     fetching_changed = true;
                     let (tx, rx) = mpsc::channel();
-                    let (location, provider) = (location.clone(), provider.clone());
+                    let (location, provider, account) = (location.clone(), provider.clone(), account.map(str::to_owned));
                     std::thread::spawn(move || {
-                        let _ = tx.send(probe_limit_at(&location, &provider));
+                        let _ = tx.send(probe_limit_at(&location, &provider, account.as_deref()));
                     });
                     rx
                 },
@@ -1053,8 +1053,9 @@ impl UsagePage {
             UsageState::Known { snapshot, at_ms } if !snapshot.windows.is_empty() => Some((snapshot, *at_ms)),
             _ => None,
         }).max_by_key(|(_, at_ms)| *at_ms)?;
-        let fetching = account.is_none() && host.is_none() && self.limit_probes.iter().any(|probe| {
-            probe.result.is_some() && probe.provider.as_str() == provider && same_limit_location(&probe.location, location)
+        let fetching = host.is_none() && self.limit_probes.iter().any(|probe| {
+            probe.result.is_some() && probe.provider.as_str() == provider && probe.account.as_deref() == account
+                && same_limit_location(&probe.location, location)
         });
         Some(ThreadLimit { snapshot, at_ms, fetching })
     }
@@ -2068,7 +2069,7 @@ impl RootView {
                 let accounts = host.is_none().then(|| page.limit_accounts.iter().find(|(location, provider, _)| {
                     *provider == limit.provider && same_limit_location(location, &limit.location)
                 })).flatten().map(|(_, _, names)| names);
-                let multiple = accounts.is_some_and(|names| names.has_profiles) || limits.iter().any(|other| {
+                let multiple = accounts.is_some_and(|names| !names.names.is_empty()) || limits.iter().any(|other| {
                     other.provider == limit.provider && other.account != limit.account
                         && same_limit_location(&other.location, &limit.location)
                 });
@@ -2135,6 +2136,32 @@ fn remote_limit_probes(live: &LivePanel) -> Vec<LocatedLimit> {
 fn native_limits_only(live: &LivePanel) -> bool {
     live.locations.iter().all(|place| *place == Location::Native)
         && live.threads.iter().all(|thread| thread.location == Location::Native)
+}
+
+/// 場所・provider ごとに、既定と追加アカウントの probe をそろえ、一覧から消えたアカウントの probe を捨てる。
+fn sync_limit_probes(
+    probes: &mut Vec<LimitProbe>,
+    locations: &[Location],
+    providers: &[ProviderId],
+    accounts: &[(Location, ProviderId, AccountNames)],
+) {
+    for location in locations {
+        for provider in providers {
+            let names = accounts.iter()
+                .find(|(place, id, _)| id == provider && same_limit_location(place, location))
+                .map_or(&[][..], |(_, _, names)| names.names.as_slice());
+            for account in std::iter::once(None).chain(names.iter().map(|name| Some(name.as_str()))) {
+                if !probes.iter().any(|probe| probe.matches(location, provider, account)) {
+                    probes.push(LimitProbe::new(location.clone(), provider.clone(), account.map(str::to_owned)));
+                }
+            }
+        }
+    }
+    probes.retain(|probe| probe.account.as_ref().is_none_or(|account| {
+        accounts.iter().any(|(place, id, names)| {
+            *id == probe.provider && same_limit_location(place, &probe.location) && names.names.contains(account)
+        })
+    }));
 }
 
 fn same_limit_location(left: &Location, right: &Location) -> bool {
@@ -2259,15 +2286,18 @@ fn start_stale_limit_probes<'a>(
     now: Instant,
     now_ms: u64,
     interval: Duration,
-    mut run: impl FnMut(&Location, &ProviderId) -> mpsc::Receiver<LimitResult>,
+    mut run: impl FnMut(&Location, &ProviderId, Option<&str>) -> mpsc::Receiver<LimitResult>,
 ) {
     for probe in probes {
         let state = limits
             .iter()
             .find(|limit| probe.matches(&limit.location, &limit.provider, limit.account.as_deref()))
             .map(|limit| &limit.state);
-        if probe.turn_pending || limit_refresh_due(state, now_ms, interval) {
-            probe.start(now, interval, |location, provider| run(location, provider));
+        // 会話中の rate_limit_event にはプラン名が無い。
+        let missing_plan = probe.provider.as_str() == "claude"
+            && matches!(state, Some(UsageState::Known { snapshot, .. }) if snapshot.plan.is_none());
+        if probe.turn_pending || missing_plan || limit_refresh_due(state, now_ms, interval) {
+            probe.start(now, interval, |location, provider, account| run(location, provider, account));
         }
     }
 }
@@ -2463,7 +2493,7 @@ mod limit_tests {
             let now = 1_800_000_000_000;
             root.sidebar.now_ms = now;
             root.usage_page.limits.merge(None, &Location::Native, "claude", None, &known_limit(now, 98.));
-            let mut probe = LimitProbe::new(location, ProviderId("claude".into()));
+            let mut probe = LimitProbe::new(location, ProviderId("claude".into()), None);
             probe.result = Some(rx);
             root.usage_page.limit_probes.push(probe);
             root
@@ -2650,6 +2680,32 @@ mod limit_tests {
         assert_eq!(root.account_usage_tooltip("claude", Some("other")), "使用量はまだ届いていません");
     }
 
+    #[test]
+    fn default_and_added_accounts_get_their_own_probe_and_card_value() {
+        let codex = ProviderId("codex".into());
+        let accounts = vec![(
+            Location::Native,
+            codex.clone(),
+            AccountNames { labels: BTreeMap::new(), names: vec!["work".into()] },
+        )];
+        let mut probes = vec![LimitProbe::new(Location::Native, codex.clone(), Some("gone".into()))];
+        sync_limit_probes(&mut probes, &[Location::Native], &[codex.clone()], &accounts);
+        let found: Vec<_> = probes.iter().map(|probe| probe.account.as_deref()).collect();
+        assert_eq!(found, [None, Some("work")]);
+        let mut cache = LimitCache::default();
+        let start = Instant::now();
+        for (probe, used) in probes.iter_mut().zip([10., 70.]) {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(Some(known_limit(5, used)))).unwrap();
+            probe.start(start, LIMIT_VISIBLE_INTERVAL, |_, _, _| rx);
+            let state = probe.finish(start).unwrap();
+            cache.merge(None, &probe.location, probe.provider.as_str(), probe.account.as_deref(), &state);
+        }
+        assert_eq!(cache.local.len(), 2);
+        assert_eq!(cache.local.iter().find(|limit| limit.account.is_none()).unwrap().state, known_limit(5, 10.));
+        assert_eq!(cache.local.iter().find(|limit| limit.account.as_deref() == Some("work")).unwrap().state, known_limit(5, 70.));
+    }
+
     fn known_limit(at_ms: u64, used_percent: f32) -> UsageState {
         UsageState::Known {
             at_ms,
@@ -2668,29 +2724,29 @@ mod limit_tests {
     #[test]
     fn limit_probes_use_visible_and_background_cadence_per_key() {
         let start = Instant::now();
-        let mut native = LimitProbe::new(Location::Native, ProviderId("agy".into()));
-        let mut wsl = LimitProbe::new(Location::Wsl { distro: "Ubuntu".into() }, ProviderId("agy".into()));
+        let mut native = LimitProbe::new(Location::Native, ProviderId("agy".into()), None);
+        let mut wsl = LimitProbe::new(Location::Wsl { distro: "Ubuntu".into() }, ProviderId("agy".into()), None);
         let (native_tx, native_rx) = mpsc::channel();
         let (wsl_tx, wsl_rx) = mpsc::channel();
-        native.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| native_rx);
-        wsl.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| wsl_rx);
+        native.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _, _| native_rx);
+        wsl.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _, _| wsl_rx);
         assert!(wsl.matches(&Location::Wsl { distro: "ubuntu".into() }, &ProviderId("agy".into()), None));
         let value = known_limit(9, 35.);
         native_tx.send(Ok(Some(value.clone()))).unwrap();
         assert_eq!(native.finish(start + Duration::from_secs(1)), Some(value));
         assert_eq!(wsl.finish(start + Duration::from_secs(1)), None);
         native.start(start + LIMIT_BACKGROUND_INTERVAL - Duration::from_secs(1), LIMIT_BACKGROUND_INTERVAL,
-            |_, _| panic!("too early in background"));
+            |_, _, _| panic!("too early in background"));
         native.start(start + LIMIT_VISIBLE_INTERVAL - Duration::from_secs(1), LIMIT_VISIBLE_INTERVAL,
-            |_, _| panic!("too early while visible"));
+            |_, _, _| panic!("too early while visible"));
         let (_next_tx, next_rx) = mpsc::channel();
-        native.start(start + LIMIT_VISIBLE_INTERVAL, LIMIT_VISIBLE_INTERVAL, |_, _| next_rx);
+        native.start(start + LIMIT_VISIBLE_INTERVAL, LIMIT_VISIBLE_INTERVAL, |_, _, _| next_rx);
         assert_eq!(native.last_started, Some(start + LIMIT_VISIBLE_INTERVAL));
-        wsl.start(start + LIMIT_BACKGROUND_INTERVAL, LIMIT_BACKGROUND_INTERVAL, |_, _| panic!("probe still running"));
+        wsl.start(start + LIMIT_BACKGROUND_INTERVAL, LIMIT_BACKGROUND_INTERVAL, |_, _, _| panic!("probe still running"));
         wsl_tx.send(Ok(None)).unwrap();
         assert_eq!(wsl.finish(start + LIMIT_BACKGROUND_INTERVAL), None);
         let (_next_tx, next_rx) = mpsc::channel();
-        wsl.start(start + LIMIT_BACKGROUND_INTERVAL, LIMIT_BACKGROUND_INTERVAL, |_, _| next_rx);
+        wsl.start(start + LIMIT_BACKGROUND_INTERVAL, LIMIT_BACKGROUND_INTERVAL, |_, _, _| next_rx);
         assert_eq!(wsl.last_started, Some(start + LIMIT_BACKGROUND_INTERVAL));
     }
 
@@ -2703,18 +2759,18 @@ mod limit_tests {
         assert!(!limit_refresh_due(Some(&fresh), now, visible));
         assert!(limit_refresh_due(Some(&stale), now, visible));
 
-        let mut agy = LimitProbe::new(Location::Native, ProviderId("agy".into()));
+        let mut agy = LimitProbe::new(Location::Native, ProviderId("agy".into()), None);
         let (tx, rx) = mpsc::channel();
         if limit_refresh_due(Some(&stale), now, visible) {
-            agy.start(Instant::now(), visible, |_, _| rx);
+            agy.start(Instant::now(), visible, |_, _, _| rx);
         }
         assert!(agy.result.is_some());
         tx.send(Ok(Some(known_limit(now, 31.)))).unwrap();
         assert!(agy.finish(Instant::now()).is_some());
 
-        let mut codex = LimitProbe::new(Location::Native, ProviderId("codex".into()));
+        let mut codex = LimitProbe::new(Location::Native, ProviderId("codex".into()), None);
         if limit_refresh_due(Some(&fresh), now, visible) {
-            codex.start(Instant::now(), visible, |_, _| panic!("fresh data must not trigger a probe"));
+            codex.start(Instant::now(), visible, |_, _, _| panic!("fresh data must not trigger a probe"));
         }
         assert!(codex.result.is_none());
     }
@@ -2722,17 +2778,17 @@ mod limit_tests {
     #[test]
     fn turn_refresh_shares_in_flight_dedupe_and_has_a_cooldown() {
         let start = Instant::now();
-        let mut probe = LimitProbe::new(Location::Native, ProviderId("codex".into()));
+        let mut probe = LimitProbe::new(Location::Native, ProviderId("codex".into()), None);
         let (tx, rx) = mpsc::channel();
-        probe.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| rx);
+        probe.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _, _| rx);
         probe.turn_pending = true;
         let due = start + LIMIT_TURN_INTERVAL;
-        probe.start(due, LIMIT_BACKGROUND_INTERVAL, |_, _| panic!("probe still running"));
+        probe.start(due, LIMIT_BACKGROUND_INTERVAL, |_, _, _| panic!("probe still running"));
         tx.send(Ok(None)).unwrap();
         probe.finish(due - Duration::from_secs(1));
-        probe.start(due - Duration::from_secs(1), LIMIT_BACKGROUND_INTERVAL, |_, _| panic!("turn cooldown"));
+        probe.start(due - Duration::from_secs(1), LIMIT_BACKGROUND_INTERVAL, |_, _, _| panic!("turn cooldown"));
         let (tx, rx) = mpsc::channel();
-        probe.start(due, LIMIT_BACKGROUND_INTERVAL, |_, _| rx);
+        probe.start(due, LIMIT_BACKGROUND_INTERVAL, |_, _, _| rx);
         assert!(!probe.turn_pending);
         assert_eq!(probe.last_started, Some(due));
         tx.send(Err("rate_probe_failed")).unwrap();
@@ -2970,8 +3026,8 @@ mod limit_tests {
             let fresh = known_limit(now_ms - 30_000, 22.);
             page.limits.merge(None, &Location::Native, "agy", None, &fresh);
             page.limit_probes = vec![
-                LimitProbe::new(Location::Native, ProviderId("codex".into())),
-                LimitProbe::new(Location::Native, ProviderId("agy".into())),
+                LimitProbe::new(Location::Native, ProviderId("codex".into()), None),
+                LimitProbe::new(Location::Native, ProviderId("agy".into()), None),
             ];
             let mut rx = Some(rx);
             start_stale_limit_probes(
@@ -2980,7 +3036,7 @@ mod limit_tests {
                 clock,
                 now_ms,
                 LIMIT_VISIBLE_INTERVAL,
-                |_, provider| {
+                |_, provider, _| {
                     assert_eq!(provider.as_str(), "codex");
                     rx.take().unwrap()
                 },
