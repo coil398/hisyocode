@@ -10,10 +10,11 @@ use crate::agent::location::Location;
 use crate::model_catalog::Model;
 use crate::provider_paths::ProviderPaths;
 
-pub const BACKENDS: [(&str, &str); 4] = [
+pub const BACKENDS: [(&str, &str); 5] = [
     ("deepseek", "DeepSeek 公式"),
     ("deepinfra", "DeepInfra"),
     ("opencode-go", "OpenCode Go"),
+    ("commandcode", "Command Code"),
     ("custom", "カスタム"),
 ];
 
@@ -95,6 +96,21 @@ impl Default for DeepSeekConfig {
                     ),
                 ),
                 (
+                    "commandcode".into(),
+                    preset(
+                        "https://api.commandcode.ai/provider/v1",
+                        "CMD_API_KEY",
+                        "deepseek/deepseek-v4-pro",
+                        &[
+                            "deepseek/deepseek-v4-pro",
+                            "deepseek/deepseek-v4.1-flash",
+                            "deepseek/deepseek-v4.1-flash-fast",
+                            "deepseek/deepseek-v4-flash",
+                            "deepseek/deepseek-v4-flash-fast",
+                        ],
+                    ),
+                ),
+                (
                     "custom".into(),
                     preset("", "DEEPSEEK_CUSTOM_API_KEY", "", &[]),
                 ),
@@ -173,10 +189,10 @@ pub fn chat_completions_url(base_url: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiKeyStatus {
     Configured,
-    Environment,
+    Environment(String),
     OpenCodeAuth,
     Missing,
 }
@@ -223,7 +239,8 @@ impl DeepSeekConfig {
                 let paths = ProviderPaths::resolve(home, location).ok()?;
                 let raw = fs::read(paths.opencode_data().join("auth.json")).ok()?;
                 let json: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-                Some(json.pointer("/opencode-go/key")?.as_str()?.to_owned())
+                let pointer = if self.active_backend == "commandcode" { "/commandcode/key" } else { "/opencode-go/key" };
+                Some(json.pointer(pointer)?.as_str()?.to_owned())
             },
         )
     }
@@ -242,15 +259,17 @@ pub fn resolve_api_key_with(
     if let Some(key) = nonempty(backend.api_key.clone()) {
         return Some((key, ApiKeyStatus::Configured));
     }
-    let names: &[&str] = match backend.api_key_env.trim() {
+    let names: &[&str] = if backend_id == "commandcode" && matches!(backend.api_key_env.trim(), "" | "CMD_API_KEY") {
+        &["CMD_API_KEY", "COMMANDCODE_API_KEY", "COMMAND_CODE_API_KEY"]
+    } else { match backend.api_key_env.trim() {
         "" if backend_id == "custom" => &["DEEPSEEK_CUSTOM_API_KEY", "DEEPSEEK_API_KEY"],
         "" => &[],
         name => &[name],
-    };
-    if let Some(key) = names.iter().find_map(|name| env(name).and_then(nonempty)) {
-        return Some((key, ApiKeyStatus::Environment));
+    }};
+    if let Some((name, key)) = names.iter().find_map(|name| env(name).and_then(nonempty).map(|key| (*name, key))) {
+        return Some((key, ApiKeyStatus::Environment(name.to_owned())));
     }
-    if backend_id == "opencode-go" {
+    if matches!(backend_id, "opencode-go" | "commandcode") {
         return opencode_key()
             .and_then(nonempty)
             .map(|key| (key, ApiKeyStatus::OpenCodeAuth));
@@ -267,7 +286,7 @@ mod tests {
     fn presets_and_chat_urls() {
         let home = tempfile::tempdir().unwrap();
         let cfg = load(home.path()).unwrap();
-        assert_eq!(cfg.backends.len(), 4);
+        assert_eq!(cfg.backends.len(), 5);
         for (id, url, env, model, count) in [
             (
                 "deepseek",
@@ -290,6 +309,7 @@ mod tests {
                 "deepseek-v4-pro",
                 2,
             ),
+            ("commandcode", "https://api.commandcode.ai/provider/v1", "CMD_API_KEY", "deepseek/deepseek-v4-pro", 5),
             ("custom", "", "DEEPSEEK_CUSTOM_API_KEY", "", 0),
         ] {
             let entry = &cfg.backends[id];
@@ -313,6 +333,7 @@ mod tests {
             chat_completions_url("http://localhost:80").unwrap().path(),
             "/chat/completions"
         );
+        assert_eq!(chat_completions_url(&cfg.backends["commandcode"].base_url).unwrap().as_str(), "https://api.commandcode.ai/provider/v1/chat/completions");
         for base in [
             "",
             "host.test",
@@ -359,7 +380,7 @@ mod tests {
         )
         .unwrap();
         let merged = load(home.path()).unwrap();
-        assert_eq!(merged.backends.len(), 5);
+        assert_eq!(merged.backends.len(), 6);
         assert_eq!(merged.backends["opencode-go"], cfg.backends["opencode-go"]);
         assert_eq!(merged.backends["deepinfra"].api_key_env, "");
         assert_eq!(merged.backends["deepinfra"].models, ["one"]);
@@ -419,7 +440,7 @@ mod tests {
         backend.api_key.clear();
         assert_eq!(
             resolve_api_key_with("opencode-go", backend, env, || panic!("file not needed")),
-            Some(("fake-env-key".into(), ApiKeyStatus::Environment))
+            Some(("fake-env-key".into(), ApiKeyStatus::Environment("TEST_KEY".into())))
         );
         let custom = DeepSeekBackendConfig::default();
         assert_eq!(
@@ -429,7 +450,44 @@ mod tests {
                 |name| { (name == "DEEPSEEK_API_KEY").then(|| "fake-custom-fallback".into()) },
                 || panic!("only OpenCode uses the auth file")
             ),
-            Some(("fake-custom-fallback".into(), ApiKeyStatus::Environment))
+            Some(("fake-custom-fallback".into(), ApiKeyStatus::Environment("DEEPSEEK_API_KEY".into())))
         );
+    }
+
+    #[test]
+    fn commandcode_env_precedence_and_models() {
+        let mut cfg = DeepSeekConfig::default();
+        cfg.active_backend = "commandcode".into();
+        let backend = &cfg.backends["commandcode"];
+        let keys = [("CMD_API_KEY", "primary"), ("COMMANDCODE_API_KEY", "compat"), ("COMMAND_CODE_API_KEY", "legacy")];
+        for (index, expected) in keys.iter().enumerate() {
+            let resolved = resolve_api_key_with("commandcode", backend, |name| {
+                keys.iter().skip(index).find(|(candidate, _)| *candidate == name).map(|(_, key)| (*key).to_owned())
+            }, || panic!("environment key should take precedence"));
+            assert_eq!(resolved, Some((expected.1.into(), ApiKeyStatus::Environment(expected.0.into()))));
+        }
+        assert_eq!(cfg.catalog_models().len(), 5);
+        let models = cfg.backends["commandcode"].models.clone();
+        assert_eq!(models.len(), 5);
+        assert_eq!(cfg.backends["commandcode"].default_model, "deepseek/deepseek-v4-pro");
+        cfg.active_backend = "commandcode".into();
+        assert_eq!(cfg.catalog_models().len(), 5);
+        assert!(cfg.catalog_models()[0].is_default);
+    }
+
+    #[test]
+    fn commandcode_reads_its_own_opencode_auth_key() {
+        let home = tempfile::tempdir().unwrap();
+        let auth = ProviderPaths::resolve(home.path(), &Location::Native).unwrap()
+            .opencode_data().join("auth.json");
+        fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        fs::write(&auth, br#"{"opencode-go":{"key":"other-key"},"commandcode":{"key":"commandcode-key"}}"#).unwrap();
+        let backend = DeepSeekConfig::default().backends.remove("commandcode").unwrap();
+        let result = resolve_api_key_with("commandcode", &backend, |_| None, || {
+            let raw = fs::read(&auth).ok()?;
+            let json: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+            Some(json.pointer("/commandcode/key")?.as_str()?.to_owned())
+        });
+        assert_eq!(result, Some(("commandcode-key".into(), ApiKeyStatus::OpenCodeAuth)));
     }
 }
