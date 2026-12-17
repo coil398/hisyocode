@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{ScrollHandle, ScrollStrategy, UniformListScrollHandle};
-use hisyocode_core::agent::{Availability, CodexSpeed, StartParams};
+use hisyocode_core::agent::{AgentEvent, Availability, CodexSpeed, StartParams};
 use hisyocode_core::model_catalog::Model;
 use hisyocode_core::model_prefs::FavoriteModel;
 use hisyocode_core::session::PermissionMode;
@@ -3008,11 +3008,38 @@ impl RootView {
     }
 
     pub(super) fn fresh_launch_waiting(&self, key: &ThreadKey) -> bool {
-        self.fresh_launches.get(key).is_some_and(|launch| !launch.sent())
+        self.fresh_launches.get(key).is_some_and(|launch| match launch.state {
+            FreshLaunchState::Starting => true,
+            FreshLaunchState::Failed { .. } => {
+                self.active_switch_key(key) == key && self.pending_provider_switch_for(key).is_none()
+            }
+            FreshLaunchState::Sent => false,
+        })
     }
 
     pub(super) fn fresh_launch_failed(&self, key: &ThreadKey) -> bool {
-        self.fresh_launches.get(key).is_some_and(|launch| matches!(launch.state, FreshLaunchState::Failed { .. }))
+        self.active_switch_key(key) == key
+            && self.fresh_launches.get(key).is_some_and(|launch| matches!(launch.state, FreshLaunchState::Failed { .. }))
+    }
+
+    pub(super) fn persist_failed_fresh_switch_anchor(&self, key: &ThreadKey) -> Result<(), String> {
+        let Some(FreshLaunch { preview, state: FreshLaunchState::Failed { error, request, .. }, .. }) =
+            self.fresh_launches.get(key) else { return Ok(()) };
+        let home = self.worktree_home();
+        let id = ThreadId(preview.id.0.clone());
+        let log = hisyocode_core::events::log_path(&home, &id.0)?;
+        if log.try_exists().map_err(|error| error.to_string())? {
+            return Ok(());
+        }
+        let mut meta = Self::fresh_thread_meta(&id, &request.provider, &request.params);
+        meta.title = preview.title.clone();
+        hisyocode_core::event_replay::save_meta(&home, &meta)?;
+        hisyocode_core::events::append(&home, &hisyocode_core::agent::ThreadEvent {
+            thread_id: id,
+            seq: 1,
+            at_ms: crate::sidebar::now_ms(),
+            event: AgentEvent::Error { message: error.clone(), fatal: true },
+        }).map_err(str::to_owned)
     }
 
     pub(super) fn restore_failed_fresh_draft(&mut self, key: &ThreadKey) {
@@ -3051,7 +3078,11 @@ impl RootView {
     }
 
     pub(super) fn render_fresh_launch_status(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        let launch = self.fresh_launches.get(&self.displayed_key()?)?;
+        let key = self.displayed_key()?;
+        if self.active_switch_key(&key) != &key {
+            return None;
+        }
+        let launch = self.fresh_launches.get(&key)?;
         let theme = Theme::current();
         match &launch.state {
             FreshLaunchState::Starting => Some(div().id("fresh-starting")

@@ -572,6 +572,10 @@ impl RootView {
             return false;
         };
         let new_key = segment.key.clone();
+        if let Err(error) = self.persist_failed_fresh_switch_anchor(key) {
+            hisyocode_core::dlog::err("provider_switch.save_anchor", &error);
+            self.last_error = Some(error);
+        }
         let ultracode = self.thread_turn_options(key).ultracode;
         let service_tier = self.switch_service_tier(key);
         let mut next = self.provider_switch.store.clone();
@@ -884,6 +888,7 @@ mod provider_switch_tests {
 
     #[derive(Default)]
     struct Recording {
+        fail_start: AtomicBool,
         fail: AtomicBool,
         starts: Mutex<Vec<StartParams>>,
         events: Mutex<Option<Sender<AgentEvent>>>,
@@ -915,6 +920,9 @@ mod provider_switch_tests {
         ) -> Result<Box<dyn Live>, AgentError> {
             let model = params.model.clone().unwrap_or_default();
             self.1.starts.lock().unwrap().push(params);
+            if self.1.fail_start.load(Ordering::SeqCst) {
+                return Err(AgentError::Rejected { message: "test start rejection".into() });
+            }
             *self.1.events.lock().unwrap() = Some(events.clone());
             events
                 .send(AgentEvent::Started {
@@ -1439,6 +1447,50 @@ mod provider_switch_tests {
             PromptPart::Text(text) if text.starts_with("<hisyocode_handoff>")
                 && text.ends_with("予約した続き") && text.contains(last_reply)));
         assert!(codex.sends.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn provider_switch_resumes_the_queued_image_after_the_first_start_fails() {
+        let (home, mut root, _, claude, codex) = fixture();
+        claude.fail_start.store(true, Ordering::SeqCst);
+        root.refresh.home = Some(home.path().to_owned());
+        root.open_new_thread().unwrap();
+        root.set_fresh_folder(home.path().display().to_string());
+        root.new_thread.provider = Some(ProviderId("claude".into()));
+        root.composer.set_draft("最初の質問");
+        root.desktop_services = true;
+        root.send_composer().unwrap();
+        let key = root.selected_key().unwrap();
+        let image = home.path().join("image.png");
+        std::fs::write(&image, b"test").unwrap();
+        root.enqueue_queue_prompt(key.clone(), "画像付きの続き", vec![image.clone()], 1).unwrap();
+        root.dispatch("queue.hold").unwrap();
+        let job = root.local_jobs.pop().unwrap().1;
+        job().unwrap()(&mut root).unwrap();
+        assert!(root.fresh_launch_failed(&key));
+        assert!(root.fresh_launch_waiting(&key));
+
+        open(&mut root, "codex", "next-model");
+        root.confirm_provider_switch().unwrap();
+        root.dispatch("queue.resume").unwrap();
+        assert!(root.try_start_queue_send(&key).unwrap());
+        refresh::wait_agent_jobs(&mut root);
+
+        assert!(root.queue.list(&key).is_empty());
+        assert!(root.pending_provider_switch_for(&key).is_none());
+        assert!(!root.fresh_launch_waiting(&key));
+        assert!(!root.fresh_launch_failed(&key));
+        assert_eq!(root.selected_key(), Some(key.clone()));
+        assert_eq!(claude.starts.lock().unwrap().len(), 1);
+        let calls = codex.sends.lock().unwrap();
+        assert_eq!(calls.as_slice(), &[vec![
+            PromptPart::Text("画像付きの続き".into()),
+            PromptPart::LocalImage { path: image },
+        ]]);
+        let (_, id) = key.0.split_once('/').unwrap();
+        assert!(hisyocode_core::event_replay::list_thread_ids(home.path()).iter().any(|saved| saved == id));
+        let anchor = hisyocode_core::event_replay::replay(home.path(), id).unwrap();
+        assert_eq!(ThreadKey::of(&anchor), key);
     }
 
     #[test]
