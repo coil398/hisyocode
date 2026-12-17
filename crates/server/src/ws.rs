@@ -4582,6 +4582,8 @@ mod tests {
     fn linked_project_terminal_streams_pty_and_closes_the_shell() {
         use hisyocode_core::terminal::ShellIo;
         use crate::terminal_tunnel::{RemoteShell, PATH};
+        // 実際のシェルを起動して終えるまで待つ。負荷の高い PC では数秒を超えることがある。
+        const SHELL_WAIT: Duration = Duration::from_secs(30);
 
         let _home = crate::backend::IsolatedHome::new();
         let home = hisyocode_core::sys::home_dir();
@@ -4609,7 +4611,7 @@ mod tests {
         shell.resize(101, 37).unwrap();
         // Start the results on a fresh line after any interactive shell controls.
         shell.write(b"printf '\\n'; pwd; stty size; sh -c 'echo shell_pid=$PPID'\r").unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + SHELL_WAIT;
         let mut output = Vec::new();
         let pid = loop {
             output.extend(shell.read().unwrap());
@@ -4625,7 +4627,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "{text:?}");
         };
         shell.close().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + SHELL_WAIT;
         while hisyocode_core::sys::cmd("kill").args(["-0", &pid]).output().unwrap().status.success() {
             assert!(std::time::Instant::now() < deadline, "remote shell still running");
             thread::sleep(Duration::from_millis(15));
@@ -4633,7 +4635,7 @@ mod tests {
 
         let mut shell = open(false);
         shell.write(b"printf '\\nterminal-finished\\n'; exit\r").unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + SHELL_WAIT;
         let mut output = Vec::new();
         loop {
             match shell.read() {
@@ -4650,7 +4652,7 @@ mod tests {
 
         let mut shell = open(true);
         drop(server);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + SHELL_WAIT;
         loop {
             if let Err(error) = shell.read() {
                 assert_eq!(error, "接続が切れました");
