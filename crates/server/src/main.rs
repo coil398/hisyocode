@@ -25,7 +25,6 @@ fn main() {
 
 fn serve(stop: &AtomicBool) -> Result<(), &'static str> {
     let args = args()?;
-    #[cfg(target_os = "macos")]
     if args.as_slice() == ["--desktop-background"] {
         let backend = hisyocode_server::backend::CoreBackend::new();
         return hisyocode_server::launch::run_with_mcp(

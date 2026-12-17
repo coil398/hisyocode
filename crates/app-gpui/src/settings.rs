@@ -1673,7 +1673,7 @@ fn meaningfully_present(value: &str) -> bool {
 }
 
 fn connection_detail(id: &str) -> bool {
-    matches!(id, "server" | "listen-address" | "login-startup" | "phone-apns")
+    matches!(id, "server" | "listen-address" | "login-startup" | "desktop-background" | "phone-apns")
 }
 
 fn compaction_detail(id: &str) -> bool {
@@ -3473,11 +3473,12 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .child(setting_value(service.label().trim_start_matches("常駐: ").to_owned(), theme))
                 .child(toggle(cx, "settings-login-startup", label, service.registered, theme,
                     if service.registered { "service.remove" } else { "service.install" }))
-                .when(cfg!(target_os = "macos"), |row| row.child(toggle(
-                    cx, "settings-desktop-background", "画面更新中もAIを続ける",
-                    root.desktop_background_enabled, theme, "service.toggleDesktopBackground",
-                ))).into_any_element()
+                .into_any_element()
         }
+        "desktop-background" => toggle(
+            cx, "settings-desktop-background", label, root.desktop_background_enabled,
+            theme, "service.toggleDesktopBackground",
+        ).into_any_element(),
         "history" => {
             if let Some(dropped) = root.last_prune {
                 details = details.child(hint(format!("{dropped} 件の古い記録を削除しました"), theme));
@@ -5360,7 +5361,7 @@ mod tests {
             ),
             (Page::Connection, &[
                 "listen-scope", "connection-autostart", "connection-details", "server", "listen-address",
-                "login-startup", "phone-apns", "phone-pair", "phone-devices", "link-url", "linked-pcs",
+                "login-startup", "desktop-background", "phone-apns", "phone-pair", "phone-devices", "link-url", "linked-pcs",
             ]),
             (Page::Sharing, &["mcp"]),
             (Page::Data, &["history", "thread.export", "usage", "storage.organize", "worktree-cleanup"]),
@@ -5394,7 +5395,7 @@ mod tests {
             .map(|group| (group.title(), group_rows(group).map(SettingsRow::id).collect::<Vec<_>>()))
             .collect();
         assert_eq!(groups[0].0, "この PC");
-        assert_eq!(groups[0].1, ["listen-scope", "connection-autostart", "connection-details", "server", "listen-address", "login-startup", "phone-apns"]);
+        assert_eq!(groups[0].1, ["listen-scope", "connection-autostart", "connection-details", "server", "listen-address", "login-startup", "desktop-background", "phone-apns"]);
         assert_eq!(groups[1].0, "ほかの端末");
         assert_eq!(
             groups[1].1,

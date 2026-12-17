@@ -522,6 +522,12 @@ impl Snapshot<'_> {
                                 Some(STATUS),
                             )
                         }
+                        "desktop-background" => (
+                            "status",
+                            DesktopOnly,
+                            json!(crate::resident::desktop_installed(self.home)),
+                            Some(STATUS),
+                        ),
                         "agent-mcp" => (
                             "status",
                             DesktopOnly,

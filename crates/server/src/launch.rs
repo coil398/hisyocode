@@ -45,7 +45,6 @@ pub struct Launch {
 }
 
 impl Launch {
-    #[cfg(target_os = "macos")]
     pub fn desktop_background() -> Self {
         Self {
             addr: SocketAddr::from(([127, 0, 0, 1], 0)), desktop_background: true,
@@ -172,9 +171,7 @@ pub fn room_id(hex: &str) -> Result<[u8; 16], &'static str> {
     Ok(raw)
 }
 
-#[cfg(target_os = "macos")]
 struct DesktopPublication(PathBuf);
-#[cfg(target_os = "macos")]
 impl Drop for DesktopPublication {
     fn drop(&mut self) {
         hisyocode_core::links::unpublish_background_remote(&self.0);
@@ -228,6 +225,18 @@ where
         relay,
         e2e_base,
     } = launch;
+    #[cfg(not(target_os = "macos"))]
+    let desktop_generation = if desktop_background {
+        let home = hisyocode_core::sys::home_dir();
+        let generation = std::env::var("HISYOCODE_DESKTOP_GENERATION")
+            .map_err(|_| "desktop background is not enabled")?;
+        if hisyocode_core::resident::desktop_generation(&home).as_deref() != Some(generation.as_str()) {
+            return Err("desktop background is not enabled");
+        }
+        Some((home, generation))
+    } else {
+        None
+    };
     let clock: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(SystemTime::now);
     let background_link = if desktop_background {
         Some(hisyocode_core::links::background_credential().map_err(|_| "could not issue desktop credentials")?)
@@ -246,7 +255,6 @@ where
     if !desktop_background {
         write_pairing_file(&pairing_file, code.as_bytes())?;
     }
-    #[cfg(target_os = "macos")]
     let _background = match background_link {
         Some((_, secret)) => {
             let home = hisyocode_core::sys::home_dir();
@@ -288,6 +296,13 @@ where
             let server = &server;
             move || {
                 while !stop.load(Ordering::Relaxed) {
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some((home, generation)) = &desktop_generation {
+                        if hisyocode_core::resident::desktop_generation(home).as_ref() != Some(generation) {
+                            stop.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
                     let (notices, states) = server.phone_tick();
                     *activities.lock().unwrap_or_else(|error| error.into_inner()) = states;
                     if !notices.is_empty() && notices_tx.send(notices).is_err() { break; }

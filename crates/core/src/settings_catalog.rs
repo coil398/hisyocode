@@ -244,6 +244,7 @@ impl Page {
                         Row("server", "接続サーバー", ""),
                         Row("listen-address", "待ち受けるアドレス", ""),
                         Row("login-startup", "PC 起動時にバックグラウンド起動", ""),
+                        Row("desktop-background", "画面更新中もAIを続ける", ""),
                         Row("phone-apns", "プッシュ通知 (APNs)", ""),
                     ],
                 ),

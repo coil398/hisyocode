@@ -140,7 +140,7 @@ fn write_rows<T: Serialize>(path: &Path, rows: &[T]) -> Result<(), String> {
     crate::events::save_atomic(parent, path, &bytes).map_err(|e| e.to_string())
 }
 
-fn token() -> Result<String, String> {
+pub(crate) fn token() -> Result<String, String> {
     let mut bytes = [0; 32];
     #[cfg(unix)]
     {
@@ -228,7 +228,10 @@ pub fn revoke_at(path: &Path, id: &str) -> Result<(), String> {
     write_rows(path, &rows)
 }
 pub const BACKGROUND_REMOTE_ID: &str = "local-background";
+#[cfg(target_os = "macos")]
 const BACKGROUND_NAME: &str = "このMacのバックグラウンド";
+#[cfg(not(target_os = "macos"))]
+const BACKGROUND_NAME: &str = "このPCのバックグラウンド";
 
 #[derive(Serialize, Deserialize)]
 struct BackgroundEndpoint {
@@ -250,7 +253,6 @@ pub fn background_credential() -> Result<(Link, String), String> {
 }
 
 /// Publish only after binding the dedicated, authenticated loopback host.
-#[cfg(target_os = "macos")]
 pub fn publish_background_remote(home: &Path, addr: std::net::SocketAddr, secret: String) -> Result<(), String> {
     if !addr.ip().is_loopback() || addr.port() == 0 {
         return Err("バックグラウンド接続はこのPC内のみ".into());
@@ -269,40 +271,37 @@ pub fn publish_background_remote(home: &Path, addr: std::net::SocketAddr, secret
 }
 
 pub fn background_remote_at(home: &Path) -> Result<Option<Remote>, String> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = home;
-        Ok(None)
+    let path = background_remote_path(home);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !meta.is_file() {
+        return Err("バックグラウンド接続ファイルを確認".into());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let path = background_remote_path(home);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        };
-        if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.uid() != unsafe { libc::geteuid() } {
+        if meta.mode() & 0o777 != 0o600 || meta.uid() != unsafe { libc::geteuid() } {
             return Err("バックグラウンド接続ファイルの所有者と権限を確認".into());
         }
-        let mut rows: Vec<BackgroundEndpoint> = read_rows(&path)?;
-        let Some(endpoint) = rows.pop() else { return Ok(None) };
-        let r = &endpoint.remote;
-        if !rows.is_empty() || r.id != BACKGROUND_REMOTE_ID || r.name != BACKGROUND_NAME
-            || r.routes != vec![Route::direct(r.origin.clone())]
-            || r.token.len() != 64 || !r.token.bytes().all(|b| b.is_ascii_hexdigit())
-            || !r.origin.strip_prefix("http://").and_then(|host| host.parse::<std::net::SocketAddr>().ok())
-                .is_some_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
-        {
-            return Err("バックグラウンド接続の設定を確認".into());
-        }
-        let live = crate::agent::process_start(endpoint.pid).ok().flatten();
-        Ok((live.as_deref() == Some(endpoint.started.as_str())).then_some(endpoint.remote))
     }
+    let mut rows: Vec<BackgroundEndpoint> = read_rows(&path)?;
+    let Some(endpoint) = rows.pop() else { return Ok(None) };
+    let r = &endpoint.remote;
+    if !rows.is_empty() || r.id != BACKGROUND_REMOTE_ID || r.name != BACKGROUND_NAME
+        || r.routes != vec![Route::direct(r.origin.clone())]
+        || r.token.len() != 64 || !r.token.bytes().all(|b| b.is_ascii_hexdigit())
+        || !r.origin.strip_prefix("http://").and_then(|host| host.parse::<std::net::SocketAddr>().ok())
+            .is_some_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
+    {
+        return Err("バックグラウンド接続の設定を確認".into());
+    }
+    let live = crate::agent::process_start(endpoint.pid).ok().flatten();
+    Ok((live.as_deref() == Some(endpoint.started.as_str())).then_some(endpoint.remote))
 }
 
-#[cfg(target_os = "macos")]
 pub fn unpublish_background_remote(home: &Path) {
     let path = background_remote_path(home);
     if let Ok(rows) = read_rows::<BackgroundEndpoint>(&path) {
@@ -480,7 +479,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn desktop_endpoint_is_private_and_not_reused_for_another_process() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();

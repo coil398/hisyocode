@@ -210,15 +210,27 @@ pub fn render_launchd(spec: &Spec) -> String {
 }
 
 pub fn desktop_installed(home: &Path) -> bool {
-    cfg!(target_os = "macos") && desktop_unit(home).is_file()
+    desktop_unit(home).is_file()
 }
 
+#[cfg(target_os = "macos")]
 fn desktop_unit(home: &Path) -> PathBuf {
     home.join("Library/LaunchAgents").join(format!("{DESKTOP_LABEL}.plist"))
 }
 
+#[cfg(not(target_os = "macos"))]
+fn desktop_unit(home: &Path) -> PathBuf {
+    home.join(".hisyocode/resident/desktop-enabled")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn desktop_generation(home: &Path) -> Option<String> {
+    fs::read_to_string(desktop_unit(home)).ok()
+}
+
+#[cfg(target_os = "macos")]
 pub fn install_desktop(home: &Path, program: &Path) -> Result<(), String> {
-    if !cfg!(target_os = "macos") || !program.is_file() {
+    if !program.is_file() {
         return Err("バックグラウンドサーバーを起動できません".into());
     }
     let path = desktop_unit(home);
@@ -246,8 +258,101 @@ pub fn install_desktop(home: &Path, program: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn install_desktop(home: &Path, program: &Path) -> Result<(), String> {
+    if desktop_installed(home) {
+        return start_desktop(home, program);
+    }
+    let path = desktop_unit(home);
+    let dir = path.parent().unwrap();
+    crate::events::ensure_dir(dir)?;
+    let generation = crate::links::token()?;
+    crate::events::save_atomic(dir, &path, generation.as_bytes())?;
+    if let Err(error) = start_desktop(home, program) {
+        remove_if_present(&path)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn start_desktop(home: &Path, program: &Path) -> Result<(), String> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    if !apply_enabled() || crate::links::background_remote_at(home)?.is_some() {
+        return Ok(());
+    }
+    let generation = desktop_generation(home).ok_or("バックグラウンド起動の設定を読めません")?;
+    let unit = desktop_unit(home);
+    let dir = unit.parent().unwrap();
+    #[cfg(windows)]
+    let program = {
+        // Windows keeps a running executable mapped. The updater can replace
+        // the installed server while this private copy keeps serving threads.
+        for entry in fs::read_dir(dir).map_err(|error| error.to_string())?.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| name.starts_with("desktop-server-") && name.ends_with(".exe")) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let image = tempfile::Builder::new().prefix("desktop-server-").suffix(".exe")
+            .tempfile_in(dir).map_err(|error| error.to_string())?.into_temp_path();
+        fs::copy(program, &image).map_err(|error| error.to_string())?;
+        image
+    };
+    #[cfg(windows)]
+    let executable: &Path = program.as_ref();
+    #[cfg(not(windows))]
+    let executable = program;
+    let log = fs::OpenOptions::new().create(true).append(true)
+        .open(dir.join("desktop-server.log")).map_err(|error| error.to_string())?;
+    let mut command = crate::sys::cmd(executable);
+    command.arg("--desktop-background")
+        .env("HOME", home)
+        .env("HISYOCODE_DESKTOP_GENERATION", generation)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // setsid is async-signal-safe and detaches the child from the GUI's terminal.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            return Err(format!("バックグラウンドサーバーを起動できませんでした（{status}）"));
+        }
+        if crate::links::background_remote_at(home).ok().flatten().is_some() {
+            crate::dlog::kv("desktop_background.started", &[
+                ("pid", &child.id().to_string()), ("ms", &started.elapsed().as_millis().to_string()),
+            ]);
+            std::thread::spawn(move || {
+                let result = child.wait();
+                crate::dlog::kv("desktop_background.exited", &[("result", &format!("{result:?}"))]);
+                #[cfg(windows)]
+                drop(program);
+            });
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("バックグラウンドサーバーの起動を確認できませんでした".into())
+}
+
 pub fn remove_desktop(home: &Path) -> Result<(), String> {
     let path = desktop_unit(home);
+    #[cfg(target_os = "macos")]
     if desktop_installed(home) && apply_enabled() {
         launchctl_unload(&path)?;
     }

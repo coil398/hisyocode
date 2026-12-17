@@ -6492,8 +6492,7 @@ impl RootView {
         self.drive_remote_job(cx);
         self.drive_remote_sends(cx);
         let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
-        // The launch agent starts independently; discover its ready endpoint after the
-        // existing settings toggle has returned, without pairing or starting a second host.
+        // Discover the independently running server through its local publication.
         if self.desktop_background_enabled
             && !self.remotes.iter().any(|panel| panel.remote.id == links::BACKGROUND_REMOTE_ID)
         {
@@ -10589,17 +10588,24 @@ impl RootView {
 
     fn toggle_desktop_background(&mut self) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
-        if self.desktop_background_enabled {
-            hisyocode_core::resident::remove_desktop(&home)?;
-            self.desktop_background_enabled = false;
-            self.set_remotes(links::remotes()?);
-        } else {
-            let program = crate::settings::find_server_bin()
-                .ok_or_else(|| "hisyocode-server が見つかりません".to_string())?;
-            hisyocode_core::resident::install_desktop(&home, &program)?;
-            self.desktop_background_enabled = true;
-        }
-        Ok(())
+        let enable = !self.desktop_background_enabled;
+        self.serial_command("service.toggleDesktopBackground", move || {
+            if enable {
+                let program = crate::settings::find_server_bin()
+                    .ok_or_else(|| "hisyocode-server が見つかりません".to_string())?;
+                hisyocode_core::resident::install_desktop(&home, &program)?;
+            } else {
+                hisyocode_core::resident::remove_desktop(&home)?;
+            }
+            Ok(())
+        }, move |root, result| {
+            result?;
+            root.desktop_background_enabled = enable;
+            if !enable {
+                root.set_remotes(links::remotes()?);
+            }
+            Ok(())
+        })
     }
 
     fn refresh_service(&mut self) -> Result<(), String> {
@@ -14581,10 +14587,20 @@ pub fn open(cx: &mut App, cwd: Option<String>, urls: Rc<RefCell<Vec<String>>>) {
         let home = hisyocode_core::sys::home_dir();
         let pairing_file = crate::settings::default_pairing_file();
         let (theme, lan_ips, connection) = Settings::startup_preferences(&pairing_file);
+        let desktop_background_enabled = hisyocode_core::resident::desktop_installed(&home);
+        #[cfg(not(target_os = "macos"))]
+        if desktop_background_enabled {
+            let start = crate::settings::find_server_bin()
+                .ok_or_else(|| "hisyocode-server が見つかりません".to_string())
+                .and_then(|program| hisyocode_core::resident::start_desktop(&home, &program));
+            if let Err(error) = start {
+                hisyocode_core::dlog::err("desktop_background.startup", &error);
+            }
+        }
         StartupData {
             fill: crate::fill::FillState::load(), pairing_file, theme, lan_ips, connection,
             remotes: links::remotes(), background_view: links::load_background_view(&home),
-            desktop_background_enabled: hisyocode_core::resident::desktop_installed(&home),
+            desktop_background_enabled,
             sidebar: Sidebar::load_from(home.clone()),
             project_terminals: ProjectTerminals::load(&home), workspaces: Workspaces::load(&home),
             agent_projects: projects::Projects::load(&home),
