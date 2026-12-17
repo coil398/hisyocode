@@ -43,7 +43,7 @@ pub(super) enum ComposerMenu {
 #[derive(Default)]
 pub(super) struct FreshThread {
     pub(super) account_profile: Option<String>,
-    provider_accounts: BTreeMap<String, Option<String>>,
+    pub(super) provider_accounts: BTreeMap<String, Option<String>>,
     link_provider: bool,
     link_model: bool,
     pub(super) open: bool,

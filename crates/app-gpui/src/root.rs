@@ -14529,7 +14529,7 @@ impl RootView {
                                         "thread.rollback" => "巻き戻す",
                                         "thread.archive" => "アーカイブ",
                                         project_git::DISCARD_CONFIRM => "破棄",
-                                        "worktree.remove" | projects::REMOVE_CONFIRM | project_memory::REMOVE_CONFIRM => "削除",
+                                        "worktree.remove" | "provider.account.delete" | projects::REMOVE_CONFIRM | project_memory::REMOVE_CONFIRM => "削除",
                                         github_panel::AUTO_MERGE_CONFIRM => "設定",
                                         _ => "実行",
                                     }))

@@ -280,6 +280,7 @@ impl RootView {
     }
 
     fn logout_provider_account(&mut self, account: AccountId) -> Result<(), String> {
+        let signed_out = account.clone();
         self.change_accounts(
             account,
             "provider.account.logout",
@@ -289,9 +290,18 @@ impl RootView {
                     &account.target.provider,
                     &account.target.location,
                     &profile,
-                )
+                )?;
+                if account.target.provider == "claude" {
+                    home.forget_claude(&account.name)?;
+                }
+                Ok(())
             },
-            |_| Ok(()),
+            move |root| {
+                if signed_out.target.provider == "claude" {
+                    root.forget_fresh_account(&signed_out)?;
+                }
+                Ok(())
+            },
         )
     }
 
@@ -316,7 +326,7 @@ impl RootView {
             .account_delete
             .take()
             .ok_or("削除するアカウントがありません")?;
-        let AccountId { target, name } = account.clone();
+        let deleted = account.clone();
         self.change_accounts(
             account,
             "provider.account.delete",
@@ -332,39 +342,41 @@ impl RootView {
                         provider_status::account_logout(provider, place, &profile)?;
                     }
                 }
-                home.delete(provider, &account.name)
-            },
-            move |root| {
-                if let Some(saved) = &mut root.fill.prefs.new_thread {
-                    if saved.remote.is_none()
-                        && saved.location == target.location
-                        && saved
-                            .provider
-                            .as_ref()
-                            .is_some_and(|id| id.as_str() == target.provider)
-                        && saved.account_profile.as_deref() == Some(name.as_str())
-                    {
-                        saved.account_profile = None;
-                        if root.desktop_services {
-                            root.save_ui_preferences()?;
-                        }
-                    }
+                home.delete(provider, &account.name)?;
+                if provider == "claude" {
+                    home.forget_claude(&account.name)?;
                 }
-                if root.new_thread.remote.is_none()
-                    && root.composer_location() == target.location
-                    && root
-                        .new_thread
-                        .provider
-                        .as_ref()
-                        .is_some_and(|id| id.as_str() == target.provider)
-                    && root.new_thread.account_profile.as_deref() == Some(name.as_str())
-                {
-                    root.new_thread.account_profile = None;
-                }
-                root.picker_accounts_changed();
                 Ok(())
             },
+            move |root| root.forget_fresh_account(&deleted),
         )
+    }
+
+    fn forget_fresh_account(&mut self, account: &AccountId) -> Result<(), String> {
+        let AccountId { target, name } = account;
+        if self.new_thread.remote.is_none() && self.composer_location() == target.location {
+            if self.new_thread.provider_accounts.get(&target.provider).and_then(Option::as_ref) == Some(name) {
+                self.new_thread.provider_accounts.remove(&target.provider);
+            }
+            if self.new_thread.provider.as_ref().is_some_and(|id| id.as_str() == target.provider)
+                && self.new_thread.account_profile.as_ref() == Some(name)
+            {
+                self.new_thread.account_profile = None;
+            }
+        }
+        self.picker_accounts_changed();
+        if let Some(saved) = &mut self.fill.prefs.new_thread {
+            if saved.remote.is_none() && saved.location == target.location
+                && saved.provider.as_ref().is_some_and(|id| id.as_str() == target.provider)
+                && saved.account_profile.as_ref() == Some(name)
+            {
+                saved.account_profile = None;
+                if self.desktop_services {
+                    self.save_ui_preferences()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn change_accounts(
@@ -384,7 +396,7 @@ impl RootView {
         }
         let target = account.target.clone();
         let row = self.settings.accounts_mut(&target);
-        if row.working || row.loading {
+        if row.working {
             return Err("アカウントを確認中です".into());
         }
         row.working = true;

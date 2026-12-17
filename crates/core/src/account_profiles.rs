@@ -166,6 +166,19 @@ impl AccountHome {
         Ok(())
     }
 
+    /// Reset the remembered launch account if it is the account just signed out or deleted.
+    pub fn forget_claude(&self, name: &str) -> Result<(), String> {
+        let home = self.host.parent().ok_or("実行場所のホームが見つかりません")?;
+        crate::settings_catalog::update(|| {
+            let defaults = crate::defaults::load(home);
+            if defaults.providers.get("claude").and_then(|choice| choice.account.as_deref()) == Some(name) {
+                let models = crate::model_catalog::snapshot(None).unwrap_or_default();
+                crate::settings_catalog::set_provider_default(home, &models, "claude.account", "")?;
+            }
+            Ok(())
+        })
+    }
+
     fn labels_path(&self, provider: &str) -> PathBuf {
         self.host.join(format!("{provider}-profiles")).join(LABELS_FILE)
     }
@@ -537,6 +550,22 @@ pub fn launch_choice(home: &Path, provider: &str, location: &Location) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_the_selected_claude_account_restores_the_cli_default() {
+        let home = tempfile::tempdir().unwrap();
+        let accounts = AccountHome::native(home.path());
+        accounts.create("claude", "work").unwrap();
+        accounts.create("claude", "personal").unwrap();
+        remember_claude(home.path(), &Location::Native, Some("work")).unwrap();
+
+        accounts.forget_claude("personal").unwrap();
+        assert_eq!(last_claude(home.path(), &Location::Native).as_deref(), Some("work"));
+
+        accounts.forget_claude("work").unwrap();
+        assert_eq!(last_claude(home.path(), &Location::Native), None);
+        assert_eq!(accounts.names("claude").unwrap(), ["personal", "work"]);
+    }
 
     fn saved_codex_choice() -> crate::ui_prefs::UiPrefs {
         let mut prefs = crate::ui_prefs::UiPrefs::default();
