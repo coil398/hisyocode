@@ -93,15 +93,16 @@ pub fn previous_permission(
             if !same {
                 return None;
             }
-            // 実行中はメモリ上のイベント、止まっていればログから、最後に会話が動いた時刻を取る。
-            // 起動直後でイベントがまだなければ、いま動き始めたものとする。
-            let active = if live.contains_key(&id) {
-                supervisor.events_since(&ThreadId(id.clone()), 0).ok()
-                    .and_then(|window| events::last_activity_at(&window.events))
-                    .or_else(|| Some(storage::now_ms()))
-            } else {
-                events::logged_activity_at(home, &id)
-            }?;
+            // 最後に会話が動いた時刻で比べる。実行中ならメモリ上の会話、なければログから取る。
+            // 再開しただけのスレッドはメモリに会話がないので、ログの時刻になる。
+            // 起動直後でログもまだなければ、いま動き始めたものとする。
+            let running = live.contains_key(&id);
+            let active = running
+                .then(|| supervisor.events_since(&ThreadId(id.clone()), 0).ok()
+                    .and_then(|window| events::last_conversation_at(&window.events)))
+                .flatten()
+                .or_else(|| events::logged_activity_at(home, &id))
+                .or_else(|| running.then(storage::now_ms))?;
             Some((active, id))
         })
         .max()?;

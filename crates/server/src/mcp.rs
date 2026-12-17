@@ -869,6 +869,12 @@ fn call_external(
         } else if explicit_workspace.is_some() {
             return Err("ワークスペースの場所を確認".into());
         }
+        // 転送先には呼び出し元が届かない。呼び出し元のスレッドがある起動は、前回値を引き継がずこれまでどおり「毎回確認」にする。
+        if name == "thread_launch" && args.get("permission_mode").is_none_or(Value::is_null)
+            && caller.and_then(|key| supervisor.thread_for_mcp_caller(key)).is_some()
+        {
+            args["permission_mode"] = json!("supervised");
+        }
         let local_parent = (name == "work_split_list").then(|| {
             args["thread_id"].as_str().map(|id| ThreadKey(format!("@{remote_id}:{id}")))
         }).flatten();
@@ -2802,6 +2808,15 @@ mod resume_permissions_tests {
         }
         assert_eq!(launch_with(&claude, Scope::Full, args(&folder), None).1, PermissionMode::FullAccess,
             "an old thread that exits later stays older");
+        // 古いスレッドを開き直しただけでは、会話が動いたことにならない。
+        let saved = thread_session(&claude, home.path(), &oldest, None).unwrap();
+        let (params, seq) = event_replay::owned_start_params(
+            home.path(), &oldest, &saved, PermissionMode::Auto, &Default::default(), true,
+        ).unwrap();
+        claude.resume_owned(&ProviderId("claude".into()), params, oldest.clone(), seq).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(launch_with(&claude, Scope::Full, args(&folder), None).1, PermissionMode::FullAccess,
+            "a reopened old thread stays older");
 
         // 別のフォルダ・アカウントには引き継がない。
         assert_eq!(launch_with(&claude, Scope::Full, args(&other_folder), None).1, PermissionMode::Supervised);
@@ -2826,6 +2841,22 @@ mod resume_permissions_tests {
         let parent = start_parent(PermissionMode::Auto);
         let caller = claude.mcp_caller(&parent).unwrap();
         assert_eq!(launch_with(&claude, Scope::Full, args(&folder), Some(&caller)).1, PermissionMode::Auto);
+        // 他の PC へ送る起動には呼び出し元が届かないので、呼び出し元があれば「毎回確認」を付けて送る。
+        let forwarded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = forwarded.clone();
+        let remote: RemoteCall = Arc::new(move |_, _, _, args| {
+            sent.lock().unwrap().push(args["permission_mode"].clone());
+            Ok(json!({"thread_id":"h-remote"}))
+        });
+        let remote_args = |mode: Option<&str>| {
+            let mut args = json!({"remote":"pc", "folder":"/work", "provider":"claude", "prompt":"hello"});
+            if let Some(mode) = mode { args["permission_mode"] = json!(mode); }
+            args
+        };
+        for (mode, caller) in [(None, Some(caller.as_str())), (None, None), (Some("auto"), Some(caller.as_str()))] {
+            call_external(&claude, home.path(), Scope::Full, "thread_launch", remote_args(mode), Some(&remote), || true, caller, None).unwrap();
+        }
+        assert_eq!(*forwarded.lock().unwrap(), vec![json!("supervised"), Value::Null, json!("auto")]);
         // 呼び出し元の全許可が実際には効いていないときは、前回の全許可も引き継がない。
         let withheld = start_parent(PermissionMode::Supervised);
         save_mode(&withheld, PermissionMode::FullAccess);

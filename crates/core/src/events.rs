@@ -219,12 +219,14 @@ fn is_activity(event: &AgentEvent) -> bool {
         | AgentEvent::TurnCompleted { .. } | AgentEvent::Approval { .. } | AgentEvent::ApprovalResolved { .. })
 }
 
-/// 最後に会話が動いた時刻。終了・休止・使用量の通知は数えない。
-/// 会話がまだなければ最初のイベントの時刻。
-pub fn last_activity_at(records: &[ThreadEvent]) -> Option<crate::session::Timestamp> {
-    records.iter().rev().find(|record| is_activity(&record.event))
-        .or_else(|| records.first())
-        .map(|record| record.at_ms)
+/// 最後に会話が動いた時刻。起動・終了・休止・使用量の通知は数えない。
+pub fn last_conversation_at(records: &[ThreadEvent]) -> Option<crate::session::Timestamp> {
+    records.iter().rev().find(|record| is_activity(&record.event)).map(|record| record.at_ms)
+}
+
+/// `last_conversation_at`。会話がまだなければ最初のイベントの時刻。
+fn last_activity_at(records: &[ThreadEvent]) -> Option<crate::session::Timestamp> {
+    last_conversation_at(records).or_else(|| records.first().map(|record| record.at_ms))
 }
 
 /// ログから `last_activity_at` を求める。読むのは末尾だけで、末尾に会話がなければ最初の行の時刻。
