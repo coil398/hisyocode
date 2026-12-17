@@ -1415,7 +1415,7 @@ impl Supervisor {
         self.registered.iter().filter(|reg| {
             matches!(
                 provider_login::from_name(reg.id.as_str()),
-                Some(ProviderLogin::Codex | ProviderLogin::Agy | ProviderLogin::OpenCode | ProviderLogin::Cursor | ProviderLogin::Grok)
+                Some(ProviderLogin::Claude | ProviderLogin::Codex | ProviderLogin::Agy | ProviderLogin::OpenCode | ProviderLogin::Cursor | ProviderLogin::Grok)
             )
         }).map(|reg| reg.id.clone()).collect()
     }
@@ -1499,9 +1499,9 @@ fn find<'a>(sessions: &'a [SessionRec], thread_id: &ThreadId) -> Option<&'a Sess
     sessions.iter().find(|session| &session.thread_id == thread_id)
 }
 
-pub fn probe_limit_at(location: &Location, provider: &ProviderId) -> Result<Option<UsageState>, &'static str> {
+pub fn probe_limit_at(location: &Location, provider: &ProviderId, account: Option<&str>) -> Result<Option<UsageState>, &'static str> {
     let started = Instant::now();
-    let Some(kind @ (ProviderLogin::Codex | ProviderLogin::Agy | ProviderLogin::OpenCode | ProviderLogin::Cursor | ProviderLogin::Grok)) =
+    let Some(kind @ (ProviderLogin::Claude | ProviderLogin::Codex | ProviderLogin::Agy | ProviderLogin::OpenCode | ProviderLogin::Cursor | ProviderLogin::Grok)) =
         provider_login::from_name(provider.as_str())
     else {
         return Ok(None);
@@ -1517,7 +1517,8 @@ pub fn probe_limit_at(location: &Location, provider: &ProviderId) -> Result<Opti
     let result = match program {
         Ok(Some(program)) => {
             let snapshot = match kind {
-                ProviderLogin::Codex => super::codex::probe_rate_limits(location)
+                ProviderLogin::Claude => super::claude::probe_rate_limits(location, account),
+                ProviderLogin::Codex => super::codex::probe_rate_limits(location, account)
                     .map_err(|_| "rate_probe_failed"),
                 ProviderLogin::Agy => probe_agy_limits(location, program).map(Some),
                 ProviderLogin::OpenCode => super::limit_probe::opencode_go(location),
@@ -1549,6 +1550,7 @@ pub fn probe_limit_at(location: &Location, provider: &ProviderId) -> Result<Opti
     crate::dlog::kv("agent.usage.probe", &[
         ("location", place),
         ("provider", provider.as_str()),
+        ("account", if account.is_some() { "profile" } else { "default" }),
         ("result", outcome),
         ("ms", &started.elapsed().as_millis().to_string()),
     ]);

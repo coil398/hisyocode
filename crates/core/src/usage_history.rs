@@ -284,7 +284,13 @@ impl LimitCache {
             }
         });
         match current {
-            Some(limit) if at > limit_time(&limit.state) => limit.state = state.clone(),
+            Some(limit) if at > limit_time(&limit.state) => {
+                let mut next = state.clone();
+                if provider == "claude" {
+                    inherit_claude_details(&limit.state, &mut next);
+                }
+                limit.state = next;
+            }
             Some(_) => return false,
             None => limits.push(LocatedLimit {
                 location: location.clone(),
@@ -294,6 +300,25 @@ impl LimitCache {
             }),
         }
         at.is_some()
+    }
+}
+
+/// 会話中の `rate_limit_event` にはプラン名が無く、最初のターンが終わるまでモデル別の週間枠も無い。
+/// 取得済みの値から引き継ぐ。
+fn inherit_claude_details(previous: &UsageState, next: &mut UsageState) {
+    let (UsageState::Known { snapshot: before, .. }, UsageState::Known { snapshot, .. }) = (previous, next) else {
+        return;
+    };
+    if snapshot.plan.is_none() {
+        snapshot.plan.clone_from(&before.plan);
+    }
+    let is_model = |window: &RateWindow| window.label.ends_with(" 週間");
+    if !snapshot.windows.iter().any(is_model) {
+        let scoped: Vec<_> = before.windows.iter().filter(|window| is_model(window)).cloned().collect();
+        if !scoped.is_empty() {
+            snapshot.windows.retain(|window| window.label != "7d-overage");
+            snapshot.windows.extend(scoped);
+        }
     }
 }
 
@@ -846,6 +871,25 @@ mod tests {
     use super::*;
     use crate::agent::ThreadId;
     use serde_json::json;
+
+    #[test]
+    fn claude_limit_event_keeps_plan_and_model_windows_from_the_previous_value() {
+        let window = |label: &str, used_percent| RateWindow { label: label.into(), used_percent, window_minutes: None, resets_at_ms: None };
+        let known = |at_ms, plan: Option<&str>, windows| UsageState::Known {
+            at_ms, snapshot: crate::agent::RateLimitSnapshot { windows, plan: plan.map(str::to_owned) },
+        };
+        let mut cache = LimitCache::default();
+        cache.merge(None, &Location::Native, "claude", None, &known(1, Some("max"), vec![window("7d", 1.), window("Fable 週間", 5.)]));
+        cache.merge(None, &Location::Native, "claude", None, &known(2, None, vec![window("5h", 2.), window("7d-overage", 3.)]));
+        let UsageState::Known { snapshot, .. } = &cache.local[0].state else { panic!() };
+        assert_eq!(snapshot.plan.as_deref(), Some("max"));
+        let labels: Vec<_> = snapshot.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h", "Fable 週間"]);
+        cache.merge(None, &Location::Native, "codex", None, &known(1, Some("Plus"), vec![window("Weekly", 1.)]));
+        cache.merge(None, &Location::Native, "codex", None, &known(2, None, vec![window("Weekly", 2.)]));
+        let UsageState::Known { snapshot, .. } = &cache.local[1].state else { panic!() };
+        assert_eq!(snapshot.plan, None);
+    }
 
     #[test]
     fn usage_history_combined_reports_match_the_separate_collectors() {
