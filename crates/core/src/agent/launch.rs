@@ -57,6 +57,52 @@ pub fn start_thread(
     Ok(id)
 }
 
+/// 同じプロバイダー・フォルダ・場所・アカウントで最後に動いたスレッドの承認方法。
+/// 一番新しい1件だけを見る。その1件の承認方法が保存されていなければ None。
+pub fn previous_permission(
+    supervisor: &Supervisor,
+    home: &Path,
+    provider: &str,
+    cwd: &Path,
+    location: &super::location::Location,
+    account: Option<&str>,
+) -> Option<PermissionMode> {
+    let store = MetaStore::load(home).ok()?;
+    let account = account.filter(|name| !name.trim().is_empty());
+    let cwd = cwd.to_string_lossy();
+    let live: std::collections::HashMap<String, event_replay::ThreadMeta> = supervisor
+        .list()
+        .iter()
+        .filter_map(|info| event_replay::live_meta(supervisor, info))
+        .map(|meta| (meta.thread_id.clone(), meta))
+        .collect();
+    let mut ids: std::collections::BTreeSet<String> = event_replay::list_thread_ids(home).into_iter().collect();
+    ids.extend(live.keys().cloned());
+    let (_, newest) = ids
+        .into_iter()
+        .filter_map(|id| {
+            let meta = live.get(&id).cloned().or_else(|| event_replay::load_meta(home, &id))?;
+            let saved = store.threads.get(&ThreadKey::for_runtime(provider, &id));
+            let same = meta.agent == provider
+                && !meta.side_session
+                && !saved.is_some_and(|saved| saved.side_session)
+                && !crate::threads::is_deleted(saved)
+                && meta.location.clone().unwrap_or_default() == *location
+                && meta.account_profile.as_deref().filter(|name| !name.trim().is_empty()) == account
+                && meta.cwd.as_deref().is_some_and(|folder| crate::workspaces::same_folder(folder, &cwd, location));
+            if !same {
+                return None;
+            }
+            let active = events::log_path(home, &id)
+                .ok()
+                .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
+                .or_else(|| live.contains_key(&id).then(std::time::SystemTime::now))?;
+            Some((active, id))
+        })
+        .max()?;
+    store.threads.get(&ThreadKey::for_runtime(provider, &newest))?.permission_mode.clone()
+}
+
 /// 本文が入った会話は残し、空の会話はイベントファイルとログを残して一覧から隠す。
 pub fn hide_if_empty(supervisor: &Supervisor, home: &Path, id: &ThreadId) {
     let info = supervisor

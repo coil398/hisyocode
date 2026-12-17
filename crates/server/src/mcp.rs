@@ -344,7 +344,7 @@ fn schema(name: &str) -> Value {
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
                 "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は親スレッド、なければ同じプロバイダーで前回使ったアカウント、なければ設定の既定"},
                 "parent_thread_id":{"type":"string","description":"このスレッドと同じアカウントで起動する。account を指定したときはそちらを使う"},
-                "permission_mode":{"enum":PERMISSION_MODES,"description":"省略時は呼び出し元のスレッドと同じ（hisyocode から起動したエージェントのとき）。auto_review は Codex 専用"},
+                "permission_mode":{"enum":PERMISSION_MODES,"description":"省略時は呼び出し元のスレッドと同じ（hisyocode から起動したエージェントのとき）。呼び出し元がなければ、同じフォルダ・場所・プロバイダー・アカウントで前回動いたスレッドと同じ（「すべて許可」権限の接続のとき）。auto_review は Codex 専用"},
                 "prompt":{"type":"string","minLength":1},
                 "title":{"type":"string","minLength":1,"maxLength":200,"description":"一覧に表示するタイトル。省略時は依頼文から付く"},
                 "from":from
@@ -1340,7 +1340,7 @@ fn call_project_task(
                 additional_folders,
             };
             let mode = caller.and_then(|key| caller_permission(supervisor, home, key));
-            let mut launch = resolve_launch(supervisor, home, scope, &launch_args, mode.as_ref())?;
+            let mut launch = resolve_launch(supervisor, home, scope, &launch_args, mode.as_ref(), false)?;
             launch.auto_account = auto_account;
             launch.worktree = start.worktree;
             let request = tasks::TaskRequest { title: start.title, prompt: launch_args.prompt, launch };
@@ -1653,7 +1653,8 @@ fn launch(
         let info = live_thread(supervisor, &thread)?;
         hisyocode_core::agent_projects::launch_for_thread(home, &ThreadKey::of_agent(&info))
     });
-    let spec = resolve_launch(supervisor, home, scope, &args, caller_mode.as_ref())?;
+    let has_caller_thread = caller.and_then(|key| supervisor.thread_for_mcp_caller(key)).is_some();
+    let spec = resolve_launch(supervisor, home, scope, &args, caller_mode.as_ref(), !has_caller_thread)?;
     let prompt = with_sender(args.prompt, args.from.as_deref());
     let id = hisyocode_core::agent::launch::start_thread(
         supervisor,
@@ -1690,16 +1691,17 @@ fn resolve_launch(
     scope: Scope,
     args: &Launch,
     caller_mode: Option<&PermissionMode>,
+    inherit_previous: bool,
 ) -> Result<tasks::TaskLaunch, String> {
     let provider = ProviderId(args.provider.clone());
-    let requested_permission = args.permission_mode.map(PermissionMode::from).or_else(|| caller_mode.cloned());
     let allowed_permissions = hisyocode_core::mode_filter::allowed(
         hisyocode_core::mode_filter::declared_for(&provider.0).as_deref(),
     );
-    let permission = requested_permission
-        .filter(|mode| allowed_permissions.contains(mode))
-        .unwrap_or(PermissionMode::Supervised);
-    check_permission_scope(scope, &permission, caller_mode)?;
+    let chosen_permission = args.permission_mode.map(PermissionMode::from).or_else(|| caller_mode.cloned())
+        .map(|mode| if allowed_permissions.contains(&mode) { mode } else { PermissionMode::Supervised });
+    if let Some(mode) = &chosen_permission {
+        check_permission_scope(scope, mode, caller_mode)?;
+    }
     let (cwd, location, additional_folders) = match (args.workspace, args.folder.as_ref()) {
         (Some(id), None) => {
             let workspaces = Workspaces::load(home)?;
@@ -1723,9 +1725,6 @@ fn resolve_launch(
     if cwd.as_os_str().is_empty() || args.prompt.trim().is_empty() {
         return Err("フォルダとメッセージを入力".into());
     }
-    if permission == PermissionMode::Supervised {
-        require_approvals(supervisor, &provider)?;
-    }
     let additional_folders = if hisyocode_core::workspaces::supports_additional_folders(&provider.0)
     {
         additional_folders
@@ -1744,6 +1743,18 @@ fn resolve_launch(
     } else {
         hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
     };
+    // 指定も呼び出し元もなければ、同じ対象で前回動いたスレッドの承認方法を引き継ぐ。権限の範囲は超えない。
+    let permission = chosen_permission.unwrap_or_else(|| {
+        inherit_previous.then(|| hisyocode_core::agent::launch::previous_permission(
+            supervisor, home, &provider.0, &cwd, &location, account_profile.as_deref(),
+        )).flatten()
+            .filter(|mode| allowed_permissions.contains(mode))
+            .filter(|mode| scope == Scope::Full || *mode == PermissionMode::Supervised)
+            .unwrap_or(PermissionMode::Supervised)
+    });
+    if permission == PermissionMode::Supervised {
+        require_approvals(supervisor, &provider)?;
+    }
     Ok(tasks::TaskLaunch {
         provider, account: account_profile, auto_account: false, model: args.model.clone(), effort: args.effort.clone(),
         permission, location, folder: cwd, additional_folders, worktree: false,
@@ -2712,6 +2723,120 @@ mod resume_permissions_tests {
         assert_eq!(hisyocode_core::agent_projects::project_of(home.path(), &standalone_key).unwrap(), None);
         assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_launch", launch_args(Some("full_access")), || true, Some(&caller)).is_err());
         assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_send", json!({"thread_id":child,"prompt":"again"}), || true, Some(&caller)).is_ok());
+    }
+
+    #[test]
+    fn launch_without_mode_inherits_the_previous_thread_for_the_same_target_only() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("game");
+        let other_folder = home.path().join("other");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&other_folder).unwrap();
+        let make_supervisor = |provider: &str| {
+            let mut script = FakeScript::new("native");
+            script.provider_id = Some(provider.into());
+            let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+            event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+            supervisor
+        };
+        let launch_with = |supervisor: &Supervisor, scope, args: Value, caller: Option<&str>| {
+            let started = call(supervisor, home.path(), scope, "thread_launch", args, || true, caller).unwrap();
+            let id = ThreadId(started["thread_id"].as_str().unwrap().to_owned());
+            let mode = supervisor.start_meta(&id).unwrap().1.permission_mode;
+            // 起動時のイベントがログに書き終わるまで待つ。途中で時刻を変えると、あとの書き込みで上書きされる。
+            let log = hisyocode_core::events::log_path(home.path(), &id.0).unwrap();
+            let written = || {
+                let events = supervisor.events_since(&id, 0).unwrap().events.len();
+                (events, std::fs::metadata(&log).map(|meta| meta.len()).ok())
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut last = written();
+            loop {
+                std::thread::sleep(Duration::from_millis(150));
+                let now = written();
+                if now == last && now.1.is_some() { break; }
+                assert!(Instant::now() < deadline, "the launch events kept arriving");
+                last = now;
+            }
+            (id, mode)
+        };
+        let age = |id: &ThreadId, seconds_ago: u64| {
+            let path = hisyocode_core::events::log_path(home.path(), &id.0).unwrap();
+            let file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds_ago)).unwrap();
+        };
+        // 画面で承認方法を変えたときと同じく、スレッドの設定に保存する。
+        let save_mode = |id: &ThreadId, mode: PermissionMode| {
+            hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {
+                let meta = store.threads.entry(ThreadKey::for_runtime("claude", &id.0)).or_default();
+                meta.permission_mode = Some(mode);
+                meta.changed_at = hisyocode_core::storage::now_ms();
+                ((), true)
+            }).unwrap();
+        };
+        let claude = make_supervisor("claude");
+        let args = |folder: &Path| json!({"folder":folder, "provider":"claude", "prompt":"hello"});
+
+        // 前回がなければ既存の初期値。
+        let (unknown, mode) = launch_with(&claude, Scope::Full, args(&folder), None);
+        assert_eq!(mode, PermissionMode::Supervised);
+        age(&unknown, 600);
+        // 本人があとから全許可に変えたスレッドが前回値になる。
+        save_mode(&unknown, PermissionMode::FullAccess);
+        let (inherited, mode) = launch_with(&claude, Scope::Full, args(&folder), None);
+        assert_eq!(mode, PermissionMode::FullAccess, "same target inherits the previous thread");
+        age(&inherited, 500);
+
+        // 明示した指定が前回値より優先される。
+        let mut explicit = args(&folder);
+        explicit["permission_mode"] = json!("supervised");
+        let (explicit, mode) = launch_with(&claude, Scope::Full, explicit, None);
+        assert_eq!(mode, PermissionMode::Supervised);
+        age(&explicit, 400);
+        // 一番新しい1件だけを見る。古いスレッドをあとから編集しても、新しいスレッドが優先される。
+        save_mode(&unknown, PermissionMode::Auto);
+        let (_, mode) = launch_with(&claude, Scope::Full, args(&folder), None);
+        assert_eq!(mode, PermissionMode::Supervised, "the newest thread wins over an older edited one");
+
+        let mut full = args(&folder);
+        full["permission_mode"] = json!("full_access");
+        let (latest, mode) = launch_with(&claude, Scope::Full, full, None);
+        assert_eq!(mode, PermissionMode::FullAccess);
+        let future = hisyocode_core::events::log_path(home.path(), &latest.0).unwrap();
+        std::fs::OpenOptions::new().append(true).open(future).unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(600)).unwrap();
+
+        // 別のフォルダ・アカウントには引き継がない。
+        assert_eq!(launch_with(&claude, Scope::Full, args(&other_folder), None).1, PermissionMode::Supervised);
+        let mut other_account = args(&folder);
+        other_account["account"] = json!("work");
+        assert_eq!(launch_with(&claude, Scope::Full, other_account, None).1, PermissionMode::Supervised);
+        assert_eq!(hisyocode_core::agent::launch::previous_permission(
+            &claude, home.path(), "claude", &folder, &Location::Wsl { distro: "Ubuntu".into() }, None,
+        ), None, "another machine location is isolated");
+        assert_eq!(hisyocode_core::agent::launch::previous_permission(
+            &claude, home.path(), "claude", &folder, &Location::Native, None,
+        ), Some(PermissionMode::FullAccess));
+
+        // 「操作（承認は手動）」の接続は全許可を引き継がず、エラーにもしない。
+        assert_eq!(launch_with(&claude, Scope::Supervised, args(&folder), None).1, PermissionMode::Supervised);
+
+        // 呼び出し元のスレッドがあれば、その承認方法が優先される。
+        let parent = claude.start(&ProviderId("claude".into()), StartParams {
+            project: None, side_session: false, account_profile: None, cwd: folder.clone(), location: Location::Native,
+            additional_folders: Vec::new(), model: None, effort: None,
+            permission_mode: PermissionMode::Auto, initial_prompt: None, resume_native_id: None,
+            service_tier: None, fork_from_native_id: None,
+        }).unwrap();
+        let caller = claude.mcp_caller(&parent).unwrap();
+        assert_eq!(launch_with(&claude, Scope::Full, args(&folder), Some(&caller)).1, PermissionMode::Auto);
+        claude.shutdown();
+
+        // 別のプロバイダーには引き継がない。
+        let codex = make_supervisor("codex");
+        let codex_args = json!({"folder":folder, "provider":"codex", "prompt":"hello"});
+        assert_eq!(launch_with(&codex, Scope::Full, codex_args, None).1, PermissionMode::Supervised);
     }
 
     #[test]
