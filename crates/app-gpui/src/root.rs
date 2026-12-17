@@ -12375,7 +12375,7 @@ impl RootView {
         let _span = ui_diagnostics::span("render.transcript.header");
         let theme = Theme::current();
         let mut body = div().flex().flex_col().flex_1().min_w_0().w_full();
-        if self.displaying_web_plugin() { return body.child(self.render_web_plugin_body(cx)); }
+        if self.displaying_web_plugin() { return body.child(self.render_web_plugin_body(None, cx)); }
         if self.displaying_hermes() { return body.child(self.render_hermes_transcript(cx)); }
         if let Some((remote, thread)) = self.selected_remote() {
             return body.when_some(remote.session(thread), |body, session| {
@@ -14116,7 +14116,9 @@ impl Render for RootView {
                                         .flex_1().min_h_0()
                                         .when(!web_full, |chat| chat.overflow_y_scroll())
                                         .when(file_open, |chat| chat.child(self.render_file_view(cx)))
-                                        .when(web_full, |chat| chat.child(self.render_web_plugin_body(cx)))
+                                        .when(web_full, |chat| chat.child(self.render_web_plugin_body(
+                                            self.sidebar_thread_menu_right(window.viewport_size().width), cx,
+                                        )))
                                         .when(!file_open && !web_full && detail.is_none()
                                             && self.list.sessions.is_empty() && self.remotes.is_empty(), |chat| {
                                             chat.child(self.empty_conversation(theme, cx))

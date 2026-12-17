@@ -216,7 +216,7 @@ impl RootView {
             || self.pending_confirm.is_some()
             || self.file_view().is_some()
             || self.folder_editor_open()
-            || self.sidebar_context.is_some()
+            || (self.sidebar_context.is_some() && !self.web_plugin_thread_menu_open())
             || self.context_menu.is_some()
             || self.thread_actions_open
             || self.thread_info_open
@@ -1666,7 +1666,7 @@ impl RootView {
             .into_any_element()
     }
 
-    pub(super) fn render_web_plugin_body(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_web_plugin_body(&self, menu_right: Option<gpui::Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let Some(id) = self.plugins.selected.clone() else {
             return div().into_any_element();
@@ -1772,7 +1772,7 @@ impl RootView {
             .h_full()
             .min_h_0()
             .relative()
-            .child(
+            .when(menu_right.is_none() || obstructed || webview_error.is_some(), |inner| inner.child(
                 div()
                     .absolute()
                     .inset_0()
@@ -1781,7 +1781,7 @@ impl RootView {
                     .justify_center()
                     .p_4()
                     .child(fallback),
-            );
+            ));
 
         if (embedded || cfg!(test))
             && !obstructed
@@ -1802,6 +1802,14 @@ impl RootView {
                     .child(
                         gpui::canvas(
                             move |bounds, window, cx| {
+                                // Native webviews sit above GPUI menus. Leave the menu area
+                                // uncovered while keeping the same page visible next to it.
+                                let mut bounds = bounds;
+                                if let Some(right) = menu_right {
+                                    let inset = (right - bounds.left()).clamp(px(0.), bounds.size.width);
+                                    bounds.origin.x += inset;
+                                    bounds.size.width -= inset;
+                                }
                                 webview
                                     .borrow_mut()
                                     .place(&canvas_id, &canvas_url, bounds, window.viewport_size(), bg);
@@ -3092,6 +3100,61 @@ mod tests {
         draw_webview_frame(cx);
         assert!(view.read_with(cx, |root, _| root.context_menu.is_none()));
         assert_muse_visible(cx);
+    }
+
+    #[gpui::test]
+    fn sidebar_thread_copy_keeps_embedded_plugins_visible(cx: &mut gpui::TestAppContext) {
+        let session = crate::root::tests::session("plugin-copy", "thread to copy", TurnStatus::Completed);
+        let key = ThreadKey::of(&session);
+        let (_home, view, cx) = setup_root(cx, vec![session]);
+        view.update(cx, |root, cx| {
+            root.sidebar.collapsed = false;
+            root.fill.sidebar.width = 280;
+            root.fill.prefs.right_panel.open = false;
+            cx.notify();
+        });
+        for plugin in ["muse", "gemini"] {
+            view.update(cx, |root, cx| {
+                root.toggle_plugin_enabled(plugin).unwrap();
+                root.select_plugin(plugin).unwrap();
+                cx.notify();
+            });
+            draw_webview_frame(cx);
+            let normal_bounds = view.read_with(cx, |root, _| {
+                let webview = root.plugins.webview.borrow();
+                assert_eq!(webview.active_id(), Some(plugin));
+                assert!(webview.is_visible());
+                webview.last_bounds(plugin).unwrap()
+            });
+            let position = cx.debug_bounds("thread-codex/plugin-copy").unwrap().center();
+            cx.simulate_mouse_down(position, gpui::MouseButton::Right, gpui::Modifiers::default());
+            cx.simulate_mouse_up(position, gpui::MouseButton::Right, gpui::Modifiers::default());
+            draw_webview_frame(cx);
+            let menu = cx.debug_bounds("sidebar-thread-menu").unwrap();
+            assert!(normal_bounds.x >= f64::from(f32::from(menu.right())));
+            assert!(view.read_with(cx, |root, _| root.plugins.webview.borrow().is_visible()));
+
+            let copy = cx.debug_bounds("thread-menu-copy").unwrap().center();
+            cx.simulate_mouse_move(copy, None, gpui::Modifiers::default());
+            draw_webview_frame(cx);
+            let submenu = cx.debug_bounds("thread-submenu").unwrap();
+            view.read_with(cx, |root, _| {
+                let webview = root.plugins.webview.borrow();
+                assert!(webview.is_visible());
+                assert!(webview.last_bounds(plugin).unwrap().x >= f64::from(f32::from(submenu.right())));
+            });
+            let reference = cx.debug_bounds("copy.ref").unwrap().center();
+            cx.simulate_click(reference, gpui::Modifiers::default());
+            draw_webview_frame(cx);
+            view.read_with(cx, |root, _| {
+                assert!(root.sidebar_context.is_none());
+                assert_eq!(root.last_copied.as_ref(), Some(&key.0));
+                let webview = root.plugins.webview.borrow();
+                assert_eq!(webview.active_id(), Some(plugin));
+                assert!(webview.is_visible());
+                assert_eq!(webview.last_bounds(plugin), Some(normal_bounds));
+            });
+        }
     }
 
     #[gpui::test]

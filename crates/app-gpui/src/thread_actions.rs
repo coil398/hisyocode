@@ -39,6 +39,7 @@ fn cleanup_fork_worktree(location: &Location, path: &Path, base: &Path) -> Resul
 
 const MENU_WIDTH: Pixels = px(252.);
 const SUBMENU_GAP: Pixels = px(4.);
+const SIDEBAR_MENU_MARGIN: Pixels = px(4.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ThreadSubmenu {
@@ -423,6 +424,24 @@ impl RootView {
         items
     }
 
+    pub(super) fn web_plugin_thread_menu_open(&self) -> bool {
+        self.displaying_web_plugin()
+            && (crate::webview::WebViewHost::supports_embedded() || cfg!(test))
+            && matches!(self.sidebar_context, Some((SidebarContext::Thread(_), _)))
+    }
+
+    pub(super) fn sidebar_thread_menu_right(&self, viewport_width: Pixels) -> Option<Pixels> {
+        if !self.web_plugin_thread_menu_open() {
+            return None;
+        }
+        let right = SIDEBAR_MENU_MARGIN + MENU_WIDTH;
+        Some(if self.thread_submenu.is_some() && submenu_fits_right(right, viewport_width) {
+            right + SUBMENU_GAP + MENU_WIDTH
+        } else {
+            right
+        })
+    }
+
     pub(super) fn render_sidebar_context(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         div().when_some(self.sidebar_context.as_ref(), |layer, (target, position)| {
@@ -438,8 +457,12 @@ impl RootView {
                     })))
                 .child(match target {
                     SidebarContext::Thread(key) => div().absolute().child(
-                        gpui::anchored().position(*position)
-                            .snap_to_window_with_margin(px(4.))
+                        gpui::anchored().position(if self.web_plugin_thread_menu_open() {
+                            point(SIDEBAR_MENU_MARGIN, position.y)
+                        } else {
+                            *position
+                        })
+                            .snap_to_window_with_margin(SIDEBAR_MENU_MARGIN)
                             .child(div().id("sidebar-thread-menu")
                                 .debug_selector(|| "sidebar-thread-menu".into())
                                 .child(self.thread_menu(key, self.sidebar_thread_menu_items(key), theme, cx))),
@@ -652,7 +675,7 @@ impl RootView {
             let viewport = window.viewport_size();
             let width = MENU_WIDTH.min(viewport.width);
             let right = parent.right() + SUBMENU_GAP;
-            let opens_right = right + width <= viewport.width;
+            let opens_right = submenu_fits_right(parent.right(), viewport.width);
             let rows = group_rows.get();
             let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
             let mut elements = Vec::new();
@@ -986,6 +1009,10 @@ fn save_thread_markdown(dir: &Path, text: &str) -> std::io::Result<PathBuf> {
         return Err(error);
     }
     Ok(path)
+}
+
+fn submenu_fits_right(parent_right: Pixels, viewport_width: Pixels) -> bool {
+    parent_right + SUBMENU_GAP + MENU_WIDTH.min(viewport_width) <= viewport_width
 }
 
 fn thread_menu_surface(theme: Theme) -> gpui::Div {
