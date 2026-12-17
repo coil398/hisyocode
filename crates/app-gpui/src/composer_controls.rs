@@ -785,7 +785,11 @@ impl RootView {
         let location = self.composer_location();
         self.composer_remote().map_or_else(
             || crate::live::location_label(&location),
-            |remote| remote.destination_label(&location, self.fill.prefs.language),
+            |remote| if remote.remote.id == hisyocode_core::links::BACKGROUND_REMOTE_ID {
+                crate::live::location_label(&location)
+            } else {
+                remote.destination_label(&location, self.fill.prefs.language)
+            },
         )
     }
 
@@ -2267,7 +2271,8 @@ impl RootView {
         let previous_composer = self.composer.clone();
         let old_model = self.current_model_id();
         let old_effort = self.chosen_effort();
-        let mut remote_id = remote.map(|(remote, _)| remote.remote.id.clone());
+        let mut remote_id = remote.filter(|(remote, _)| remote.remote.id != hisyocode_core::links::BACKGROUND_REMOTE_ID)
+            .map(|(remote, _)| remote.remote.id.clone());
         let panel = remote.map_or(&self.live, |(remote, _)| &remote.panel);
         let mut location = target.as_ref().map_or_else(|| panel.selected_location(), |(_, place)| place.clone());
         let mut provider = target.map(|(provider, _)| provider).or_else(|| panel.selected_provider_id());
@@ -2287,14 +2292,15 @@ impl RootView {
             .or_else(|| prefs.last_folder.as_ref().map(|last| (last.remote.as_deref(), &last.location)));
         let mut use_saved_model = false;
         if let Some((host, place)) = last_place {
+            let host = host.filter(|id| *id != hisyocode_core::links::BACKGROUND_REMOTE_ID);
             if host.is_none_or(|id| self.remotes.iter().any(|remote| remote.remote.id == id)) {
                 if remote_id.as_deref() != host || &location != place { cwd.clear(); }
                 location = place.clone();
                 remote_id = host.map(str::to_owned);
                 use_saved_model = saved.is_some();
                 if let Some(last) = prefs.last_folder.as_ref().filter(|last| {
-                    last.remote.as_deref() == host && &last.location == place
-                        && !hisyocode_core::worktrees::is_scratch_path_str(&last.cwd)
+                    last.remote.as_deref().filter(|id| *id != hisyocode_core::links::BACKGROUND_REMOTE_ID) == host
+                        && &last.location == place && !hisyocode_core::worktrees::is_scratch_path_str(&last.cwd)
                 }) {
                     cwd.clone_from(&last.cwd);
                 }
@@ -2396,7 +2402,8 @@ impl RootView {
 
     pub(super) fn open_workspace_thread(&mut self, id: u64) -> Result<(), String> {
         let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つかりません")?;
-        if workspace.remote.as_ref().is_some_and(|id| !self.remotes.iter().any(|remote| &remote.remote.id == id)) {
+        if workspace.remote.as_ref().is_some_and(|id| id != hisyocode_core::links::BACKGROUND_REMOTE_ID
+            && !self.remotes.iter().any(|remote| &remote.remote.id == id)) {
             return Err("つないだ PC が見つかりません".into());
         }
         self.open_new_thread()?;
@@ -2608,6 +2615,7 @@ impl RootView {
     }
 
     fn set_fresh_target(&mut self, remote: Option<String>, location: Location) {
+        let remote = remote.filter(|id| id != hisyocode_core::links::BACKGROUND_REMOTE_ID);
         if self.new_thread.remote != remote
             || self.new_thread.location != location
             || self.composer_location() != location
@@ -2764,23 +2772,70 @@ impl RootView {
         };
         let ultracode = self.fresh_ultracode();
         let planning = self.new_thread.plan_mode;
-        if let Some(remote) = self.fresh_remote() {
+        let background = self.desktop_owns_background && self.new_thread.remote.is_none();
+        if background || self.fresh_remote().is_some() {
             let draft = self.composer.draft.clone();
             let attachments = self.composer.attachments.clone();
-            let agent = remote.agent();
-            let launch_route = remote.launch_route().cloned();
-            let remote_id = remote.remote.id.clone();
+            let remote = self.fresh_remote().or_else(|| {
+                self.remotes.iter().find(|remote| background && remote.connected()
+                    && remote.remote.id == hisyocode_core::links::BACKGROUND_REMOTE_ID)
+            }).map(|remote| (
+                remote.remote.id.clone(), remote.agent(),
+                if background { None } else { remote.launch_route().cloned() },
+            ));
+            let home = self.refresh_home();
+            let worktree = if background && self.fresh_worktree() {
+                Some((self.primary_project()?, self.new_thread.worktree_branch.clone(), self.new_thread.worktree_base.clone()))
+            } else {
+                None
+            };
+            let folders = self.checkpoint_folders(None, worktree.as_ref().map_or(&params.cwd, |(project, _, _)| &project.cwd));
+            if background && params.cwd.as_os_str().is_empty() {
+                let id = self.live.supervisor_handle().ok_or("作業場所を作れませんでした")?.reserve_thread_id();
+                params.cwd = hisyocode_core::worktrees::create_scratch(&home.join(".hisyocode"), &id.0)
+                    .map_err(|error| error.to_string())?;
+            }
             self.queue_remote(move || {
                 let started = (|| -> Result<_, String> {
+                    let (remote_id, agent, launch_route, publication) = match remote {
+                        Some((id, agent, route)) => (id, agent, route, None),
+                        None => {
+                            let (publication, agent) = crate::remote::RemoteAgent::desktop_background(&home)?;
+                            (publication.id.clone(), agent, None, Some(publication))
+                        }
+                    };
+                    if let Some((project, branch, base)) = worktree {
+                        let (dir, _, _, _) = hisyocode_core::agent::delegate::prepare_worktree_with_setup_in(
+                            &home, &project.location, &project.cwd, &draft, branch, base.as_deref(),
+                        ).map_err(|error| match error {
+                            hisyocode_core::agent::delegate::WorktreePrepareError::Setup(failure) => failure.summary,
+                            hisyocode_core::agent::delegate::WorktreePrepareError::Create(error) => error,
+                        })?;
+                        params.cwd = dir;
+                    }
                     let thread = agent.start(&provider, params.clone())?;
+                    if background {
+                        let repos = folders.load(&params.cwd, &params.location);
+                        hisyocode_core::checkpoint::save_for_turn_repos_background_in(
+                            &home, &repos, &params.location, &hisyocode_core::session::SessionId(thread.0.clone()), || Ok(0),
+                        );
+                    }
                     let options = TurnOptions { ultracode, service_tier: params.service_tier,
                         plan_mode: planning.then_some(true), ..TurnOptions::default() };
                     let sent = LivePanel::send_input_with_options(&agent, &thread, &text, &images, &options);
-                    Ok((thread, sent))
+                    Ok((remote_id, launch_route, publication, thread, sent))
                 })();
                 Ok(Box::new(move |root| {
                     root.fresh_starting = false;
-                    let (thread, sent) = started?;
+                    let (remote_id, launch_route, publication, thread, sent) = started?;
+                    if let Some(publication) = publication {
+                        root.attach_desktop_background(publication);
+                    }
+                    if background && sent.is_ok() {
+                        hisyocode_core::account_profiles::remember_launch(
+                            &home, provider.as_str(), &params.location, params.account_profile.as_deref(),
+                        );
+                    }
                     let key = ThreadKey(format!("@{remote_id}:{}", thread.0));
                     let plan_result = if planning { root.inherit_fresh_plan_mode(&key) } else { Ok(()) };
                     root.record_remote_launch_route(key.clone(), launch_route);
@@ -2811,7 +2866,17 @@ impl RootView {
                     } else if sent.is_ok() {
                         root.discard_sent_fresh_draft(&PromptStash { draft, attachments });
                     }
-                    sent.and(workspace_result).and(plan_result)
+                    let result = sent.and(workspace_result).and(plan_result);
+                    if let Some(mut batch) = batch {
+                        if result.is_ok() {
+                            if let DiffPromptBatch::Review(review) = &mut batch {
+                                root.carry_diff_review_to_started_thread(review);
+                            }
+                            return root.complete_diff_prompt_send(batch);
+                        }
+                        batch.log_result("failed");
+                    }
+                    result
                 }))
             })?;
             self.fresh_starting = true;
@@ -4724,6 +4789,15 @@ mod tests {
 
     #[test]
     fn fresh_remote_send_starts_once_then_sends_the_same_draft() {
+        assert_fresh_send_to_server(false);
+    }
+
+    #[test]
+    fn ordinary_local_send_uses_the_background_server() {
+        assert_fresh_send_to_server(true);
+    }
+
+    fn assert_fresh_send_to_server(background: bool) {
         use serde_json::{json, Value};
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
@@ -4767,8 +4841,9 @@ mod tests {
             ]
         });
         let mut root = RootView::with_sessions(vec![]);
+        let id = if background { hisyocode_core::links::BACKGROUND_REMOTE_ID } else { "pc" };
         let mut remote = RemotePanel::new(Remote {
-            id: "pc".into(),
+            id: id.into(),
             name: "PC".into(),
             origin,
             token: "test-token".into(),
@@ -4778,9 +4853,22 @@ mod tests {
         let launch_route = remote.connected_route().unwrap().clone();
         remote.panel = fake_live();
         root.remotes.push(remote);
+        root.desktop_owns_background = background;
+        root.live = fake_live();
         root.open_new_thread().unwrap();
-        root.set_fresh_location(Some("pc".into()), Location::Native);
-        root.set_fresh_folder("/remote/project".into());
+        let folder = tempfile::tempdir().unwrap();
+        let cwd = if background {
+            root.term_base = Some(folder.path().to_path_buf());
+            folder.path().to_str().unwrap()
+        } else {
+            "/remote/project"
+        };
+        root.set_fresh_location((!background).then(|| id.to_owned()), Location::Native);
+        root.set_fresh_folder(cwd.into());
+        if background {
+            assert!(root.new_thread.remote.is_none());
+            assert_eq!(root.composer_location_label(), crate::live::location_label(&Location::Native));
+        }
         assert!(!root.has_pending_remote_job());
         root.type_text("接続先へ送る");
         root.dispatch("composer.send").unwrap();
@@ -4792,24 +4880,28 @@ mod tests {
         job().unwrap()(&mut root).unwrap();
         let [start, send] = server.join().unwrap();
         assert_eq!(start["method"], "agent.start");
-        assert_eq!(start["body"]["cwd"], "/remote/project");
+        assert_eq!(start["body"]["cwd"], cwd);
         assert_eq!(start["body"]["provider"], "codex");
         assert_eq!(send["method"], "agent.sendPrompt");
         assert_eq!(send["body"]["threadId"], "remote-id");
         assert_eq!(send["body"]["parts"][0]["text"], "接続先へ送る");
         assert_eq!(
             root.remote_selected,
-            Some(("pc".into(), ThreadId("remote-id".into())))
+            Some((id.into(), ThreadId("remote-id".into())))
         );
-        let key = ThreadKey("@pc:remote-id".into());
-        let next_route = hisyocode_core::links::Route::direct("http://100.64.0.5:17475".into());
-        root.remotes[0].switch_route(next_route.clone());
-        root.remotes[0].state = crate::remote::RemoteState::Connected;
-        assert_eq!(root.remotes[0].connected_route(), Some(&next_route));
-        assert_eq!(root.remote_launch_route(&key), Some(&launch_route));
-        let saved = serde_json::to_value(root.sidebar.store.threads.get(&key).unwrap()).unwrap();
-        let restored: hisyocode_core::threads::ThreadMeta = serde_json::from_value(saved).unwrap();
-        assert_eq!(restored.launch_route, Some(launch_route));
+        let key = ThreadKey(format!("@{id}:remote-id"));
+        if background {
+            assert!(root.remote_launch_route(&key).is_none());
+        } else {
+            let next_route = hisyocode_core::links::Route::direct("http://100.64.0.5:17475".into());
+            root.remotes[0].switch_route(next_route.clone());
+            root.remotes[0].state = crate::remote::RemoteState::Connected;
+            assert_eq!(root.remotes[0].connected_route(), Some(&next_route));
+            assert_eq!(root.remote_launch_route(&key), Some(&launch_route));
+            let saved = serde_json::to_value(root.sidebar.store.threads.get(&key).unwrap()).unwrap();
+            let restored: hisyocode_core::threads::ThreadMeta = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.launch_route, Some(launch_route));
+        }
         assert!(!root.new_thread.open);
         assert!(root.composer.draft.is_empty());
     }

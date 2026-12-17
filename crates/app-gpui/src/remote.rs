@@ -2086,6 +2086,31 @@ impl RemoteAgent {
         Ok(serde_json::from_value(response.body.unwrap_or(Value::Null)).map_err(|e| e.to_string())?)
     }
 
+    pub(super) fn desktop_background(home: &std::path::Path) -> Result<(Remote, Self), String> {
+        use hisyocode_core::{links, resident};
+        let mut remote = links::background_remote_at(home)?;
+        if remote.is_none() {
+            static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            // A fresh send and a resume can reach the same cold server together.
+            let _starting = STARTING.lock().unwrap_or_else(|error| error.into_inner());
+            remote = links::background_remote_at(home)?;
+            if remote.is_none() {
+                let program = crate::settings::find_server_bin().ok_or("hisyocode-server が見つかりません")?;
+                resident::install_desktop(home, &program)?;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while remote.is_none() && std::time::Instant::now() < deadline {
+                    remote = links::background_remote_at(home)?;
+                    if remote.is_none() {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        let remote = remote.ok_or("バックグラウンドサーバーに接続できませんでした")?;
+        let agent = Self::for_route(&Route::direct(remote.origin.clone()), &remote.token, true)?;
+        Ok((remote, agent))
+    }
+
     pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
         let remote = hisyocode_core::links::remotes()?.into_iter().find(|remote| remote.id == id)
             .ok_or("つないだ PC が見つかりません")?;

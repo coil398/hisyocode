@@ -965,7 +965,7 @@ pub struct RootView {
     automation_ui: automation_ui::AutomationUi,
     pub last_prune: Option<u32>,
     pub last_service: Option<hisyocode_core::resident::Status>,
-    pub(crate) desktop_background_enabled: bool,
+    desktop_owns_background: bool,
     pub suggestions: Vec<String>,
     pub expanded_tools: BTreeSet<(u32, usize)>,
     work_logs: BTreeMap<ThreadKey, session_list::WorkLogs>,
@@ -1522,7 +1522,7 @@ impl RootView {
             automation_ui: automation_ui::AutomationUi::default(),
             last_prune: None,
             last_service: None,
-            desktop_background_enabled: false,
+            desktop_owns_background: false,
             suggestions: Vec::new(),
             expanded_tools: BTreeSet::new(),
             work_logs: BTreeMap::new(),
@@ -2320,6 +2320,10 @@ impl RootView {
                 self.save_ui_preferences()
             }
             "app.quit" => {
+                if self.desktop_owns_background {
+                    hisyocode_core::resident::remove_desktop(&hisyocode_core::sys::home_dir())?;
+                    self.desktop_owns_background = false;
+                }
                 self.ops.quit_now = true;
                 Ok(())
             }
@@ -2757,7 +2761,6 @@ impl RootView {
             "service.install" => self.install_service(),
             "service.remove" => self.remove_service(),
             "service.status" => self.refresh_service(),
-            "service.toggleDesktopBackground" => self.toggle_desktop_background(),
             "thread.pin" => self.with_selected_key(|root, key| root.set_thread_pin(&key, true)),
             "thread.unpin" => self.with_selected_key(|root, key| root.set_thread_pin(&key, false)),
             "thread.settle" => self.settle_selected(),
@@ -4403,11 +4406,54 @@ impl RootView {
 
     fn send_composer_inner(&mut self, open_new: bool) -> Result<(), String> {
         let key = self.selected_key();
+        if self.desktop_owns_background
+            && self.pending_provider_switch().is_none()
+            && !self.is_selected_busy()
+            && key.as_ref().is_none_or(|key| !self.fresh_launches.contains_key(key) && !self.thread_send_pending(key))
+            && parse_slash(&self.composer.draft).is_none()
+        {
+            if let Some(session) = self.list.selected_session() {
+                let session = self.active_switch_session(session);
+                let home = self.refresh_home();
+                if !self.local_thread_state(Some(session)).is_some_and(|(_, status)| !status.is_exited()) {
+                    if let Some(thread) = hisyocode_core::event_replay::thread_id_for(&home, &session.id.0) {
+                        return self.resume_background_composer(home, ThreadId(thread), open_new);
+                    }
+                }
+            }
+        }
         self.submit_local_composer(open_new)?;
         if let Some(key) = key {
             self.unarchive_for_desktop_send(&key);
         }
         Ok(())
+    }
+
+    fn resume_background_composer(
+        &mut self, home: std::path::PathBuf, thread: ThreadId, open_new: bool,
+    ) -> Result<(), String> {
+        self.composer.message()?;
+        let key = self.selected_key().ok_or("未選択")?;
+        let text = self.composer.prompt_text();
+        let images = self.composer_images()?;
+        let options = self.composer_turn_options();
+        self.queue_remote_composer(Some(key.clone()), false, None, None, move || {
+            let (remote, agent) = crate::remote::RemoteAgent::desktop_background(&home)?;
+            let thread = agent.resume_thread(&thread)?;
+            LivePanel::send_input_with_options(&agent, &thread, &text, &images, &options)?;
+            Ok(Box::new(move |root| {
+                let id = remote.id.clone();
+                root.attach_desktop_background(remote);
+                root.unarchive_for_desktop_send(&key);
+                if root.displayed_key().as_ref() == Some(&key) {
+                    root.select_remote(id, thread);
+                    if open_new && !root.composer_has_prompt() {
+                        root.open_new_thread()?;
+                    }
+                }
+                Ok(())
+            }))
+        })
     }
 
     fn submit_local_composer(&mut self, open_new: bool) -> Result<(), String> {
@@ -6493,7 +6539,7 @@ impl RootView {
         self.drive_remote_sends(cx);
         let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
         // Discover the independently running server through its local publication.
-        if self.desktop_background_enabled
+        if self.desktop_owns_background
             && !self.remotes.iter().any(|panel| panel.remote.id == links::BACKGROUND_REMOTE_ID)
         {
             if let Ok(Some(remote)) = links::background_remote_at(&hisyocode_core::sys::home_dir()) {
@@ -10586,26 +10632,14 @@ impl RootView {
         Ok(())
     }
 
-    fn toggle_desktop_background(&mut self) -> Result<(), String> {
-        let home = hisyocode_core::sys::home_dir();
-        let enable = !self.desktop_background_enabled;
-        self.serial_command("service.toggleDesktopBackground", move || {
-            if enable {
-                let program = crate::settings::find_server_bin()
-                    .ok_or_else(|| "hisyocode-server が見つかりません".to_string())?;
-                hisyocode_core::resident::install_desktop(&home, &program)?;
-            } else {
-                hisyocode_core::resident::remove_desktop(&home)?;
-            }
-            Ok(())
-        }, move |root, result| {
-            result?;
-            root.desktop_background_enabled = enable;
-            if !enable {
-                root.set_remotes(links::remotes()?);
-            }
-            Ok(())
-        })
+    fn attach_desktop_background(&mut self, remote: Remote) {
+        if self.remotes.iter().any(|panel| panel.remote == remote) {
+            return;
+        }
+        let mut remotes: Vec<_> = self.remotes.iter().filter(|panel| panel.remote.id != links::BACKGROUND_REMOTE_ID)
+            .map(|panel| panel.remote.clone()).collect();
+        remotes.push(remote);
+        self.set_remotes(remotes);
     }
 
     fn refresh_service(&mut self) -> Result<(), String> {
@@ -14589,20 +14623,9 @@ pub fn open(cx: &mut App, cwd: Option<String>, urls: Rc<RefCell<Vec<String>>>) {
         let home = hisyocode_core::sys::home_dir();
         let pairing_file = crate::settings::default_pairing_file();
         let (theme, lan_ips, connection) = Settings::startup_preferences(&pairing_file);
-        let desktop_background_enabled = hisyocode_core::resident::desktop_installed(&home);
-        #[cfg(not(target_os = "macos"))]
-        if desktop_background_enabled {
-            let start = crate::settings::find_server_bin()
-                .ok_or_else(|| "hisyocode-server が見つかりません".to_string())
-                .and_then(|program| hisyocode_core::resident::start_desktop(&home, &program));
-            if let Err(error) = start {
-                hisyocode_core::dlog::err("desktop_background.startup", &error);
-            }
-        }
         StartupData {
             fill: crate::fill::FillState::load(), pairing_file, theme, lan_ips, connection,
             remotes: links::remotes(), background_view: links::load_background_view(&home),
-            desktop_background_enabled,
             sidebar: Sidebar::load_from(home.clone()),
             project_terminals: ProjectTerminals::load(&home), workspaces: Workspaces::load(&home),
             agent_projects: projects::Projects::load(&home),
@@ -14642,7 +14665,6 @@ struct StartupData {
     connection: crate::settings::ConnectionPreferences,
     remotes: Result<Vec<Remote>, String>,
     background_view: Option<String>,
-    desktop_background_enabled: bool,
     sidebar: Sidebar,
     project_terminals: ProjectTerminals,
     workspaces: Result<hisyocode_core::workspaces::Workspaces, String>,
@@ -14703,7 +14725,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                     Ok(remotes) => root.set_remotes(remotes),
                     Err(error) => root.last_error = Some(error),
                 }
-                root.desktop_background_enabled = startup.desktop_background_enabled;
+                root.desktop_owns_background = true;
                 if let Some(thread) = startup.background_view.filter(|_| {
                     root.remotes.iter().any(|panel| panel.remote.id == links::BACKGROUND_REMOTE_ID)
                 }) {
@@ -14740,6 +14762,13 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
                 cx.on_app_quit(|root, cx| {
+                    if let Some((_, thread)) = root.remote_selected.as_ref()
+                        .filter(|(id, _)| root.desktop_owns_background && id == links::BACKGROUND_REMOTE_ID)
+                    {
+                        if let Err(error) = links::save_background_view(&hisyocode_core::sys::home_dir(), &thread.0) {
+                            hisyocode_core::dlog::err("desktop_background.save_view", &error);
+                        }
+                    }
                     if let Some(controller) = root.app_control.controller.take() {
                         controller.shutdown();
                     }

@@ -477,7 +477,6 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "接続サーバー" => "Connection server",
         "待ち受けるアドレス" => "Listen address",
         "PC 起動時にバックグラウンド起動" => "Run in the background at login",
-        "画面更新中もAIを続ける" => "Keep AI running during app updates",
         "プッシュ通知 (APNs)" => "Push notifications (APNs)",
         "スマホをつなぐ" => "Pair a phone",
         "つないだスマホ" => "Paired phones",
