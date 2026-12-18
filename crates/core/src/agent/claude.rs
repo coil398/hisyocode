@@ -1815,6 +1815,9 @@ fn task_event(value: &Value, subtype: &str, state: &mut LiveState) -> Option<Age
 }
 
 fn hook_event(value: &Value, subtype: &str, state: &LiveState) -> Option<AgentEvent> {
+    if value.get("parent_tool_use_id").is_some_and(|parent| !parent.is_null()) {
+        return None;
+    }
     let hook_id = value["hook_id"].as_str()?;
     let event = value["hook_event"].as_str()?;
     let label = value["hook_name"].as_str().unwrap_or("");
@@ -2293,6 +2296,9 @@ fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sende
             }
         }
     }
+    if value.get("parent_tool_use_id").is_some_and(|parent| !parent.is_null()) {
+        return;
+    }
     let message_id = message
         .get("id")
         .and_then(Value::as_str)
@@ -2416,6 +2422,9 @@ fn tool_item(name: &str, input: &Value) -> (ItemKind, String) {
 }
 
 fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped {
+    if value.get("parent_tool_use_id").is_some_and(|parent| !parent.is_null()) {
+        return Mapped::None;
+    }
     let message = match value.get("message") {
         Some(m) => m,
         None => return Mapped::None,
@@ -2511,6 +2520,9 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
 
 fn handle_stream(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
     let parent = value["parent_tool_use_id"].as_str().map(str::to_owned);
+    if parent.is_some() {
+        return;
+    }
     if let Some(id) = value.pointer("/event/message/id").and_then(Value::as_str) {
         lock(state).stream_messages.insert(parent.clone(), id.into());
     }
@@ -3656,6 +3668,35 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         assert_eq!(final_session.turns[0].status, crate::session::TurnStatus::Completed);
         assert!(matches!(&final_session.turns[0].items[..],
             [crate::session::TurnItem::AssistantMessage { text }] if text == "Hello!"));
+    }
+
+    #[test]
+    fn claude_subagent_activity_does_not_split_the_main_message() {
+        let (mapped, _) = replay(r#"
+{"type":"system","subtype":"init","session_id":"session"}
+{"type":"stream_event","uuid":"start","session_id":"session","event":{"type":"message_start","message":{"id":"main"}}}
+{"type":"stream_event","uuid":"main-a","session_id":"session","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"前半"}}}
+{"type":"assistant","parent_tool_use_id":"agent-call","message":{"id":"child","content":[{"type":"text","text":"subagent text"},{"type":"thinking","thinking":"subagent thought"},{"type":"tool_use","id":"child-bash","name":"Bash","input":{"command":"printf child"}}]}}
+{"type":"user","parent_tool_use_id":"agent-call","message":{"content":[{"type":"tool_result","tool_use_id":"child-bash","content":"child result"}]}}
+{"type":"stream_event","parent_tool_use_id":"agent-call","uuid":"child-delta","session_id":"session","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"child stream"}}}
+{"type":"stream_event","uuid":"main-b","session_id":"session","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"後半"}}}
+"#);
+        let deltas = mapped.iter().filter_map(|event| match event {
+            AgentEvent::Delta { item_id, text, .. } => Some((item_id.as_str(), text.as_str())),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(deltas, [("main", "前半"), ("main", "後半")]);
+        assert!(!mapped.iter().any(|event| matches!(event,
+            AgentEvent::Item { item_id, text, .. } if item_id == "child" || item_id == "child-bash" || text.contains("subagent") || text.contains("child result")
+        )));
+    }
+
+    #[test]
+    fn ignores_subagent_hook_events_when_parent_tool_use_id_is_present() {
+        let (mapped, _) = replay(r#"{"type":"system","subtype":"hook_response","hook_id":"child-hook","hook_name":"PostToolUse:Bash","hook_event":"PostToolUse","parent_tool_use_id":"agent-call","outcome":"success"}"#);
+        assert!(!mapped.iter().any(|event| matches!(event, AgentEvent::Item {
+            kind: ItemKind::Hook { .. }, ..
+        })));
     }
 
     #[test]
