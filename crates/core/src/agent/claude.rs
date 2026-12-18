@@ -893,15 +893,15 @@ pub(crate) fn native_turns(
 ) -> Result<Vec<NativeTurn>, String> {
     use std::io::BufReader;
 
-    let path = native_transcript(home, location, cwd, native_id, profile)?;
+    let path = native_transcript(home, location, Some(cwd), native_id, profile)?;
     let file = std::fs::File::open(path).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
     read_native_turns(BufReader::new(file))
 }
 
-fn native_transcript(
+pub(crate) fn native_transcript(
     home: &std::path::Path,
     location: &Location,
-    cwd: &std::path::Path,
+    cwd: Option<&std::path::Path>,
     native_id: &str,
     profile: Option<&str>,
 ) -> Result<PathBuf, String> {
@@ -913,9 +913,11 @@ fn native_transcript(
         None => crate::provider_paths::ProviderPaths::resolve(home, location)
             .map_err(|err| err.to_string())?.claude().join("projects"),
     };
-    let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
-        .map_err(|err| err.to_string())?;
-    transcript_path(&projects, Some(&normalized), native_id)
+    let normalized = cwd.map(|cwd| {
+        super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
+            .map_err(|err| err.to_string())
+    }).transpose()?;
+    transcript_path(&projects, normalized.as_deref(), native_id)
         .ok_or_else(|| "Claude の会話ファイルが見つかりません".to_owned())
 }
 
@@ -930,7 +932,7 @@ pub(crate) fn native_effort(
 ) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = std::fs::File::open(native_transcript(home, location, cwd, native_id, profile).ok()?).ok()?;
+    let mut file = std::fs::File::open(native_transcript(home, location, Some(cwd), native_id, profile).ok()?).ok()?;
     let len = file.metadata().ok()?.len();
     let mut tail = Vec::new();
     // 返信の行は数十 KB に収まる。末尾だけ読み、最後の返信から取る。
@@ -1807,9 +1809,7 @@ fn task_event(value: &Value, subtype: &str, state: &mut LiveState) -> Option<Age
         title: (subtype == "task_started").then(|| value["description"].as_str()).flatten()
             .map(|text| bound(text, DETAIL_MAX_BYTES)),
         status,
-        summary: bound(value["summary"].as_str()
-            .or_else(|| value["last_tool_name"].as_str())
-            .or_else(|| value["description"].as_str()).unwrap_or(""), ITEM_TEXT_MAX_BYTES),
+        summary: bound(value["summary"].as_str().unwrap_or(""), ITEM_TEXT_MAX_BYTES),
         started: subtype == "task_started" && agent,
     })
 }
@@ -3598,6 +3598,8 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
 
     #[test]
     fn maps_claude_agent_tasks_but_ignores_bash_tasks() {
+        use crate::agent::{ThreadEvent, ThreadId};
+
         let lines = r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-sonnet"}
 {"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"agent-call","name":"Agent","input":{"description":"Inspect UI","prompt":"inspect"}}]}}
 {"type":"system","subtype":"task_started","task_id":"shell","task_type":"local_bash","description":"run a command"}
@@ -3613,10 +3615,20 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         use crate::subagents::Status::{Completed, Running};
         assert_eq!(reports, [
             ("agent-call", Running, "inspect"),
-            ("agent-call", Running, "Inspect UI"),
-            ("agent-call", Running, "Read"),
+            ("agent-call", Running, ""),
+            ("agent-call", Running, ""),
             ("agent-call", Completed, "Checked the layout"),
         ]);
+        let records: Vec<_> = mapped.into_iter().enumerate().map(|(index, event)| {
+            let seq = index as u64 + 1;
+            ThreadEvent { thread_id: ThreadId("s".into()), seq, at_ms: seq, event }
+        }).collect();
+        let before_completion = records.iter().position(|record| matches!(
+            record.event, AgentEvent::Subagent { status: Completed, .. }
+        )).unwrap();
+        let session = crate::event_replay::session_from_events("s", None, &records[..before_completion]);
+        let report = crate::subagents::reports(&session).next().unwrap();
+        assert_eq!(report.summary, "inspect");
     }
 
     #[test]

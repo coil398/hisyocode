@@ -6668,6 +6668,11 @@ fn claude_subagent_parent<'a>(path: &'a Path, runtime: &str) -> Option<&'a str> 
     dir.parent()?.file_name()?.to_str()
 }
 
+pub(crate) fn claude_subagent_meta(path: &Path) -> Option<Value> {
+    let bytes = fs::read(path.with_extension("meta.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool) -> Option<Agent> {
     let mode = if full { JsonlMode::Detail } else { JsonlMode::List };
     parse_jsonl_mode(path, runtime, modified, now, mode)
@@ -7302,9 +7307,7 @@ fn parse_jsonl_mode(path: &Path, runtime: &str, modified: u128, now: u128, mode:
         // Claude writes the parent's sessionId into every sidechain row.
         session_id = path.file_stem()?.to_str()?.to_owned();
         agent_kind = "サブ".into();
-        let meta = fs::read(path.with_extension("meta.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let meta = claude_subagent_meta(path);
         claude_build.trace.agent_type = meta.as_ref()
             .and_then(|value| value.get("agentType"))
             .and_then(Value::as_str)

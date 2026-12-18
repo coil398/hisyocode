@@ -1,4 +1,4 @@
-//! Shell launches and their provider transcripts, read on a background worker.
+//! External child sessions read from provider transcripts on a background worker.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -38,35 +38,33 @@ pub(crate) fn output_images(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Call {
-    command: String,
-    cwd: Option<PathBuf>,
-    at: Option<Timestamp>,
-    output_ids: Vec<String>,
+pub enum Call {
+    Shell {
+        command: String,
+        cwd: Option<PathBuf>,
+        at: Option<Timestamp>,
+        output_ids: Vec<String>,
+    },
+    ClaudeAgent(String),
 }
 
 impl Call {
     pub fn in_turn(turn: &Turn) -> impl Iterator<Item = Self> + '_ {
-        turn.items.iter().filter_map(|item| {
-            let TurnItem::Command {
+        turn.items.iter().filter_map(|item| match item {
+            TurnItem::Command {
                 command,
                 context,
                 output,
                 end,
                 ..
-            } = item
-            else {
-                return None;
-            };
-            if *end == CommandEnd::Rejected || !shell::mentions_cli(command) {
-                return None;
-            }
-            Some(Self {
+            } if *end != CommandEnd::Rejected && shell::mentions_cli(command) => Some(Self::Shell {
                 command: command.clone(),
                 cwd: context.cwd.clone(),
                 at: context.started_at,
                 output_ids: output.as_deref().map(output_ids).unwrap_or_default(),
-            })
+            }),
+            TurnItem::ProviderSubagent(report) => Some(Self::ClaudeAgent(report.id.clone())),
+            _ => None,
         })
     }
 }
@@ -332,11 +330,13 @@ pub struct Child {
     pub tokens: Option<u64>,
     pub cost: Option<String>,
     pub preview: Option<String>,
+    pub report_id: Option<String>,
     pub link: Link,
 }
 
 #[derive(Default)]
 pub struct Reader {
+    item_text: Option<fn(&TurnItem) -> Option<String>>,
     parsed: HashMap<CallKey, Vec<Launch>>,
     runners: HashMap<(String, Runner), CachedRunner>,
     transcripts: HashMap<Source, Transcript>,
@@ -366,7 +366,7 @@ struct CachedRunner {
 }
 
 struct Transcript {
-    stamp: (Timestamp, Option<FileStamp>, bool),
+    stamp: (Timestamp, Option<FileStamp>, Option<FileStamp>, bool),
     row: Child,
 }
 
@@ -385,6 +385,10 @@ fn transcript_environment(path: &Path) -> String {
 }
 
 impl Reader {
+    pub fn with_item_text(item_text: fn(&TurnItem) -> Option<String>) -> Self {
+        Self { item_text: Some(item_text), ..Self::default() }
+    }
+
     pub fn read(
         &mut self,
         home: &Path,
@@ -403,12 +407,22 @@ impl Reader {
             .map_or_else(|| paths.home.clone(), |(_, linux)| PathBuf::from(linux));
         let environment = location_key(&location);
         let mut launches = Vec::new();
+        let mut report_ids = HashSet::new();
         let mut runner_states = HashMap::<Runner, RunnerState>::new();
         for call in calls {
+            let (command, cwd, at, output_ids) = match call {
+                Call::Shell { command, cwd, at, output_ids } => (command, cwd, at, output_ids),
+                Call::ClaudeAgent(id) => {
+                    if parent.agent == crate::session::AgentKind::Claude {
+                        report_ids.insert(id.as_str());
+                    }
+                    continue;
+                }
+            };
             let key = CallKey {
-                command: call.command.clone(),
-                cwd: call.cwd.clone().or_else(|| parent.cwd.clone()),
-                at: call.at,
+                command: command.clone(),
+                cwd: cwd.clone().or_else(|| parent.cwd.clone()),
+                at: *at,
                 environment: environment.clone(),
             };
             let mut parsed = self
@@ -419,11 +433,11 @@ impl Reader {
                 })
                 .clone();
             for launch in &mut parsed {
-                launch.output_ids.clone_from(&call.output_ids);
+                launch.output_ids.clone_from(output_ids);
             }
             launches.extend(parsed);
         }
-        if launches.is_empty() {
+        if launches.is_empty() && report_ids.is_empty() {
             return Vec::new();
         }
         let states: Vec<_> = launches
@@ -567,13 +581,13 @@ impl Reader {
             .retain(|source, claim| claim.owner != owner || used.contains(source));
 
         let prefs = crate::model_prefs::load_from(home);
-        let rows: Vec<_> = matches
+        let mut rows: Vec<_> = matches
             .into_iter()
             .zip(states)
             .zip(launches.iter())
             .filter_map(|((matched, state), launch)| {
                 let (candidate, link) = matched?;
-                let mut row = self.transcript(&candidate, rates, &prefs)?;
+                let mut row = self.transcript(&candidate, rates, &prefs, None)?;
                 row.link = link;
                 row.model = row.model.or_else(|| launch.model.clone());
                 if let Some(started_at) = state.started_at {
@@ -598,11 +612,48 @@ impl Reader {
                 Some(row)
             })
             .collect();
+        let reports = report_ids.len();
+        if reports > 0 {
+            let meta = crate::event_replay::load_meta(home, &parent.id.0);
+            let profile = meta.as_ref().and_then(|meta| meta.account_profile.as_deref());
+            if let Ok(path) = crate::agent::claude::native_transcript(
+                home, &location, parent.cwd.as_deref(), native_id, profile,
+            ) {
+                let directory = path.with_extension("").join("subagents");
+                for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    let Some(id) = path.file_stem().and_then(|stem| stem.to_str()).filter(|id| id.starts_with("agent-")) else {
+                        continue;
+                    };
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let Some(meta) = scan::claude_subagent_meta(&path) else { continue };
+                    let Some(report_id) = meta["toolUseId"].as_str().filter(|id| report_ids.contains(id)) else {
+                        continue;
+                    };
+                    let candidate = Candidate {
+                        id: id.to_owned(),
+                        source: Source { scan_id: String::new(), path, provider: "claude".into() },
+                        started: 0,
+                        updated: 0,
+                        native_child: true,
+                        status: String::new(),
+                    };
+                    if let Some(row) = self.transcript(&candidate, rates, &prefs, Some(report_id)) {
+                        report_ids.remove(report_id);
+                        rows.push(row);
+                    }
+                }
+            }
+        }
         crate::dlog::kv(
             "subagents.shell",
             &[
                 ("thread", &parent.id.0),
                 ("launches", &launches.len().to_string()),
+                ("reports", &reports.to_string()),
+                ("unmatched_reports", &report_ids.len().to_string()),
                 ("linked", &rows.len().to_string()),
                 ("ms", &started.elapsed().as_millis().to_string()),
             ],
@@ -699,15 +750,18 @@ impl Reader {
         candidate: &Candidate,
         rates: Option<&crate::usage::Rates>,
         prefs: &crate::model_prefs::ModelPrefs,
+        report_id: Option<&str>,
     ) -> Option<Child> {
-        let file = fs::metadata(&candidate.source.path)
+        let file_stamp = |path: &Path| fs::metadata(path)
             .ok()
             .and_then(|file| Some((file.len(), file.modified().ok()?)));
-        let stamp = (candidate.updated, file, rates.is_some());
+        let file = file_stamp(&candidate.source.path);
+        let sidecar = report_id.and_then(|_| file_stamp(&candidate.source.path.with_extension("meta.json")));
+        let stamp = (candidate.updated, file, sidecar, rates.is_some());
         if let Some(cached) = self
             .transcripts
             .get(&candidate.source)
-            .filter(|cached| cached.stamp == stamp)
+            .filter(|cached| cached.stamp == stamp && cached.row.report_id.as_deref() == report_id)
         {
             return Some(cached.row.clone());
         }
@@ -718,17 +772,22 @@ impl Reader {
             Some(TurnStatus::Failed(_) | TurnStatus::Interrupted) => Status::Attention,
             _ => Status::Completed,
         };
-        let preview = session
-            .turns
-            .iter()
-            .rev()
-            .flat_map(|turn| turn.items.iter().rev())
-            .find_map(|item| match item {
-                TurnItem::AssistantMessage { text } | TurnItem::Error { message: text, .. } => {
-                    first_line(text)
-                }
-                _ => None,
-            });
+        let preview = if let Some(item_text) = self.item_text.filter(|_| report_id.is_some()) {
+            last_turn.into_iter().flat_map(|turn| turn.items.iter().rev())
+                .find_map(item_text).and_then(|text| first_line(&text))
+        } else {
+            session
+                .turns
+                .iter()
+                .rev()
+                .flat_map(|turn| turn.items.iter().rev())
+                .find_map(|item| match item {
+                    TurnItem::AssistantMessage { text } | TurnItem::Error { message: text, .. } => {
+                        first_line(text)
+                    }
+                    _ => None,
+                })
+        };
         let title = session
             .title
             .as_deref()
@@ -783,6 +842,7 @@ impl Reader {
             tokens: (tokens > 0).then_some(tokens),
             cost,
             preview,
+            report_id: report_id.map(str::to_owned),
             link: Link::Id,
         };
         self.transcripts.insert(

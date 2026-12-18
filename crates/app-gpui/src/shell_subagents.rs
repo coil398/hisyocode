@@ -5,13 +5,24 @@ use hisyocode_core::subagents::external::{Call, Child, Index, Reader};
 
 use super::*;
 
-#[derive(Default)]
 pub(super) struct ShellSubagents {
     watcher: Option<hisyocode_core::watch::ScanWatcher>,
     index: Arc<Mutex<Arc<Index>>>,
     reader: Arc<Mutex<Reader>>,
     parents: BTreeMap<ThreadKey, Cached>,
     reading: bool,
+}
+
+impl Default for ShellSubagents {
+    fn default() -> Self {
+        Self {
+            watcher: None,
+            index: Default::default(),
+            reader: Arc::new(Mutex::new(Reader::with_item_text(session_list::item_text))),
+            parents: BTreeMap::new(),
+            reading: false,
+        }
+    }
 }
 
 struct Cached {

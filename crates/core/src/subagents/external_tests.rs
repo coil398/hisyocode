@@ -70,6 +70,43 @@ fn link(reader: &mut Reader, home: &Path, parent: &Session, index: &Index) -> Ve
 }
 
 #[test]
+fn claude_agent_uses_the_parent_transcript_and_matches_the_sidecar_tool_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let project = home.join(".claude/projects/old-project");
+    let directory = project.join(CHILD).join("subagents");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(project.join(format!("{CHILD}.jsonl")), "").unwrap();
+    let transcript = directory.join("agent-explorer.jsonl");
+    fs::write(&transcript, format!("{}\n{}\n",
+        json!({"type":"user","sessionId":CHILD,"timestamp":START,"isSidechain":true,
+            "message":{"role":"user","content":"Check the fixture"}}),
+        json!({"type":"assistant","sessionId":CHILD,"timestamp":START+1,"isSidechain":true,
+            "message":{"role":"assistant","content":[{"type":"text","text":"Fixture reply"}]}}),
+    )).unwrap();
+    let mut parent = claude(home, &[], None);
+    for id in ["toolu_match", "toolu_match"] {
+        parent.turns[0].items.push(TurnItem::ProviderSubagent(super::super::Report {
+            id: id.into(), title: None, status: Status::Running,
+            summary: "Inspect".into(), started_at: Some(START), updated_at: START,
+        }));
+    }
+    let calls = Call::in_turn(&parent.turns[0]).collect::<Vec<_>>();
+    let index = Index::default();
+    let mut reader = Reader::default();
+    let meta = transcript.with_extension("meta.json");
+    fs::write(&meta, r#"{"toolUseId":"toolu_unrelated"}"#).unwrap();
+    assert!(reader.read(home, &parent, CHILD, &calls, &index, None).is_empty());
+    fs::write(meta, r#"{"toolUseId":"toolu_match","finished":true}"#).unwrap();
+    let rows = reader.read(home, &parent, CHILD, &calls, &index, None);
+    let [child] = rows.as_slice() else { panic!("expected one matched child") };
+    assert_eq!(child.id, "agent-explorer");
+    assert_eq!(child.report_id.as_deref(), Some("toolu_match"));
+    assert_eq!(child.preview.as_deref(), Some("Fixture reply"));
+    assert_eq!(child.source.read().unwrap().id.0, child.id);
+}
+
+#[test]
 fn runner_prefers_state_id_and_rereads_done_marker_without_new_parent_events() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();

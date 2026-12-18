@@ -1576,6 +1576,12 @@ impl RootView {
         let agy_children: Vec<_> = agy.children.iter()
             .filter(|child| known_ids.insert(child.id.as_str()))
             .collect();
+        let parent_key = self.panel_key().unwrap_or_else(|| ThreadKey::of(parent));
+        let external = self.shell_children(&parent_key);
+        let report_children: BTreeMap<_, _> = external.iter()
+            .filter_map(|child| Some((child.report_id.as_deref()?, child)))
+            .collect();
+        let mut linked_ids = BTreeSet::new();
         let stubs = self.history_stubs();
         let reports: Vec<_> = parent.turns.iter().enumerate().flat_map(|(pos, turn)| {
             stubs.and_then(|stubs| stubs.get(&pos)).into_iter().flat_map(|stub| &stub.reports)
@@ -1585,10 +1591,21 @@ impl RootView {
                 }))
         })
             .filter(|report| !known_ids.contains(report.id.as_str()))
+            .filter_map(|report| {
+                let child = report_children.get(report.id.as_str()).copied();
+                child.is_none_or(|child| linked_ids.insert(child.id.as_str()))
+                    .then_some((report, child))
+            })
             .collect();
-        let parent_key = self.panel_key().unwrap_or_else(|| ThreadKey::of(parent));
-        let shell_children: Vec<_> = self.shell_children(&parent_key).iter()
-            .filter(|child| !known_ids.contains(child.id.as_str()))
+        children.retain(|id, (child, _, _)| {
+            !linked_ids.contains(id) && !panel.thread_info(&child.id.0)
+                .and_then(|info| info.native_session_id.as_deref())
+                .is_some_and(|id| linked_ids.contains(id))
+        });
+        let shell_children: Vec<_> = external.iter()
+            .filter(|child| child.report_id.is_none()
+                && !linked_ids.contains(child.id.as_str())
+                && !known_ids.contains(child.id.as_str()))
             .collect();
         if children.is_empty() && reports.is_empty() && agy_children.is_empty() && shell_children.is_empty() {
             let message = if agy.reading && agy.checked_at.is_none() {
@@ -1646,10 +1663,11 @@ impl RootView {
             );
         }
 
-        for (index, report) in reports.into_iter().enumerate() {
+        for (index, (report, child)) in reports.into_iter().enumerate() {
             let status = provider_status(report.status);
             let key = (parent_key.clone(), report.id.clone());
-            let expanded = self.right_panel.expanded.contains(&key);
+            let expanded = child.is_none() && self.right_panel.expanded.contains(&key);
+            let activity = child.and_then(|child| child.preview.as_deref()).unwrap_or(&report.summary);
             let title = report.title.as_deref().filter(|title| !title.is_empty()).unwrap_or("サブエージェント");
             let row = subagent_row(
                     ("provider-child", index),
@@ -1657,7 +1675,7 @@ impl RootView {
                     (session_list::runtime_name(&parent.agent), &session_list::agent_label(&parent.agent)),
                     session_list::status_badge(status, theme),
                     elapsed(status, report.started_at, Some(report.updated_at)),
-                    &report.summary,
+                    activity,
                     theme,
                 )
                 .debug_selector(move || format!("provider-child-{index}"))
@@ -1671,7 +1689,13 @@ impl RootView {
                             .child(report.summary.clone()),
                     )
                 });
-            rows = rows.child(expandable_panel_row(row, key, cx));
+            rows = rows.child(if let Some(child) = child.cloned() {
+                row.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.open_shell_child(child.clone(), cx);
+                }))
+            } else {
+                expandable_panel_row(row, key, cx)
+            });
         }
         let parent_running = panel.thread_info(&parent.id.0).is_some_and(|info| matches!(
             info.status,
@@ -2825,6 +2849,85 @@ mod tests {
             assert_eq!(child.id.0, CHILD);
             assert!(child.turns.iter().flat_map(|turn| &turn.items).any(|item| {
                 matches!(item, TurnItem::AssistantMessage { text } if text == "Child reply")
+            }));
+        });
+    }
+
+    #[gpui::test]
+    fn claude_agent_card_shows_latest_activity_and_opens_one_child(cx: &mut gpui::TestAppContext) {
+        const NATIVE: &str = "019d9ae1-9afe-7d92-8d3d-9d372536083a";
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join(".claude/projects/-work");
+        let directory = project.join(NATIVE).join("subagents");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(project.join(format!("{NATIVE}.jsonl")), "").unwrap();
+        let transcript = directory.join("agent-explorer.jsonl");
+        let records = [
+            serde_json::json!({"type":"user","sessionId":NATIVE,"cwd":"/work","isSidechain":true,
+                "timestamp":1700000000001_u64,"message":{"role":"user","content":"Inspect the UI"}}),
+            serde_json::json!({"type":"assistant","sessionId":NATIVE,"cwd":"/work","isSidechain":true,
+                "timestamp":1700000000002_u64,"message":{"role":"assistant","content":[
+                    {"type":"text","text":"Checking the UI"},
+                    {"type":"tool_use","id":"toolu_bash","name":"Bash","input":{"command":"cargo test -p hisyocode"}},
+                ]}}),
+        ];
+        fs::write(&transcript, format!("{}\n{}\n", records[0], records[1])).unwrap();
+        fs::write(transcript.with_extension("meta.json"), r#"{"toolUseId":"toolu_agent"}"#).unwrap();
+        event_replay::save_meta(home.path(), &event_replay::ThreadMeta {
+            side_session: false, account_profile: None, thread_id: "h-parent".into(), agent: "claude".into(),
+            cwd: Some("/work".into()), location: Some(Location::Native), title: None, native_session_id: Some(NATIVE.into()),
+            model: None, parent: None,
+        }).unwrap();
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut parent = session("h-parent", "Parent", TurnStatus::Running);
+            parent.agent = AgentKind::Claude;
+            for id in ["toolu_agent", "toolu_missing"] {
+                parent.turns[0].items.push(TurnItem::ProviderSubagent(subagents::Report {
+                    id: id.into(), title: Some("Inspect UI".into()), status: subagents::Status::Running,
+                    summary: "Inspect the UI".into(), started_at: None, updated_at: 1700000000003,
+                }));
+            }
+            let mut root = RootView::with_sessions(vec![parent]);
+            root.term_base = Some(home.path().to_owned());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Subagents);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            let child = &root.shell_children(&root.panel_key().unwrap())[0];
+            assert!(child.preview.as_deref().is_some_and(|text| text.contains("cargo test -p hisyocode")));
+        });
+        view.update(cx, |root, cx| {
+            let mut child = session("agent-explorer", "Existing child", TurnStatus::Running);
+            child.agent = AgentKind::Claude;
+            child.parent = Some(root.list.selected_session().unwrap().id.clone());
+            root.list.open_external(child);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("shell-child-0").is_none());
+        assert!(cx.debug_bounds("child-thread-0").is_none());
+
+        let missing = cx.debug_bounds("provider-child-1").expect("unmatched card");
+        cx.simulate_click(missing.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("provider-child-summary-1").is_some());
+
+        let linked = cx.debug_bounds("provider-child-0").expect("matched Claude card");
+        cx.simulate_click(linked.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            let child = root.list.selected_session().unwrap();
+            assert_eq!(child.id.0, "agent-explorer");
+            assert!(child.turns.iter().flat_map(|turn| &turn.items).any(|item| {
+                matches!(item, TurnItem::AssistantMessage { text } if text == "Checking the UI")
             }));
         });
     }
