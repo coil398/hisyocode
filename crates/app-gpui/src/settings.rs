@@ -162,7 +162,6 @@ pub struct Settings {
     phone_requested: bool,
     phone_invite: Option<PhoneInvite>,
     connection_details: bool,
-    compaction_details: bool,
     connection: ConnectionPreferences,
     restart_after_stop: Option<(Supervisor, bool)>,
     network_probe_running: bool,
@@ -318,7 +317,6 @@ impl Settings {
             phone_requested: false,
             phone_invite: None,
             connection_details: false,
-            compaction_details: false,
             connection,
             restart_after_stop: None,
             listen_retry: None,
@@ -1638,9 +1636,6 @@ impl Settings {
         if page == Page::Connection && connection_detail(id) {
             self.connection_details = true;
         }
-        if page == Page::General && compaction_detail(id) {
-            self.compaction_details = true;
-        }
         self.jump_to = Some(id);
     }
 
@@ -1650,7 +1645,7 @@ impl Settings {
 }
 
 fn matches(root: &RootView) -> impl Iterator<Item = (Page, SettingsRow)> + '_ {
-    search_rows(&root.settings.query).filter(|(_, row)| row_available(root, *row))
+    search_rows(&root.settings.query).filter(|(_, row)| row_available(root, *row, true))
 }
 
 pub(crate) fn move_search(root: &mut RootView, delta: isize) {
@@ -1676,20 +1671,6 @@ fn connection_detail(id: &str) -> bool {
     matches!(id, "server" | "listen-address" | "login-startup" | "phone-apns")
 }
 
-fn compaction_detail(id: &str) -> bool {
-    matches!(
-        id,
-        "cache-compact-claude-ttl"
-            | "features.toggleCodexCacheCompact"
-            | "cache-compact-codex-ttl"
-            | "features.toggleOpenCodeCacheCompact"
-            | "cache-compact-opencode-ttl"
-            | "cache-compact-tokens"
-            | "features.toggleAutoCompact"
-            | "compact-threshold"
-    )
-}
-
 fn is_child_row(id: &str) -> bool {
     matches!(
         id,
@@ -1702,7 +1683,7 @@ fn is_child_row(id: &str) -> bool {
             | "cache-compact-claude-ttl"
             | "cache-compact-codex-ttl"
             | "cache-compact-opencode-ttl"
-            | "cache-compact-tokens"
+            | "cache-compact-antigravity-ttl"
     )
 }
 
@@ -1714,9 +1695,10 @@ fn parent_row(id: &str) -> Option<&'static str> {
         "auto-archive-after" => Some("features.toggleAutoArchive"),
         "hibernate-after" => Some("settings.toggleHibernate"),
         "compact-threshold" => Some("features.toggleAutoCompact"),
-        "cache-compact-claude-ttl" | "cache-compact-tokens" => Some("features.toggleCacheCompact"),
+        "cache-compact-claude-ttl" => Some("features.toggleCacheCompact"),
         "cache-compact-codex-ttl" => Some("features.toggleCodexCacheCompact"),
         "cache-compact-opencode-ttl" => Some("features.toggleOpenCodeCacheCompact"),
+        "cache-compact-antigravity-ttl" => Some("features.toggleAntigravityCacheCompact"),
         _ => None,
     }
 }
@@ -1748,7 +1730,7 @@ fn parent_enabled(root: &RootView, id: &str) -> bool {
         "cache-compact-claude-ttl" => cache.enabled,
         "cache-compact-codex-ttl" => cache.codex_enabled,
         "cache-compact-opencode-ttl" => cache.opencode_enabled,
-        "cache-compact-tokens" => cache.enabled || cache.codex_enabled || cache.opencode_enabled,
+        "cache-compact-antigravity-ttl" => cache.antigravity_enabled,
         _ => true,
     }
 }
@@ -1789,22 +1771,17 @@ pub(crate) fn reset_compaction_features_in(home: &Path, dirs: &[PathBuf]) -> Res
     hisyocode_core::extra::save_in(home, features).map(|_| ())
 }
 
-fn row_available(root: &RootView, row: SettingsRow) -> bool {
+fn row_available(root: &RootView, row: SettingsRow, searching: bool) -> bool {
     let SettingsRow::Setting(row) = row else {
         return true;
     };
     let settings = &root.settings;
     let data = &root.frame_data().settings;
-    if settings.query.is_empty() {
-        if connection_detail(row.0) && !settings.connection_details {
-            return false;
-        }
-        if compaction_detail(row.0) && !settings.compaction_details {
-            return false;
-        }
-        if !parent_enabled(root, row.0) {
-            return false;
-        }
+    if settings.query.is_empty() && connection_detail(row.0) && !settings.connection_details {
+        return false;
+    }
+    if !searching && !parent_enabled(root, row.0) {
+        return false;
     }
     let project_loaded = data.project_cwd.is_some()
         && root.settings_project_path() == data.project_cwd;
@@ -1937,7 +1914,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, window: &gpui::W
     for group in page.groups() {
         let title = group.title_for(lang);
         let mut rows = group_rows(group)
-            .filter(|row| row_available(root, *row))
+            .filter(|row| row_available(root, *row, false))
             .peekable();
         let mut first = true;
         while let Some(row) = rows.next() {
@@ -1952,7 +1929,18 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, window: &gpui::W
                     .min_w_0()
                     .flex_shrink_0()
                     .when(first && !title.is_empty(), |section| {
-                        section.child(section_label(title, theme))
+                        if group.title() == "会話の圧縮" && compaction_customized(root) {
+                            section.child(div().pt(SP_8).pb(SP_2).flex().items_center().justify_between()
+                                .child(ui::section_heading(title, theme))
+                                .child(control_button("settings-compaction-reset", label("推奨値に戻す"), false, theme)
+                                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                                        root.last_error = reset_compaction(root).err();
+                                        root.refresh_frame(cx);
+                                        cx.notify();
+                                    }))))
+                        } else {
+                            section.child(section_label(title, theme))
+                        }
                     })
                     .child(
                         div()
@@ -2362,32 +2350,6 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 })))
             .into_any_element();
     }
-    if id == "compaction-details" {
-        let expanded = root.settings.compaction_details;
-        let customized = compaction_customized(root);
-        return div().id(id).debug_selector(|| "settings-row-compaction-details".into())
-            .flex().items_center().justify_between().gap(SP_4).py_1()
-            .child(crate::ui::button_shell("settings-compaction-details", crate::ui::ButtonVariant::Ghost, false, true, theme)
-                .h(crate::theme::CONTROL_SM_H)
-                .child(crate::ui::animated_disclosure_icon(expanded, px(14.), theme.fg[1]))
-                .child(label)
-                .debug_selector(|| "settings-compaction-details".into())
-                .tab_index(1)
-                .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
-                    root.settings.compaction_details = !root.settings.compaction_details;
-                    cx.notify();
-                })))
-            .when(customized, |row| row.child(
-                crate::ui::compact_button("settings-compaction-reset", localize("推奨値に戻す"), crate::ui::ButtonVariant::Secondary, false, true, theme)
-                    .debug_selector(|| "settings-compaction-reset".into())
-                    .tab_index(1)
-                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
-                        root.last_error = reset_compaction(root).err();
-                        root.refresh_frame(cx);
-                        cx.notify();
-                    }))))
-            .into_any_element();
-    }
     let settings = &root.settings;
     let frame = root.frame_data();
     let features = &frame.features;
@@ -2707,6 +2669,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "features.toggleCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.enabled, theme, id).into_any_element(),
         "features.toggleCodexCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.codex_enabled, theme, id).into_any_element(),
         "features.toggleOpenCodeCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.opencode_enabled, theme, id).into_any_element(),
+        "features.toggleAntigravityCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.antigravity_enabled, theme, id).into_any_element(),
         "cache-compact-claude-ttl" => {
             let selected = root.fill.prefs.cache_compact.claude_minutes;
             let choices = ui::segment_control("settings-cache-compact-claude-ttl", theme);
@@ -2748,7 +2711,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     }))
             })).into_any_element()
         }
-        "cache-compact-codex-ttl" | "cache-compact-opencode-ttl" =>
+        "cache-compact-codex-ttl" | "cache-compact-opencode-ttl" | "cache-compact-antigravity-ttl" =>
             cache_compact_stepper(id, root.fill.prefs.cache_compact, lang, theme, cx).into_any_element(),
         "compact-threshold" => div().id("settings-compact-threshold").flex().items_center().gap_2()
             .child(chip(lang, cx, "compact-decrease", "−", theme, "features.decreaseCompactThreshold"))
@@ -4265,9 +4228,10 @@ fn cache_compact_stepper(
     theme: Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
-    let (value, unit) = match id {
-        "cache-compact-codex-ttl" => (prefs.codex_minutes, "分"),
-        _ => (prefs.opencode_minutes, "分"),
+    let value = match id {
+        "cache-compact-codex-ttl" => prefs.codex_minutes,
+        "cache-compact-opencode-ttl" => prefs.opencode_minutes,
+        _ => prefs.antigravity_minutes,
     };
     let step = |label, direction: i64| {
         control_button(format!("{id}-{label}"), label, false, theme)
@@ -4275,7 +4239,8 @@ fn cache_compact_stepper(
                 let prefs = &mut root.fill.prefs.cache_compact;
                 let minutes = match id {
                     "cache-compact-codex-ttl" => &mut prefs.codex_minutes,
-                    _ => &mut prefs.opencode_minutes,
+                    "cache-compact-opencode-ttl" => &mut prefs.opencode_minutes,
+                    _ => &mut prefs.antigravity_minutes,
                 };
                 *minutes = minutes.saturating_add_signed(direction as i32).max(1);
                 if let Err(error) = root.save_ui_preferences() {
@@ -4286,7 +4251,7 @@ fn cache_compact_stepper(
     };
     div().flex().items_center().gap_2()
         .child(step("−", -1))
-        .child(div().min_w(px(36.)).text_center().child(format!("{value} {}", if lang == UiLanguage::En { ui_label(lang, unit) } else { unit })))
+        .child(div().min_w(px(36.)).text_center().child(format!("{value} {}", ui_label(lang, "分"))))
         .child(step("＋", 1))
 }
 
@@ -5057,10 +5022,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn compaction_defaults_hide_details_and_reset_restores_recommended_values(cx: &mut gpui::TestAppContext) {
+    fn compaction_rows_show_directly_and_reset_restores_recommended_values(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::ui_prefs::CacheCompactPrefs;
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(Vec::new());
+            root.fill.prefs.cache_compact = CacheCompactPrefs::default();
+            root.fill.prefs.claude_auto_compact = true;
             root.settings.open = true;
             root.settings.select_page(Page::General);
             root
@@ -5072,39 +5039,75 @@ mod tests {
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         };
         draw(cx);
+        let mut row_bottom = px(0.);
         for selector in [
             "settings-row-composer.toggleAutoCompact",
             "settings-row-features.toggleCacheCompact",
-            "settings-compaction-details",
-        ] {
-            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
-        }
-        let hidden = [
             "settings-row-cache-compact-claude-ttl",
+            "settings-row-features.toggleCodexCacheCompact",
+            "settings-row-features.toggleOpenCodeCacheCompact",
+            "settings-row-features.toggleAntigravityCacheCompact",
             "settings-row-cache-compact-tokens",
             "settings-row-features.toggleAutoCompact",
+        ] {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+            assert!(bounds.top() >= row_bottom, "{selector}");
+            row_bottom = bounds.bottom();
+        }
+        for selector in [
+            "settings-row-cache-compact-codex-ttl",
+            "settings-row-cache-compact-opencode-ttl",
+            "settings-row-cache-compact-antigravity-ttl",
             "settings-row-compact-threshold",
-        ];
-        for selector in hidden {
+            "settings-compaction-details",
+            "settings-compaction-reset",
+        ] {
             assert!(cx.debug_bounds(selector).is_none(), "{selector}");
         }
-        assert!(cx.debug_bounds("settings-compaction-reset").is_none());
 
-        click(cx, "settings-compaction-details");
+        click(cx, "features.toggleAntigravityCacheCompact");
         draw(cx);
-        for selector in [
-            "settings-row-cache-compact-claude-ttl",
-            "settings-row-cache-compact-tokens",
-            "settings-row-features.toggleAutoCompact",
+        let reset = cx.debug_bounds("settings-compaction-reset").unwrap();
+        let claude = cx.debug_bounds("settings-row-composer.toggleAutoCompact").unwrap();
+        assert!(reset.bottom() <= claude.top());
+        assert!(cx.debug_bounds("settings-row-cache-compact-antigravity-ttl").is_some());
+        click(cx, "cache-compact-antigravity-ttl-＋");
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.fill.prefs.cache_compact.antigravity_enabled);
+            assert_eq!(root.fill.prefs.cache_compact.antigravity_minutes, 61);
+        });
+
+        for (toggle, ttl, selector) in [
+            ("features.toggleCacheCompact", "cache-compact-claude-ttl", "settings-row-cache-compact-claude-ttl"),
+            ("features.toggleCodexCacheCompact", "cache-compact-codex-ttl", "settings-row-cache-compact-codex-ttl"),
+            ("features.toggleOpenCodeCacheCompact", "cache-compact-opencode-ttl", "settings-row-cache-compact-opencode-ttl"),
+            ("features.toggleAntigravityCacheCompact", "cache-compact-antigravity-ttl", "settings-row-cache-compact-antigravity-ttl"),
         ] {
+            let row = Page::General.groups().iter().flat_map(group_rows)
+                .find(|row| row.id() == ttl).unwrap();
+            if !view.read_with(cx, |root, _| row_available(root, row, false)) {
+                click(cx, toggle);
+                draw(cx);
+            }
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+            click(cx, toggle);
+            draw(cx);
+            // debug_bounds keeps entries from earlier frames.
+            view.read_with(cx, |root, _| assert!(!row_available(root, row, false), "{ttl}"));
+            assert!(cx.debug_bounds("settings-row-cache-compact-tokens").is_some());
         }
-        assert!(cx.debug_bounds("settings-row-compact-threshold").is_none());
-        assert!(cx.debug_bounds("settings-compaction-reset").is_none());
 
-        click(cx, "settings-cache-compact-tokens-100000");
-        click(cx, "settings-cache-compact-claude-ttl-5");
+        click(cx, "features.toggleCacheCompact");
         draw(cx);
+        click(cx, "settings-cache-compact-claude-ttl-5");
+        click(cx, "settings-cache-compact-tokens-100000");
+        click(cx, "features.toggleAntigravityCacheCompact");
+        cx.run_until_parked();
+        click(cx, "features.toggleAutoCompact");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("settings-row-compact-threshold").is_some());
         view.read_with(cx, |root, _| {
             assert_eq!(root.fill.prefs.cache_compact.min_tokens, 100_000);
             assert_eq!(root.fill.prefs.cache_compact.claude_minutes, 5);
@@ -5182,7 +5185,7 @@ mod tests {
         // debug_bounds keeps entries from earlier frames, so check the rule itself.
         let row = Page::General.groups().iter().flat_map(group_rows)
             .find(|row| row.id() == "auto-archive-after").unwrap();
-        view.read_with(cx, |root, _| assert!(!row_available(root, row)));
+        view.read_with(cx, |root, _| assert!(!row_available(root, row, false)));
     }
 
     #[gpui::test]
@@ -5327,12 +5330,13 @@ mod tests {
                     "auto-archive-after",
                     "composer.toggleAutoCompact",
                     "features.toggleCacheCompact",
-                    "compaction-details",
                     "cache-compact-claude-ttl",
                     "features.toggleCodexCacheCompact",
                     "cache-compact-codex-ttl",
                     "features.toggleOpenCodeCacheCompact",
                     "cache-compact-opencode-ttl",
+                    "features.toggleAntigravityCacheCompact",
+                    "cache-compact-antigravity-ttl",
                     "cache-compact-tokens",
                     "features.toggleAutoCompact",
                     "compact-threshold",
@@ -5414,6 +5418,19 @@ mod tests {
             let (page, row) = search_rows(&desc.name).find(|(_, row)| row.id() == desc.id).unwrap();
             assert_eq!(page, Page::Plugins);
             assert_eq!(row.label(UiLanguage::Ja).as_ref(), desc.name);
+        }
+    }
+
+    #[test]
+    fn compaction_settings_are_searchable_in_japanese_and_english() {
+        let group = Page::General.groups().iter().find(|group| group.title() == "会話の圧縮").unwrap();
+        for row in group_rows(group) {
+            let ja = row.label(UiLanguage::Ja);
+            let en = row.label(UiLanguage::En);
+            assert_ne!(ja, en, "{}", row.id());
+            for label in [ja, en] {
+                assert!(search_rows(&label).any(|(page, result)| page == Page::General && result.id() == row.id()), "{label}");
+            }
         }
     }
 

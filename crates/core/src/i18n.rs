@@ -451,24 +451,17 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         }
         "アーカイブするまでの時間" => "Time before archiving",
         "Claude 本体の自動圧縮" => "Claude automatic compaction",
-        "時間が空いた長い会話を先に圧縮（Claude）" => {
-            "Compact long Claude conversations after inactivity"
-        }
-        "詳細設定（しきい値・ほかの AI）" => {
-            "Advanced settings (thresholds and other agents)"
-        }
+        "時間が空いたら先に圧縮（Claude）" => "Compact after inactivity (Claude)",
         "Claude のキャッシュ期限" => "Claude cache lifetime",
-        "Codex でも時間が空いたら先に圧縮" => {
-            "Compact Codex conversations after inactivity"
-        }
+        "時間が空いたら先に圧縮（Codex）" => "Compact after inactivity (Codex)",
         "Codex のキャッシュ期限" => "Codex cache lifetime",
-        "OpenCode でも時間が空いたら先に圧縮" => {
-            "Compact OpenCode conversations after inactivity"
-        }
+        "時間が空いたら先に圧縮（OpenCode）" => "Compact after inactivity (OpenCode)",
         "OpenCode のキャッシュ期限" => "OpenCode cache lifetime",
+        "時間が空いたら先に圧縮（Antigravity）" => "Compact after inactivity (Antigravity)",
+        "Antigravity のキャッシュ期限" => "Antigravity cache lifetime",
         "先に圧縮する会話の長さ" => "Minimum conversation length for early compaction",
         "コンテキスト使用率で自動圧縮" => "Compact conversations by context usage",
-        "圧縮を始める使用率" => "Compaction threshold",
+        "使用率" => "Usage threshold",
         "プロバイダーの状態・ログイン" => "Provider status and sign-in",
         "取得したバージョン情報" => "Detected versions",
         "DeepSeek ハーネス" => "DeepSeek harness",

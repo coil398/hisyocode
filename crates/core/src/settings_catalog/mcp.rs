@@ -457,7 +457,7 @@ impl Snapshot<'_> {
                             }),
                             Some(STATUS),
                         ),
-                        "compaction-details" | "connection-details" => {
+                        "connection-details" => {
                             ("group", ReadOnly, Value::Null, None)
                         }
                         "model-visibility" => (

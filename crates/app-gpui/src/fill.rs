@@ -358,6 +358,10 @@ impl RootView {
                 self.fill.prefs.cache_compact.opencode_enabled ^= true;
                 self.save_ui_preferences()
             }
+            "features.toggleAntigravityCacheCompact" => {
+                self.fill.prefs.cache_compact.antigravity_enabled ^= true;
+                self.save_ui_preferences()
+            }
             "detail.cards" => self.refresh_detail_cards(),
             "preset.save" => self.save_preset(),
             "preset.apply" => self.apply_preset(),

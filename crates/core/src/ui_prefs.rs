@@ -115,6 +115,8 @@ pub struct CacheCompactPrefs {
     pub codex_minutes: u32,
     pub opencode_enabled: bool,
     pub opencode_minutes: u32,
+    pub antigravity_enabled: bool,
+    pub antigravity_minutes: u32,
 }
 
 impl Default for CacheCompactPrefs {
@@ -127,6 +129,8 @@ impl Default for CacheCompactPrefs {
             codex_minutes: 30,
             opencode_enabled: false,
             opencode_minutes: 5,
+            antigravity_enabled: false,
+            antigravity_minutes: 60,
         }
     }
 }
@@ -139,6 +143,7 @@ impl CacheCompactPrefs {
             "claude" if self.enabled => self.claude_minutes,
             "codex" if self.codex_enabled => self.codex_minutes,
             "opencode" if self.opencode_enabled => self.opencode_minutes,
+            "agy" if self.antigravity_enabled => self.antigravity_minutes,
             _ => return None,
         };
         let cutoff = now.checked_sub(u64::from(minutes) * 60_000)?;
@@ -950,13 +955,18 @@ mod tests {
         assert_eq!(prefs.expired_cache_cutoff("claude", limit - 1, last, last + ttl + 1), None);
         assert_eq!(prefs.expired_cache_cutoff("claude", limit + 1, last, last + ttl + 1), Some(last + 1));
         assert_eq!(prefs.expired_cache_cutoff("claude", limit + 1, last, last - 1), None);
-        for provider in ["codex", "opencode", "cursor"] {
+        for provider in ["codex", "opencode", "agy", "cursor"] {
             assert_eq!(prefs.expired_cache_cutoff(provider, limit + 1, last, last + ttl + 1), None);
         }
         prefs.codex_enabled = true;
         prefs.opencode_enabled = true;
+        prefs.antigravity_enabled = true;
         assert_eq!(prefs.expired_cache_cutoff("codex", limit + 1, last, last + 30 * 60_000 + 1), Some(last + 1));
         assert_eq!(prefs.expired_cache_cutoff("opencode", limit + 1, last, last + 5 * 60_000 + 1), Some(last + 1));
+        assert_eq!(prefs.expired_cache_cutoff("agy", limit + 1, last, last + 60 * 60_000), None);
+        assert_eq!(prefs.expired_cache_cutoff("agy", limit + 1, last, last + 60 * 60_000 + 1), Some(last + 1));
+        prefs.antigravity_minutes = 45;
+        assert_eq!(prefs.expired_cache_cutoff("agy", limit + 1, last, last + 45 * 60_000 + 1), Some(last + 1));
         assert_eq!(prefs.expired_cache_cutoff("grok", limit + 1, last, last + ttl + 1), None);
         prefs.enabled = false;
         assert_eq!(prefs.expired_cache_cutoff("claude", limit + 1, last, last + ttl + 1), None);
@@ -969,10 +979,30 @@ mod tests {
         let mut prefs: UiPrefs = serde_json::from_str(r#"{"shift_enter_sends":true}"#).unwrap();
         assert!(prefs.shift_enter_sends);
         assert_eq!(prefs.cache_compact, CacheCompactPrefs::default());
-        prefs.cache_compact.claude_minutes = 5;
-        prefs.cache_compact.codex_enabled = true;
-        prefs.cache_compact.opencode_minutes = 15;
-        prefs.cache_compact.min_tokens = 100_000;
+
+        let file = path(&home);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, r#"{
+            "cache_compact": {
+                "enabled": false, "min_tokens": 100000, "claude_minutes": 5,
+                "codex_enabled": true, "codex_minutes": 35,
+                "opencode_enabled": true, "opencode_minutes": 15
+            }
+        }"#).unwrap();
+        prefs = load(&home);
+        assert_eq!(prefs.cache_compact, CacheCompactPrefs {
+            enabled: false,
+            min_tokens: 100_000,
+            claude_minutes: 5,
+            codex_enabled: true,
+            codex_minutes: 35,
+            opencode_enabled: true,
+            opencode_minutes: 15,
+            antigravity_enabled: false,
+            antigravity_minutes: 60,
+        });
+        prefs.cache_compact.antigravity_enabled = true;
+        prefs.cache_compact.antigravity_minutes = 45;
         save(&home, &prefs).unwrap();
         assert_eq!(load(&home), prefs);
         let _ = fs::remove_dir_all(&home);
