@@ -147,6 +147,7 @@ struct SessionRec {
 
 struct Inner {
     closed: bool,
+    starting: usize,
     created_at_ms: Timestamp,
     history_home: Option<std::path::PathBuf>,
     next_thread: u64,
@@ -155,6 +156,14 @@ struct Inner {
     sessions: Vec<SessionRec>,
     subscribers: Vec<(SubscriptionId, Arc<dyn Fn(&ThreadEvent) + Send + Sync>)>,
     usage: Vec<(ProviderId, Option<String>, UsageState)>,
+}
+
+struct Starting<'a>(&'a Supervisor);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.lock().starting -= 1;
+    }
 }
 
 pub struct Supervisor {
@@ -196,6 +205,7 @@ impl Supervisor {
             registered,
             inner: Arc::new(Mutex::new(Inner {
                 closed: false,
+                starting: 0,
                 created_at_ms: now_ms(),
                 history_home: None,
                 next_thread: 0,
@@ -385,11 +395,16 @@ impl Supervisor {
                 op: "fork".to_string(),
             });
         }
-        if self.lock().closed {
-            return Err(AgentError::Rejected {
-                message: "shutdown".to_string(),
-            });
-        }
+        let _starting = {
+            let mut guard = self.lock();
+            if guard.closed {
+                return Err(AgentError::Rejected {
+                    message: "shutdown".to_string(),
+                });
+            }
+            guard.starting += 1;
+            Starting(self)
+        };
         location::validate_location(&params.location, host).map_err(|err| AgentError::Rejected {
             message: err.to_string(),
         }.for_launch(provider, &params))?;
@@ -1246,6 +1261,14 @@ impl Supervisor {
                 sidebar: None,
             })
             .collect()
+    }
+
+    pub fn has_active_work(&self) -> bool {
+        let guard = self.lock();
+        guard.starting != 0 || guard.sessions.iter().any(|session| {
+            !session.status.is_exited() && (session.status != SessionStatus::Idle
+                || !session.pending.is_empty() || session.live.has_active_work())
+        })
     }
 
     pub fn pending_ids(&self, thread_id: &ThreadId) -> Option<BTreeSet<String>> {

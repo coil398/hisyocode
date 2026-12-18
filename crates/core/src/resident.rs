@@ -235,6 +235,12 @@ pub fn install_desktop(home: &Path, program: &Path) -> Result<(), String> {
     }
     let path = desktop_unit(home);
     if desktop_installed(home) {
+        if apply_enabled() && crate::links::background_remote_at(home)?.is_none() {
+            // A successful exit leaves the job loaded. Use its installed app
+            // path again, without interrupting any process launchd has started.
+            let service = format!("{}/{DESKTOP_LABEL}", launch_domain());
+            return run("launchctl", &["kickstart", &service]);
+        }
         return Ok(());
     }
     let mut args = vec![program.display().to_string(), "--desktop-background".into()];

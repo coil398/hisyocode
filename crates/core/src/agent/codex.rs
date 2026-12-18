@@ -29,7 +29,7 @@
 //! 箱では未認証の initialize と thread/start、および rateLimits/read の
 //! 認証エラーまでを確認した（フィクスチャを同梱）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,6 +132,7 @@ impl Adapter for CodexAdapter {
 struct LiveState {
     native_id: Option<String>,
     current_turn: Option<String>,
+    starting_turns: VecDeque<Arc<()>>,
     pending: HashMap<String, PendingApproval>,
     decisions: HashMap<String, ApprovalDecision>,
     unknown: AtomicU64,
@@ -212,6 +213,11 @@ fn parse_mcp_status_page(value: &Value) -> Result<(Vec<super::McpServerStatus>, 
 }
 
 impl Live for CodexLive {
+    fn has_active_work(&self) -> bool {
+        let state = lock(&self.state);
+        state.current_turn.is_some() || !state.starting_turns.is_empty() || !state.pending.is_empty()
+    }
+
     fn mcp_status(&self) -> Result<Vec<super::McpServerStatus>, AgentError> {
         let thread = self.thread_id()?;
         let mut params = json!({"threadId": thread, "detail": "toolsAndAuthOnly"});
@@ -512,7 +518,13 @@ impl CodexLive {
         } else if let Some(mode) = mode {
             apply_turn_permission(&mut params, &mode);
         }
-        self.rpc.request_until_closed("turn/start", params).map_err(map_rpc)?;
+        // The RPC response and the turn notification are read on different threads.
+        let starting = Arc::new(());
+        lock(&self.state).starting_turns.push_back(starting.clone());
+        if let Err(error) = self.rpc.request_until_closed("turn/start", params) {
+            lock(&self.state).starting_turns.retain(|turn| !Arc::ptr_eq(turn, &starting));
+            return Err(map_rpc(error));
+        }
         *lock(&self.current_model) = model;
         Ok(())
     }
@@ -679,6 +691,7 @@ fn start_live(
     let state = Arc::new(Mutex::new(LiveState {
         native_id: Some(native_id.id),
         current_turn: None,
+        starting_turns: VecDeque::new(),
         pending: HashMap::new(),
         decisions: HashMap::new(),
         unknown: AtomicU64::new(0),
@@ -1060,6 +1073,7 @@ fn apply_state(state: &Arc<Mutex<LiveState>>, event: &AgentEvent) {
     let mut state = lock(state);
     match event {
         AgentEvent::TurnStarted { turn_id } => {
+            state.starting_turns.pop_front();
             state.current_turn = Some(turn_id.clone());
         }
         AgentEvent::TurnCompleted { .. } => {
@@ -2484,7 +2498,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let live = CodexLive {
             rpc: Arc::new(RpcClient::spawn(&spec, WireStyle::Lite).unwrap()),
             state: Arc::new(Mutex::new(LiveState {
-                native_id: Some("thread-1".into()), current_turn: None, pending: HashMap::new(),
+                native_id: Some("thread-1".into()), current_turn: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
                 permission_mode: Some(PermissionMode::AutoReview), base_permission: PermissionMode::FullAccess,
                 plan_mode: false, file_changes: HashMap::new(),
@@ -3159,7 +3173,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let live = CodexLive {
             rpc,
             state: Arc::new(Mutex::new(LiveState {
-                native_id: Some("thread-1".into()), current_turn: None, pending: HashMap::new(),
+                native_id: Some("thread-1".into()), current_turn: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
                 permission_mode: Some(PermissionMode::AutoReview), base_permission: PermissionMode::AutoReview,
                 plan_mode: false, file_changes: HashMap::new(),
@@ -3302,7 +3316,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let live = CodexLive {
             rpc,
             state: Arc::new(Mutex::new(LiveState {
-                native_id: Some("thread-1".into()), current_turn: None, pending: HashMap::new(),
+                native_id: Some("thread-1".into()), current_turn: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
                 permission_mode: None, base_permission: PermissionMode::Supervised, plan_mode: false, file_changes: HashMap::new(),
             })),
@@ -3346,6 +3360,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let state = Arc::new(Mutex::new(LiveState {
             native_id: Some(opened.id),
             current_turn: None,
+            starting_turns: VecDeque::new(),
             pending: HashMap::new(),
             decisions: HashMap::new(),
             unknown: AtomicU64::new(0),

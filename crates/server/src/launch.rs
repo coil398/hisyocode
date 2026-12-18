@@ -171,10 +171,15 @@ pub fn room_id(hex: &str) -> Result<[u8; 16], &'static str> {
     Ok(raw)
 }
 
-struct DesktopPublication(PathBuf);
+struct DesktopPublication {
+    home: PathBuf,
+    keep_until_exit: bool,
+}
 impl Drop for DesktopPublication {
     fn drop(&mut self) {
-        hisyocode_core::links::unpublish_background_remote(&self.0);
+        if !self.keep_until_exit {
+            hisyocode_core::links::unpublish_background_remote(&self.home);
+        }
     }
 }
 
@@ -255,14 +260,14 @@ where
     if !desktop_background {
         write_pairing_file(&pairing_file, code.as_bytes())?;
     }
-    let _background = match background_link {
+    let mut background = match background_link {
         Some((_, secret)) => {
             let home = hisyocode_core::sys::home_dir();
             if let Err(error) = hisyocode_core::links::publish_background_remote(&home, server.local_addr(), secret) {
                 hisyocode_core::dlog::err("server.desktop_background", &error);
                 return Err("could not publish the desktop background connection");
             }
-            Some(DesktopPublication(home))
+            Some(DesktopPublication { home, keep_until_exit: false })
         }
         None => None,
     };
@@ -311,6 +316,16 @@ where
             }
         });
         while !stop.load(Ordering::SeqCst) {
+            if server.stop_desktop_when_idle() {
+                hisyocode_core::dlog::kv("desktop_background.stopping_for_update", &[]);
+                if let Some(publication) = &mut background {
+                    // Discovery validates the process identity. Keep the publication
+                    // visible until the process (including the backend) has exited.
+                    publication.keep_until_exit = true;
+                }
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
             thread::sleep(Duration::from_millis(50));
         }
         phone.thread().unpark();

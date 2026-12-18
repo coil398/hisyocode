@@ -1718,6 +1718,104 @@ impl PartialEq for RemoteAgent {
 }
 impl Eq for RemoteAgent {}
 
+#[derive(Default, PartialEq, Eq)]
+enum DesktopShutdown {
+    #[default]
+    Available,
+    Requested,
+    Uncertain,
+    Unsupported,
+}
+
+#[derive(Default)]
+pub(super) struct DesktopBackground {
+    remote: Option<Remote>,
+    server_version: Option<String>,
+    shutdown: DesktopShutdown,
+}
+
+fn should_request_desktop_shutdown(
+    current: &str, server: &str, requested: bool, unsupported: bool,
+) -> bool {
+    current != server && !requested && !unsupported
+}
+
+impl DesktopBackground {
+    pub(super) fn refresh(&mut self, home: &std::path::Path) -> Result<Option<Remote>, String> {
+        use hisyocode_core::{links, resident};
+        let remote = match links::background_remote_at(home)? {
+            None if matches!(self.shutdown, DesktopShutdown::Requested | DesktopShutdown::Uncertain)
+                && resident::desktop_installed(home) =>
+            {
+                Some(RemoteAgent::desktop_background(home)?.0)
+            }
+            remote => remote,
+        };
+        if remote != self.remote {
+            self.remote = remote;
+            self.server_version = None;
+            self.shutdown = DesktopShutdown::Available;
+        }
+        if let Err(error) = self.check_version(hisyocode_core::version()) {
+            hisyocode_core::dlog::err("desktop_background.check_version", &error);
+        }
+        Ok(self.remote.clone())
+    }
+
+    fn check_version(&mut self, current: &str) -> Result<(), String> {
+        let Some(remote) = &self.remote else { return Ok(()) };
+        let requested = self.shutdown == DesktopShutdown::Requested;
+        let unsupported = self.shutdown == DesktopShutdown::Unsupported;
+        if self.server_version.as_deref().is_some_and(|server| {
+            !should_request_desktop_shutdown(current, server, requested, unsupported)
+        }) {
+            return Ok(());
+        }
+        let agent = RemoteAgent::for_route(&Route::direct(remote.origin.clone()), &remote.token, true)?;
+        if self.server_version.is_none() {
+            self.server_version = Some(agent.app_version()?.0);
+        }
+        let server = self.server_version.as_deref().unwrap();
+        if !should_request_desktop_shutdown(current, server, requested, unsupported) {
+            return Ok(());
+        }
+        self.shutdown = match agent.rpc_with_timeout::<Value>(
+            hisyocode_server::DESKTOP_SHUTDOWN_WHEN_IDLE, json!({}), IO_TIMEOUT, None,
+        ) {
+            Ok(_) => {
+                hisyocode_core::dlog::kv("desktop_background.update_requested", &[("app", current), ("server", server)]);
+                DesktopShutdown::Requested
+            }
+            Err(RemoteStartError::Rejected(error)) if error == "unknown method" => {
+                hisyocode_core::dlog::kv("desktop_background.update_unsupported", &[("app", current), ("server", server)]);
+                DesktopShutdown::Unsupported
+            }
+            Err(error) => {
+                if matches!(error, RemoteStartError::Uncertain(_)) {
+                    self.shutdown = DesktopShutdown::Uncertain;
+                }
+                return Err(error.into_message());
+            }
+        };
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_version_requests_shutdown_only_once_for_a_supported_mismatch() {
+    for requested in [false, true] {
+        for unsupported in [false, true] {
+            assert!(!should_request_desktop_shutdown("0.11.20", "0.11.20", requested, unsupported));
+            assert_eq!(
+                should_request_desktop_shutdown("0.11.20", "0.11.19", requested, unsupported),
+                !requested && !unsupported,
+            );
+        }
+    }
+    assert!(should_request_desktop_shutdown("0.11.20", "0.11.21", false, false));
+}
+
 #[derive(Debug)]
 pub(super) enum RemoteStartError {
     Rejected(String),

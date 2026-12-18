@@ -609,6 +609,11 @@ fn parse_mcp_status(value: &Value) -> Result<Vec<super::McpServerStatus>, AgentE
 }
 
 impl Live for ClaudeLive {
+    fn has_active_work(&self) -> bool {
+        let state = lock(&self.state);
+        state.turn.is_some() || !state.queued_turns.is_empty() || !state.pending.is_empty()
+    }
+
     fn mcp_status(&self) -> Result<Vec<super::McpServerStatus>, AgentError> {
         parse_mcp_status(&self.request_control(json!({"subtype": "mcp_status"}), Duration::from_secs(10), None)?)
     }

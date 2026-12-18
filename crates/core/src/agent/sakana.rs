@@ -85,6 +85,7 @@ fn start_session(
     let (send, commands) = mpsc::channel();
     let control = Arc::new(Mutex::new(Control {
         stopped: false,
+        turns: usize::from(params.initial_prompt.is_some()),
         mode: params.permission_mode.clone(),
         active: None,
     }));
@@ -131,6 +132,7 @@ enum Command {
 
 struct Control {
     stopped: bool,
+    turns: usize,
     mode: PermissionMode,
     active: Option<ActiveTurn>,
 }
@@ -157,17 +159,24 @@ struct SakanaLive {
 
 impl SakanaLive {
     fn queue(&self, text: String, options: TurnOptions) -> Result<(), AgentError> {
-        let control = self.control.lock().unwrap();
+        let mut control = self.control.lock().unwrap();
         if control.stopped {
             return Err(AgentError::NotRunning);
         }
         self.send
             .send(Command::Turn(text, options))
-            .map_err(|_| AgentError::NotRunning)
+            .map_err(|_| AgentError::NotRunning)?;
+        control.turns += 1;
+        Ok(())
     }
 }
 
 impl Live for SakanaLive {
+    fn has_active_work(&self) -> bool {
+        let control = self.control.lock().unwrap();
+        !control.stopped && control.turns != 0
+    }
+
     fn process_ids(&self) -> Option<(u32, Option<u32>)> {
         let control = self.control.lock().unwrap();
         Some(control.active.as_ref()?.proc.as_ref()?.process_ids())
@@ -315,6 +324,7 @@ impl Worker {
                 ],
             );
             turn.finish(outcome);
+            self.control.lock().unwrap().turns -= 1;
         }
         let _ = self.events.send(AgentEvent::Exited { code: Some(0) });
     }

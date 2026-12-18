@@ -129,6 +129,7 @@ struct Shared<I, B> {
     guest_fails: Mutex<PairFails>,
     link_nonces: UsedNonces,
     desktop_link: Option<hisyocode_core::links::Link>,
+    desktop_work: Arc<Mutex<DesktopWork>>,
     automation_rate: Mutex<crate::automation_http::IngressRate>,
     rpc: mpsc::SyncSender<Job<B>>,
     phone_list: Arc<(Mutex<PhoneList>, Condvar)>,
@@ -140,6 +141,20 @@ struct Shared<I, B> {
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     mcp_auth: crate::mcp_auth::Authorization,
     phone_invite: PhoneInviteSlot,
+}
+
+#[derive(Default)]
+struct DesktopWork {
+    requests: usize,
+    shutdown_requested: bool,
+}
+
+struct DesktopRequest(Arc<Mutex<DesktopWork>>);
+
+impl Drop for DesktopRequest {
+    fn drop(&mut self) {
+        lock(&self.0).requests -= 1;
+    }
 }
 
 struct PairState<I> {
@@ -158,6 +173,33 @@ struct PhoneList {
 }
 
 impl<I, B> Shared<I, B> {
+    fn desktop_request(&self, stop: &AtomicBool) -> Result<Option<DesktopRequest>, ()> {
+        if self.desktop_link.is_none() {
+            return Ok(None);
+        }
+        let mut work = lock(&self.desktop_work);
+        if stop.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        work.requests += 1;
+        Ok(Some(DesktopRequest(Arc::clone(&self.desktop_work))))
+    }
+
+    fn request_desktop_shutdown(&self, id: String, link_id: Option<&str>) -> RpcResponse {
+        let Some(link) = &self.desktop_link else {
+            return crate::fail(id, "desktop background only");
+        };
+        if link_id != Some(link.id.as_str()) {
+            return crate::fail(id, UNAUTHORIZED);
+        }
+        let mut work = lock(&self.desktop_work);
+        if !work.shutdown_requested {
+            hisyocode_core::dlog::kv("desktop_background.shutdown_requested", &[]);
+            work.shutdown_requested = true;
+        }
+        crate::json_ok(id, serde_json::json!({"ok": true}))
+    }
+
     fn call<R: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Loopback<B>, &mut Phone) -> R + Send + 'static,
@@ -217,6 +259,21 @@ pub struct Server<I, B> {
 impl<I, B> Server<I, B> {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub(crate) fn stop_desktop_when_idle(&self) -> bool {
+        if self.shared.desktop_link.is_none() {
+            return false;
+        }
+        let work = lock(&self.shared.desktop_work);
+        if !work.shutdown_requested || work.requests != 0
+            || self.shared.supervisor.as_ref().is_some_and(|sup| sup.has_active_work())
+        {
+            return false;
+        }
+        // Commit the transport shutdown while no accepted request is in flight.
+        self.stop.store(true, Ordering::SeqCst);
+        true
     }
 
     #[cfg(test)]
@@ -295,6 +352,7 @@ where
             guest_fails: Mutex::default(),
             link_nonces: UsedNonces::default(),
             desktop_link,
+            desktop_work: Arc::default(),
             automation_rate: Mutex::default(),
             rpc,
             phone_list: Arc::default(),
@@ -370,6 +428,9 @@ where
     }
 
     pub(crate) fn phone_tick(&self) -> (Vec<crate::phone_push::Notice>, crate::phone_push::ActivityStates) {
+        let Ok(_request) = self.shared.desktop_request(&self.stop) else {
+            return Default::default();
+        };
         self.shared.call(|loopback, phone| {
             let notices = phone.tick(&mut loopback.backend);
             (notices, std::mem::take(&mut phone.activities))
@@ -507,6 +568,7 @@ where
         }
         Err(_) => return,
     };
+    let Ok(request_guard) = shared.desktop_request(stop) else { return };
     if crate::automation_http::handles(&request.path) {
         crate::automation_http::serve(&mut stream, &request, shared.phone_home.as_deref(),
             &shared.automation_rate, crate::guest_web::rate_limit_peer(peer, &request), (shared.clock)());
@@ -548,6 +610,7 @@ where
         handle_plain_http(&mut stream, peer, &shared, &request, stop);
         return;
     }
+    drop(request_guard);
     if request.path == crate::port_tunnel::PATH {
         handle_dev_port(stream, &shared, request, stop);
         return;
@@ -594,10 +657,10 @@ where
     let grant = grant.into_inner();
     let scope = grant.as_ref().map_or(TokenScope::Read, |grant| grant.scope);
     let link_id = grant.and_then(|grant| grant.link_id);
-    let (delegate_done, delegate_results) = mpsc::channel();
+    let (delegate_done, delegate_results) = mpsc::channel::<(RpcResponse, Option<DesktopRequest>)>();
     let mut pending_delegates = 0;
     loop {
-        while let Ok(response) = delegate_results.try_recv() {
+        while let Ok((response, _request_guard)) = delegate_results.try_recv() {
             pending_delegates -= 1;
             if !send_response(&mut socket, &response) {
                 return;
@@ -611,6 +674,7 @@ where
         }
         match socket.read() {
             Ok(Message::Text(text)) => {
+                let Ok(request_guard) = shared.desktop_request(stop) else { break };
                 let response = match &phone_token {
                     Some((token, kind)) => phone_response(&shared, token, text.as_bytes(), *kind, false),
                     None => {
@@ -625,7 +689,7 @@ where
                                 let id = request.id.clone();
                                 match thread::Builder::new().name("agent.delegate".into()).spawn(move || {
                                     let response = delegate_rpc(supervisor.as_ref(), request);
-                                    let _ = done.send(response);
+                                    let _ = done.send((response, request_guard));
                                 }) {
                                     Ok(_) => {
                                         pending_delegates += 1;
@@ -635,7 +699,7 @@ where
                                     Err(error) => crate::fail(id, error.to_string()),
                                 }
                             }
-                            Ok(request) => on_request(request, &shared, scope),
+                            Ok(request) => on_request(request, &shared, scope, link_id.as_deref()),
                             Err(_) => crate::invalid_request(),
                         }
                     }
@@ -1241,6 +1305,8 @@ fn handle_http_rpc<I, B: Backend + 'static>(
         }
     } else if request.method == "app.update" {
         update_linked_app(shared, request.id)
+    } else if request.method == crate::DESKTOP_SHUTDOWN_WHEN_IDLE {
+        shared.request_desktop_shutdown(request.id, Some(&link_id))
     } else if request.method == "agent.delegate" {
         delegate_rpc(shared.supervisor.as_ref(), request)
     } else if request.method == "agent.projectGit" {
@@ -1404,6 +1470,7 @@ fn write_method(method: &str) -> bool {
             | "workspace.scratch"
             | "workspace.remove"
             | "app.update"
+            | crate::DESKTOP_SHUTDOWN_WHEN_IDLE
     ) || crate::phone_rpc::PHONE_WRITES.contains(&method)
 }
 
@@ -1411,6 +1478,7 @@ fn on_request<I, B: Backend + 'static>(
     request: RpcRequest,
     shared: &Shared<I, B>,
     scope: TokenScope,
+    link_id: Option<&str>,
 ) -> RpcResponse {
     if write_method(&request.method) && !scope.allows_write() {
         return RpcResponse {
@@ -1421,6 +1489,9 @@ fn on_request<I, B: Backend + 'static>(
     }
     if request.method == "app.update" {
         return update_linked_app(shared, request.id);
+    }
+    if request.method == crate::DESKTOP_SHUTDOWN_WHEN_IDLE {
+        return shared.request_desktop_shutdown(request.id, link_id);
     }
     call_loopback(shared, request)
 }
@@ -3895,6 +3966,125 @@ mod tests {
         assert!(address_allowed(SocketAddr::from(([100, 127, 255, 254], 17475))));
         assert!(!address_allowed(SocketAddr::from(([100, 63, 0, 1], 17475))));
         assert!(!address_allowed(SocketAddr::from(([100, 128, 0, 1], 17475))));
+    }
+
+    #[test]
+    fn desktop_shutdown_waits_for_start_turn_and_approval() {
+        use hisyocode_core::agent::{
+            Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+            Availability, Capabilities, FakeAdapter, FakeRule, FakeScript, Live, ProviderId,
+            RunStatus, SessionStatus, StartParams, Supervisor, TurnOutcome,
+        };
+        use serde_json::json;
+
+        struct GatedStart {
+            fake: FakeAdapter,
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Adapter for GatedStart {
+            fn id(&self) -> ProviderId { self.fake.id() }
+            fn capabilities(&self) -> Capabilities { self.fake.capabilities() }
+            fn probe(&self) -> Availability { self.fake.probe() }
+            fn start(&self, params: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+                self.entered.send(()).unwrap();
+                lock(&self.release).recv_timeout(IO_TIMEOUT).unwrap();
+                self.fake.start(params, events)
+            }
+        }
+
+        let _home = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let mut script = FakeScript::new("desktop-update");
+        script.rules.extend([
+            FakeRule {
+                text: "run".into(),
+                events: vec![AgentEvent::TurnStarted { turn_id: "turn".into() }],
+            },
+            FakeRule {
+                text: "ask".into(),
+                events: vec![
+                    AgentEvent::Status { status: RunStatus::WaitingApproval },
+                    AgentEvent::Approval { request: ApprovalRequest {
+                        id: "approval".into(), turn_id: "turn".into(), item_id: None,
+                        kind: ApprovalKind::Command { command: "echo fixture".into(), cwd: home.display().to_string() },
+                        detail: None, reason: None, diff: None,
+                    }},
+                    AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed },
+                ],
+            },
+        ]);
+        let (entered, starting) = mpsc::channel();
+        let (proceed, release) = mpsc::channel();
+        let supervisor = Supervisor::new(vec![Arc::new(GatedStart {
+            fake: FakeAdapter::new(script), entered, release: Mutex::new(release),
+        })]);
+        let (link, token) = hisyocode_core::links::background_credential().unwrap();
+        let server = Server::bind_with_links(
+            (Ipv4Addr::LOCALHOST, 0).into(), OsIssuer, MemoryBackend::with_supervisor(supervisor.handle()),
+            Arc::new(SystemTime::now), crate::mcp_auth::Authorization::memory(), Some(link),
+        ).unwrap();
+        let port = server.local_addr().port();
+        let rpc = |method, params| {
+            let body = json!({"id":method,"method":method,"body":params}).to_string();
+            let auth = crate::link_identity::authorization(&token, "POST", "/rpc", body.as_bytes()).unwrap();
+            let (status, response) = http_exchange(port, &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ));
+            assert_eq!(status, 200);
+            let response: RpcResponse = serde_json::from_slice(&response).unwrap();
+            assert_eq!(response.error, None, "{response:?}");
+            response.body.unwrap()
+        };
+        let thread = thread::scope(|scope| {
+            let start = scope.spawn(|| supervisor.start(&ProviderId("fake".into()), StartParams {
+                project: None, cwd: home.clone(), location: Default::default(), account_profile: None,
+                side_session: false, additional_folders: Vec::new(), initial_prompt: None, model: None,
+                permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+                resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None,
+            }).unwrap());
+            starting.recv_timeout(IO_TIMEOUT).unwrap();
+            assert!(supervisor.list().is_empty());
+            assert_eq!(rpc(crate::DESKTOP_SHUTDOWN_WHEN_IDLE, json!({}))["ok"], true);
+            assert!(!server.stop_desktop_when_idle());
+            proceed.send(()).unwrap();
+            start.join().unwrap()
+        });
+        let until = |status, approval_pending| {
+            let deadline = Instant::now() + IO_TIMEOUT;
+            while supervisor.status(&thread) != Some(status)
+                || supervisor.pending_ids(&thread).is_some_and(|ids| ids.contains("approval")) != approval_pending
+            {
+                assert!(Instant::now() < deadline, "waiting for {status:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        rpc("agent.send", json!({"threadId":thread,"text":"run"}));
+        until(SessionStatus::Running, false);
+        assert!(!server.stop_desktop_when_idle());
+        rpc("agent.send", json!({"threadId":thread,"text":"ask"}));
+        until(SessionStatus::WaitingApproval, true);
+        assert!(!server.stop_desktop_when_idle());
+        supervisor.approve(&thread, "approval", ApprovalDecision::Accept).unwrap();
+        until(SessionStatus::Idle, false);
+        assert!(server.stop_desktop_when_idle());
+        assert!(server.stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn desktop_shutdown_is_a_write_and_requires_a_desktop_link() {
+        let (server, _) = started();
+        let call = |ticket: Ticket| {
+            let mut socket = dial(server.local_addr().port(), "/", Some(bearer_header(&ticket))).unwrap();
+            socket.send(Message::text(serde_json::json!({
+                "id":"shutdown", "method":crate::DESKTOP_SHUTDOWN_WHEN_IDLE, "body":{},
+            }).to_string())).unwrap();
+            read_response(&mut socket)
+        };
+        assert_eq!(call(read_ticket_for(&server)).error.as_deref(), Some("read only"));
+        assert_eq!(call(ticket_for(&server)).error.as_deref(), Some("desktop background only"));
+        assert!(!server.stop_desktop_when_idle());
     }
 
     #[test]

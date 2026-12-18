@@ -126,7 +126,10 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "workspace.remove",
     "app.version",
     "app.update",
+    DESKTOP_SHUTDOWN_WHEN_IDLE,
 ];
+
+pub const DESKTOP_SHUTDOWN_WHEN_IDLE: &str = "app.shutdownWhenIdle";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -268,6 +271,7 @@ impl<B: Backend> Loopback<B> {
                 "updateError": UPDATE_ERROR.lock().unwrap().clone(),
             })),
             "app.update" => app_update(id),
+            DESKTOP_SHUTDOWN_WHEN_IDLE => fail(id, "desktop background only"),
             _ => fail(id, "unknown method"),
         }
     }
@@ -1295,6 +1299,7 @@ mod tests {
                 "workspace.remove",
                 "app.version",
                 "app.update",
+                DESKTOP_SHUTDOWN_WHEN_IDLE,
             ]
         );
         assert_eq!(body["steer"], false);

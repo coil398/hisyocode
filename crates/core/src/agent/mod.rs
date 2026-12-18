@@ -724,6 +724,9 @@ pub struct McpServerStatus {
 ///
 /// 子プロセスを持つ実装は `Drop` でそのプロセスを止める。`stop` 済みなら `Drop` は重ねて止めない。
 pub trait Live: Send + Sync {
+    /// Work accepted by the adapter that may not yet have reached the event pump.
+    fn has_active_work(&self) -> bool { false }
+
     fn mcp_status(&self) -> Result<Vec<McpServerStatus>, AgentError> {
         Err(AgentError::Unsupported { op: "mcp status".into() })
     }

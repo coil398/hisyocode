@@ -111,6 +111,7 @@ impl Adapter for DeepSeekAdapter {
         let (send, commands) = mpsc::channel();
         let control = Arc::new(Mutex::new(Control {
             stopped: false,
+            turns: usize::from(params.initial_prompt.is_some()),
             active: None,
             mode: params.permission_mode.clone(),
         }));
@@ -222,6 +223,7 @@ impl ActiveTurn {
 
 struct Control {
     stopped: bool,
+    turns: usize,
     active: Option<ActiveTurn>,
     mode: PermissionMode,
 }
@@ -235,16 +237,24 @@ struct DeepSeekLive {
 
 impl DeepSeekLive {
     fn queue(&self, text: String, options: TurnOptions) -> Result<(), AgentError> {
-        if self.control.lock().unwrap().stopped {
+        let mut control = self.control.lock().unwrap();
+        if control.stopped {
             return Err(AgentError::NotRunning);
         }
         self.send
             .send(Command::Turn(text, options))
-            .map_err(|_| AgentError::NotRunning)
+            .map_err(|_| AgentError::NotRunning)?;
+        control.turns += 1;
+        Ok(())
     }
 }
 
 impl Live for DeepSeekLive {
+    fn has_active_work(&self) -> bool {
+        let control = self.control.lock().unwrap();
+        !control.stopped && control.turns != 0
+    }
+
     fn native_session_id(&self) -> Option<String> {
         Some(self.id.clone())
     }
@@ -281,7 +291,9 @@ impl Live for DeepSeekLive {
         }
         self.send
             .send(Command::Turn(text.into(), TurnOptions::default()))
-            .map_err(|_| AgentError::NotRunning)
+            .map_err(|_| AgentError::NotRunning)?;
+        control.turns += 1;
+        Ok(())
     }
 
     fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
@@ -436,6 +448,7 @@ impl Worker {
                 events: self.events.clone(),
             };
             self.run_turn(&turn, text, options);
+            self.control.lock().unwrap().turns -= 1;
         }
         self.emit(AgentEvent::Exited { code: Some(0) });
     }

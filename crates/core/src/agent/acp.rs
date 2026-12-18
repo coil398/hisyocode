@@ -450,6 +450,12 @@ struct AcpLive {
 }
 
 impl Live for AcpLive {
+    fn has_active_work(&self) -> bool {
+        let connection = self.connection();
+        let state = lock(&connection.state);
+        state.turn.is_some() || !state.pending.is_empty()
+    }
+
     fn process_ids(&self) -> Option<(u32, Option<u32>)> {
         Some(self.connection().rpc.process_ids())
     }

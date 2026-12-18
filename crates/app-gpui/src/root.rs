@@ -36,7 +36,7 @@ use crate::keys;
 use crate::live::{AgentClient, LivePanel};
 use crate::palette::Palette;
 use hisyocode_core::{i18n::{self, ui_label}, ui_prefs::UiLanguage};
-use crate::remote::{RemoteAgent, RemotePanel};
+use crate::remote::{DesktopBackground, RemoteAgent, RemotePanel};
 use crate::session_list::{self, RowStatus, SessionList};
 use crate::settings::Settings;
 use crate::sidebar::{ARCHIVE_SECTION, DONE_SECTION, Sidebar};
@@ -966,6 +966,8 @@ pub struct RootView {
     pub last_prune: Option<u32>,
     pub last_service: Option<hisyocode_core::resident::Status>,
     desktop_owns_background: bool,
+    desktop_background: Option<DesktopBackground>,
+    desktop_background_check_at: u64,
     pub suggestions: Vec<String>,
     pub expanded_tools: BTreeSet<(u32, usize)>,
     work_logs: BTreeMap<ThreadKey, session_list::WorkLogs>,
@@ -1523,6 +1525,8 @@ impl RootView {
             last_prune: None,
             last_service: None,
             desktop_owns_background: false,
+            desktop_background: Some(DesktopBackground::default()),
+            desktop_background_check_at: 0,
             suggestions: Vec::new(),
             expanded_tools: BTreeSet::new(),
             work_logs: BTreeMap::new(),
@@ -6535,25 +6539,49 @@ impl RootView {
         !self.remote_jobs.is_empty() || !self.remote_send_queues.is_empty()
     }
 
+    fn drive_desktop_background(&mut self, now: u64, cx: &mut Context<Self>) {
+        if !self.desktop_owns_background || now < self.desktop_background_check_at {
+            return;
+        }
+        let Some(mut background) = self.desktop_background.take() else { return };
+        self.desktop_background_check_at = now + 1_000;
+        cx.spawn(async move |this, cx| {
+            let (background, remote) = cx.background_executor().spawn(async move {
+                let remote = background.refresh(&hisyocode_core::sys::home_dir());
+                (background, remote)
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                root.desktop_background = Some(background);
+                if !root.desktop_owns_background {
+                    return;
+                }
+                let remote = match remote {
+                    Ok(Some(remote)) => remote,
+                    Ok(None) => return,
+                    Err(error) => {
+                        hisyocode_core::dlog::err("desktop_background.refresh", &error);
+                        return;
+                    }
+                };
+                if root.remotes.iter().any(|panel| panel.remote == remote) {
+                    return;
+                }
+                root.attach_desktop_background(remote);
+                if root.displayed_key().is_none() && root.pending_deep_link.is_none() {
+                    if let Some(thread) = links::load_background_view(&hisyocode_core::sys::home_dir()) {
+                        let key = ThreadKey(format!("@{}:{thread}", links::BACKGROUND_REMOTE_ID));
+                        root.pending_deep_link = Some((DeepLink::Thread(key), Instant::now() + Duration::from_secs(30)));
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn drive_remotes(&mut self, started: std::time::Instant, cx: &mut Context<Self>) {
         self.drive_remote_job(cx);
         self.drive_remote_sends(cx);
         let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
-        // Discover the independently running server through its local publication.
-        if self.desktop_owns_background
-            && !self.remotes.iter().any(|panel| panel.remote.id == links::BACKGROUND_REMOTE_ID)
-        {
-            if let Ok(Some(remote)) = links::background_remote_at(&hisyocode_core::sys::home_dir()) {
-                self.remotes.push(RemotePanel::new(remote));
-                if self.displayed_key().is_none() && self.pending_deep_link.is_none() {
-                    if let Some(thread) = links::load_background_view(&hisyocode_core::sys::home_dir()) {
-                        let key = ThreadKey(format!("@{}:{thread}", links::BACKGROUND_REMOTE_ID));
-                        self.pending_deep_link = Some((DeepLink::Thread(key), Instant::now() + Duration::from_secs(30)));
-                    }
-                }
-                cx.notify();
-            }
-        }
         let model_remote = self.composer_model_remote_id()
             .or_else(|| self.fanout_model_remote_id()).map(str::to_string);
         let delegate_models: Vec<_> = self.remotes.iter().map(|panel| self.delegate_models_needed(&panel.remote.id)).collect();
@@ -14984,6 +15012,9 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 {
                     let _span = ui_diagnostics::span("refresh.tick.remotes");
+                    root.drive_desktop_background(
+                        cx.background_executor().now().duration_since(started).as_millis() as u64, cx,
+                    );
                     root.drive_remotes(started, cx);
                     root.drive_github_stacks(cx);
                     root.prune_approval_answers();
