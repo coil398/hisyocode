@@ -63,7 +63,7 @@ use super::proc::{ChildProc, ProcLine};
 use super::{
     bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, InputOption, InputQuestion,
     Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, HookStatus, ItemKind, ItemPhase,
-    ITEM_TEXT_MAX_BYTES, Live, ProviderId, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
+    ITEM_TEXT_MAX_BYTES, Live, ProviderId, QuestionAnswer, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
     TurnOutcome,
 };
 use crate::session::{ContextWindow, PermissionMode, ReportedUsage, TokenUsage};
@@ -804,6 +804,13 @@ impl Live for ClaudeLive {
             pending
         };
         write_json(&self.proc, &answers_response(&pending, answers))?;
+        let answers = question_answers(&pending, answers).into_iter().map(|(question, answer)| QuestionAnswer {
+            question: bound(&question, ITEM_TEXT_MAX_BYTES),
+            answer: bound(&answer, ITEM_TEXT_MAX_BYTES),
+        }).collect::<Vec<_>>();
+        if !answers.is_empty() {
+            let _ = self.events.send(AgentEvent::QuestionsAnswered { answers });
+        }
         self.resolved(approval_id, ApprovalDecision::Accept);
         Ok(())
     }
@@ -3089,30 +3096,31 @@ fn ask_user_questions(input: &Value) -> Option<Vec<(String, InputQuestion)>> {
     (!items.is_empty()).then_some(items)
 }
 
+fn question_answers(
+    pending: &PendingApproval,
+    answers: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<(String, String)> {
+    let questions = pending.questions.as_deref().unwrap_or_default();
+    let mut pairs = Vec::new();
+    for (id, values) in answers {
+        let values: Vec<&str> = values.iter().map(|value| value.trim()).filter(|value| !value.is_empty()).collect();
+        if values.is_empty() {
+            continue;
+        }
+        let question = id.parse::<usize>().ok().and_then(|index| questions.get(index))
+            .cloned().unwrap_or_else(|| id.clone());
+        pairs.push((question, values.join(", ")));
+    }
+    pairs
+}
+
 /// Agent SDK の回答形。`updatedInput` は元の入力に `answers`（質問文 → ラベル。複数は ", " でつなぐ）を足したもの。
 fn answers_response(
     pending: &PendingApproval,
     answers: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Value {
-    let questions = pending.questions.as_deref().unwrap_or_default();
-    let mut map = serde_json::Map::new();
-    for (id, values) in answers {
-        let values: Vec<&str> = values
-            .iter()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-            .collect();
-        if values.is_empty() {
-            continue;
-        }
-        let key = id
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| questions.get(index))
-            .cloned()
-            .unwrap_or_else(|| id.clone());
-        map.insert(key, Value::String(values.join(", ")));
-    }
+    let map = question_answers(pending, answers)
+        .into_iter().map(|(question, answer)| (question, Value::String(answer))).collect();
     let mut updated = match &pending.input {
         Value::Object(input) => input.clone(),
         _ => serde_json::Map::new(),
@@ -4444,6 +4452,36 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         let response = answers_response(&pending, &free);
         assert_eq!(response["response"]["response"]["updatedInput"]["answers"],
             json!({"How should I format the output?": "表にして"}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn answering_questions_emits_answers_before_resolving() {
+        let spec = super::super::location::LaunchSpec {
+            program: "cat".into(), args: Vec::new(), cwd: None, env: Vec::new(),
+        };
+        let proc = Arc::new(ChildProc::spawn(&spec).unwrap());
+        let (_, state) = replay("");
+        let (tx, rx) = mpsc::channel();
+        let request = json!({"type": "control_request", "request_id": "ask-1", "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": "toolu-ask",
+            "input": ask_user_question_input(),
+        }});
+        handle_control_request(&request, &proc, &state, &tx);
+        assert!(rx.try_iter().any(|event| matches!(event, AgentEvent::Approval { .. })));
+        let live = ClaudeLive {
+            proc, state, prompt_gate: Mutex::new(()), events: tx, _mcp_config: None,
+        };
+        let answers = BTreeMap::from([
+            ("0".to_string(), vec!["  表にして  ".to_string()]),
+            ("1".to_string(), vec!["Introduction".to_string(), "".to_string(), "Conclusion".to_string()]),
+        ]);
+        live.answer_input("ask-1", &answers).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::QuestionsAnswered { answers: vec![
+            QuestionAnswer { question: "How should I format the output?".into(), answer: "表にして".into() },
+            QuestionAnswer { question: "Which sections should I include?".into(), answer: "Introduction, Conclusion".into() },
+        ] });
+        assert!(matches!(rx.try_recv().unwrap(), AgentEvent::ApprovalResolved { approval_id, .. } if approval_id == "ask-1"));
     }
 
     #[test]

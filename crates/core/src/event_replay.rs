@@ -276,6 +276,7 @@ pub fn next_turn_number(base: &Path, thread_id: &str) -> Result<u32, String> {
         ReportedUsage,
         AutoCompactionStarted,
         AutoCompacted,
+        QuestionsAnswered,
         CacheCompactionStarted,
         ApprovalReview,
         Exited,
@@ -386,6 +387,7 @@ pub fn next_turn_number(base: &Path, thread_id: &str) -> Result<u32, String> {
             | FastTurnKind::ReportedUsage
             | FastTurnKind::AutoCompactionStarted
             | FastTurnKind::AutoCompacted
+            | FastTurnKind::QuestionsAnswered
             | FastTurnKind::CacheCompactionStarted
             | FastTurnKind::ApprovalReview
             | FastTurnKind::Exited => {
@@ -972,7 +974,7 @@ impl ReplayState {
             }
             AgentEvent::Item { turn_id, kind: ItemKind::HookContext { event }, .. } =>
                 self.hook_target(turn_id, event),
-            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::AutoCompacted { .. } | AgentEvent::CacheCompactionStarted => last(),
+            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::AutoCompacted { .. } | AgentEvent::QuestionsAnswered { .. } | AgentEvent::CacheCompactionStarted => last(),
             AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. }
             | AgentEvent::ApprovalReview { turn_id, .. } | AgentEvent::OutputImages { turn_id, .. }
             | AgentEvent::OutputPreviews { turn_id, .. } => {
@@ -1553,11 +1555,13 @@ impl ReplayState {
                     *context = compacted.clone();
                 }
             }
-            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::AutoCompacted { .. } | AgentEvent::CacheCompactionStarted => {
+            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::AutoCompacted { .. } | AgentEvent::QuestionsAnswered { .. } | AgentEvent::CacheCompactionStarted => {
                 let kind = if matches!(ev.event, AgentEvent::CacheCompactionStarted) {
                     *cache_compacting = true;
                     *compacting_since = Some(ev.at_ms);
                     "cache-compact"
+                } else if matches!(ev.event, AgentEvent::QuestionsAnswered { .. }) {
+                    "questions-answered"
                 } else {
                     "auto-compact"
                 };
@@ -1897,6 +1901,9 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
                     crate::usage::format_tokens(*pre), crate::usage::format_tokens(*post)),
                 _ => "自動で圧縮しました".into(),
             },
+        },
+        AgentEvent::QuestionsAnswered { answers } => TurnItem::Notice {
+            text: format!("質問に回答しました{}", answers.iter().map(|answer| format!("\n{}\n→ {}", answer.question, answer.answer)).collect::<String>()),
         },
         AgentEvent::GuardianWarning { message } => TurnItem::Notice { text: message.clone() },
         AgentEvent::CacheCompactionStarted => TurnItem::Notice { text: "送信前に圧縮".into() },
@@ -3480,6 +3487,33 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(notices, ["自動で圧縮しました（367.6k → 26.0kトークン）", "自動で圧縮しました"]);
+    }
+
+    #[test]
+    fn questions_answered_notices_appear_in_the_last_turn() {
+        use crate::agent::QuestionAnswer;
+        let events = [
+            AgentEvent::TurnStarted { turn_id: "first".into() },
+            AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::TurnStarted { turn_id: "second".into() },
+            AgentEvent::QuestionsAnswered { answers: vec![QuestionAnswer {
+                question: "誰に任せますか？".into(), answer: "Codex Astra で代行".into(),
+            }] },
+            AgentEvent::QuestionsAnswered { answers: vec![
+                QuestionAnswer { question: "形式は？".into(), answer: "表".into() },
+                QuestionAnswer { question: "項目は？".into(), answer: "概要, 結論".into() },
+            ] },
+        ].into_iter().enumerate().map(|(index, event)| ev(index as u64 + 1, event)).collect::<Vec<_>>();
+        let session = session_from_events("h-1", None, &events);
+        assert!(session.turns[0].items.iter().all(|item| !matches!(item, TurnItem::Notice { .. })));
+        let notices: Vec<_> = session.turns[1].items.iter().filter_map(|item| match item {
+            TurnItem::Notice { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(notices, [
+            "質問に回答しました\n誰に任せますか？\n→ Codex Astra で代行",
+            "質問に回答しました\n形式は？\n→ 表\n項目は？\n→ 概要, 結論",
+        ]);
     }
 
     #[test]

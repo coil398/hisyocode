@@ -574,6 +574,8 @@ pub enum AgentEvent {
         pre_tokens: Option<u64>,
         post_tokens: Option<u64>,
     },
+    /// 利用者が質問に答えた。質問文と答えの組。
+    QuestionsAnswered { answers: Vec<QuestionAnswer> },
     CacheCompactionStarted,
     RateLimits {
         snapshot: RateLimitSnapshot,
@@ -607,6 +609,12 @@ pub fn bound(text: &str, max_bytes: usize) -> String {
     out.push_str(&text[..end]);
     out.push_str(BOUND_MARKER);
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub question: String,
+    pub answer: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

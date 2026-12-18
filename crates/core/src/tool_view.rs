@@ -226,6 +226,7 @@ fn named_tool(name: &str, arguments: Option<&str>, running: bool) -> Activity {
         return Activity::new(operation, target, running);
     }
     let text = match lower.as_str() {
+        "askuserquestion" => Some(if running { "回答を待っている" } else { "質問した" }.to_owned()),
         "toolsearch" => Some(if running { "ツールを準備中" } else { "ツールを準備" }.to_owned()),
         "grep" | "glob" | "search" | "websearch" | "web_search" =>
             field(&["pattern", "query", "q"]).map(|query| action(format!("\"{}\"", short(query)), " を検索中", " を検索")),
@@ -662,6 +663,7 @@ mod tests {
             ("Grep", r#"{"pattern":"tool_activity","path":"/tmp/src"}"#, "\"tool_activity\" を検索中", "\"tool_activity\" を検索"),
             ("Glob", r#"{"pattern":"**/*.rs"}"#, "\"**/*.rs\" を検索中", "\"**/*.rs\" を検索"),
             ("WebFetch", r#"{"url":"https://example.org/docs?q=hello","prompt":"読む"}"#, "example.org を開いている", "example.org を開いた"),
+            ("AskUserQuestion", r#"{"questions":[{"question":"誰に任せますか？"}]}"#, "回答を待っている", "質問した"),
             ("ToolSearch", r#"{"query":"select:Monitor"}"#, "ツールを準備中", "ツールを準備"),
             ("Monitor", r#"{"description":"テストの完了","command":"R=/home/long; wait"}"#, "テストの完了を待っている", "テストの完了を待った"),
             ("Task", r#"{"description":"ログの確認","prompt":"詳細"}"#, "ログの確認を任せている", "ログの確認を任せた"),
