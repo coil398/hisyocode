@@ -477,6 +477,26 @@ fn thumbnail_height(original: Option<(u32, u32)>, multiple: bool) -> Pixels {
     )
 }
 
+// PNG dimensions are in the first 24 bytes. Read only that much of an
+// embedded source so its row reserves the final height before pixel decoding.
+fn embedded_png_dimensions(source: &ImageSource) -> Option<(u32, u32)> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let ImageSource::Base64(encoded) = source else { return None };
+    if encoded.len() > hisyocode_core::conversation_image::MAX_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let mut header = [0; 24];
+    STANDARD.decode_slice(encoded.as_bytes().get(..32)?, &mut header).ok()?;
+    if !header.starts_with(b"\x89PNG\r\n\x1a\n") || &header[8..16] != b"\0\0\0\x0dIHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+    // Match LoadedImage::dimensions and the pixel decoder's dimension limits.
+    (width > 0 && height > 0 && width <= 8192 && height <= 8192).then_some((width, height))
+}
+
 impl gpui::RenderOnce for Thumbnail {
     fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
         let Self {
@@ -494,7 +514,8 @@ impl gpui::RenderOnce for Thumbnail {
         let original = cx
             .try_global::<Cache>()
             .and_then(|cache| cache.dimensions.get(&request.source_key))
-            .map(|dimensions| dimensions.original);
+            .map(|dimensions| dimensions.original)
+            .or_else(|| embedded_png_dimensions(&request.image.source));
         let height = thumbnail_height(original, multiple);
         if matches!(cached(&request, cx), Some(State::Failed)) {
             let visible_request = request.clone();
@@ -1249,6 +1270,32 @@ fn save_temporary(bytes: &[u8], format: Format) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use gpui::{AppContext, Render, TestAppContext};
+
+    #[test]
+    fn reserves_embedded_png_height_before_decode() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let mut header = *b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\0\0\0\0\0";
+        for (width, height) in [(2040u32, 360u32), (410, 1020)] {
+            header[16..20].copy_from_slice(&width.to_be_bytes());
+            header[20..24].copy_from_slice(&height.to_be_bytes());
+            let source = ImageSource::Base64(STANDARD.encode(header).into());
+            let reserved = embedded_png_dimensions(&source);
+            assert_eq!(reserved, Some((width, height)));
+            for multiple in [false, true] {
+                assert_eq!(thumbnail_height(reserved, multiple), thumbnail_height(Some((width, height)), multiple));
+            }
+        }
+        for (width, height) in [(0u32, 1u32), (1, 0), (8193, 1), (1, u32::MAX)] {
+            header[16..20].copy_from_slice(&width.to_be_bytes());
+            header[20..24].copy_from_slice(&height.to_be_bytes());
+            assert_eq!(embedded_png_dimensions(&ImageSource::Base64(STANDARD.encode(header).into())), None);
+        }
+        header[12] = b'X';
+        assert_eq!(embedded_png_dimensions(&ImageSource::Base64(STANDARD.encode(header).into())), None);
+        assert_eq!(embedded_png_dimensions(&ImageSource::Base64("not a PNG".into())), None);
+        assert_eq!(embedded_png_dimensions(&ImageSource::Reference("file.png".into())), None);
+    }
 
     #[test]
     fn base64_source_key_samples_content_and_is_stable_across_arcs() {

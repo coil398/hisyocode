@@ -1,0 +1,38 @@
+name: Mac local PNG-scroll patch
+on:
+  push:
+    branches: [fix/mac-local-png-scroll-build-1218]
+permissions:
+  contents: read
+jobs:
+  mac-local:
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target/dist
+      - name: Prepare native dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          command -v rsvg-convert || brew install librsvg
+      - name: Run the PNG regression on Mac
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$HOME/.cargo/registry/src=cargo --remap-path-prefix=$HOME/.rustup=rustup --remap-path-prefix=$PWD=hisyocode"
+          cargo test --locked --release --target-dir target/dist -p hisyocode --bin hisyocode reserves_embedded_png_height_before_decode
+      - name: Bundle for local re-signing
+        env:
+          HISYOCODE_CODESIGN_IDENTITY: "-"
+        run: |
+          bash scripts/dist-mac.sh
+          (cd target/dist && shasum -a 256 hisyocode-macos-arm64.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hisyocode-mac-local-arm64
+          path: |
+            target/dist/hisyocode-macos-arm64.zip
+            target/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
