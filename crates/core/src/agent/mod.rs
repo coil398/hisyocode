@@ -570,6 +570,10 @@ pub enum AgentEvent {
         used_percent: f64,
         threshold_percent: u8,
     },
+    AutoCompacted {
+        pre_tokens: Option<u64>,
+        post_tokens: Option<u64>,
+    },
     CacheCompactionStarted,
     RateLimits {
         snapshot: RateLimitSnapshot,

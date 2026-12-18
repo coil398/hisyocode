@@ -271,6 +271,8 @@ struct ClaudeContext {
     auto_compact_off: bool,
     model: String,
     reported_max: Option<u64>,
+    /// 外側の None は未取得、Some(None) は Claude 側で無効。
+    reported_threshold: Option<Option<u64>>,
     used: Option<u64>,
     message_id: Option<String>,
     stream_usage: Option<Value>,
@@ -280,9 +282,13 @@ impl ClaudeContext {
     fn publish(&mut self, used: u64, events: &Sender<AgentEvent>) {
         self.used = Some(used);
         let max = self.reported_max.or_else(|| context_window_max(&self.model));
-        let threshold = (!self.auto_compact_off)
-            .then(|| self.settings.window(&self.model)).flatten()
-            .and_then(|window| claude_threshold(window, max));
+        let threshold = if self.auto_compact_off {
+            None
+        } else {
+            self.reported_threshold.unwrap_or_else(|| {
+                self.settings.window(&self.model).and_then(|window| claude_threshold(window, max))
+            })
+        };
         let _ = events.send(AgentEvent::ContextWindow {
             context: ContextWindow { used, max, auto_compact_threshold: Some(threshold.unwrap_or(0)) },
         });
@@ -1638,6 +1644,13 @@ fn handle_line(
         "result" => {
             if handle_result(value, state, events) {
                 request_usage(proc, state);
+                let n = lock(state).next_control.fetch_add(1, Ordering::Relaxed);
+                let command = json!({
+                    "type": "control_request",
+                    "request_id": format!("{CONTEXT_REQUEST_PREFIX}{n}"),
+                    "request": {"subtype": "get_context_usage"},
+                });
+                let _ = write_json(proc, &command);
             }
         }
         "rate_limit_event" => emit_mapped(with_model_scoped(map_rate_limits(value), state), state, events),
@@ -1658,6 +1671,9 @@ fn handle_line(
                 return;
             }
             if handle_usage_response(value, state, events) {
+                return;
+            }
+            if handle_context_response(value, state, events) {
                 return;
             }
             if let Some(id) = value.pointer("/response/request_id").and_then(Value::as_str) {
@@ -1686,6 +1702,7 @@ fn handle_line(
                                     st.requested_model = Some(model.clone());
                                     st.resolved_model = None;
                                     st.context.model = model;
+                                    st.context.reported_threshold = None;
                                     st.effort = None;
                                     st.ultracode_applied = None;
                                 }
@@ -1985,6 +2002,15 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
         "compact_boundary" => {
             let context = &mut lock(state).context;
             context.stream_usage = None;
+            if value.pointer("/compact_metadata/trigger")
+                .or_else(|| value.pointer("/compactMetadata/trigger"))
+                .and_then(Value::as_str) == Some("auto")
+            {
+                let pre_tokens = value.pointer("/compact_metadata/pre_tokens")
+                    .or_else(|| value.pointer("/compactMetadata/preTokens")).and_then(Value::as_u64);
+                let post_tokens = claude_post_compact_tokens(value);
+                let _ = events.send(AgentEvent::AutoCompacted { pre_tokens, post_tokens });
+            }
             if let Some(used) = claude_post_compact_tokens(value) {
                 context.publish(used, events);
             } else {
@@ -2546,6 +2572,7 @@ fn map_stream_event(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped {
 }
 
 const USAGE_REQUEST_PREFIX: &str = "hisyocode-usage-";
+const CONTEXT_REQUEST_PREFIX: &str = "hisyocode-context-";
 const ACCOUNT_REQUEST_PREFIX: &str = "hisyocode-account-";
 
 /// ターン完了後、最初にプラン名を問い合わせてから使用量を取得する。
@@ -2748,6 +2775,26 @@ fn handle_usage_response(value: &Value, state: &Arc<Mutex<LiveState>>, events: &
     let _ = events.send(AgentEvent::RateLimits {
         snapshot: RateLimitSnapshot { windows, plan },
     });
+    true
+}
+
+fn handle_context_response(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) -> bool {
+    let is_context = value.pointer("/response/request_id").and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with(CONTEXT_REQUEST_PREFIX));
+    if !is_context {
+        return false;
+    }
+    if value.pointer("/response/subtype").and_then(Value::as_str) == Some("success") {
+        let enabled = value.pointer("/response/response/isAutoCompactEnabled").and_then(Value::as_bool);
+        let threshold = value.pointer("/response/response/autoCompactThreshold").and_then(Value::as_u64);
+        if let (Some(enabled), Some(threshold)) = (enabled, threshold) {
+            let context = &mut lock(state).context;
+            context.reported_threshold = Some(enabled.then_some(threshold));
+            if let Some(used) = context.used {
+                context.publish(used, events);
+            }
+        }
+    }
     true
 }
 
@@ -3348,6 +3395,7 @@ fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<Age
                 return;
             }
             handle_usage_response(value, state, events);
+            handle_context_response(value, state, events);
         }
         "control_request" | "keep_alive" => {}
         _ => {
@@ -3767,6 +3815,41 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
             other => panic!("{other:?}"),
         }).collect();
         assert_eq!(thresholds, [Some(117_000), Some(0)]);
+    }
+
+    #[test]
+    fn context_response_updates_the_marker_and_remembers_disabled() {
+        let (events, state) = replay(r#"
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"before","usage":{"input_tokens":120000}}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-context-1","response":{"isAutoCompactEnabled":true,"autoCompactThreshold":367000,"maxTokens":400000}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-context-2","response":{"isAutoCompactEnabled":false,"autoCompactThreshold":367000}}}
+{"type":"control_response","response":{"subtype":"error","request_id":"hisyocode-context-3","response":{"isAutoCompactEnabled":true,"autoCompactThreshold":1}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-context-4","response":{"isAutoCompactEnabled":true}}}
+"#);
+        let contexts: Vec<_> = events.iter().filter_map(|event| match event {
+            AgentEvent::ContextWindow { context } => Some((context.used, context.max, context.auto_compact_threshold)),
+            _ => None,
+        }).collect();
+        assert_eq!(contexts.len(), 3);
+        assert_eq!(contexts[1], (120_000, contexts[0].1, Some(367_000)));
+        assert_eq!(contexts[2], (120_000, contexts[0].1, Some(0)));
+        assert_eq!(lock(&state).context.reported_threshold, Some(None));
+    }
+
+    #[test]
+    fn only_auto_compact_boundaries_emit_auto_compacted() {
+        let (events, _) = replay(r#"
+{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":367572,"post_tokens":25957}}
+{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":100000,"post_tokens":10000}}
+{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto","preTokens":80000,"postTokens":8000}}
+{"type":"system","subtype":"compact_boundary","compact_metadata":{"post_tokens":5000}}
+"#);
+        let compacted: Vec<_> = events.iter().filter_map(|event| match event {
+            AgentEvent::AutoCompacted { pre_tokens, post_tokens } => Some((*pre_tokens, *post_tokens)),
+            _ => None,
+        }).collect();
+        assert_eq!(compacted, [(Some(367_572), Some(25_957)), (Some(80_000), Some(8_000))]);
+        assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::ContextWindow { .. })).count(), 4);
     }
 
     #[test]
@@ -4781,7 +4864,7 @@ for line in sys.stdin:
         recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::TurnCompleted { .. }));
         assert_eq!(live.native_session_id().as_deref(), Some("slow-1"));
         let sent: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize"))).collect();
+            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize" | "get_context_usage"))).collect();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["type"], "user");
         let _ = live.stop();
@@ -4837,7 +4920,7 @@ with open(sys.argv[1], "w") as log:
     for line in sys.stdin:
         message = json.loads(line)
         is_control = message["type"] == "control_request"
-        if is_control and message["request"]["subtype"] in ("get_usage", "initialize"):
+        if is_control and message["request"]["subtype"] in ("get_usage", "initialize", "get_context_usage"):
             continue
         log.write(line)
         log.flush()
@@ -5217,7 +5300,7 @@ with open(sys.argv[1], "w") as log:
             )
         });
         let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize"))).collect();
+            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize" | "get_context_usage"))).collect();
         assert_eq!(wire[2]["request"], json!({"subtype":"set_permission_mode","mode":"acceptEdits"}));
         assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
         assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":true,"autoCompactEnabled":false}}));
@@ -5245,7 +5328,7 @@ with open(sys.argv[1], "w") as log:
                     }
                     value
                 })
-                .filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize"))).collect();
+                .filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize" | "get_context_usage"))).collect();
             if wire.iter().any(|line| *line == user_message("unchanged")) || std::time::Instant::now() >= deadline {
                 break wire;
             }
@@ -5282,7 +5365,7 @@ with open(sys.argv[1], "w") as log:
     for line in sys.stdin:
         message = json.loads(line)
         request = message.get("request", {})
-        if request.get("subtype") not in ("get_usage", "initialize"):
+        if request.get("subtype") not in ("get_usage", "initialize", "get_context_usage"):
             log.write(line)
             log.flush()
         if message["type"] == "control_request":
@@ -5465,7 +5548,7 @@ with open(sys.argv[1], "w") as log:
         elif message["type"] == "control_request":
             request = message["request"]
             subtype = request["subtype"]
-            if subtype in ("get_usage", "initialize"):
+            if subtype in ("get_usage", "initialize", "get_context_usage"):
                 continue
             log.write(json.dumps(request) + "\n")
             log.flush()

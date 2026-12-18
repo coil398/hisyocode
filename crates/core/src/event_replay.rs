@@ -275,6 +275,7 @@ pub fn next_turn_number(base: &Path, thread_id: &str) -> Result<u32, String> {
         OutputImages,
         ReportedUsage,
         AutoCompactionStarted,
+        AutoCompacted,
         CacheCompactionStarted,
         ApprovalReview,
         Exited,
@@ -384,6 +385,7 @@ pub fn next_turn_number(base: &Path, thread_id: &str) -> Result<u32, String> {
             | FastTurnKind::OutputImages
             | FastTurnKind::ReportedUsage
             | FastTurnKind::AutoCompactionStarted
+            | FastTurnKind::AutoCompacted
             | FastTurnKind::CacheCompactionStarted
             | FastTurnKind::ApprovalReview
             | FastTurnKind::Exited => {
@@ -970,7 +972,7 @@ impl ReplayState {
             }
             AgentEvent::Item { turn_id, kind: ItemKind::HookContext { event }, .. } =>
                 self.hook_target(turn_id, event),
-            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::CacheCompactionStarted => last(),
+            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::AutoCompacted { .. } | AgentEvent::CacheCompactionStarted => last(),
             AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. }
             | AgentEvent::ApprovalReview { turn_id, .. } | AgentEvent::OutputImages { turn_id, .. }
             | AgentEvent::OutputPreviews { turn_id, .. } => {
@@ -1551,7 +1553,7 @@ impl ReplayState {
                     *context = compacted.clone();
                 }
             }
-            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::CacheCompactionStarted => {
+            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::AutoCompacted { .. } | AgentEvent::CacheCompactionStarted => {
                 let kind = if matches!(ev.event, AgentEvent::CacheCompactionStarted) {
                     *cache_compacting = true;
                     *compacting_since = Some(ev.at_ms);
@@ -1888,6 +1890,13 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
             TurnItem::HookContext(crate::session::HookContext { event: event.clone(), text: text.clone() }),
         AgentEvent::AutoCompactionStarted { used_percent, threshold_percent } => TurnItem::Notice {
             text: format!("自動圧縮を開始（使用率 {used_percent:.1}%・設定 {threshold_percent}%）"),
+        },
+        AgentEvent::AutoCompacted { pre_tokens, post_tokens } => TurnItem::Notice {
+            text: match (pre_tokens, post_tokens) {
+                (Some(pre), Some(post)) => format!("自動で圧縮しました（{} → {}トークン）",
+                    crate::usage::format_tokens(*pre), crate::usage::format_tokens(*post)),
+                _ => "自動で圧縮しました".into(),
+            },
         },
         AgentEvent::GuardianWarning { message } => TurnItem::Notice { text: message.clone() },
         AgentEvent::CacheCompactionStarted => TurnItem::Notice { text: "送信前に圧縮".into() },
@@ -3453,6 +3462,24 @@ mod tests {
         assert!(!completed.turns[0].status.is_active());
         assert!(completed.turns[0].completed_at.is_some());
         assert_eq!(completed.turns[0].items.first(), turn.items.first());
+    }
+
+    #[test]
+    fn auto_compacted_notices_appear_in_the_last_turn() {
+        let events = [
+            AgentEvent::TurnStarted { turn_id: "first".into() },
+            AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::TurnStarted { turn_id: "second".into() },
+            AgentEvent::AutoCompacted { pre_tokens: Some(367_572), post_tokens: Some(25_957) },
+            AgentEvent::AutoCompacted { pre_tokens: None, post_tokens: Some(8_000) },
+        ].into_iter().enumerate().map(|(index, event)| ev(index as u64 + 1, event)).collect::<Vec<_>>();
+        let session = session_from_events("h-1", None, &events);
+        assert!(session.turns[0].items.iter().all(|item| !matches!(item, TurnItem::Notice { .. })));
+        let notices: Vec<_> = session.turns[1].items.iter().filter_map(|item| match item {
+            TurnItem::Notice { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(notices, ["自動で圧縮しました（367.6k → 26.0kトークン）", "自動で圧縮しました"]);
     }
 
     #[test]
