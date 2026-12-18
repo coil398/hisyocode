@@ -64,6 +64,13 @@ pub(super) struct FreshThread {
     pub(super) worktree_branch: Option<String>,
 }
 
+pub(super) struct FreshFollowup {
+    draft: PromptStash,
+    text: String,
+    images: Vec<PathBuf>,
+    at_ms: u64,
+}
+
 #[derive(Clone)]
 struct FreshLaunchRequest {
     provider: ProviderId,
@@ -2763,6 +2770,15 @@ impl RootView {
         if batch.is_none() {
             self.composer.message()?;
         }
+        if batch.is_none() && self.fresh_reservations.contains_key(&self.selection_revision) {
+            let images = self.composer_images()?;
+            let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
+            let text = if parse_slash(&draft.draft).is_some() { draft.draft.clone() } else { self.composer.prompt_text() };
+            self.composer.take_sent()?;
+            self.fresh_reservations.get_mut(&self.selection_revision).unwrap()
+                .push(FreshFollowup { draft, text, images, at_ms: self.sidebar.now_ms });
+            return Ok(());
+        }
         // 前の送信でスレッドを開始している途中。下書きは残し、エラーにはしない。
         if self.fresh_starting {
             return if batch.is_some() { Err("スレッドの開始中は送信できません".into()) } else { Ok(()) };
@@ -2804,13 +2820,15 @@ impl RootView {
                 None
             };
             let folders = self.checkpoint_folders(None, worktree.as_ref().map_or(&params.cwd, |(project, _, _)| &project.cwd));
-            if background && params.cwd.as_os_str().is_empty() {
-                let id = self.live.supervisor_handle().ok_or("作業場所を作れませんでした")?.reserve_thread_id();
-                params.cwd = hisyocode_core::worktrees::create_scratch(&home.join(".hisyocode"), &id.0)
-                    .map_err(|error| error.to_string())?;
-            }
+            let scratch = (background && params.cwd.as_os_str().is_empty()).then(|| self.live.supervisor_handle());
             self.queue_remote(move || {
                 let started = (|| -> Result<_, String> {
+                    if let Some(supervisor) = scratch {
+                        let id = supervisor.ok_or("作業場所を作れませんでした")?
+                            .reserve_thread_id().map_err(|error| error.to_string())?;
+                        params.cwd = hisyocode_core::worktrees::create_scratch(&home.join(".hisyocode"), &id.0)
+                            .map_err(|error| error.to_string())?;
+                    }
                     let (remote_id, agent, launch_route, publication) = match remote {
                         Some((id, agent, route)) => (id, agent, route, None),
                         None => {
@@ -2907,40 +2925,98 @@ impl RootView {
             None
         };
         let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
-        let id = supervisor.reserve_thread_id();
-        if params.cwd.as_os_str().is_empty() {
-            let base = self.refresh_home().join(".hisyocode");
-            params.cwd = match hisyocode_core::worktrees::create_scratch(&base, &id.0) {
-                Ok(path) => path,
-                Err(error) => {
-                    hisyocode_core::dlog::err("worktrees.scratch", &error.to_string());
-                    return Err("作業場所を作れませんでした".into());
-                }
-            };
-        }
-        let meta = Self::fresh_thread_meta(&id, &provider, &params);
-        let mut preview = hisyocode_core::event_replay::session_from_events(&id.0, Some(&meta), &[]);
-        preview.started_at = Some(self.sidebar.now_ms);
-        let key = ThreadKey::of(&preview);
-        if planning { self.inherit_fresh_plan_mode(&key)?; }
-        self.save_thread_permission(key.clone(), params.permission_mode.clone());
-        if let Some(speed) = params.service_tier { self.save_thread_speed(key.clone(), speed); }
-        if let Some(on) = ultracode {
-            self.save_thread_ultracode(key.clone(), on);
-        }
-        self.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, project: self.new_thread.project.clone(), state: FreshLaunchState::Starting });
-        self.remember_fresh_folder();
-        if batch.is_some() {
-            self.claim_thread_draft();
-        }
+        let home = self.refresh_home();
+        let project = self.new_thread.project.clone();
         let checkpoint_cwd = match &worktree {
             Some(FreshWorktree::Create { project, .. }) => &project.cwd,
             _ => &params.cwd,
         };
         let checkpoint_folders = self.checkpoint_folders(None, checkpoint_cwd);
-        self.finish_fresh_thread();
-        let request = FreshLaunchRequest { provider, params, worktree, checkpoint_folders, started: false };
-        self.submit_local_fresh(key, supervisor, request, text, images, open_new, batch)
+        let selection = self.selection_revision;
+        let draft = batch.is_none().then(|| PromptStash {
+            draft: self.composer.draft.clone(),
+            attachments: self.composer.attachments.clone(),
+        });
+        let ordinary = batch.is_none();
+        if ordinary {
+            self.composer.take_sent()?;
+        }
+        let job = move || -> Result<RemoteCompletion, String> {
+            let reserved = (|| -> Result<ThreadId, String> {
+                let id = supervisor.reserve_thread_id().map_err(|error| error.to_string())?;
+                if params.cwd.as_os_str().is_empty() {
+                    params.cwd = hisyocode_core::worktrees::create_scratch(&home.join(".hisyocode"), &id.0)
+                        .map_err(|error| {
+                            hisyocode_core::dlog::err("worktrees.scratch", &error.to_string());
+                            "作業場所を作れませんでした"
+                        })?;
+                }
+                Ok(id)
+            })();
+            Ok(Box::new(move |root| {
+                let followups = if ordinary {
+                    root.fresh_reservations.remove(&selection).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let select = root.selection_revision == selection;
+                let prepared = reserved.and_then(|id| {
+                    let meta = Self::fresh_thread_meta(&id, &provider, &params);
+                    let mut preview = hisyocode_core::event_replay::session_from_events(&id.0, Some(&meta), &[]);
+                    preview.started_at = Some(root.sidebar.now_ms);
+                    let key = ThreadKey::of(&preview);
+                    if planning { root.inherit_fresh_plan_mode(&key)?; }
+                    Ok((key, preview))
+                });
+                let (key, preview) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        let recovered = draft.into_iter().chain(followups.into_iter().map(|followup| followup.draft))
+                            .reduce(super::pending_prompt::merge_recovered_draft);
+                        if let Some(recovered) = recovered {
+                            root.recover_fresh_draft(recovered);
+                        }
+                        return Err(error);
+                    }
+                };
+                root.save_thread_permission(key.clone(), params.permission_mode.clone());
+                if let Some(speed) = params.service_tier { root.save_thread_speed(key.clone(), speed); }
+                if let Some(on) = ultracode {
+                    root.save_thread_ultracode(key.clone(), on);
+                }
+                root.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, project, state: FreshLaunchState::Starting });
+                if select {
+                    root.remember_fresh_folder();
+                    if ordinary {
+                        root.adopt_thread_draft(key.clone());
+                    } else {
+                        root.claim_thread_draft();
+                    }
+                    root.finish_fresh_thread();
+                }
+                let request = FreshLaunchRequest { provider, params, worktree, checkpoint_folders, started: false };
+                root.submit_local_fresh(key.clone(), supervisor, request, text, images, open_new, batch, draft, select)?;
+                let mut queue_error = None;
+                for followup in followups {
+                    if let Err(error) = root.enqueue_queue_prompt(key.clone(), &followup.text, followup.images, followup.at_ms) {
+                        let current = root.conversation_draft(&key);
+                        root.save_conversation_draft(&key, super::pending_prompt::merge_recovered_draft(followup.draft, current));
+                        queue_error = Some(error);
+                    }
+                }
+                queue_error.map_or(Ok(()), |error| Err(error.into()))
+            }))
+        };
+        if self.desktop_services {
+            if ordinary {
+                self.fresh_reservations.entry(selection).or_default();
+            }
+            self.local_jobs.push(("supervisor.reserve", Box::new(job)));
+            self.wake_send_jobs(Self::drive_local_jobs);
+            Ok(())
+        } else {
+            job()?(self)
+        }
     }
 
     pub(super) fn retry_local_fresh(&mut self, key: ThreadKey, open_new: bool) -> Result<(), String> {
@@ -2961,27 +3037,22 @@ impl RootView {
         let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
         let text = self.composer.prompt_text();
         let images = self.composer_images()?;
-        self.submit_local_fresh(key, supervisor, request, text, images, open_new, None)
+        let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
+        self.composer.take_sent()?;
+        self.submit_local_fresh(key, supervisor, request, text, images, open_new, None, Some(draft), true)
     }
 
     fn submit_local_fresh(
         &mut self, key: ThreadKey, supervisor: hisyocode_core::agent::Supervisor,
         mut request: FreshLaunchRequest, text: String, images: Vec<PathBuf>, open_new: bool,
-        mut batch: Option<DiffPromptBatch>,
+        mut batch: Option<DiffPromptBatch>, draft: Option<PromptStash>, select: bool,
     ) -> Result<(), String> {
-        let draft = if batch.is_none() {
-            let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
-            self.composer.take_sent()?;
-            Some(draft)
-        } else {
-            None
-        };
         let launch = self.fresh_launches.get_mut(&key).unwrap();
         let id = ThreadId(launch.preview.id.0.clone());
         launch.preview.title = hisyocode_core::titles::from_prompt(&text);
         launch.state = FreshLaunchState::Starting;
         self.list.upsert_provisional(&key, launch.preview.clone());
-        self.select_key(&key);
+        if select { self.select_key(&key); }
         if let Some(DiffPromptBatch::Review(batch)) = &mut batch {
             self.carry_diff_review_to_started_thread(batch);
         }
@@ -3101,15 +3172,15 @@ impl RootView {
             && self.fresh_launches.get(key).is_some_and(|launch| matches!(launch.state, FreshLaunchState::Failed { .. }))
     }
 
-    pub(super) fn persist_failed_fresh_switch_anchor(&self, key: &ThreadKey) -> Result<(), String> {
-        let Some(FreshLaunch { preview, state: FreshLaunchState::Failed { error, request, .. }, .. }) =
-            self.fresh_launches.get(key) else { return Ok(()) };
-        let home = self.worktree_home();
+    pub(super) fn failed_fresh_switch_anchor(
+        &self, key: &ThreadKey,
+    ) -> Option<(hisyocode_core::event_replay::ThreadMeta, String)> {
+        let FreshLaunch { preview, state: FreshLaunchState::Failed { error, request, .. }, .. } =
+            self.fresh_launches.get(key)? else { return None };
         let id = ThreadId(preview.id.0.clone());
-        let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
         let mut meta = Self::fresh_thread_meta(&id, &request.provider, &request.params);
         meta.title = preview.title.clone();
-        supervisor.persist_failed_fresh_switch_anchor(&home, &meta, error.clone())
+        Some((meta, error.clone()))
     }
 
     pub(super) fn restore_failed_fresh_draft(&mut self, key: &ThreadKey) {
@@ -5157,6 +5228,16 @@ mod tests {
         assert!(!root.new_thread.open);
     }
 
+    fn complete_fresh_reservation(root: &mut RootView) {
+        assert!(root.fresh_reservations.contains_key(&root.selection_revision));
+        assert!(root.new_thread.open);
+        assert!(root.fresh_launches.values().all(FreshLaunch::sent));
+        let (name, reserve) = root.local_jobs.pop().expect("reservation should be queued");
+        assert_eq!(name, "supervisor.reserve");
+        std::thread::spawn(reserve).join().unwrap().unwrap()(root).unwrap();
+        assert!(root.fresh_reservations.is_empty());
+    }
+
     #[gpui::test]
     fn fresh_launch_keeps_the_selected_permission_while_starting(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::agent::{FakeAdapter, FakeScript};
@@ -5181,6 +5262,7 @@ mod tests {
         });
         view.update(cx, |root, _| {
             root.dispatch("composer.send").unwrap();
+            complete_fresh_reservation(root);
             let key = root.displayed_key().unwrap();
             assert!(matches!(&root.fresh_launches[&key].state, FreshLaunchState::Starting));
             assert_eq!(root.local_jobs.len(), 1);
@@ -5212,6 +5294,7 @@ mod tests {
         });
         view.update(cx, |root, _| {
             root.dispatch("composer.send").unwrap();
+            complete_fresh_reservation(root);
             let key = root.displayed_key().unwrap();
             assert!(matches!(&root.fresh_launches[&key].state, FreshLaunchState::Starting));
             assert_eq!(root.current_permission(), PermissionMode::Auto);
@@ -5288,6 +5371,7 @@ mod tests {
         });
         view.update(cx, |root, _| {
             root.dispatch("composer.send").unwrap();
+            complete_fresh_reservation(root);
             let key = root.displayed_key().unwrap();
             assert!(matches!(&root.fresh_launches[&key].state, FreshLaunchState::Starting));
             root.set_composer_permission(PermissionMode::AutoReview);
@@ -5320,6 +5404,7 @@ mod tests {
         });
         view.update(cx, |root, _| {
             root.dispatch("composer.send").unwrap();
+            complete_fresh_reservation(root);
             let key = root.displayed_key().unwrap();
             let job = root.local_jobs.pop().unwrap().1;
             job().unwrap()(root).unwrap();
@@ -5383,6 +5468,9 @@ mod tests {
         });
         let (key, supervisor, scratch_path) = view.update(cx, |root, cx| {
             root.dispatch("composer.send").unwrap();
+            root.composer.set_draft("続きの質問です");
+            root.dispatch("composer.send").unwrap();
+            complete_fresh_reservation(root);
             let key = root.displayed_key().unwrap();
             assert!(!root.new_thread.open);
             assert!(root.visible_sidebar_keys().contains(&key));
@@ -5423,8 +5511,6 @@ mod tests {
         }));
         let start = view.update(cx, |root, cx| {
             assert_eq!(root.composer.send_mode, "now");
-            root.composer.set_draft("続きの質問です");
-            root.dispatch("composer.send").unwrap();
             assert_eq!(root.queue.list(&key)[0].text, "続きの質問です");
             assert!(root.composer.draft.is_empty());
             root.flush_queue_background(cx);
@@ -5465,6 +5551,7 @@ mod tests {
             assert_eq!(root.fill.prefs.last_folder, None);
             root.composer.set_draft("別の相談");
             root.dispatch("composer.send").unwrap();
+            complete_fresh_reservation(root);
             let path = root.transcript_session().unwrap().cwd.as_ref().unwrap().clone();
             assert!(hisyocode_core::worktrees::is_scratch_path_str(&path.display().to_string()));
             assert_ne!(path, scratch_path);
@@ -5492,6 +5579,7 @@ mod tests {
         });
         view.update(cx, |root, cx| {
             root.dispatch("composer.send").unwrap();
+            complete_fresh_reservation(root);
             let key = root.displayed_key().unwrap();
             root.composer.set_draft("キューで待つ質問");
             root.dispatch("composer.send").unwrap();

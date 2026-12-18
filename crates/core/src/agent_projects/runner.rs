@@ -231,7 +231,7 @@ fn collect_task(
         && task.seen == 0
         && events.is_empty()
         && !task.reported_before_start
-        && task.updated_at < supervisor.created_at_ms()
+        && task.updated_at < supervisor.created_at_ms().map_err(|error| error.to_string())?
         && supervisor.status(thread).is_none()
     {
         task.reported_before_start = true;
@@ -283,7 +283,7 @@ fn collect_task(
                     continue;
                 }
                 let interrupted_before_start =
-                    interrupted && at_ms < supervisor.created_at_ms();
+                    interrupted && at_ms < supervisor.created_at_ms().map_err(|error| error.to_string())?;
                 if (interrupted_before_start || (exited && has_turn)) && !inactive() {
                     return Ok(());
                 }
@@ -360,14 +360,11 @@ fn events_after(
 ) -> Result<Vec<ThreadEvent>, String> {
     let tail = match supervisor.events_since(thread, after_seq) {
         Ok(tail) => {
-            let starts_after_cursor = tail.events.first().map_or_else(
-                || {
-                    supervisor
-                        .last_event_seq(thread)
-                        .is_some_and(|seq| seq <= after_seq)
-                },
-                |event| event.seq == after_seq.saturating_add(1),
-            );
+            let starts_after_cursor = match tail.events.first() {
+                Some(event) => event.seq == after_seq.saturating_add(1),
+                None => supervisor.last_event_seq(thread).map_err(|error| error.to_string())?
+                    .is_some_and(|seq| seq <= after_seq),
+            };
             if !tail.truncated && starts_after_cursor {
                 return Ok(tail.events);
             }
@@ -545,7 +542,7 @@ fn coordinator_ready(supervisor: &Supervisor, thread: &ThreadId) -> bool {
         && supervisor.status(thread) == Some(SessionStatus::Idle)
         && supervisor
             .pending_ids(thread)
-            .is_some_and(|pending| pending.is_empty())
+            .is_ok_and(|pending| pending.is_some_and(|pending| pending.is_empty()))
 }
 
 fn stage_delivery(
@@ -602,7 +599,7 @@ fn stage_delivery(
             }
             reports.push((task.id.clone(), report.seq));
         }
-        let Some(after_seq) = supervisor.last_event_seq(&coordinator) else {
+        let Some(after_seq) = supervisor.last_event_seq(&coordinator).map_err(|error| error.to_string())? else {
             return Ok((None, false));
         };
         let sending = Sending {
@@ -926,7 +923,7 @@ mod tests {
         let board = wait_for_board(home, &project, |board| board.tasks[0].reports.len() == 1);
         let report = &board.tasks[0].reports[0];
         assert_eq!(report.body, "返答");
-        let last = supervisor.last_event_seq(&id).unwrap();
+        let last = supervisor.last_event_seq(&id).unwrap().unwrap();
         assert!(
             events_after(home, &supervisor, &id, last)
                 .unwrap()
@@ -1013,7 +1010,7 @@ mod tests {
             );
             let supervisor = fake(vec![continuation]);
             crate::event_replay::persist_supervised(home.to_owned(), &supervisor);
-            let coordinator_seq = original.last_event_seq(&coordinator).unwrap();
+            let coordinator_seq = original.last_event_seq(&coordinator).unwrap().unwrap();
             supervisor
                 .resume_owned(
                     &ProviderId("fake".into()),
@@ -1022,7 +1019,7 @@ mod tests {
                     coordinator_seq,
                 )
                 .unwrap();
-            let seq = original.last_event_seq(&id).unwrap();
+            let seq = original.last_event_seq(&id).unwrap().unwrap();
             let mut failed_sends = HashSet::new();
             if resume {
                 supervisor
@@ -1162,7 +1159,7 @@ mod tests {
             crate::events::append(home, &ThreadEvent {
                 thread_id: id.clone(),
                 seq: index as u64 + 1,
-                at_ms: supervisor.created_at_ms() - 1,
+                at_ms: supervisor.created_at_ms().unwrap() - 1,
                 event,
             }).unwrap();
         }
@@ -1664,11 +1661,11 @@ mod tests {
             request(home, "今回の仕事", "/finish"),
         )
         .unwrap();
-        let started = fixture.supervisor.created_at_ms();
+        let started = fixture.supervisor.created_at_ms().unwrap();
         tasks::edit_if_changed(home, &fixture.project, |board| {
             for task in &mut board.tasks {
                 task.state = TaskState::Open;
-                task.thread = Some(fixture.supervisor.reserve_thread_id());
+                task.thread = Some(fixture.supervisor.reserve_thread_id().unwrap());
                 task.updated_at = if task.id == old.id {
                     started - 1
                 } else {

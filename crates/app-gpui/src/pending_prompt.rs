@@ -148,7 +148,7 @@ impl RootView {
     }
 }
 
-fn merge_recovered_draft(mut recovered: PromptStash, current: PromptStash) -> PromptStash {
+pub(super) fn merge_recovered_draft(mut recovered: PromptStash, current: PromptStash) -> PromptStash {
     if !current.draft.is_empty() {
         if !recovered.draft.is_empty() {
             recovered.draft.push_str("\n\n");

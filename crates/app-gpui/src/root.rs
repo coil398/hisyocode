@@ -119,7 +119,8 @@ enum LocalSendTarget {
     SwitchProvider {
         anchor: ThreadKey,
         pending: Box<hisyocode_core::provider_switch::PendingSwitch>,
-        handoff_prompt: String,
+        prepare_handoff: Box<dyn FnOnce() -> String + Send>,
+        failed_anchor: Option<(PathBuf, hisyocode_core::event_replay::ThreadMeta, String)>,
         params: Box<StartParams>,
         finished: provider_switch_ui::SwitchAcknowledgements,
     },
@@ -138,8 +139,10 @@ impl LocalSendTarget {
         idle_cutoff_ms: Option<u64>, reason: &str, scheduled: bool,
     ) -> Result<(ThreadId, Option<String>), String> {
         let (thread, home, options, folders) = match self {
-            Self::SwitchProvider { anchor, pending, handoff_prompt, params, finished } =>
-                return provider_switch_ui::send_provider_switch(client, anchor, *pending, &handoff_prompt, *params, finished, text, images, options),
+            Self::SwitchProvider { anchor, pending, prepare_handoff, failed_anchor, params, finished } =>
+                return provider_switch_ui::send_provider_switch(
+                    client, anchor, *pending, &prepare_handoff(), failed_anchor, *params, finished, text, images, options,
+                ),
             Self::Active { thread, home, folders } => (thread, home, options, folders),
             Self::Saved { home, session, permission, folders } => {
                 let result = LivePanel::resume_session_in(client, &home, &session, &options, permission);
@@ -164,6 +167,7 @@ enum QueueDelivery {
     Steered,
     Interrupted,
     Ready,
+    Deferred,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -221,22 +225,18 @@ fn force_queued_prompt(
     supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId, item: &QueueItem,
     action: QueueSendAction,
 ) -> Result<QueueDelivery, String> {
-    use hisyocode_core::agent::AgentError;
-    let ready = || supervisor.status(thread).is_some_and(|status| !queue_thread_busy(status));
-    if ready() {
-        return Ok(QueueDelivery::Ready);
-    }
-    let delivery = match action {
-        QueueSendAction::Steer => {
-            let parts = LivePanel::prompt_parts(&item.text, &item.images);
-            supervisor.steer_prompt(thread, &parts).map(|()| QueueDelivery::Steered)
-        }
-        QueueSendAction::Interrupt => supervisor.interrupt(thread).map(|()| QueueDelivery::Interrupted),
+    use hisyocode_core::agent::{QueuedTurnAction, QueuedTurnOutcome};
+    let action = match action {
+        QueueSendAction::Steer => QueuedTurnAction::SendWhileBusy,
+        QueueSendAction::Interrupt => QueuedTurnAction::Interrupt,
         QueueSendAction::Send | QueueSendAction::Wait => return Ok(QueueDelivery::Ready),
     };
-    match delivery {
-        Err(AgentError::NotRunning) if ready() => Ok(QueueDelivery::Ready),
-        result => result.map_err(|error| error.to_string()),
+    let parts = LivePanel::prompt_parts(&item.text, &item.images);
+    match supervisor.act_on_queued_turn(thread, action, &parts).map_err(|error| error.to_string())? {
+        QueuedTurnOutcome::Idle | QueuedTurnOutcome::Inactive => Ok(QueueDelivery::Ready),
+        QueuedTurnOutcome::Steered => Ok(QueueDelivery::Steered),
+        QueuedTurnOutcome::Interrupted => Ok(QueueDelivery::Interrupted),
+        QueuedTurnOutcome::Deferred | QueuedTurnOutcome::SendWhileBusy => Ok(QueueDelivery::Deferred),
     }
 }
 
@@ -828,6 +828,7 @@ pub struct RootView {
     turn_options: BTreeMap<ThreadKey, TurnOptions>,
     launched_efforts: BTreeMap<String, String>,
     fresh_starting: bool,
+    fresh_reservations: BTreeMap<u64, Vec<composer_controls::FreshFollowup>>,
     fresh_launches: BTreeMap<ThreadKey, FreshLaunch>,
     pub(crate) models: ModelCatalog,
     thread_actions_open: bool,
@@ -1353,6 +1354,7 @@ impl RootView {
             turn_options: BTreeMap::new(),
             launched_efforts: BTreeMap::new(),
             fresh_starting: false,
+            fresh_reservations: BTreeMap::new(),
             fresh_launches: BTreeMap::new(),
             models: ModelCatalog::default(),
             thread_actions_open: false,
@@ -3155,11 +3157,16 @@ impl RootView {
 
     fn provisional_session(&self, meta: &hisyocode_core::event_replay::ThreadMeta) -> Session {
         let id = ThreadId(meta.thread_id.clone());
+        let events = if self.desktop_services { None } else { self.live.events_since(&id, 0).ok() };
+        self.provisional_session_with_events(meta, events.as_ref().map_or(&[], |window| window.events.as_slice()))
+    }
+
+    fn provisional_session_with_events(
+        &self, meta: &hisyocode_core::event_replay::ThreadMeta, events: &[hisyocode_core::agent::ThreadEvent],
+    ) -> Session {
+        let id = ThreadId(meta.thread_id.clone());
         let info = self.live.threads.iter().find(|thread| thread.thread_id == id);
-        let events = self.live.events_since(&id, 0).ok();
-        let mut session = hisyocode_core::event_replay::session_from_events(
-            &id.0, Some(meta), events.as_ref().map_or(&[], |window| window.events.as_slice()),
-        );
+        let mut session = hisyocode_core::event_replay::session_from_events(&id.0, Some(meta), events);
         session.id.0 = id.0;
         if let Some(info) = info {
             session.started_at = Some(info.started_at_ms);
@@ -3169,10 +3176,21 @@ impl RootView {
     }
 
     fn refresh_provisional_owned(&mut self) -> bool {
+        self.apply_provisional_events(&BTreeMap::new())
+    }
+
+    fn apply_provisional_events(&mut self, windows: &BTreeMap<String, hisyocode_core::agent::EventWindow>) -> bool {
         let mut changed = false;
         for meta in self.provisional_owned.values() {
-            let session = self.provisional_session(meta);
+            let window = windows.get(&meta.thread_id);
+            let session = match window {
+                Some(window) => self.provisional_session_with_events(meta, &window.events),
+                None => self.provisional_session(meta),
+            };
             let key = ThreadKey::of(&session);
+            if self.desktop_services && window.is_none() && self.list.index_of(&key).is_some() {
+                continue;
+            }
             if self.fresh_launches.get(&key).is_some_and(|launch| !launch.sent() || !launch.history_ready(&session)) {
                 continue;
             }
@@ -3709,25 +3727,35 @@ impl RootView {
             .unwrap_or_else(Capabilities::none);
         let selected = self.list.selected_session().ok_or("未選択")?;
         // The edit can fall back to an earlier user turn and operates on the full transcript.
-        let session = self.owned_history_for(selected).unwrap_or_else(|| selected.clone());
-        let got = hisyocode_core::edit::from_turn(&session, turn, caps, &provider)?;
-        self.composer.set_draft(got.text);
-        self.focus = Focus::Composer;
-        got.conversation?;
-        self.rollback_local_session(session, provider, Some(got.turn), None, "この発言から巻き戻しました", None, None)
+        let read = self.read_owned_history(selected);
+        self.manual_command("events.edit", move || {
+            let session = read();
+            let got = hisyocode_core::edit::from_turn(&session, turn, caps, &provider)?;
+            Ok((session, got, provider))
+        }, |root, (session, got, provider)| {
+            root.composer.set_draft(got.text);
+            root.focus = Focus::Composer;
+            got.conversation?;
+            root.rollback_local_session(session, provider, Some(got.turn), None, "この発言から巻き戻しました", None, None)
+        })
     }
 
     fn commit_message_draft(&mut self) -> Result<(), String> {
-        let mut source = self.composer.draft.clone();
-        if source.trim().is_empty() {
-            let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
-            let full = self.owned_history_for(session);
-            let session = full.as_ref().unwrap_or(session);
-            let turn = session.turns.last().map_or(0, |turn| turn.index);
-            let (_, text) = hisyocode_core::edit::user_text(session, turn)?;
-            source = text;
+        if !self.composer.draft.trim().is_empty() {
+            return self.set_commit_message_draft(&self.composer.draft.clone());
         }
-        let text = hisyocode_core::generate::commit_message(&source).ok_or_else(|| "空".to_string())?;
+        let session = self.list.selected_session().ok_or("未選択")?;
+        let read = self.read_owned_history(session);
+        self.manual_command("history.commit_message", move || {
+            let session = read();
+            let turn = session.turns.last().map_or(0, |turn| turn.index);
+            let (_, text) = hisyocode_core::edit::user_text(&session, turn)?;
+            Ok(text)
+        }, |root, source| root.set_commit_message_draft(&source))
+    }
+
+    fn set_commit_message_draft(&mut self, source: &str) -> Result<(), String> {
+        let text = hisyocode_core::generate::commit_message(source).ok_or_else(|| "空".to_string())?;
         self.composer.set_draft(text);
         self.focus = Focus::Composer;
         Ok(())
@@ -5509,9 +5537,10 @@ impl RootView {
             Ok(QueueDelivery::Steered) => "steered",
             Ok(QueueDelivery::Interrupted) => "interrupted",
             Ok(QueueDelivery::Ready) => "idle",
+            Ok(QueueDelivery::Deferred) => "waiting",
             Err(_) => "failed",
         });
-        if !matches!(result, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready)) {
+        if !matches!(result, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready | QueueDelivery::Deferred)) {
             if self.queue_send_now_item.get(&item.thread) == Some(&item.id) {
                 self.queue_send_now_item.remove(&item.thread);
             }
@@ -5532,6 +5561,7 @@ impl RootView {
             Ok(QueueDelivery::Interrupted | QueueDelivery::Ready) => {
                 let _ = self.defer_queue_send(&item.id);
             }
+            Ok(QueueDelivery::Deferred) => {}
             Err(error) => {
                 let key = error_key.unwrap_or_else(|| item.thread.clone());
                 self.save_queue_delivery(item, false);
@@ -5564,31 +5594,29 @@ impl RootView {
 
     fn cite_current(&mut self) -> Result<(), String> {
         let selected = self.list.selected_session().ok_or("未選択")?;
-        let full = self.owned_history_for(selected);
-        let session = full.as_ref().unwrap_or(selected);
-        if let Some(hit) = self.find.current() {
-            if let Some(text) = session.turns.iter().find(|turn| turn.index == hit.turn)
-                .and_then(|turn| turn.items.get(hit.item)).and_then(session_list::item_text)
-            {
-                self.composer.cite(&text);
-                self.focus = Focus::Composer;
-                return Ok(());
+        let read = self.read_owned_history(selected);
+        let hit = self.find.current().map(|hit| (hit.turn, hit.item));
+        self.manual_command("history.cite", move || {
+            let session = read();
+            if let Some((index, item)) = hit {
+                if let Some(text) = session.turns.iter().find(|turn| turn.index == index)
+                    .and_then(|turn| turn.items.get(item)).and_then(session_list::item_text)
+                {
+                    return Ok(text);
+                }
             }
-        }
-        let text = session
-            .turns
-            .iter()
-            .rev()
-            .flat_map(|turn| turn.items.iter().rev())
-            .find_map(|item| match item {
-                hisyocode_core::session::TurnItem::UserMessage { text }
-                | hisyocode_core::session::TurnItem::AssistantMessage { text } => Some(text.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| "引用する発言がありません".to_string())?;
-        self.composer.cite(&text);
-        self.focus = Focus::Composer;
-        Ok(())
+            session.turns.iter().rev().flat_map(|turn| turn.items.iter().rev())
+                .find_map(|item| match item {
+                    hisyocode_core::session::TurnItem::UserMessage { text }
+                    | hisyocode_core::session::TurnItem::AssistantMessage { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| "引用する発言がありません".to_string())
+        }, |root, text| {
+            root.composer.cite(&text);
+            root.focus = Focus::Composer;
+            Ok(())
+        })
     }
 
     pub(crate) fn open_new_thread_from_message(&mut self, text: &str) -> Result<(), String> {
@@ -10689,15 +10717,17 @@ impl RootView {
 
     fn prune_storage(&mut self) -> Result<(), String> {
         let supervisor = self.live.supervisor_handle().ok_or("履歴を整理できません")?;
-        let dropped = supervisor.prune_events(
-            &hisyocode_core::sys::home_dir(),
-            self.sidebar.now_ms.max(1),
-            hisyocode_core::events::Retention::default(),
-        )?;
-        self.fill.note(format!("古い記録を消しました: {dropped} 件"));
-        self.last_prune = Some(dropped);
-        self.palette.close();
-        Ok(())
+        let now = self.sidebar.now_ms.max(1);
+        self.manual_command("events.prune", move || {
+            supervisor.prune_events(
+                &hisyocode_core::sys::home_dir(), now, hisyocode_core::events::Retention::default(),
+            )
+        }, |root, dropped| {
+            root.fill.note(format!("古い記録を消しました: {dropped} 件"));
+            root.last_prune = Some(dropped);
+            root.palette.close();
+            Ok(())
+        })
     }
 
 
@@ -20376,6 +20406,7 @@ mod tests {
             inherited.id.0 = "h-inherited".into();
             inherited.parent = Some(child.id.clone());
             let mut root = RootView::with_sessions(vec![child, inherited]);
+            root.live = LivePanel::fake(hisyocode_core::agent::FakeScript::new("child-worktree"));
             root.fill.prefs.thread_info.visible = false;
             root.list.select(0);
             root

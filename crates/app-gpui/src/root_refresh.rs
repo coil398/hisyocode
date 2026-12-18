@@ -425,7 +425,7 @@ struct WindowedHistory {
 struct HistoryStamp {
     log: Option<(u64, std::time::SystemTime, u64)>,
     meta: Option<(u64, std::time::SystemTime, u64)>,
-    pending: Option<BTreeSet<String>>,
+    pending: Result<Option<BTreeSet<String>>, hisyocode_core::agent::AgentError>,
 }
 
 impl HistoryStamp {
@@ -441,7 +441,7 @@ impl HistoryStamp {
         Self {
             log: stamp(hisyocode_core::events::log_path(home, id)),
             meta: stamp(hisyocode_core::event_replay::meta_path(home, id)),
-            pending: supervisor.and_then(|supervisor| supervisor.pending_ids(&ThreadId(id.to_owned()))),
+            pending: supervisor.map_or(Ok(None), |supervisor| supervisor.pending_ids(&ThreadId(id.to_owned()))),
         }
     }
 }
@@ -556,7 +556,7 @@ impl OwnedWatcher {
                         .map(|thread| thread.thread_id.0));
                 }
                 ids.extend(watched.lock().unwrap().entries.iter()
-                    .filter(|(_, entry)| entry.stamp.pending.is_some())
+                    .filter(|(_, entry)| !matches!(entry.stamp.pending, Ok(None)))
                     .map(|(id, _)| id.clone()));
                 ids.into_iter().collect()
             };
@@ -907,11 +907,15 @@ impl RootView {
         }
     }
 
-    pub(super) fn can_reconnect_acp(&self, key: &ThreadKey) -> bool {
+    fn can_request_acp_reconnect(&self, key: &ThreadKey) -> bool {
         (self.list.reconnectable.contains(key) || self.ops.hibernated.contains(key))
             && !self.refresh.reconnecting.contains_key(key)
             && !self.thread_send_pending(key)
             && !threads::is_deleted(self.sidebar.store.threads.get(key))
+    }
+
+    pub(super) fn can_reconnect_acp(&self, key: &ThreadKey) -> bool {
+        self.can_request_acp_reconnect(key)
             && self.list.index_of(key).is_some_and(|index| {
                 self.local_thread_state(self.list.sessions.get(index))
                     .is_none_or(|(_, status)| status.is_exited())
@@ -935,7 +939,7 @@ impl RootView {
     }
 
     fn reconnect_acp(&mut self, key: &ThreadKey, reason: &'static str, cx: &mut Context<Self>) {
-        if !self.can_reconnect_acp(key) {
+        if !self.can_request_acp_reconnect(key) {
             return;
         }
         let (Some(index), Some(supervisor), Some(home)) = (
@@ -943,26 +947,13 @@ impl RootView {
         ) else { return };
         let session = self.list.sessions[index].clone();
         let id = ThreadId(session.id.0.clone());
-        if supervisor.pending_ids(&id).is_some() {
-            return;
-        }
-        self.ops.hibernated.remove(key);
         // アプリを起動し直しても、スレッドに保存した設定で再開する。
         let permission = self.session_permission(&session);
         let options = self.thread_turn_options(key);
         let job = ThreadJob::spawn_notifying("agent.acp.reconnect", self.refresh.agent_job_wakeup(), move || {
             let started = std::time::Instant::now();
             let provider = ProviderId(session_list::runtime_name(&session.agent).into());
-            let previous = supervisor.start_meta(&id);
-            let result = (|| {
-                let (mut params, seq) = hisyocode_core::event_replay::owned_start_params(
-                    &home, &id, &session, permission, &options, true,
-                )?;
-                if let Some((_, previous, _)) = previous {
-                    params.additional_folders = previous.additional_folders;
-                }
-                supervisor.resume_owned(&provider, params, id.clone(), seq).map_err(|error| error.to_string())
-            })();
+            let result = supervisor.reconnect_owned_if_needed(&home, id.clone(), &session, permission, &options);
             hisyocode_core::dlog::kv("agent.resume", &[
                 ("thread", &id.0), ("provider", &provider.0), ("reason", reason),
                 ("result", if result.is_ok() { "connected" } else { "failed" }),
@@ -1067,10 +1058,15 @@ impl RootView {
         }
     }
 
-    /// Explicit commands can read complete history without keeping it in the view.
-    pub(super) fn owned_history_for(&self, session: &Session) -> Option<Session> {
-        let home = self.owned_history_target(session)?;
-        session_list::load_thread(home, &session.id.0, self.live.supervisor_handle().as_ref())
+    /// Prepare a complete history read for a background job.
+    pub(super) fn read_owned_history(
+        &self, session: &Session,
+    ) -> impl FnOnce() -> Session + Send + 'static + use<> {
+        let target = self.owned_history_target(session).map(|home| (home.to_owned(), self.live.supervisor_handle()));
+        let session = session.clone();
+        move || target.and_then(|(home, supervisor)| {
+            session_list::load_thread(&home, &session.id.0, supervisor.as_ref())
+        }).unwrap_or(session)
     }
 
     pub(super) fn owned_history_target(&self, session: &Session) -> Option<&Path> {
@@ -1845,11 +1841,17 @@ impl RootView {
         }
         self.refresh.live_busy = true;
         let poll = self.live.begin_poll();
+        let ids = self.provisional_owned.keys().cloned().collect::<Vec<_>>();
+        let client = self.live.client();
         cx.spawn(async move |this, cx| {
-            let snapshot = cx
-                .background_executor()
-                .spawn(async move { poll.fetch() })
-                .await;
+            let (snapshot, windows) = cx.background_executor().spawn(async move {
+                let snapshot = poll.fetch();
+                let windows = ids.into_iter().filter_map(|id| {
+                    let window = client.events_since(&ThreadId(id.clone()), 0).ok()?;
+                    Some((id, window))
+                }).collect();
+                (snapshot, windows)
+            }).await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.live_busy = false;
                 let before = root.live.pending.clone();
@@ -1868,7 +1870,7 @@ impl RootView {
                     root.live.selected_thread = root.live.threads.iter()
                         .position(|thread| thread.thread_id.0 == session.id.0);
                 }
-                let provisional = root.refresh_provisional_owned();
+                let provisional = root.apply_provisional_events(&windows);
                 let status_changed = root.live.pending != before || root.live.threads != threads;
                 if status_changed {
                     if !root.deferred_pr_actions.is_empty() {
@@ -3035,12 +3037,13 @@ impl RootView {
         }
 
         let selected = self.selected_key();
+        let hibernated = &mut self.ops.hibernated;
         self.refresh.reconnecting.retain(|key, job| {
             let Some(result) = job.poll() else { return true };
-            if selected.as_ref() == Some(key) {
-                if let Err(error) = result {
-                    self.thread_errors.insert(key.clone(), error);
-                }
+            match result {
+                Ok(_) => { hibernated.remove(key); }
+                Err(error) if selected.as_ref() == Some(key) => { self.thread_errors.insert(key.clone(), error); }
+                Err(_) => {}
             }
             changed = true;
             false
@@ -3327,25 +3330,29 @@ impl RootView {
         };
         let force_interrupt = self.queue_interrupt_item.get(key) == Some(&item.id);
 
+        let busy_item = self.next_queued_prompt(key, ThreadState::Busy);
+        if let QueueTarget::Running(thread) = &target {
+            if busy_item.is_none() {
+                return Ok(false);
+            }
+            // This display state is only a scheduling hint. The worker rechecks at delivery.
+            if !force_interrupt && !supervisor.thread_capabilities(thread)
+                .is_some_and(|caps| caps.steer || caps.mid_turn_prompt)
+            {
+                return Ok(false);
+            }
+        }
+
         let (job, pending) = match target {
-            QueueTarget::Running(thread) if force_interrupt || (item.scheduled.is_none() && !queue_mid_turn_prompt(&supervisor, &thread)) => {
-                let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
-                let action = if force_interrupt { QueueSendAction::Interrupt } else { QueueSendAction::for_busy(&supervisor, &thread)? };
-                if action == QueueSendAction::Interrupt && !force_interrupt {
-                    return Ok(false);
-                }
-                let steer = action == QueueSendAction::Steer;
-                let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images, item.front)).flatten();
-                (ThreadJob::spawn_notifying("queue.force", self.refresh.agent_job_wakeup(), move || force_queued_prompt(&supervisor, &thread, &item, action)), pending)
+            QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) if force_interrupt => {
+                let job_item = item.clone();
+                (ThreadJob::spawn_notifying("queue.force", self.refresh.agent_job_wakeup(), move || {
+                    force_queued_prompt(&supervisor, &thread, &job_item, QueueSendAction::Interrupt)
+                }), None)
             }
             target => {
                 let running = matches!(target, QueueTarget::Running(_));
-                let item = if running {
-                    let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
-                    item
-                } else {
-                    item.clone()
-                };
+                let busy_allowed = busy_item.as_ref().is_some_and(|next| next.id == item.id);
                 let scheduled_send = item.scheduled.is_some();
                 let target = switch_target.map_or_else(|| match target {
                     QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) => {
@@ -3372,17 +3379,7 @@ impl RootView {
                                 let provider = ProviderId(session_list::runtime_name(&session.agent).to_owned());
                                 (options.model, *permission) = scheduled_options(&provider);
                             }
-                            LocalSendTarget::Active { thread, .. } => {
-                                let (provider, params, _) = supervisor.start_meta(thread)
-                                    .ok_or("送り先の会話を開けませんでした")?;
-                                let (model, permission) = scheduled_options(&provider);
-                                options.model = model;
-                                if params.permission_mode != permission
-                                    || hisyocode_core::mode_filter::declared_for(provider.as_str()).is_some()
-                                {
-                                    options.permission_mode = Some(permission);
-                                }
-                            }
+                            LocalSendTarget::Active { .. } => {}
                             LocalSendTarget::SwitchProvider { pending, params, .. } => {
                                 let provider = ProviderId(pending.provider.clone());
                                 let (model, permission) = scheduled_options(&provider);
@@ -3397,10 +3394,57 @@ impl RootView {
                     } else {
                         self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
                     };
+                    let execution_thread = session.map(|session| ThreadId(self.active_switch_thread_id(session).to_owned()));
                     let session = session.map(|session| self.active_switch_session(session));
                     let cutoff = if running { None } else { self.cache_compact_cutoff(session, &item.text) };
                     let (text, images) = (item.text.clone(), item.images.clone());
+                    let scheduled = item.scheduled.clone();
                     ThreadJob::spawn_notifying("queue.send", self.refresh.agent_job_wakeup(), move || {
+                        use hisyocode_core::agent::{QueuedTurnAction, QueuedTurnOutcome};
+                        let mut cutoff = cutoff;
+                        if let LocalSendTarget::Active { thread, .. } = &target {
+                            let action = if busy_allowed && !scheduled_send {
+                                QueuedTurnAction::SendWhileBusy
+                            } else {
+                                QueuedTurnAction::Wait
+                            };
+                            let parts = LivePanel::prompt_parts(&text, &images);
+                            match supervisor.act_on_queued_turn(thread, action, &parts).map_err(|error| error.to_string())? {
+                                QueuedTurnOutcome::Idle => {}
+                                QueuedTurnOutcome::SendWhileBusy => { cutoff = None; }
+                                QueuedTurnOutcome::Steered => return Ok(QueueDelivery::Steered),
+                                QueuedTurnOutcome::Deferred | QueuedTurnOutcome::Inactive => {
+                                    return Ok(QueueDelivery::Deferred);
+                                }
+                                QueuedTurnOutcome::Interrupted => unreachable!("queue delivery did not request interruption"),
+                            }
+                            if let Some(scheduled) = scheduled {
+                                let (provider, params, _) = supervisor.start_meta(thread)
+                                    .ok_or("送り先の会話を開けませんでした")?;
+                                let (model, permission) = schedule_ui::schedule_options(
+                                    scheduled.provider.as_ref(), &provider, scheduled.model, scheduled.permission,
+                                );
+                                options.model = model;
+                                if params.permission_mode != permission
+                                    || hisyocode_core::mode_filter::declared_for(provider.as_str()).is_some()
+                                {
+                                    options.permission_mode = Some(permission);
+                                }
+                            }
+                        } else if let Some(thread) = execution_thread {
+                            let state = supervisor.act_on_queued_turn(&thread, QueuedTurnAction::Wait, &[])
+                                .map_err(|error| error.to_string())?;
+                            let ready = match target {
+                                LocalSendTarget::Saved { .. } => state == QueuedTurnOutcome::Inactive,
+                                LocalSendTarget::SwitchProvider { .. } => {
+                                    matches!(state, QueuedTurnOutcome::Idle | QueuedTurnOutcome::Inactive)
+                                }
+                                LocalSendTarget::Active { .. } => unreachable!("active delivery was handled above"),
+                            };
+                            if !ready {
+                                return Ok(QueueDelivery::Deferred);
+                            }
+                        }
                         target.send(client.as_ref(), &text, &images, options, cutoff, "queue_send", scheduled_send)
                             .map(|(_, compact_error)| QueueDelivery::Sent(compact_error))
                     })
@@ -4603,7 +4647,7 @@ mod queue_tests {
                 let _ = events.send(event.event.clone());
             }
         }));
-        let hibernated = supervisor.hibernate_idle(u64::MAX, 1, &[]);
+        let hibernated = supervisor.hibernate_idle(u64::MAX, 1, &[]).unwrap();
         assert_eq!(hibernated, [thread.clone()]);
         expect_event(&stopped, |event| matches!(event, AgentEvent::Exited { .. }));
         supervisor.unsubscribe(subscription);

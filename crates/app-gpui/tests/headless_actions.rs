@@ -540,6 +540,7 @@ fn schedule_issues_and_probe(cx: &mut TestAppContext) {
     std::fs::create_dir_all(&folder).unwrap();
     let (view, cx) = cx.add_window_view(|_window, _cx| RootView::new());
     view.update(cx, |model, _cx| {
+        model.live = hisyocode::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("schedule_issues_and_probe"));
         model.open_folder_path(&folder).unwrap();
         model.palette.query.clear();
         let err = model.dispatch("issue.create").unwrap_err();
@@ -812,6 +813,7 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
         model.toggle_tool(0, 1);
         assert!(model.expanded_tools.contains(&(0, 1)));
 
+        model.live = hisyocode::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("restores_owned_history_tools_rollback_compact_and_pr_confirm"));
         let err = model.dispatch("thread.rollback").unwrap_err();
         assert!(
             err.contains("会話 ID がありません"),

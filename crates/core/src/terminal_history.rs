@@ -291,7 +291,7 @@ fn read_messages(item: &TerminalConversation) -> Result<Vec<PreviewMessage>, Str
         .ok_or_else(|| "端末の会話を読み込めませんでした".to_owned())
 }
 
-pub fn import_conversation(home: &Path, item: &TerminalConversation) -> Result<String, String> {
+pub(crate) fn import_conversation(home: &Path, item: &TerminalConversation) -> Result<String, String> {
     let _timer = crate::dlog::slow("terminal_history.import");
     let _guard = IMPORT.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(id) =

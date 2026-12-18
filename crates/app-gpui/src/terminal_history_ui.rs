@@ -178,6 +178,7 @@ impl RootView {
             .term_base
             .clone()
             .unwrap_or_else(|| self.refresh_home());
+        let supervisor = self.live.supervisor_handle();
         let Some(dialog) = &mut self.terminal_history else {
             return;
         };
@@ -204,7 +205,8 @@ impl RootView {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        let thread = terminal_history::import_conversation(&home, &item)?;
+                        let thread = supervisor.ok_or("会話を取り込めませんでした")?
+                            .import_terminal_history(&home, &item)?;
                         let events = hisyocode_core::events::load(&home, &thread)
                             .map_err(|error| format!("会話を開けませんでした（{error}）"))?;
                         let meta = event_replay::load_meta(&home, &thread);
@@ -790,6 +792,7 @@ mod tests {
 
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut root = RootView::with_sessions(Vec::new());
+            root.live = crate::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("terminal-history"));
             root.term_base = Some(home.path().to_owned());
             root.open_settings();
             root.open_terminal_history();

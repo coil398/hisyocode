@@ -164,6 +164,16 @@ impl RootView {
                 .background_executor()
                 .spawn(async move { supervisor.hibernate_idle(crate::sidebar::now_ms(), idle_ms, &keep) })
                 .await;
+            let stopped = match stopped {
+                Ok(stopped) => stopped,
+                Err(error) => {
+                    let _ = root.update(cx, |root, cx| {
+                        root.fill.announce_error(&error.to_string());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
             if stopped.is_empty() {
                 return;
             }

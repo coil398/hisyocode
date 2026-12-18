@@ -2626,9 +2626,9 @@ mod tests {
         assert!(!root.hibernate_keep_threads().contains(&parent));
         root.remote_delegations.push(link_for_child(key, parent.clone(), ThreadId("child".into()), Some("peer")));
         let now = crate::sidebar::now_ms() + 60_001;
-        assert!(sup.hibernate_idle(now, 60_000, &root.hibernate_keep_threads()).is_empty());
+        assert!(sup.hibernate_idle(now, 60_000, &root.hibernate_keep_threads()).unwrap().is_empty());
         root.remote_delegations[0].delivered = true;
-        assert_eq!(sup.hibernate_idle(now, 60_000, &root.hibernate_keep_threads()), [parent]);
+        assert_eq!(sup.hibernate_idle(now, 60_000, &root.hibernate_keep_threads()).unwrap(), [parent]);
     }
 
     #[test]

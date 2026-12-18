@@ -9,13 +9,14 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub(super) type SwitchAcknowledgements =
-    Arc<Mutex<BTreeMap<ThreadKey, (PendingSwitch, SwitchSegment)>>>;
+    Arc<Mutex<BTreeMap<ThreadKey, (PendingSwitch, SwitchSegment, Option<String>)>>>;
 
 pub(super) fn send_provider_switch(
     client: &dyn AgentClient,
     anchor: ThreadKey,
     pending: PendingSwitch,
     handoff_prompt: &str,
+    failed_anchor: Option<(PathBuf, hisyocode_core::event_replay::ThreadMeta, String)>,
     params: StartParams,
     finished: SwitchAcknowledgements,
     text: &str,
@@ -56,10 +57,15 @@ pub(super) fn send_provider_switch(
             model,
             started_at: Some(crate::sidebar::now_ms()),
         };
+        let anchor_error = failed_anchor.and_then(|(home, meta, error)| {
+            client.supervisor_handle().ok_or_else(|| "このスレッドはアプリから操作できません".to_owned())
+                .and_then(|supervisor| supervisor.persist_failed_fresh_switch_anchor(&home, &meta, error))
+                .err()
+        });
         finished
             .lock()
             .unwrap()
-            .insert(anchor.clone(), (pending.clone(), segment));
+            .insert(anchor.clone(), (pending.clone(), segment, anchor_error));
         Ok((thread, None))
     });
     hisyocode_core::dlog::kv(
@@ -533,28 +539,39 @@ impl RootView {
             fork_from_native_id: None,
             location,
         };
-        let handoff_prompt = if pending.budget_bytes == 0 {
-            String::new()
-        } else {
+        let budget = pending.budget_bytes;
+        let failed_anchor = self.failed_fresh_switch_anchor(&anchor).map(|(meta, error)| (home.clone(), meta, error));
+        let chain = self.provider_switch.store.chains.get(&anchor).cloned();
+        let snapshots = chain.as_ref().map_or_else(Vec::new, |chain| self.provider_switch_snapshots(chain));
+        let session = session.clone();
+        let supervisor = self.live.supervisor_handle();
+        let prepare_handoff = move || {
+            if budget == 0 {
+                return String::new();
+            }
             let _span = hisyocode_core::dlog::slow("provider_switch.handoff");
-            let chain = self.provider_switch.store.chains.get(&anchor);
-            let snapshots = chain.map_or_else(Vec::new, |chain| self.provider_switch_snapshots(chain));
-            let supervisor = self.live.supervisor_handle();
-            let (latest_session, _) = compose_switch_history(session, chain, &snapshots, |key| {
+            let (latest_session, _) = compose_switch_history(&session, chain.as_ref(), &snapshots, |key| {
                 let (_, id) = key.0.split_once('/')?;
                 let mut loaded = hisyocode_core::event_replay::replay_with_supervisor(&home, id, supervisor.as_ref()).ok()?;
                 loaded.id.0 = id.to_owned();
-                (ThreadKey::of(&loaded) == *key && self.sidebar_session(key).is_none_or(|snapshot| {
+                let snapshot = if ThreadKey::of(&session) == *key {
+                    Some(&session)
+                } else {
+                    chain.as_ref().and_then(|chain| chain.segments.iter().skip(1).zip(&snapshots)
+                        .find_map(|(segment, snapshot)| (&segment.key == key).then_some(snapshot.as_ref())).flatten())
+                };
+                (ThreadKey::of(&loaded) == *key && snapshot.is_none_or(|snapshot| {
                     snapshot.turns.is_empty()
                         || (!loaded.turns.is_empty() && loaded.updated_at >= snapshot.updated_at)
                 })).then_some(loaded)
             });
-            provider_switch::prepare_handoff(&latest_session, pending.budget_bytes).prompt
+            provider_switch::prepare_handoff(&latest_session, budget).prompt
         };
         Ok(LocalSendTarget::SwitchProvider {
             anchor,
             pending: Box::new(pending.clone()),
-            handoff_prompt,
+            prepare_handoff: Box::new(prepare_handoff),
+            failed_anchor,
             params: Box::new(params),
             finished: self.provider_switch.finished.clone(),
         })
@@ -567,12 +584,12 @@ impl RootView {
     }
 
     pub(super) fn finish_provider_switch(&mut self, key: &ThreadKey) -> bool {
-        let Some((pending, segment)) = self.provider_switch.finished.lock().unwrap().remove(key)
+        let Some((pending, segment, anchor_error)) = self.provider_switch.finished.lock().unwrap().remove(key)
         else {
             return false;
         };
         let new_key = segment.key.clone();
-        if let Err(error) = self.persist_failed_fresh_switch_anchor(key) {
+        if let Some(error) = anchor_error {
             hisyocode_core::dlog::err("provider_switch.save_anchor", &error);
             self.last_error = Some(error);
         }
@@ -1460,6 +1477,9 @@ mod provider_switch_tests {
         root.composer.set_draft("最初の質問");
         root.desktop_services = true;
         root.send_composer().unwrap();
+        let (name, reserve) = root.local_jobs.pop().unwrap();
+        assert_eq!(name, "supervisor.reserve");
+        reserve().unwrap()(&mut root).unwrap();
         let key = root.selected_key().unwrap();
         let image = home.path().join("image.png");
         std::fs::write(&image, b"test").unwrap();

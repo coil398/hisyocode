@@ -661,7 +661,10 @@ impl History {
             };
             session.turns.push(turn);
         }
-        finish_status(&self.id, supervisor, &mut session, self.replay.process_started_seq);
+        let live = supervisor.map_or(Ok(None), |supervisor| {
+            supervisor.history_state(&crate::agent::ThreadId(self.id.clone()))
+        });
+        finish_status(live, &mut session, self.replay.process_started_seq);
         Ok((session, turns.len()))
     }
 

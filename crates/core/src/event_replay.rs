@@ -532,7 +532,10 @@ fn finish_replay(
         });
         restore_legacy_codex_location(session, roots);
     }
-    finish_status(thread_id, supervisor, session, process_started_seq);
+    let live = supervisor.map_or(Ok(None), |supervisor| {
+        supervisor.history_state(&crate::agent::ThreadId(thread_id.into()))
+    });
+    finish_status(live, session, process_started_seq);
 }
 
 fn has_user_message(turn: &Turn) -> bool {
@@ -558,9 +561,10 @@ fn legacy_native_prompt<'a>(
 }
 
 fn finish_status(
-    thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, session: &mut Session, process_started_seq: Option<u64>,
+    live: Result<Option<(std::collections::BTreeSet<String>, Option<u64>)>, crate::agent::AgentError>,
+    session: &mut Session, process_started_seq: Option<u64>,
 ) {
-    let live = supervisor.and_then(|supervisor| supervisor.history_state(&crate::agent::ThreadId(thread_id.into())));
+    let Ok(live) = live else { return };
     if let Some((pending, resumed_after)) = live {
         if session.agent == AgentKind::Claude && resumed_after.is_some_and(|seq| process_started_seq.unwrap_or(0) <= seq) {
             // Claude can send Running and startup hooks before publishing Started.
@@ -3557,7 +3561,7 @@ mod tests {
         assert!(!crate::tool_view::compaction_running(done.compacting_since, &done.turns[0], 0));
 
         let mut stopped = session_from_events("h-1", None, &events[..4]);
-        finish_status("h-1", None, &mut stopped, None);
+        finish_status(Ok(None), &mut stopped, None);
         assert_eq!(stopped.compacting_since, None);
     }
 
@@ -3655,6 +3659,14 @@ mod tests {
         let live = session_from_events(id, None, &events);
         assert_eq!(live.turns[0].status, TurnStatus::WaitingApproval);
         assert_eq!(live.pending_approvals.len(), 1);
+
+        let mut unavailable = live.clone();
+        unavailable.compacting_since = Some(events[0].at_ms);
+        let before = unavailable.clone();
+        finish_status(Err(crate::agent::AgentError::SupervisorUnavailable {
+            message: "応答なし".into(),
+        }), &mut unavailable, None);
+        assert_eq!(unavailable, before);
 
         let dead = replay(&base, id).unwrap();
         assert!(dead.pending_approvals.is_empty());

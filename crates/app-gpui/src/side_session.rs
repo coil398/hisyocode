@@ -54,6 +54,7 @@ pub(crate) struct SideSession {
     meta: Option<hisyocode_core::event_replay::ThreadMeta>,
     session: Option<Session>,
     last_seq: u64,
+    history_job: Option<super::refresh::ThreadJob<Option<(u64, Session)>>>,
     sent: Vec<(usize, String)>,
     starting: bool,
     pending_permission: Option<PermissionMode>,
@@ -61,7 +62,7 @@ pub(crate) struct SideSession {
     scroll: gpui::ScrollHandle,
     menu: Option<SideMenu>,
     /// このサイドスレッドへ添え終えた会話。(会話, 終わったターンの発言数)
-    shared: Option<(ThreadKey, usize)>,
+    shared: Arc<std::sync::Mutex<Option<(ThreadKey, usize)>>>,
     shared_diff: Option<(Option<ThreadKey>, u64)>,
     pending_diff: Option<(String, String)>,
     discarded: Arc<AtomicBool>,
@@ -89,12 +90,13 @@ impl SideSession {
         self.meta = None;
         self.session = None;
         self.last_seq = 0;
+        self.history_job = None;
         self.sent.clear();
         self.starting = false;
         self.pending_permission = None;
         self.error = None;
         self.menu = None;
-        self.shared = None;
+        self.shared = Arc::default();
         self.shared_diff = None;
         self.pending_diff = None;
         self.discarded.store(true, Ordering::SeqCst);
@@ -316,18 +318,24 @@ impl RootView {
     }
 
     /// 送る文の頭に添える会話。添えた分は返り値の 2 つ目で覚える。
-    fn side_watch_context(&self) -> Option<(String, (ThreadKey, usize))> {
+    fn side_watch_context(&self) -> Option<impl FnOnce() -> Option<String> + Send + 'static + use<>> {
         if !self.fill.prefs.side.watch { return None; }
         let key = self.side_watched_key()?;
         let summary = self.sidebar_session(&key)?;
-        let full = self.owned_history_for(summary);
-        let session = full.as_ref().unwrap_or(summary);
-        let (messages, settled) = session_messages(session);
-        let already = self.side.shared.as_ref().filter(|(shared, _)| shared == &key).map(|(_, count)| *count);
-        let fresh = &messages[already.unwrap_or(0).min(messages.len())..];
-        if fresh.is_empty() { return None; }
-        let block = context_block(self.presented_title(session), session.cwd.as_deref(), fresh, already.is_some());
-        Some((block, (key, settled)))
+        let read = self.read_owned_history(summary);
+        let title = self.presented_title(summary).to_owned();
+        let shared = Arc::clone(&self.side.shared);
+        Some(move || {
+            let session = read();
+            let (messages, settled) = session_messages(&session);
+            let mut shared = shared.lock().unwrap();
+            let already = shared.as_ref().filter(|(previous, _)| previous == &key).map(|(_, count)| *count);
+            let fresh = &messages[already.unwrap_or(0).min(messages.len())..];
+            if fresh.is_empty() { return None; }
+            *shared = Some((key, settled));
+            drop(shared);
+            Some(context_block(&title, session.cwd.as_deref(), fresh, already.is_some()))
+        })
     }
 
     pub(crate) fn new_side_session(&mut self) {
@@ -654,23 +662,24 @@ impl RootView {
             None
         };
         let attached = self.side.pending_diff.take();
-        let mut text = String::new();
-        if let Some((block, shared)) = self.side_watch_context() {
-            text.push_str(&block);
-            self.side.shared = Some(shared);
-        }
+        let watch_context = self.side_watch_context();
         let watch_diff = self.fill.prefs.side.watch_diff && attached.is_none();
         let cached_diff = watch_diff.then(|| self.working_diff_excerpt()).flatten();
         let diff_project = (watch_diff && cached_diff.is_none()).then(|| self.project_target().ok()).flatten();
         let diff_key = self.displayed_key();
         let prev_shared_diff = self.side.shared_diff.clone();
-        if let Some((title, diff)) = &attached {
-            text.push_str(&diff_context_block(title, diff));
-        }
+        let attached_context = attached.as_ref().map(|(title, diff)| diff_context_block(title, diff));
         let client = self.live.client();
         let send = move |client: &dyn AgentClient, thread: &ThreadId, discarded: &AtomicBool, typed: &str,
                          options: &hisyocode_core::agent::TurnOptions| -> Result<_, String> {
             if discarded.load(Ordering::SeqCst) { return Ok(None); }
+            let mut text = String::new();
+            if let Some(block) = watch_context.and_then(|read| read()) {
+                text.push_str(&block);
+            }
+            if let Some(block) = attached_context {
+                text.push_str(&block);
+            }
             let diff = match (cached_diff, diff_project) {
                 (Some(diff), _) => diff,
                 (None, Some(project)) => project_git::load_side_working_diff(project)
@@ -777,7 +786,7 @@ impl RootView {
 
     fn restore_failed_side_send(&mut self, text: String, diff: Option<(String, String)>, error: String) -> String {
         self.side.sent.retain(|(_, sent)| sent != &text);
-        self.side.shared = None;
+        *self.side.shared.lock().unwrap() = None;
         if self.side.pending_diff.is_none() { self.side.pending_diff = diff; }
         self.restore_side_draft(text);
         let error = format!("サイドセッションに送信できませんでした: {error}");
@@ -799,21 +808,38 @@ impl RootView {
         if !self.side.open {
             return false;
         }
-        let (Some(thread), Some(meta)) = (self.side.thread.as_ref(), self.side.meta.as_ref()) else { return false };
-        let since = self.side.last_seq;
-        let Ok(window) = self.live.events_since(thread, since) else { return false };
-        if window.events.is_empty() && self.side.session.is_some() {
-            return false;
+        if let Some(job) = &self.side.history_job {
+            let Some(result) = job.poll() else { return false };
+            self.side.history_job = None;
+            return result.ok().flatten().is_some_and(|(seq, session)| self.apply_side_history(seq, session));
         }
-        let window = if since == 0 {
-            window
-        } else {
-            let Ok(full) = self.live.events_since(thread, 0) else { return false };
-            full
+        let (Some(thread), Some(meta)) = (self.side.thread.clone(), self.side.meta.clone()) else { return false };
+        let since = self.side.last_seq;
+        let loaded = self.side.session.is_some();
+        let client = self.live.client();
+        let fetch = move || {
+            let window = client.events_since(&thread, since).ok()?;
+            if window.events.is_empty() && loaded {
+                return None;
+            }
+            let window = if since == 0 { window } else { client.events_since(&thread, 0).ok()? };
+            let seq = window.events.last().map_or(0, |event| event.seq);
+            let mut session = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &window.events);
+            session.id.0 = thread.0;
+            Some((seq, session))
         };
-        self.side.last_seq = window.events.last().map_or(0, |event| event.seq);
-        let mut session = hisyocode_core::event_replay::session_from_events(&thread.0, Some(meta), &window.events);
-        session.id.0 = thread.0.clone();
+        if !self.desktop_services {
+            return fetch().is_some_and(|(seq, session)| self.apply_side_history(seq, session));
+        }
+        match super::refresh::ThreadJob::spawn_notifying("side.history", self.refresh.agent_job_wakeup(), move || Ok(fetch())) {
+            Ok(job) => self.side.history_job = Some(job),
+            Err(error) => self.side.error = Some(error),
+        }
+        false
+    }
+
+    fn apply_side_history(&mut self, seq: u64, session: Session) -> bool {
+        self.side.last_seq = seq;
         let user_messages = session.turns.iter().flat_map(|turn| &turn.items)
             .filter(|item| matches!(item, TurnItem::UserMessage { .. })).count();
         self.side.sent.retain(|(baseline, _)| *baseline >= user_messages);
@@ -1400,6 +1426,27 @@ mod tests {
     }
 
     #[test]
+    fn desktop_side_history_is_applied_after_the_background_read() {
+        let mut root = fake_root();
+        root.open_side_session();
+        root.side.draft = "調べて".into();
+        root.send_side_session().unwrap();
+        root.desktop_services = true;
+
+        assert!(!root.drive_side_session());
+        assert!(root.side.history_job.is_some());
+        assert!(root.side.session.is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !root.drive_side_session() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(root.side.session.is_some());
+        assert!(root.side.history_job.is_none());
+    }
+
+    #[test]
     fn side_session_updates_when_the_event_ring_stays_full() {
         use hisyocode_core::agent::{AgentEvent, EVENT_RING, FakeRule, FakeScript, ItemKind, ItemPhase};
 
@@ -1861,12 +1908,12 @@ mod tests {
         assert_eq!(title, Some("会話を参照"));
         assert_eq!(shown, "これあってる？");
 
-        assert!(root.side_watch_context().is_none(), "nothing new to attach");
+        assert!(root.side_watch_context().and_then(|read| read()).is_none(), "nothing new to attach");
 
         let key = root.displayed_key().unwrap();
         let index = root.list.index_of(&key).unwrap();
         root.list.sessions[index].turns[0].items.push(TurnItem::AssistantMessage { text: "再起動も必要です".into() });
-        let (block, _) = root.side_watch_context().expect("new message attached");
+        let block = root.side_watch_context().and_then(|read| read()).expect("new message attached");
         assert!(block.contains("再起動も必要です"), "{block}");
         assert!(!block.contains("port を 8080"), "{block}");
         assert!(block.contains("増えた発言だけ"), "{block}");

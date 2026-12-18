@@ -124,13 +124,13 @@ pub trait AgentClient: Send + Sync {
 
 /// デスクトップと試験で使う、プロセス内の `Supervisor`。
 pub struct LocalAgent {
-    supervisor: Supervisor,
+    supervisor: Option<Supervisor>,
 }
 
 impl LocalAgent {
     pub fn new(adapters: Vec<Arc<dyn Adapter>>) -> Self {
         Self {
-            supervisor: Supervisor::new(adapters),
+            supervisor: Some(Supervisor::new(adapters)),
         }
     }
 
@@ -147,13 +147,13 @@ impl LocalAgent {
             Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
         ];
         adapters.extend(hisyocode_core::agent::acp::AcpAdapter::registered(&hisyocode_core::sys::home_dir()));
-        let this = Self { supervisor: Supervisor::new(adapters) };
-        hisyocode_core::event_replay::persist_supervised(hisyocode_core::sys::home_dir(), &this.supervisor);
-        this
+        let supervisor = Supervisor::new(adapters);
+        hisyocode_core::event_replay::persist_supervised(hisyocode_core::sys::home_dir(), &supervisor);
+        Self { supervisor: Some(supervisor) }
     }
 
-    pub fn empty() -> Self {
-        Self::new(vec![])
+    fn connected(&self) -> Result<&Supervisor, String> {
+        self.supervisor.as_ref().ok_or_else(|| "エージェントに接続していません".into())
     }
 
     pub fn fake(script: FakeScript) -> Self {
@@ -162,9 +162,9 @@ impl LocalAgent {
 }
 
 impl AgentClient for LocalAgent {
-    fn supervisor_handle(&self) -> Option<Supervisor> { Some(self.supervisor.handle()) }
+    fn supervisor_handle(&self) -> Option<Supervisor> { self.supervisor.as_ref().map(Supervisor::handle) }
     fn providers(&self) -> Result<Vec<ProviderInfo>, String> {
-        Ok(self.supervisor.providers())
+        Ok(self.supervisor.as_ref().map_or_else(Vec::new, Supervisor::providers))
     }
 
     fn locations(&self) -> Result<Vec<Location>, String> {
@@ -172,18 +172,18 @@ impl AgentClient for LocalAgent {
     }
 
     fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, String> {
-        self.supervisor.start(provider, params).map_err(|err| err.to_string())
+        self.connected()?.start(provider, params).map_err(|err| err.to_string())
     }
 
     fn delegate(&self, req: hisyocode_core::agent::delegate::DelegateRequest) -> Result<hisyocode_core::agent::delegate::Delegated, String> {
-        hisyocode_core::agent::delegate::delegate(&self.supervisor, req)
+        hisyocode_core::agent::delegate::delegate(self.connected()?, req)
     }
 
     fn send(&self, thread_id: &ThreadId, text: &str) -> Result<(), String> {
         if text.is_empty() {
             return Err("空".into());
         }
-        self.supervisor.send(thread_id, text).map_err(|err| err.to_string())
+        self.connected()?.send(thread_id, text).map_err(|err| err.to_string())
     }
 
     fn send_prompt_with_options(
@@ -192,62 +192,63 @@ impl AgentClient for LocalAgent {
         if parts.is_empty() {
             return Err("空".into());
         }
-        self.supervisor
+        self.connected()?
             .send_prompt_with_options(thread_id, parts, options)
             .map_err(|err| err.to_string())
     }
 
     fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), String> {
-        self.supervisor
+        self.connected()?
             .set_goal(thread_id, objective)
             .map_err(|err| err.to_string())
     }
 
     fn pause_goal(&self, thread_id: &ThreadId) -> Result<(), String> {
-        self.supervisor.pause_goal(thread_id).map_err(|err| err.to_string())
+        self.connected()?.pause_goal(thread_id).map_err(|err| err.to_string())
     }
 
     fn resume_goal(&self, thread_id: &ThreadId) -> Result<(), String> {
-        self.supervisor.resume_goal(thread_id).map_err(|err| err.to_string())
+        self.connected()?.resume_goal(thread_id).map_err(|err| err.to_string())
     }
 
     fn clear_goal(&self, thread_id: &ThreadId) -> Result<(), String> {
-        self.supervisor.clear_goal(thread_id).map_err(|err| err.to_string())
+        self.connected()?.clear_goal(thread_id).map_err(|err| err.to_string())
     }
 
     fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), String> {
-        self.supervisor.set_permission_mode(thread_id, mode).map_err(|err| err.to_string())
+        self.connected()?.set_permission_mode(thread_id, mode).map_err(|err| err.to_string())
     }
 
     fn mcp_status(&self, thread: &ThreadId) -> Result<Vec<McpServerStatus>, String> {
-        self.supervisor.mcp_status(thread).map_err(|err| err.to_string())
+        self.connected()?.mcp_status(thread).map_err(|err| err.to_string())
     }
 
     fn reconnect_mcp(&self, thread: &ThreadId, name: &str) -> Result<(), String> {
-        self.supervisor.reconnect_mcp(thread, name).map_err(|err| err.to_string())
+        self.connected()?.reconnect_mcp(thread, name).map_err(|err| err.to_string())
     }
 
     fn authenticate_mcp(&self, thread: &ThreadId, name: &str) -> Result<Option<String>, String> {
-        self.supervisor.authenticate_mcp(thread, name).map_err(|err| err.to_string())
+        self.connected()?.authenticate_mcp(thread, name).map_err(|err| err.to_string())
     }
 
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String> {
-        self.supervisor.compact(thread_id).map_err(|err| err.to_string())
+        self.connected()?.compact(thread_id).map_err(|err| err.to_string())
     }
 
     fn compact_after_cache_expiry(&self, thread_id: &ThreadId, idle_cutoff_ms: u64) -> Result<Option<u64>, String> {
-        self.supervisor.compact_after_cache_expiry(thread_id, idle_cutoff_ms).map_err(|err| err.to_string())
+        self.connected()?.compact_after_cache_expiry(thread_id, idle_cutoff_ms).map_err(|err| err.to_string())
     }
 
     fn wait_for_cache_compaction(&self, thread: &ThreadId, cursor: u64) -> Result<&'static str, String> {
+        let supervisor = self.connected()?;
         const THREAD_ENDED: &str = "スレッドが終了しました";
-        let generation = self.supervisor.session_generation(thread);
+        let generation = supervisor.session_generation(thread);
         if generation.is_none() {
             return Err(THREAD_ENDED.into());
         }
         let (tx, rx) = mpsc::channel();
         let observed = thread.clone();
-        let subscription = self.supervisor.subscribe(Arc::new(move |event| {
+        let subscription = supervisor.subscribe(Arc::new(move |event| {
             if event.thread_id == observed && event.seq > cursor && matches!(event.event,
                 AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
                 | AgentEvent::Error { .. } | AgentEvent::Exited { .. })
@@ -258,8 +259,8 @@ impl AgentClient for LocalAgent {
         let result = (|| {
             let mut progress = CacheCompactionProgress::new(cursor);
             // Subscribe first to cover events arriving while the initial window is read.
-            let window = self.supervisor.events_for_replay(thread, cursor);
-            if self.supervisor.session_generation(thread) != generation {
+            let window = supervisor.events_for_replay(thread, cursor);
+            if supervisor.session_generation(thread) != generation {
                 return Err(THREAD_ENDED.into());
             }
             let window = window.map_err(|err| err.to_string())?;
@@ -276,7 +277,7 @@ impl AgentClient for LocalAgent {
             loop {
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(event) => {
-                        if self.supervisor.session_generation(thread) != generation {
+                        if supervisor.session_generation(thread) != generation {
                             return Err(THREAD_ENDED.into());
                         }
                         if let Some(result) = progress.observe(event) {
@@ -284,7 +285,7 @@ impl AgentClient for LocalAgent {
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if self.supervisor.session_generation(thread) != generation {
+                        if supervisor.session_generation(thread) != generation {
                             return Err(THREAD_ENDED.into());
                         }
                     }
@@ -294,24 +295,24 @@ impl AgentClient for LocalAgent {
                 }
             }
         })();
-        self.supervisor.unsubscribe(subscription);
+        supervisor.unsubscribe(subscription);
         result
     }
 
     fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String> {
-        self.supervisor
+        self.connected()?
             .revert(thread_id, before_turn_id)
             .map_err(|err| err.to_string())
     }
 
     fn set_name(&self, thread_id: &ThreadId, name: &str) -> Result<(), String> {
-        self.supervisor
+        self.connected()?
             .set_name(thread_id, name)
             .map_err(|err| err.to_string())
     }
 
     fn clear(&self, thread_id: &ThreadId) -> Result<(), String> {
-        self.supervisor.clear(thread_id).map_err(|err| err.to_string())
+        self.connected()?.clear(thread_id).map_err(|err| err.to_string())
     }
 
     fn answer_input(
@@ -320,7 +321,7 @@ impl AgentClient for LocalAgent {
         approval_id: &str,
         answers: &BTreeMap<String, Vec<String>>,
     ) -> Result<(), String> {
-        self.supervisor
+        self.connected()?
             .answer_input(thread_id, approval_id, answers)
             .map_err(|err| err.to_string())
     }
@@ -331,31 +332,31 @@ impl AgentClient for LocalAgent {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), String> {
-        self.supervisor
+        self.connected()?
             .approve(thread_id, approval_id, decision)
             .map_err(|err| err.to_string())
     }
 
     fn stop(&self, thread_id: &ThreadId) -> Result<(), String> {
-        self.supervisor.stop(thread_id).map_err(|err| err.to_string())
+        self.connected()?.stop(thread_id).map_err(|err| err.to_string())
     }
 
     fn interrupt(&self, thread_id: &ThreadId) -> Result<(), String> {
-        self.supervisor
+        self.connected()?
             .interrupt(thread_id)
             .map_err(|err| err.to_string())
     }
 
     fn list(&self) -> Result<Vec<ThreadInfo>, String> {
-        Ok(self.supervisor.list())
+        Ok(self.supervisor.as_ref().map_or_else(Vec::new, Supervisor::list))
     }
 
     fn usage(&self) -> Result<Vec<(ProviderId, Option<String>, UsageState)>, String> {
-        Ok(self.supervisor.usage())
+        Ok(self.supervisor.as_ref().map_or_else(Vec::new, Supervisor::usage))
     }
 
     fn events_since(&self, thread_id: &ThreadId, since: u64) -> Result<EventWindow, String> {
-        self.supervisor
+        self.connected()?
             .events_since(thread_id, since)
             .map_err(|err| err.to_string())
     }
@@ -598,7 +599,7 @@ impl LivePanel {
     }
 
     pub fn empty() -> Self {
-        let mut panel = Self::without_refresh(Box::new(LocalAgent::empty()));
+        let mut panel = Self::without_refresh(Box::new(LocalAgent { supervisor: None }));
         panel.locations.push(Location::Native);
         panel
     }
@@ -751,19 +752,7 @@ impl LivePanel {
         id: ThreadId,
     ) -> Result<(), String> {
         let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
-        if supervisor.start_meta(&id).is_some() {
-            supervisor.clear(&id).map_err(|error| error.to_string())?;
-        } else {
-            if hisyocode_core::event_replay::thread_id_for(home, &id.0).is_none() {
-                return Err("このスレッドはアプリから操作できません".into());
-            }
-            let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
-            let (params, seq, previous) = hisyocode_core::event_replay::owned_restart_params(
-                home, &id, session, permission,
-            )?;
-            supervisor.restart_owned(&provider, params, id, seq, previous.as_deref()).map_err(|error| error.to_string())?;
-        }
-        Ok(())
+        supervisor.restart_session(home, id, session, permission)
     }
 
     pub fn send(&mut self) -> Result<(), String> {
@@ -1601,7 +1590,7 @@ exit 1
         let (calls, _captured) = mpsc::channel();
         let (compacting, started) = mpsc::channel();
         let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls })]);
-        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor }));
+        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor: Some(supervisor) }));
         panel.cwd = temp.path().display().to_string();
         let thread_id = panel.start().unwrap();
         let client = panel.client();
@@ -1627,7 +1616,7 @@ exit 1
         let (calls, _captured) = mpsc::channel();
         let (compacting, started) = mpsc::channel();
         let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls })]);
-        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor }));
+        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor: Some(supervisor) }));
         panel.cwd = temp.path().display().to_string();
         let thread_id = panel.start().unwrap();
         let client = panel.client();

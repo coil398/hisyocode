@@ -56,13 +56,24 @@ struct Server {
 }
 
 impl Server {
-    fn shutdown(mut self) {
+    fn shutdown(mut self) -> Result<(), String> {
         let _span = hisyocode_core::dlog::slow("server.stop");
         self.stop.store(true, Ordering::SeqCst);
         self.serve.stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        if let Some(supervisor) = &self.supervisor {
+            Self::clear_own_mcp(supervisor)?;
+        }
+        Ok(())
+    }
+
+    fn clear_own_mcp(supervisor: &Supervisor) -> Result<(), String> {
+        if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), None) {
+            hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
+        }
+        supervisor.set_mcp_endpoint(None).map_err(|error| error.to_string())
     }
 }
 
@@ -80,6 +91,7 @@ struct StartedServer {
     ips: Vec<String>,
     selected_lan: usize,
     https_auth_origin: Option<String>,
+    mcp_endpoint_error: Option<String>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -125,7 +137,7 @@ enum ServerTransition {
         port: u16,
         result: mpsc::Receiver<Result<StartedServer, String>>,
     },
-    Stopping(mpsc::Receiver<()>),
+    Stopping(mpsc::Receiver<Result<(), String>>),
 }
 
 /// 設定パネル。接続サーバーの実行スレッドを持つ。チケットはデバッグ表示しない。
@@ -659,7 +671,8 @@ impl Settings {
             })();
             hisyocode_core::dlog::ok_err("connection.start", &started);
             if let Err(mpsc::SendError(Ok(started))) = tx.send(started) {
-                started.server.shutdown();
+                let result = started.server.shutdown();
+                hisyocode_core::dlog::ok_err("mcp.own_endpoint.clear", &result);
             }
         }).map_err(|error| error.to_string())?;
         self.error = None;
@@ -736,12 +749,7 @@ impl Settings {
     fn apply_started(&mut self, started: StartedServer) {
         self.listen_retry = None;
         self.mcp.auth.set_https_origin(started.https_auth_origin);
-        if started.server.has_loopback {
-            if let Some(supervisor) = &started.server.supervisor {
-                self.offer_own_mcp(supervisor, started.port);
-            }
-        }
-        self.error = None;
+        self.error = started.mcp_endpoint_error;
         self.listen_error = None;
         self.phone_error = None;
         self.port = Some(started.port);
@@ -844,9 +852,13 @@ impl Settings {
                 true
             }
             Some(ServerTransition::Stopping(result)) => {
-                if matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                    self.server_transition = Some(ServerTransition::Stopping(result));
-                    return false;
+                match result.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => {
+                        self.server_transition = Some(ServerTransition::Stopping(result));
+                        return false;
+                    }
+                    Ok(Err(error)) => self.error = Some(error),
+                    _ => {}
                 }
                 self.finish_stop();
                 true
@@ -897,9 +909,9 @@ impl Settings {
         let auth = self.mcp.auth.clone();
         server.stop.store(true, Ordering::SeqCst);
         std::thread::spawn(move || {
-            server.shutdown();
+            let result = server.shutdown();
             auth.clear_pending();
-            let _ = tx.send(());
+            let _ = tx.send(result);
         });
         self.status = "停止中…".into();
         self.server_transition = Some(ServerTransition::Stopping(result));
@@ -925,8 +937,7 @@ impl Settings {
 
     fn stop_listener(&mut self) {
         self.listen_retry = None;
-        let supervisor = self.server.as_ref().and_then(|server| server.supervisor.as_ref()).map(Supervisor::handle);
-        self.clear_share(supervisor.as_ref());
+        self.clear_share();
         if let Some(ServerTransition::Starting { stop, serve, .. }) = &self.server_transition {
             stop.store(true, Ordering::SeqCst);
             serve.stop();
@@ -943,25 +954,20 @@ impl Settings {
             self.stop_background();
             return Ok(());
         }
-        let server = self.server.take();
-        let supervisor = server.as_ref().and_then(|server| server.supervisor.as_ref()).map(Supervisor::handle);
-        if let Some(server) = server {
-            server.shutdown();
-        }
+        let result = self.server.take().map_or(Ok(()), Server::shutdown);
         self.mcp.auth.clear_pending();
-        self.clear_share(supervisor.as_ref());
+        self.clear_share();
         self.status = "停止中".into();
-        Ok(())
+        result
     }
 
     /// Lets agents started from hisyocode manage hisyocode's threads through its MCP server.
-    fn offer_own_mcp(&mut self, supervisor: &Supervisor, port: u16) {
+    fn offer_own_mcp(auth: &hisyocode_server::mcp_auth::Authorization, supervisor: &Supervisor, port: u16) -> Result<(), String> {
         use hisyocode_core::mcp_selection::Endpoint;
         use hisyocode_server::mcp_auth::Scope;
 
         const NAME: &str = "hisyocode 内のエージェント";
         let now = std::time::SystemTime::now();
-        let auth = &self.mcp.auth;
         for grant in auth.grants(now).unwrap_or_default() {
             if grant.client_name == NAME && !grant.oauth {
                 let _ = auth.revoke(&grant.id);
@@ -979,23 +985,17 @@ impl Settings {
                 if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), Some(&endpoint)) {
                     hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
                 }
-                supervisor.set_mcp_endpoint(Some(endpoint));
+                supervisor.set_mcp_endpoint(Some(endpoint)).map_err(|error| error.to_string())
             }
             Err(error) => {
-                supervisor.set_mcp_endpoint(None);
                 hisyocode_core::dlog::err("mcp.own_endpoint", &format!("{error:?}"));
+                supervisor.set_mcp_endpoint(None).map_err(|error| error.to_string())
             }
         }
     }
 
-    fn clear_share(&mut self, supervisor: Option<&Supervisor>) {
+    fn clear_share(&mut self) {
         self.mcp.auth.set_https_origin(None);
-        if let Some(supervisor) = supervisor {
-            supervisor.set_mcp_endpoint(None);
-        }
-        if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), None) {
-            hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
-        }
         self.mcp.pending = None;
         self.mcp.issued = None;
         self.phone_invite = None;
@@ -1215,13 +1215,14 @@ fn start_server(
     let thread_stop = stop.clone();
     let worker_supervisor = supervisor.handle();
     let (tx, listening) = mpsc::channel::<Result<(std::net::SocketAddr, _, bool), String>>();
+    let server_auth = auth.clone();
     let thread = std::thread::spawn(move || {
         let outcome = launch::run_with_mcp(launch, OsIssuer, move || CoreBackend::with_supervisor(worker_supervisor.handle())
                 .with_phone_sidebar(phone_sidebar.clone())
                 .with_mcp_remotes(Arc::new(crate::remote::RemoteAgent::mcp_call)),
             &thread_stop, &mut std::io::sink(), |server| {
                 let _ = tx.send(Ok((server.local_addr(), server.relay_claimer(), server.has_v4_loopback())));
-            }, auth);
+            }, server_auth);
         if let Err(error) = outcome {
             hisyocode_core::dlog::err("connection.listen", error);
             let message = if error == "bind failed" {
@@ -1236,13 +1237,20 @@ fn start_server(
     });
     match listening.recv_timeout(LISTEN_WAIT) {
         Ok(Ok((addr, codes, loopback))) => {
+            let mcp_endpoint_error = if loopback && !stop.load(Ordering::SeqCst) {
+                let result = Settings::offer_own_mcp(&auth, &supervisor, addr.port());
+                hisyocode_core::dlog::ok_err("mcp.own_endpoint", &result);
+                result.err()
+            } else {
+                None
+            };
             let server = Server {
                 stop, thread: Some(thread), share_codes: Some(codes), serve, https_origin: None,
                 supervisor: Some(supervisor), has_loopback: loopback, late_serve_attempt: None, late_serve_starting: false,
             };
             Ok(StartedServer {
                 server, addr: addr.to_string(), port: addr.port(), ips, selected_lan,
-                https_auth_origin: None,
+                https_auth_origin: None, mcp_endpoint_error,
             })
         }
         Ok(Err(error)) => {
@@ -1251,7 +1259,7 @@ fn start_server(
             Err(error)
         }
         Err(_) => {
-            Server {
+            let _ = Server {
                 stop, thread: Some(thread), share_codes: None, serve, https_origin: None,
                 supervisor: None, has_loopback: false, late_serve_attempt: None, late_serve_starting: false,
             }.shutdown();
@@ -4706,6 +4714,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::new();
+            root.live = crate::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("connection-test"));
             root.settings = Settings::with_pairing_file(temp.path().join("pairing"));
             root.settings.open = true;
             root.settings.select_page(Page::Connection);
@@ -4773,6 +4782,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::new();
+            root.live = crate::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("connection-test"));
             root.settings = Settings::with_pairing_file(temp.path().join("pairing"));
             root.settings.open = true;
             root.settings.select_page(Page::Connection);
@@ -4936,6 +4946,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::new();
+            root.live = crate::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("connection-test"));
             root.settings = Settings::with_pairing_file(temp.path().join("pairing"));
             root.settings.open = true;
             root.settings.select_page(Page::Connection);
@@ -5799,7 +5810,7 @@ mod tests {
             port: 17475,
             ips: Vec::new(),
             selected_lan: 0,
-            https_auth_origin: None,
+            https_auth_origin: None, mcp_endpoint_error: None,
         })).ok().unwrap();
         assert!(settings.poll_server());
         assert!(!settings.is_running());

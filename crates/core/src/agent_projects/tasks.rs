@@ -298,7 +298,7 @@ pub fn reopen_for_send(
         let thread = task.thread.clone().ok_or("まだ始めていません")?;
         let reopened = task.state == TaskState::Closed;
         if reopened {
-            task.seen = match supervisor.last_event_seq(&thread) {
+            task.seen = match supervisor.last_event_seq(&thread).map_err(|error| error.to_string())? {
                 Some(seq) => seq,
                 None => crate::events::load(home, thread.as_str())?.last().map_or(0, |event| event.seq),
             };
@@ -330,7 +330,7 @@ pub fn start(
     project: &UuidString,
     request: StartTask,
 ) -> Result<Task, String> {
-    let thread = supervisor.reserve_thread_id();
+    let thread = supervisor.reserve_thread_id().map_err(|error| error.to_string())?;
     let (task, previous) = edit_with_project(home, project, |config, board| {
         let (mut task, previous) = match request {
             StartTask::New(request) => (request.into_task(), None),

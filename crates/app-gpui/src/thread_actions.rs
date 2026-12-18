@@ -1350,6 +1350,9 @@ mod tests {
         root.desktop_services = true;
         root.composer.set_draft("first");
         root.dispatch("composer.send").unwrap();
+        let (name, reserve) = root.local_jobs.pop().unwrap();
+        assert_eq!(name, "supervisor.reserve");
+        std::thread::spawn(reserve).join().unwrap().unwrap()(&mut root).unwrap();
         let key = root.displayed_key().unwrap();
         let (_, job) = root.local_jobs.pop().unwrap();
         let finish = std::thread::spawn(job).join().unwrap().unwrap();

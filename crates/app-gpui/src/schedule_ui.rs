@@ -1186,42 +1186,58 @@ impl RootView {
         {
             anchor.clone()
         } else {
-            let lookup_id = anchor
-                .as_ref()
+            let lookup_id = anchor.as_ref()
                 .and_then(|key| key.0.split_once('/').map(|(_, id)| id))
-                .unwrap_or(id);
+                .unwrap_or(id).to_owned();
             let supervisor = self.live.supervisor_handle();
             let home = self.schedule_home();
-            let saved = hisyocode_core::events::log_path(&home, lookup_id)
-                .is_ok_and(|path| path.is_file())
-                || hisyocode_core::event_replay::load_meta(&home, lookup_id).is_some();
-            let session = saved
-                .then(|| session_list::load_thread(&home, lookup_id, supervisor.as_ref()))
-                .flatten()
-                .filter(|session| {
-                    anchor
-                        .as_ref()
-                        .is_none_or(|key| *key == ThreadKey::of(session))
-                })
-                .or_else(|| {
-                    let id = ThreadId(lookup_id.to_owned());
-                    let (provider, params, _) = supervisor.as_ref()?.start_meta(&id)?;
-                    Some(
-                        self.provisional_session(&Self::fresh_thread_meta(&id, &provider, &params)),
-                    )
-                });
-            match session {
-                Some(session) => {
-                    let found = ThreadKey::of(&session);
-                    if threads::is_deleted(self.sidebar.store.threads.get(&found))
-                        || anchor.as_ref().is_some_and(|anchor| *anchor != found)
-                    {
-                        return Err("会話を開けませんでした".into());
-                    }
-                    self.list.upsert_provisional(&found, session);
-                    found
+            let waiting_for_list = self.initial_list_pending();
+            if waiting_for_list && self.desktop_services {
+                return Ok(false);
+            }
+            let load = move || {
+                let saved = hisyocode_core::events::log_path(&home, &lookup_id).is_ok_and(|path| path.is_file())
+                    || hisyocode_core::event_replay::load_meta(&home, &lookup_id).is_some();
+                let session = saved.then(|| session_list::load_thread(&home, &lookup_id, supervisor.as_ref()))
+                    .flatten()
+                    .filter(|session| anchor.as_ref().is_none_or(|key| *key == ThreadKey::of(session)))
+                    .or_else(|| {
+                        let id = ThreadId(lookup_id);
+                        let (provider, params, _) = supervisor.as_ref()?.start_meta(&id)?;
+                        let meta = Self::fresh_thread_meta(&id, &provider, &params);
+                        let events = supervisor.as_ref()?.events_since(&id, 0).ok();
+                        let mut session = hisyocode_core::event_replay::session_from_events(
+                            &id.0, Some(&meta), events.as_ref().map_or(&[], |window| window.events.as_slice()),
+                        );
+                        session.id.0 = id.0;
+                        Some(session)
+                    });
+                (session, anchor)
+            };
+            let apply = |root: &mut Self, session: Session, anchor: Option<ThreadKey>| -> Result<ThreadKey, String> {
+                let found = ThreadKey::of(&session);
+                if threads::is_deleted(root.sidebar.store.threads.get(&found))
+                    || anchor.as_ref().is_some_and(|anchor| *anchor != found)
+                {
+                    return Err("会話を開けませんでした".into());
                 }
-                None if self.initial_list_pending() => return Ok(false),
+                root.list.upsert_provisional(&found, session);
+                Ok(found)
+            };
+            if self.desktop_services {
+                self.manual_command("schedule.history", move || {
+                    let (session, anchor) = load();
+                    Ok((session.ok_or("会話を開けませんでした")?, anchor))
+                }, move |root, (session, anchor)| {
+                    let key = apply(root, session, anchor)?;
+                    root.try_schedule_history_thread("", Some(&key)).map(drop)
+                })?;
+                return Ok(true);
+            }
+            let (session, anchor) = load();
+            match session {
+                Some(session) => apply(self, session, anchor)?,
+                None if waiting_for_list => return Ok(false),
                 None => return Err("会話を開けませんでした".into()),
             }
         };

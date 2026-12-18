@@ -871,7 +871,7 @@ fn call_external(
         }
         // 転送先には呼び出し元が届かない。呼び出し元のスレッドがある起動は、前回値を引き継がずこれまでどおり「毎回確認」にする。
         if name == "thread_launch" && args.get("permission_mode").is_none_or(Value::is_null)
-            && caller.and_then(|key| supervisor.thread_for_mcp_caller(key)).is_some()
+            && lookup_caller(supervisor, caller)?.is_some()
         {
             args["permission_mode"] = json!("supervised");
         }
@@ -954,11 +954,11 @@ fn call(
         }
         "thread_launch" => launch(supervisor, home, scope, parse(args)?, caller),
         "thread_set_permission" => {
-            let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
+            let caller_mode = caller_permission(supervisor, home, lookup_caller(supervisor, caller)?)?;
             set_thread_permission(supervisor, home, scope, parse(args)?, caller_mode.as_ref())
         }
         "thread_send" => {
-            let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
+            let caller_mode = caller_permission(supervisor, home, lookup_caller(supervisor, caller)?)?;
             let SendPrompt { thread_id, prompt, from } = parse(args)?;
             let thread_id = ThreadId(thread_id);
             let after = send_to_thread(supervisor, home, scope, &thread_id, &prompt, from.as_deref(), caller_mode.as_ref())?;
@@ -1071,7 +1071,7 @@ fn archive_on_desktop(
     sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
     let key = work_split_parent(supervisor, home, id.to_owned())?;
-    let own_thread = caller.and_then(|key| supervisor.thread_for_mcp_caller(key))
+    let own_thread = lookup_caller(supervisor, caller)?
         .is_some_and(|(thread, _)| thread.0 == id);
     sidebar.ok_or("デスクトップでアーカイブしてください")?.edit_mcp_archive(key, own_thread)?;
     Ok(json!({"ok":true}))
@@ -1088,9 +1088,26 @@ fn session(
     id: &ThreadId,
     info: Option<&ThreadInfo>,
 ) -> Result<ThreadHistory, String> {
+    let (session, events) = session_events(supervisor, home, id, info)?
+        .ok_or("スレッドが見つかりません")?;
+    let mut pending = supervisor.pending_ids(id).map_err(|error| error.to_string())?.unwrap_or_default();
+    let pending = events
+        .into_iter()
+        .rev()
+        .filter_map(|entry| match entry.event {
+            AgentEvent::Approval { request } if pending.remove(&request.id) => Some(request),
+            _ => None,
+        })
+        .collect();
+    Ok(ThreadHistory { session, pending })
+}
+
+fn session_events(
+    supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>,
+) -> Result<Option<(Session, Vec<hisyocode_core::agent::ThreadEvent>)>, String> {
     let live = info.and_then(|info| live_meta(supervisor, info));
     if live.is_none() && !event_replay::list_thread_ids(home).contains(&id.0) {
-        return Err("スレッドが見つかりません".into());
+        return Ok(None);
     }
     let saved_meta = event_replay::load_meta(home, &id.0);
     let mut events = hisyocode_core::events::load(home, &id.0).map_err(str::to_owned)?;
@@ -1105,16 +1122,7 @@ fn session(
     }
     let session =
         event_replay::session_from_events(&id.0, live.as_ref().or(saved_meta.as_ref()), &events);
-    let mut pending = supervisor.pending_ids(id).unwrap_or_default();
-    let pending = events
-        .into_iter()
-        .rev()
-        .filter_map(|entry| match entry.event {
-            AgentEvent::Approval { request } if pending.remove(&request.id) => Some(request),
-            _ => None,
-        })
-        .collect();
-    Ok(ThreadHistory { session, pending })
+    Ok(Some((session, events)))
 }
 
 fn display_status(info: &ThreadInfo) -> SessionStatus {
@@ -1132,8 +1140,7 @@ fn call_project_memory(
     args: Value,
     caller: Option<&str>,
 ) -> Result<Value, String> {
-    let (thread, _) = caller
-        .and_then(|key| supervisor.thread_for_mcp_caller(key))
+    let (thread, _) = lookup_caller(supervisor, caller)?
         .ok_or(PROJECT_MEMORY_CALLER)?;
     let (provider, _, _) = supervisor.start_meta(&thread).ok_or(PROJECT_MEMORY_CALLER)?;
     let source = ThreadKey::for_runtime(provider.as_str(), &thread.0);
@@ -1214,8 +1221,7 @@ fn call_project_task(
     args: Value,
     caller: Option<&str>,
 ) -> Result<Value, String> {
-    let (coordinator, _) = caller
-        .and_then(|key| supervisor.thread_for_mcp_caller(key))
+    let (coordinator, _) = lookup_caller(supervisor, caller)?
         .ok_or(PROJECT_COORDINATOR_CALLER)?;
     let (provider, params, _) = supervisor
         .start_meta(&coordinator)
@@ -1345,7 +1351,7 @@ fn call_project_task(
                 from: None,
                 additional_folders,
             };
-            let mode = caller.and_then(|key| caller_permission(supervisor, home, key));
+            let mode = caller_permission(supervisor, home, lookup_caller(supervisor, caller)?)?;
             let mut launch = resolve_launch(supervisor, home, scope, &launch_args, mode.as_ref(), false)?;
             launch.auto_account = auto_account;
             launch.worktree = start.worktree;
@@ -1363,7 +1369,7 @@ fn call_project_task(
                 prompt: String,
             }
             let Send { id, prompt } = parse(args)?;
-            let mode = caller.and_then(|key| caller_permission(supervisor, home, key));
+            let mode = caller_permission(supervisor, home, lookup_caller(supervisor, caller)?)?;
             let (thread, reopened) = tasks::reopen_for_send(supervisor, home, project_id, &id)?;
             if let Err(error) = send_to_thread(supervisor, home, scope, &thread, &prompt, None, mode.as_ref()) {
                 hisyocode_core::dlog::kv("mcp.project_task_send_failed", &[
@@ -1653,13 +1659,13 @@ fn launch(
     args: Launch,
     caller: Option<&str>,
 ) -> Result<Value, String> {
-    let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
-    let project = caller.and_then(|key| {
-        let (thread, _) = supervisor.thread_for_mcp_caller(key)?;
-        let info = live_thread(supervisor, &thread)?;
+    let caller = lookup_caller(supervisor, caller)?;
+    let project = caller.as_ref().and_then(|(thread, _)| {
+        let info = live_thread(supervisor, thread)?;
         hisyocode_core::agent_projects::launch_for_thread(home, &ThreadKey::of_agent(&info))
     });
-    let has_caller_thread = caller.and_then(|key| supervisor.thread_for_mcp_caller(key)).is_some();
+    let has_caller_thread = caller.is_some();
+    let caller_mode = caller_permission(supervisor, home, caller)?;
     let spec = resolve_launch(supervisor, home, scope, &args, caller_mode.as_ref(), !has_caller_thread)?;
     let prompt = with_sender(args.prompt, args.from.as_deref());
     let id = hisyocode_core::agent::launch::start_thread(
@@ -1814,7 +1820,7 @@ fn send_to_thread(
             .resume_owned(&provider, params, thread_id.clone(), seq)
             .map_err(|e| e.to_string())?;
     } else if let Some((provider, params, _)) = meta {
-        let target_mode = current_permission(supervisor, home, thread_id, info.as_ref())
+        let target_mode = current_permission(supervisor, home, thread_id, info.as_ref())?
             .unwrap_or(params.permission_mode);
         check_send_permission(scope, Some(&target_mode), caller_mode)?;
         if target_mode == PermissionMode::Supervised {
@@ -1840,7 +1846,7 @@ fn send_prompt(
     caller_mode: Option<&PermissionMode>,
 ) -> Result<(), String> {
     let meta = supervisor.start_meta(thread);
-    let target_mode = current_permission(supervisor, home, thread, live_thread(supervisor, thread).as_ref());
+    let target_mode = current_permission(supervisor, home, thread, live_thread(supervisor, thread).as_ref())?;
     if let Some((_, params, _)) = &meta {
         if let Some(mode) = restore_permission_on_send(scope, &params.permission_mode, target_mode.as_ref(), caller_mode) {
             supervisor.set_permission_mode(thread, mode).map_err(|error| error.to_string())?;
@@ -1882,19 +1888,34 @@ fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(
     }
 }
 
-fn caller_permission(supervisor: &Supervisor, home: &Path, key: &str) -> Option<PermissionMode> {
-    let (id, running_mode) = supervisor.thread_for_mcp_caller(key)?;
-    let mode = current_permission(supervisor, home, &id, live_thread(supervisor, &id).as_ref());
-    if mode == Some(PermissionMode::FullAccess) && running_mode != PermissionMode::FullAccess {
-        return None;
-    }
-    mode
+fn lookup_caller(supervisor: &Supervisor, caller: Option<&str>) -> Result<Option<(ThreadId, PermissionMode)>, String> {
+    caller.map_or(Ok(None), |key| supervisor.thread_for_mcp_caller(key))
+        .map_err(|error| error.to_string())
 }
 
-fn current_permission(supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>) -> Option<PermissionMode> {
-    let saved = session(supervisor, home, id, info).ok()
-        .and_then(|history| visible_thread_permission(home, &history.session, Some(id)).ok().flatten());
-    saved.or_else(|| supervisor.start_meta(id).map(|(_, params, _)| params.permission_mode))
+fn caller_permission(
+    supervisor: &Supervisor, home: &Path, caller: Option<(ThreadId, PermissionMode)>,
+) -> Result<Option<PermissionMode>, String> {
+    let Some((id, running_mode)) = caller else { return Ok(None) };
+    let saved = saved_permission(supervisor, home, &id, live_thread(supervisor, &id).as_ref())?;
+    Ok(match saved {
+        Some(PermissionMode::FullAccess) if running_mode != PermissionMode::FullAccess => None,
+        saved => saved.or(Some(running_mode)),
+    })
+}
+
+fn current_permission(
+    supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>,
+) -> Result<Option<PermissionMode>, String> {
+    Ok(saved_permission(supervisor, home, id, info)?
+        .or_else(|| supervisor.start_meta(id).map(|(_, params, _)| params.permission_mode)))
+}
+
+fn saved_permission(
+    supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>,
+) -> Result<Option<PermissionMode>, String> {
+    let Some((session, _)) = session_events(supervisor, home, id, info)? else { return Ok(None) };
+    visible_thread_permission(home, &session, Some(id))
 }
 
 fn visible_thread_permission(

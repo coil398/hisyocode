@@ -403,6 +403,15 @@ impl RootView {
         self.thread_drafts.owner = Some(DraftSlot::Thread(key));
     }
 
+    pub(super) fn recover_fresh_draft(&mut self, draft: PromptStash) {
+        if self.new_thread.open {
+            self.restore_sent_draft(draft);
+        } else {
+            let saved = self.thread_drafts.saved.entry(DraftSlot::Fresh).or_default();
+            *saved = super::pending_prompt::merge_recovered_draft(draft, std::mem::take(saved));
+        }
+    }
+
     /// 送った文が新規スレッドの下書きに残っていたら消す。
     pub(super) fn discard_sent_fresh_draft(&mut self, sent: &PromptStash) {
         if self.thread_drafts.saved.get(&DraftSlot::Fresh) == Some(sent) {

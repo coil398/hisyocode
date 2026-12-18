@@ -170,6 +170,23 @@ impl Drop for Starting<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedTurnAction {
+    Wait,
+    SendWhileBusy,
+    Interrupt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedTurnOutcome {
+    Idle,
+    Inactive,
+    Deferred,
+    SendWhileBusy,
+    Steered,
+    Interrupted,
+}
+
 pub struct Supervisor {
     registered: Vec<Registered>,
     inner: Arc<Mutex<Inner>>,
@@ -239,8 +256,9 @@ impl Supervisor {
         }
     }
 
-    pub(crate) fn created_at_ms(&self) -> Timestamp {
-        self.lock().created_at_ms
+    // This query must use the execution owner's current start time.
+    pub(crate) fn created_at_ms(&self) -> Result<Timestamp, AgentError> {
+        Ok(self.lock().created_at_ms)
     }
 
     pub fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, AgentError> {
@@ -248,8 +266,8 @@ impl Supervisor {
     }
 
     /// Assign a thread ID before the provider is ready to start.
-    pub fn reserve_thread_id(&self) -> ThreadId {
-        next_thread_id(&mut self.lock())
+    pub fn reserve_thread_id(&self) -> Result<ThreadId, AgentError> {
+        Ok(next_thread_id(&mut self.lock()))
     }
 
     pub fn start_reserved(
@@ -329,6 +347,47 @@ impl Supervisor {
         self.resume_owned(&provider, params, thread.clone(), seq).map(drop)
     }
 
+    pub fn reconnect_owned_if_needed(
+        &self, base: &Path, thread: ThreadId, session: &Session, permission: PermissionMode,
+        options: &super::TurnOptions,
+    ) -> Result<ThreadId, String> {
+        let previous = {
+            let guard = self.lock();
+            let record = find(&guard.sessions, &thread);
+            if record.is_some_and(|record| !record.status.is_exited()) {
+                return Ok(thread);
+            }
+            record.map(|record| record.params.additional_folders.clone())
+        };
+        let provider = ProviderId(session.agent.runtime_name().into());
+        let (mut params, seq) = event_replay::owned_start_params(base, &thread, session, permission, options, true)?;
+        if let Some(folders) = previous {
+            params.additional_folders = folders;
+        }
+        self.resume_owned(&provider, params, thread, seq).map_err(|error| error.to_string())
+    }
+
+    pub fn restart_session(
+        &self, base: &Path, thread: ThreadId, session: &Session, permission: PermissionMode,
+    ) -> Result<(), String> {
+        if self.start_meta(&thread).is_some() {
+            return self.clear(&thread).map_err(|error| error.to_string());
+        }
+        if event_replay::thread_id_for(base, &thread.0).is_none() {
+            return Err("このスレッドはアプリから操作できません".into());
+        }
+        let provider = ProviderId(session.agent.runtime_name().into());
+        let (params, seq, previous) = event_replay::owned_restart_params(base, &thread, session, permission)?;
+        self.restart_owned(&provider, params, thread, seq, previous.as_deref())
+            .map(drop).map_err(|error| error.to_string())
+    }
+
+    pub fn import_terminal_history(
+        &self, base: &Path, item: &crate::terminal_history::TerminalConversation,
+    ) -> Result<String, String> {
+        crate::terminal_history::import_conversation(base, item)
+    }
+
     /// A restart opens a fresh provider conversation after stopping the previous one.
     pub fn restart_owned(
         &self, provider: &ProviderId, params: StartParams, thread: ThreadId, seq: u64, previous: Option<&str>,
@@ -371,8 +430,9 @@ impl Supervisor {
         self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), Some((title, history)), false)
     }
 
-    pub fn set_mcp_endpoint(&self, endpoint: Option<crate::mcp_selection::Endpoint>) {
+    pub fn set_mcp_endpoint(&self, endpoint: Option<crate::mcp_selection::Endpoint>) -> Result<(), AgentError> {
         crate::mcp_selection::set_hisyocode_endpoint(endpoint);
+        Ok(())
     }
 
     pub fn persist_failed_fresh_switch_anchor(
@@ -1008,9 +1068,10 @@ impl Supervisor {
         Ok(())
     }
 
-    pub fn thread_for_mcp_caller(&self, key: &str) -> Option<(ThreadId, PermissionMode)> {
-        self.lock().sessions.iter().find(|session| session.mcp_caller == key)
-            .map(|session| (session.thread_id.clone(), session.params.permission_mode.clone()))
+    /// Read the current caller binding and permission together from the execution owner.
+    pub fn thread_for_mcp_caller(&self, key: &str) -> Result<Option<(ThreadId, PermissionMode)>, AgentError> {
+        Ok(self.lock().sessions.iter().find(|session| session.mcp_caller == key)
+            .map(|session| (session.thread_id.clone(), session.params.permission_mode.clone())))
     }
 
     pub fn mcp_caller(&self, thread: &ThreadId) -> Option<String> {
@@ -1130,6 +1191,42 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Decide how a queued prompt may advance using the current execution state.
+    pub fn act_on_queued_turn(
+        &self, thread: &ThreadId, action: QueuedTurnAction, parts: &[super::PromptPart],
+    ) -> Result<QueuedTurnOutcome, AgentError> {
+        use QueuedTurnOutcome as Outcome;
+
+        let is_busy = |status| matches!(status, SessionStatus::Running | SessionStatus::WaitingApproval);
+        let caps = {
+            let guard = self.lock();
+            let Some(session) = find(&guard.sessions, thread).filter(|session| !session.status.is_exited()) else {
+                return Ok(Outcome::Inactive);
+            };
+            if !is_busy(session.status) {
+                return Ok(Outcome::Idle);
+            }
+            self.caps(&session.provider)?
+        };
+        let result = match action {
+            QueuedTurnAction::Wait => return Ok(Outcome::Deferred),
+            QueuedTurnAction::SendWhileBusy if caps.steer => {
+                self.steer_prompt(thread, parts).map(|()| Outcome::Steered)
+            }
+            QueuedTurnAction::SendWhileBusy if caps.mid_turn_prompt => return Ok(Outcome::SendWhileBusy),
+            QueuedTurnAction::SendWhileBusy => return Ok(Outcome::Deferred),
+            QueuedTurnAction::Interrupt => self.interrupt(thread).map(|()| Outcome::Interrupted),
+        };
+        match result {
+            Err(AgentError::NotRunning) => match self.status(thread) {
+                Some(SessionStatus::Idle) => Ok(Outcome::Idle),
+                Some(SessionStatus::Exited { .. }) | None => Ok(Outcome::Inactive),
+                _ => result,
+            },
+            result => result,
+        }
+    }
+
     pub fn steer(&self, thread_id: &ThreadId, text: &str) -> Result<(), AgentError> {
         let (provider, live) = self.running_with_provider(thread_id)?;
         if !self.caps(&provider)?.steer {
@@ -1206,7 +1303,7 @@ impl Supervisor {
 
     /// 待機のまま `idle_ms` 以上動きのないスレッドのプロセスを止め、止めたスレッドを返す。
     /// `keep` のスレッド、承認待ちのあるスレッド、動いている子を持つスレッドは止めない。
-    pub fn hibernate_idle(&self, now_ms: Timestamp, idle_ms: u64, keep: &[ThreadId]) -> Vec<ThreadId> {
+    pub fn hibernate_idle(&self, now_ms: Timestamp, idle_ms: u64, keep: &[ThreadId]) -> Result<Vec<ThreadId>, AgentError> {
         let targets: Vec<(ThreadId, Arc<dyn Live>)> = {
             let guard = self.lock();
             guard.sessions.iter()
@@ -1224,10 +1321,10 @@ impl Supervisor {
                 .map(|session| (session.thread_id.clone(), Arc::clone(&session.live)))
                 .collect()
         };
-        targets.into_iter()
+        Ok(targets.into_iter()
             .filter(|(_, live)| live.stop().is_ok())
             .map(|(thread, _)| thread)
-            .collect()
+            .collect())
     }
 
     pub fn forget(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
@@ -1308,14 +1405,14 @@ impl Supervisor {
         })
     }
 
-    pub fn pending_ids(&self, thread_id: &ThreadId) -> Option<BTreeSet<String>> {
-        self.history_state(thread_id).map(|(pending, _)| pending)
+    pub fn pending_ids(&self, thread_id: &ThreadId) -> Result<Option<BTreeSet<String>>, AgentError> {
+        self.history_state(thread_id).map(|state| state.map(|(pending, _)| pending))
     }
 
-    pub(crate) fn history_state(&self, thread_id: &ThreadId) -> Option<(BTreeSet<String>, Option<u64>)> {
+    pub(crate) fn history_state(&self, thread_id: &ThreadId) -> Result<Option<(BTreeSet<String>, Option<u64>)>, AgentError> {
         let guard = self.lock();
-        find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
-            .map(|session| (session.pending.keys().cloned().collect(), session.resumed_after))
+        Ok(find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
+            .map(|session| (session.pending.keys().cloned().collect(), session.resumed_after)))
     }
 
     pub fn pending_requests(&self, thread_id: &ThreadId) -> Vec<super::ApprovalRequest> {
@@ -1329,8 +1426,9 @@ impl Supervisor {
         find(&self.lock().sessions, thread_id).map(|session| session.status)
     }
 
-    pub(crate) fn last_event_seq(&self, thread_id: &ThreadId) -> Option<u64> {
-        find(&self.lock().sessions, thread_id).map(|session| session.seq)
+    // Execution cursors are queried from the owner, even when a display snapshot is available.
+    pub(crate) fn last_event_seq(&self, thread_id: &ThreadId) -> Result<Option<u64>, AgentError> {
+        Ok(find(&self.lock().sessions, thread_id).map(|session| session.seq))
     }
 
     pub fn session_generation(&self, thread_id: &ThreadId) -> Option<u64> {
@@ -2935,9 +3033,9 @@ mod tests {
         let kept = sup.start(&provider(), params()).unwrap();
         let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Started { .. }));
         let now = now_ms();
-        assert!(sup.hibernate_idle(now, 60_000, &[]).is_empty());
+        assert!(sup.hibernate_idle(now, 60_000, &[]).unwrap().is_empty());
         let later = now + 61_000;
-        assert_eq!(sup.hibernate_idle(later, 60_000, &[kept.clone()]), [idle.clone()]);
+        assert_eq!(sup.hibernate_idle(later, 60_000, &[kept.clone()]).unwrap(), [idle.clone()]);
         let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Exited { .. }));
         assert!(sup.status(&idle).unwrap().is_exited());
         assert!(!sup.status(&kept).unwrap().is_exited());
@@ -3550,6 +3648,88 @@ mod tests {
             FakeOp::Start(Location::Wsl { distro }) if distro == "Ubuntu"
         )));
         sup.shutdown();
+    }
+
+    #[test]
+    fn reconnect_keeps_the_running_session_and_restart_clears_it() {
+        let home = tempfile::tempdir().unwrap();
+        let (fake, sup) = boot(FakeScript::new("native"));
+        let id = sup.start(&provider(), params()).unwrap();
+        let session = event_replay::session_from_events(&id.0, None, &[]);
+
+        assert_eq!(sup.reconnect_owned_if_needed(
+            home.path(), id.clone(), &session, PermissionMode::Supervised, &Default::default(),
+        ).unwrap(), id);
+        assert_eq!(fake.calls(), [FakeOp::Start(Location::Native)]);
+
+        sup.restart_session(home.path(), id.clone(), &session, PermissionMode::Supervised).unwrap();
+        assert_eq!(sup.list()[0].thread_id, id);
+        assert_eq!(fake.calls(), [
+            FakeOp::Start(Location::Native), FakeOp::Stop, FakeOp::Start(Location::Native),
+        ]);
+    }
+
+    #[test]
+    fn reconnect_and_restart_use_the_saved_thread_when_no_session_is_registered() {
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-cold".into());
+        event_replay::save_meta(home.path(), &ThreadMeta {
+            thread_id: id.0.clone(),
+            agent: provider().0,
+            cwd: Some(home.path().display().to_string()),
+            location: Some(Location::Native),
+            title: None,
+            native_session_id: None,
+            model: None,
+            side_session: false,
+            account_profile: None,
+            parent: None,
+        }).unwrap();
+        events::append(home.path(), &ThreadEvent {
+            thread_id: id.clone(), seq: 1, at_ms: 1,
+            event: AgentEvent::Started { native_session_id: "saved".into(), model: "model".into() },
+        }).unwrap();
+        let session = event_replay::replay(home.path(), &id.0).unwrap();
+
+        for resume in [false, true] {
+            let (fake, sup) = boot(FakeScript::new("native"));
+            if resume {
+                assert_eq!(sup.reconnect_owned_if_needed(
+                    home.path(), id.clone(), &session, PermissionMode::Supervised, &Default::default(),
+                ).unwrap(), id);
+            } else {
+                sup.restart_session(home.path(), id.clone(), &session, PermissionMode::Supervised).unwrap();
+            }
+            assert_eq!(fake.calls(), [FakeOp::Start(Location::Native)]);
+            let (_, launched, _) = sup.start_meta(&id).unwrap();
+            assert_eq!(launched.cwd, home.path());
+            assert_eq!(launched.resume_native_id.as_deref(), resume.then_some("saved"));
+        }
+    }
+
+    #[test]
+    fn queued_turn_only_interrupts_on_explicit_request() {
+        for (steer, mid_turn_prompt, expected) in [
+            (false, false, QueuedTurnOutcome::Deferred),
+            (false, true, QueuedTurnOutcome::SendWhileBusy),
+            (true, false, QueuedTurnOutcome::Steered),
+        ] {
+            let mut script = FakeScript::new("native");
+            script.capabilities.steer = steer;
+            script.capabilities.mid_turn_prompt = mid_turn_prompt;
+            script.after_start.push(AgentEvent::Status { status: RunStatus::Running });
+            let (fake, sup) = boot(script);
+            let rx = tap(&sup);
+            let id = sup.start(&provider(), params()).unwrap();
+            wait_until(&rx, |event| matches!(event.event, AgentEvent::Status { status: RunStatus::Running }));
+            let parts = [super::super::PromptPart::Text("queued".into())];
+
+            assert_eq!(sup.act_on_queued_turn(&id, QueuedTurnAction::Wait, &parts).unwrap(), QueuedTurnOutcome::Deferred);
+            assert_eq!(sup.act_on_queued_turn(&id, QueuedTurnAction::SendWhileBusy, &parts).unwrap(), expected);
+            assert!(!fake.calls().contains(&FakeOp::Interrupt));
+            assert_eq!(sup.act_on_queued_turn(&id, QueuedTurnAction::Interrupt, &parts).unwrap(), QueuedTurnOutcome::Interrupted);
+            assert!(fake.calls().contains(&FakeOp::Interrupt));
+        }
     }
 
     #[test]

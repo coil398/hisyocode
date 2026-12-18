@@ -4054,7 +4054,7 @@ mod tests {
         let until = |status, approval_pending| {
             let deadline = Instant::now() + IO_TIMEOUT;
             while supervisor.status(&thread) != Some(status)
-                || supervisor.pending_ids(&thread).is_some_and(|ids| ids.contains("approval")) != approval_pending
+                || supervisor.pending_ids(&thread).unwrap().is_some_and(|ids| ids.contains("approval")) != approval_pending
             {
                 assert!(Instant::now() < deadline, "waiting for {status:?}");
                 thread::sleep(Duration::from_millis(10));

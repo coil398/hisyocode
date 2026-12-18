@@ -698,9 +698,7 @@ impl RootView {
                 supervisor.status(&thread).map(|status| {
                     (
                         status,
-                        supervisor
-                            .pending_ids(&thread)
-                            .is_some_and(|ids| !ids.is_empty()),
+                        !supervisor.pending_requests(&thread).is_empty(),
                     )
                 })
             }),
