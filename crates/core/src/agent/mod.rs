@@ -249,7 +249,7 @@ pub struct TurnOptions {
     /// CLI の自動圧縮。`Some(false)` で止める。対応しないプロバイダーは無視する。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact: Option<bool>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<String>,
 }
 
@@ -851,5 +851,20 @@ mod tests {
         assert_eq!(json, r#"{"type":"title","title":"Hi"}"#);
         let back: AgentEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn turn_options_send_id_round_trips_through_json() {
+        let defaults = serde_json::to_value(TurnOptions::default()).unwrap();
+        assert!(defaults.get("sendId").is_none());
+        assert_eq!(serde_json::from_value::<TurnOptions>(defaults).unwrap().send_id, None);
+
+        let options = TurnOptions {
+            send_id: Some("send-123".into()),
+            ..TurnOptions::default()
+        };
+        let json = serde_json::to_value(&options).unwrap();
+        assert_eq!(json["sendId"], "send-123");
+        assert_eq!(serde_json::from_value::<TurnOptions>(json).unwrap(), options);
     }
 }

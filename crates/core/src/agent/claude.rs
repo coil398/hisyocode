@@ -4832,7 +4832,8 @@ out({"type":"result","subtype":"success","is_error":False,"user_message_uuids":[
         assert!(follow.0 < answer && answer < completed, "{events:?}");
         assert!(matches!(&events[follow.0 - 1], AgentEvent::Attachment { path } if path == &image));
         assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::Attachment { .. })).count(), 1);
-        assert!(matches!(&events[follow.0], AgentEvent::Item { item_id, .. } if item_id.ends_with(&send_id)));
+        assert!(matches!(&events[follow.0], AgentEvent::Item { item_id, .. }
+            if item_id == &format!("hisyocode-send:{send_id}")));
         assert!(!events[completed..].iter().any(|e| matches!(e, AgentEvent::TurnStarted { .. })), "{events:?}");
         assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
         let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();

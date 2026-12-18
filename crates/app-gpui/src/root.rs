@@ -6072,12 +6072,13 @@ impl RootView {
         self.composer.message()?;
         let slash = parse_slash(&draft);
         let compact = matches!(&slash, Some(SlashOp::Compact));
-        let options = self.composer_turn_options();
+        let mut options = self.composer_turn_options();
         let input = if slash.is_some() { &draft } else { &text };
         let selected = self.displayed_key();
         let cutoff = self.cache_compact_cutoff(remote.session(&thread), input);
         let pending = selected.as_ref().filter(|_| slash.is_none())
             .and_then(|key| self.show_pending_prompt(key, &text, &images, false));
+        options.send_id = selected.as_ref().and_then(|key| self.track_pending_send(key, pending));
 
         self.queue_remote_composer(selected.clone(), independent, voice, pending, move || {
             let input = if slash.is_some() { &draft } else { &text };

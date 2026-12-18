@@ -1673,6 +1673,48 @@ mod tests {
     }
 
     #[test]
+    fn send_prompt_passes_the_remote_send_id_and_saves_the_image_on_the_host() {
+        let _isolated = crate::backend::IsolatedHome::new();
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script()))]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        supervisor.subscribe(Arc::new(move |record| {
+            let _ = tx.send(record.event.clone());
+        }));
+        let mut rpc = Loopback::new(MemoryBackend::with_supervisor(supervisor));
+        let started = rpc.call(request("start", "agent.start", start_body()));
+        assert_eq!(started.error, None);
+        let thread_id = started.body.unwrap()["threadId"].as_str().unwrap().to_owned();
+        let send_id = uuid::Uuid::new_v4().to_string();
+        let sent = rpc.call(request("send", "agent.sendPrompt", json!({
+            "threadId": thread_id,
+            "parts": [
+                {"type": "text", "text": "hello"},
+                {"type": "image", "name": "client.png", "dataBase64": STANDARD.encode(b"image")},
+            ],
+            "options": {"sendId": send_id},
+        })));
+        assert_eq!(sent.error, None);
+
+        let mut echoed = false;
+        let mut stored = None;
+        while !echoed || stored.is_none() {
+            match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                AgentEvent::Item { kind: hisyocode_core::agent::ItemKind::UserMessage, item_id, text, .. } => {
+                    assert_eq!(text, "hello");
+                    assert_eq!(item_id, format!("hisyocode-send:{send_id}"));
+                    echoed = true;
+                }
+                AgentEvent::Attachment { path } => stored = Some(path),
+                _ => {}
+            }
+        }
+        let path = stored.unwrap();
+        assert_eq!(path.parent().unwrap().file_name().unwrap(), thread_id.as_str());
+        assert_ne!(path.file_name().unwrap(), "client.png");
+        assert_eq!(fs::read(path).unwrap(), b"image");
+    }
+
+    #[test]
     fn send_prompt_rejects_an_image_larger_than_ten_mib() {
         let data = STANDARD.encode(vec![0; super::MAX_REMOTE_IMAGE + 1]);
         let response = loopback().call(request(

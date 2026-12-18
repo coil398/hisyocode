@@ -293,6 +293,55 @@ mod tests {
     }
 
     #[test]
+    fn remote_claude_composer_sends_an_id_with_an_image_only_prompt() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut panel = RemotePanel::new(Remote {
+            id: "pc".into(),
+            name: "PC".into(),
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            token: "test".into(),
+            routes: Vec::new(),
+        });
+        let thread = ThreadId("remote-claude".into());
+        let mut row = window(&thread.0, 0, false, vec![(1, turn("running"))]);
+        row.0.provider = ProviderId("claude".into());
+        row.0.status = SessionStatus::Running;
+        row.0.supports_images = true;
+        let history = panel.history_worker.lock().unwrap().apply("pc", vec![row]);
+        assert!(panel.finish_poll(panel.generation, Ok(RemoteSnapshot {
+            agent: None, app_version: None, catalog: None, models: None, history, usage: None,
+        }), 0, false));
+        let key = panel.key(&thread);
+        let mut root = crate::root::RootView::with_sessions(Vec::new());
+        root.remotes.push(panel);
+        root.select_key(&key);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.png");
+        std::fs::write(&path, b"image").unwrap();
+        root.composer.attachments.push(crate::composer::Attachment { path, bytes: 5, is_dir: false });
+        root.dispatch("composer.send").unwrap();
+        let send = root.take_remote_job().expect("composer queued a remote send");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let request = hisyocode_server::http::read_request(&mut stream).unwrap();
+            let rpc: hisyocode_server::RpcRequest = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(rpc.method, "agent.sendPrompt");
+            assert_eq!(rpc.body["threadId"], thread.0);
+            assert_eq!(rpc.body["parts"], json!([
+                {"type": "image", "name": "photo.png", "dataBase64": STANDARD.encode(b"image")},
+            ]));
+            uuid::Uuid::parse_str(rpc.body["options"]["sendId"].as_str().unwrap()).unwrap();
+            let reply = json!({"id": rpc.id, "body": {}}).to_string();
+            hisyocode_server::http::write_response(&mut stream, 200, "OK", "application/json", reply.as_bytes()).unwrap();
+        });
+        send().unwrap()(&mut root).unwrap();
+        assert!(root.thread_errors.is_empty(), "{:?}", root.thread_errors);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn remote_ssh_command_uses_alias_config_and_requires_forward_setup() {
         let log = Path::new("ssh.log");
         let command = ssh_command("lab", 31001, 17475, log).unwrap();

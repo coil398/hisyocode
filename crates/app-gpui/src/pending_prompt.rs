@@ -164,7 +164,7 @@ fn merge_recovered_draft(mut recovered: PromptStash, current: PromptStash) -> Pr
 }
 
 /// A replay can contain the user item before its attachments. Keep the local
-/// bubble in that row until replay has all its content.
+/// bubble there until all its content arrives or replay confirms the send ID.
 pub(super) fn reconcile_prompts(
     session: &Session,
     prompts: &mut Vec<PendingPrompt>,
@@ -187,12 +187,13 @@ pub(super) fn reconcile_prompts(
                 _ => return None,
             };
             let turn = &session.turns[turn_index];
-            let send_id = turn.user_message_sends.get(&item_index);
-            if let (Some(wanted), TranscriptRow::Item(..)) = (&prompt.send_id, row) {
-                if send_id != Some(wanted) {
-                    return None;
-                }
-            } else if (turn.index, item_index) < prompt.from {
+            let position = (turn.index, item_index + 1);
+            if let Some(wanted) = &prompt.send_id {
+                return (matches!(row, TranscriptRow::Item(..))
+                    && turn.user_message_sends.get(&item_index) == Some(wanted))
+                    .then_some((row_index, position, true));
+            }
+            if (turn.index, item_index) < prompt.from {
                 return None;
             }
             let paths = match row {
@@ -218,7 +219,6 @@ pub(super) fn reconcile_prompts(
                 _ => unreachable!(),
             };
             let complete = prompt.images.iter().all(|path| paths.contains(path));
-            let position = (turn.index, item_index + 1);
             if matches!(row, TranscriptRow::Attachments { .. }) {
                 if prompt.images.iter().any(|image| paths.contains(image)) {
                     attachment_echo.get_or_insert((
@@ -431,6 +431,46 @@ mod tests {
         let at = |item| rows.iter().position(|row| *row == TranscriptRow::Item(0, item)).unwrap();
         assert!(at(3) < at(4), "{rows:?}");
         assert_eq!(user_message_attachments(&session.turns[0], 3), vec![image]);
+    }
+
+    #[test]
+    fn remote_claude_echoes_confirm_only_the_matching_send() {
+        let mut session = super::super::test_session("remote", "remote", TurnStatus::Running);
+        session.agent = hisyocode_core::session::AgentKind::Claude;
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session.clone()]);
+        let mut pending = [
+            ("same prompt", "first.png"),
+            ("same prompt", "second.png"),
+            ("", "image-only.png"),
+        ].map(|(text, name)| {
+            let local = PathBuf::from("/client").join(name);
+            let id = root.show_pending_prompt(&key, text, &[local], false).unwrap();
+            let send_id = root.track_pending_send(&key, Some(id)).unwrap();
+            (id, send_id, text)
+        });
+
+        // The second send can be confirmed while the first still has no echo.
+        pending.swap(0, 1);
+        let prompts = root.pending_prompts.get_mut(&key).unwrap();
+        for (index, (id, send_id, text)) in pending.iter().enumerate() {
+            let turn = &mut session.turns[0];
+            let stored = PathBuf::from("/server/remote-images").join(format!("{send_id}.png"));
+            turn.items.push(TurnItem::Attachment { path: stored.clone() });
+            let item = turn.items.len();
+            turn.items.push(TurnItem::UserMessage { text: (*text).into() });
+            turn.user_message_sends.insert(item, send_id.clone());
+
+            let mut rows = crate::session_list::transcript_rows(&session, TranscriptDetail::Replies, None, None);
+            let echo = TranscriptRow::Item(0, item);
+            assert_eq!(reconcile_prompts(&session, prompts, &mut rows, Some(*id)), Some(echo.clone()));
+            assert!(rows.contains(&echo));
+            assert_eq!(user_message_attachments(&session.turns[0], item), vec![stored]);
+            for (expected, _, _) in &pending[index + 1..] {
+                assert!(rows.contains(&TranscriptRow::Pending(*expected)), "{rows:?}");
+            }
+            assert_eq!(prompts.len(), pending.len() - index - 1);
+        }
     }
 
     #[test]
