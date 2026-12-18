@@ -22,6 +22,7 @@ pub fn known() -> &'static [(&'static str, &'static str)] {
         ("agy", "agy"),
         ("opencode", "opencode"),
         ("grok", "grok"),
+        ("sakana", "sakana"),
     ]
 }
 

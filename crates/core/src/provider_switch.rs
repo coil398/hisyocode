@@ -187,6 +187,7 @@ pub fn agent_kind(provider: &str) -> AgentKind {
         "opencode" => AgentKind::OpenCode,
         "devin" => AgentKind::Devin,
         "deepseek" => AgentKind::DeepSeek,
+        "sakana" => AgentKind::Sakana,
         other => AgentKind::Other(other.into()),
     }
 }

@@ -3736,7 +3736,7 @@ impl RootView {
         let draft = self.composer.draft.as_str();
         let provider_end = draft.find(char::is_whitespace).unwrap_or(draft.len());
         let provider = &draft[..provider_end];
-        let provider_id = match provider { "claude"|"codex"|"opencode"|"grok"|"cursor"|"devin"|"deepseek" => ProviderId(provider.into()), _ => return self.open_delegate_dialog() };
+        let provider_id = match provider { "claude"|"codex"|"opencode"|"grok"|"cursor"|"devin"|"deepseek"|"sakana" => ProviderId(provider.into()), _ => return self.open_delegate_dialog() };
         let mut model = None;
         let mut branch = None;
         let mut use_worktree = false;
@@ -7741,6 +7741,7 @@ impl RootView {
                 "agy".into(),
                 "grok".into(),
                 "deepseek".into(),
+                "sakana".into(),
             ]
         } else {
             ids

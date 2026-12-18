@@ -843,6 +843,7 @@ fn provider_for(session: &Session) -> &str {
         AgentKind::OpenCode => "opencode",
         AgentKind::Devin => "devin",
         AgentKind::DeepSeek => "deepseek",
+        AgentKind::Sakana => "sakana",
         AgentKind::Other(name) => name,
     }
 }

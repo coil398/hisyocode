@@ -909,8 +909,10 @@ impl RootView {
                                         .when(entry.disabled.is_none(), |row| {
                                             row.cursor_pointer().on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
-                                                    this.browse_provider(Some(id.clone()));
-                                                    this.picker.focus = PickerFocus::Search;
+                                                    if !this.select_provider_without_model(&id) {
+                                                        this.browse_provider(Some(id.clone()));
+                                                        this.picker.focus = PickerFocus::Search;
+                                                    }
                                                     cx.notify();
                                                 },
                                             ))

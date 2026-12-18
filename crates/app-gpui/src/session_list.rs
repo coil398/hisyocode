@@ -2132,6 +2132,7 @@ pub fn agent_label(kind: &AgentKind) -> String {
         AgentKind::OpenCode => "OpenCode".into(),
         AgentKind::Devin => "Devin".into(),
         AgentKind::DeepSeek => "DeepSeek".into(),
+        AgentKind::Sakana => "Sakana Code".into(),
         AgentKind::Other(name) => crate::live::provider_label(name).to_owned(),
     }
 }

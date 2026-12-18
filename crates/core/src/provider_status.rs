@@ -72,6 +72,12 @@ const PROVIDERS: &[ProviderProbe] = &[
         auth_args: None,
     },
     ProviderProbe {
+        kind: ProviderLogin::Sakana,
+        name: "Sakana Code",
+        binary: "sakana",
+        auth_args: Some(&["doctor"]),
+    },
+    ProviderProbe {
         kind: ProviderLogin::Cursor,
         name: "Cursor",
         binary: "cursor-agent",
@@ -793,6 +799,18 @@ fn clean_version(raw: &str) -> Option<String> {
 }
 
 pub fn parse_auth(kind: ProviderLogin, raw: &str, success: bool) -> AuthState {
+    if kind == ProviderLogin::Sakana {
+        return raw.lines().find_map(|line| {
+            let key_status = line.trim_start().strip_prefix("api key")?.trim_start();
+            if key_status.starts_with("found (") {
+                Some(AuthState::Authenticated)
+            } else if key_status.starts_with("MISSING") {
+                Some(AuthState::Unauthenticated)
+            } else {
+                None
+            }
+        }).unwrap_or(AuthState::Unknown);
+    }
     if kind == ProviderLogin::OpenCode && success {
         let cleaned = strip_ansi(raw).to_ascii_lowercase();
         if cleaned.trim().is_empty() || cleaned.contains("no credentials")
@@ -970,6 +988,9 @@ mod tests {
 
     #[test]
     fn parses_official_cli_status_samples_without_exposing_account_details() {
+        assert_eq!(parse_auth(ProviderLogin::Sakana, "  api key    found (login)\n  engine     BROKEN", false), AuthState::Authenticated);
+        assert_eq!(parse_auth(ProviderLogin::Sakana, "  api key    MISSING — run `sakana login`", false), AuthState::Unauthenticated);
+        assert_eq!(parse_auth(ProviderLogin::Sakana, "doctor failed before checking the key", false), AuthState::Unknown);
         assert_eq!(
             parse_auth(
                 ProviderLogin::Claude,

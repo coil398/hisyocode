@@ -11,10 +11,10 @@ const show = (id, visible) => {
 const threadStatusName = thread => thread.statusLabel || "";
 const providers = {
   codex: "Codex", claude: "Claude", opencode: "OpenCode",
-  cursor: "Cursor", grok: "Grok", devin: "Devin", agy: "Antigravity", deepseek: "DeepSeek",
+  cursor: "Cursor", grok: "Grok", devin: "Devin", agy: "Antigravity", deepseek: "DeepSeek", sakana: "Sakana Code",
 };
 const providerName = id => providers[id] || id;
-const providerId = name => ({ antigravity: "agy", "cursor-agent": "cursor" })[name.toLowerCase()] || name.toLowerCase();
+const providerId = name => ({ antigravity: "agy", "cursor-agent": "cursor", "sakana code": "sakana" })[name.toLowerCase()] || name.toLowerCase();
 const revoked = new Error("接続が解除されました");
 const pairingFailed = "PC につながりません。共有 URL と PC の接続サーバーを確認してください";
 const unreachable = new Error(pairingFailed);
@@ -1023,7 +1023,7 @@ function applyDetail(detail, fresh = true) {
   show("compose", !detail.archived && (detail.canSend || detail.canInterrupt));
   show("prompt", detail.canSend);
   show("photo-button", detail.supportsImages);
-  show("choose-model", detail.canSend);
+  show("choose-model", detail.canSend && detail.thread.provider !== "sakana");
   const permissions = detail.permissions || [];
   show("thread-permission-label", permissions.length > 1);
   renderValue("thread-permission", [detail.thread.key, permissions, detail.permissionLabels, detail.permissionMode], select => {
@@ -1767,6 +1767,13 @@ function fillLaunchOptions() {
 
 function fillModels(model, effort) {
   const provider = picker.project ? $("provider").value : picker.thread.provider;
+  show("model-label", provider !== "sakana");
+  if (provider === "sakana") {
+    picker.models = [];
+    $("model-name").replaceChildren(new Option("既定", ""));
+    fillEfforts();
+    return;
+  }
   const location = (picker.project || picker.thread).location;
   picker.models = picker.catalog?.entries.find(row =>
     providerId(row.provider) === providerId(provider) && row.location.type === location.type &&

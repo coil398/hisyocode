@@ -803,13 +803,12 @@ impl RootView {
         let project = project_label_path(&self.new_thread.cwd);
         let mut ids: Vec<_> = hisyocode_core::provider_status::providers()
             .map(|(name, kind)| {
-                ProviderId(
-                    if kind == hisyocode_core::provider_login::ProviderLogin::Agy {
-                        "agy".to_string()
-                    } else {
-                        name.to_ascii_lowercase()
-                    },
-                )
+                use hisyocode_core::provider_login::ProviderLogin;
+                ProviderId(match kind {
+                    ProviderLogin::Agy => "agy".into(),
+                    ProviderLogin::Sakana => "sakana".into(),
+                    _ => name.to_ascii_lowercase(),
+                })
             })
             .collect();
         for provider in &panel.providers {
@@ -1736,6 +1735,27 @@ impl RootView {
         self.picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
+    fn select_provider_without_model(&mut self, provider: &ProviderId) -> bool {
+        if provider.as_str() != "sakana" || !self.new_composer()
+            || !self.composer_provider_tabs().iter().any(|tab| &tab.id == provider && tab.disabled.is_none())
+        {
+            return false;
+        }
+        if let Some(previous) = &self.new_thread.provider {
+            self.new_thread.provider_accounts.insert(previous.0.clone(), self.new_thread.account_profile.take());
+        }
+        self.new_thread.provider = Some(provider.clone());
+        self.new_thread.permission_overridden = false;
+        self.new_thread.link_provider = false;
+        self.new_thread.link_model = false;
+        self.composer.set_model(None);
+        self.composer.effort = None;
+        self.sync_fresh_provider_permission();
+        self.remember_fresh_choice();
+        self.focus_composer();
+        true
+    }
+
     fn activate_model_row(&mut self, index: usize, row: PickerRow) -> bool {
         match row {
             PickerRow::Group(name, expanded, _) => {
@@ -2059,6 +2079,7 @@ impl RootView {
         match self.picker.focus {
             PickerFocus::Permissions => unreachable!("権限のキーは上で処理する"),
             PickerFocus::Providers => match key {
+                "enter" if self.picker.tab.clone().is_some_and(|id| self.select_provider_without_model(&id)) => {}
                 "right" | "tab" | "enter" => self.picker.focus = PickerFocus::Search,
                 _ => return false,
             },
@@ -2171,10 +2192,11 @@ impl RootView {
         let panel = remote.as_ref().and_then(|id| self.remotes.iter().find(|peer| peer.remote.id == *id));
         let provider = draft.provider.as_ref().map(|provider| {
             let known = hisyocode_core::provider_status::providers().any(|(name, kind)| {
-                if kind == hisyocode_core::provider_login::ProviderLogin::Agy {
-                    provider == "agy"
-                } else {
-                    name.to_ascii_lowercase() == *provider
+                use hisyocode_core::provider_login::ProviderLogin;
+                match kind {
+                    ProviderLogin::Agy => provider == "agy",
+                    ProviderLogin::Sakana => provider == "sakana",
+                    _ => name.eq_ignore_ascii_case(provider),
                 }
             }) || panel.map_or(&self.live, |peer| &peer.panel).providers.iter().any(|p| p.id.as_str() == provider);
             known.then(|| ProviderId(provider.clone())).ok_or("指定された AI が見つかりませんでした")
@@ -3634,6 +3656,27 @@ mod tests {
         let mut script = FakeScript::new("native");
         script.provider_id = Some("codex".into());
         LivePanel::fake(script)
+    }
+
+    #[test]
+    fn sakana_can_be_selected_without_a_model() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.open_new_thread().unwrap();
+        root.new_thread.cwd = "/tmp/example".into();
+        root.composer.set_model(Some("previous-model".into()));
+        root.composer.effort = Some(parse_reasoning_effort("high".into()));
+        let sakana = ProviderId("sakana".into());
+        catalog(&mut root, "sakana", Location::Native, Vec::new());
+        root.open_model_picker();
+        root.browse_provider(Some(sakana.clone()));
+        root.picker.focus = PickerFocus::Providers;
+        root.handle_key("enter").unwrap();
+        let (provider, params) = root.fresh_start_params().unwrap();
+        assert_eq!(provider, sakana);
+        assert_eq!(params.model, None);
+        assert_eq!(params.effort, None);
+        assert_eq!(root.composer_menu, None);
     }
 
     #[gpui::test]

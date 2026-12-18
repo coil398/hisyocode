@@ -355,7 +355,7 @@ fn is_runner(program: &str) -> bool {
 
 pub(super) fn mentions_cli(command: &str) -> bool {
     [
-        "codex", "claude", "cursor", "opencode", "agy", "grok", "devin",
+        "codex", "claude", "cursor", "opencode", "agy", "grok", "devin", "sakana",
     ]
     .iter()
     .any(|name| command.contains(name))
@@ -399,6 +399,7 @@ fn launch(
         "cursor" if flags.first() == Some(&"agent") => "cursor",
         "opencode" if flags.contains(&"run") => "opencode",
         "agy-run.py" => "agy",
+        "sakana" if flags.contains(&"exec") => "sakana",
         "agy" | "grok" | "devin" => program,
         _ => return None,
     };

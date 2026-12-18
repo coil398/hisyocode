@@ -13,7 +13,7 @@ use hisyocode_core::agent::location::{list_location_choices, HostOs, Location};
 use hisyocode_core::agent::{parse_slash, PromptPart, SlashOp,
     Adapter, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, AgyAdapter, ClaudeAdapter,
     CodexAdapter, EventWindow, FakeAdapter, GrokAdapter, FakeScript, OpenCodeAdapter, ProviderId, ProviderInfo,
-    McpServerStatus, SessionStatus, StartParams, Supervisor, ThreadEvent, ThreadId, ThreadInfo, TurnOutcome, UsageState,
+    McpServerStatus, SakanaAdapter, SessionStatus, StartParams, Supervisor, ThreadEvent, ThreadId, ThreadInfo, TurnOutcome, UsageState,
 };
 use hisyocode_core::session::{PermissionMode, SessionId};
 use hisyocode_core::session::{ContextWindow, TokenUsage};
@@ -142,6 +142,7 @@ impl LocalAgent {
             Arc::new(AgyAdapter::new()),
             Arc::new(GrokAdapter::new()),
             Arc::new(hisyocode_core::agent::DeepSeekAdapter::new()),
+            Arc::new(SakanaAdapter),
             Arc::new(hisyocode_core::agent::acp::AcpAdapter::cursor()),
             Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
         ];

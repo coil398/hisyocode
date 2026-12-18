@@ -34,6 +34,7 @@ mod command_approval;
 pub mod opencode;
 pub mod agy;
 pub mod grok;
+pub mod sakana;
 pub mod deepseek;
 
 pub use codex::CodexAdapter;
@@ -41,6 +42,7 @@ pub use claude::ClaudeAdapter;
 pub use opencode::OpenCodeAdapter;
 pub use agy::AgyAdapter;
 pub use grok::GrokAdapter;
+pub use sakana::SakanaAdapter;
 pub use deepseek::DeepSeekAdapter;
 #[cfg(test)]
 pub(crate) use fake::FakeOp;

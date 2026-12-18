@@ -156,7 +156,8 @@ pub fn launch(
             | ProviderLogin::Cursor
             | ProviderLogin::Agy
             | ProviderLogin::Devin
-            | ProviderLogin::Grok => &["update"],
+            | ProviderLogin::Grok
+            | ProviderLogin::Sakana => &["update"],
             ProviderLogin::OpenCode => &["upgrade"],
         };
         if native_windows
@@ -223,6 +224,15 @@ fn npm_command(
 }
 
 pub fn check_cli(kind: ProviderLogin, place: &Location) -> Option<String> {
+    if kind == ProviderLogin::Sakana {
+        // The official installer uses this stable release feed. `sakana update` installs immediately.
+        let release = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(8))
+            .build().ok()?
+            .get("https://dl.code.sakana.ai/cli/feeds/stable")
+            .send().ok()?.error_for_status().ok()?.text().ok()?;
+        return version_token(release.trim()).map(|(version, _, _)| version.to_owned());
+    }
     let cmd = provider_login::login_cmd(kind);
     let cli = if matches!(place, Location::Native) {
         &cmd.program

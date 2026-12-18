@@ -125,7 +125,11 @@ fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
 
 impl ChildProc {
     pub fn spawn(spec: &LaunchSpec) -> Result<Self, AgentError> {
-        Self::spawn_inner(spec, None, None, &[])
+        Self::spawn_inner(spec, None, None, &[], false)
+    }
+
+    pub(super) fn spawn_with_stdin_eof(spec: &LaunchSpec) -> Result<Self, AgentError> {
+        Self::spawn_inner(spec, None, None, &[], true)
     }
 
     pub(super) fn spawn_for(spec: &LaunchSpec, provider: &str, params: &StartParams) -> Result<Self, AgentError> {
@@ -134,11 +138,12 @@ impl ChildProc {
             .map(|id| SessionLease::acquire(provider, &params.location, id, true)).transpose()?;
         let owner = (provider.to_owned(), params.location.clone());
         let remove = if provider == "claude" && params.account_profile.is_some() { super::claude::PROFILE_ENV_REMOVE } else { &[] };
-        Self::spawn_inner(spec, Some(owner), lease, remove)
+        Self::spawn_inner(spec, Some(owner), lease, remove, false)
     }
 
     fn spawn_inner(
         spec: &LaunchSpec, session_owner: Option<(String, location::Location)>, lease: Option<SessionLease>, remove: &[&str],
+        allow_stdin_eof: bool,
     ) -> Result<Self, AgentError> {
         let wsl = spec.program.eq_ignore_ascii_case("wsl.exe");
         #[cfg(unix)]
@@ -211,7 +216,7 @@ impl ChildProc {
             proc.publish_lease(lease)?;
         }
         if monitored {
-            proc.write_line("start")?;
+            proc.write_line(if allow_stdin_eof { "start-with-stdin-eof" } else { "start" })?;
         }
         #[cfg(windows)]
         if !wsl {
@@ -279,6 +284,11 @@ impl ChildProc {
         }
     }
 
+    pub(super) fn finished_stderr_tail(&self) -> String {
+        join_reader(&self.stderr_thread, Instant::now() + READER_JOIN_BOUND);
+        self.stderr_tail()
+    }
+
     /// 1 行を書いて flush する。`\n` を含む文字列は書かず `Protocol` を返す。
     pub fn write_line(&self, line: &str) -> Result<(), AgentError> {
         if line.contains('\n') {
@@ -294,6 +304,13 @@ impl ChildProc {
         pipe.write_all(&payload).map_err(io_agent)?;
         pipe.flush().map_err(io_agent)?;
         Ok(())
+    }
+
+    /// Write a one-shot prompt verbatim and signal EOF when the pipe drops.
+    pub(super) fn write_prompt_and_close(&self, prompt: &str) -> Result<(), AgentError> {
+        let mut pipe = lock(&self.shared.stdin).take()
+            .ok_or_else(|| AgentError::Io { message: "標準入力が閉じました".into() })?;
+        pipe.write_all(prompt.as_bytes()).map_err(io_agent)
     }
 
     /// stdin を閉じ、`grace` まで終了を待ち、残っていれば殺す。繰り返しても同じ結果になる。
@@ -352,14 +369,18 @@ impl Drop for ChildProc {
         // EOF を受けない。少しだけ待ち、終わらない読み手は切り離す（Drop を止めない）。
         let deadline = Instant::now() + READER_JOIN_BOUND;
         for slot in [&self.stdout_thread, &self.stderr_thread] {
-            if let Some(handle) = lock(slot).take() {
-                while !handle.is_finished() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                if handle.is_finished() {
-                    let _ = handle.join();
-                }
-            }
+            join_reader(slot, deadline);
+        }
+    }
+}
+
+fn join_reader(slot: &Mutex<Option<JoinHandle<()>>>, deadline: Instant) {
+    if let Some(handle) = lock(slot).take() {
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
         }
     }
 }

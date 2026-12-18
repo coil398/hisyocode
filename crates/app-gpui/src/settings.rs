@@ -2815,6 +2815,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     "cursor" => "https://cursor.com/docs/cli/installation",
                     "devin" => "https://devin.ai/cli",
                     "grok" => "https://docs.x.ai/build/cli/getting-started",
+                    "sakana" | "sakana code" => "https://github.com/SakanaAI/SakanaCode#install",
                     "opencode" => "https://opencode.ai/docs/",
                     _ => "",
                 };

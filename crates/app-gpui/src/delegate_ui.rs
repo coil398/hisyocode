@@ -149,7 +149,7 @@ pub(super) fn child_key(remote: Option<&str>, provider: &ProviderId, thread: &Th
         return ThreadKey(format!("@{remote}:{}", thread.0));
     }
     let prefix = match provider.as_str() {
-        "claude" | "codex" | "cursor" | "grok" | "opencode" | "devin" | "deepseek" => provider.0.clone(),
+        "claude" | "codex" | "cursor" | "grok" | "opencode" | "devin" | "deepseek" | "sakana" => provider.0.clone(),
         other => format!("other:{}", other.to_lowercase()),
     };
     ThreadKey(format!("{prefix}/{}", thread.0))

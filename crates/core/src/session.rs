@@ -71,6 +71,7 @@ pub enum AgentKind {
     OpenCode,
     Devin,
     DeepSeek,
+    Sakana,
     Other(String),
 }
 
@@ -84,6 +85,7 @@ impl AgentKind {
             Self::OpenCode => "opencode",
             Self::Devin => "devin",
             Self::DeepSeek => "deepseek",
+            Self::Sakana => "sakana",
             Self::Other(name) => name,
         }
     }
@@ -740,6 +742,7 @@ fn agent_kind(runtime: &str) -> AgentKind {
         "opencode" => AgentKind::OpenCode,
         "devin" => AgentKind::Devin,
         "deepseek" => AgentKind::DeepSeek,
+        "sakana" => AgentKind::Sakana,
         _ => AgentKind::Other(runtime.to_string()),
     }
 }

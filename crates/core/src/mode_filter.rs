@@ -17,7 +17,7 @@ pub fn declared_for(provider: &str) -> Option<Vec<PermissionMode>> {
             PermissionMode::Auto, PermissionMode::FullAccess,
         ]),
         "claude" | "agy" | "deepseek" => Some(ALL.to_vec()),
-        "grok" | "cursor" | "devin" | "opencode" => Some(vec![
+        "grok" | "cursor" | "devin" | "opencode" | "sakana" => Some(vec![
             PermissionMode::Supervised, PermissionMode::AutoEdits, PermissionMode::FullAccess,
         ]),
         _ => None,
@@ -58,7 +58,7 @@ mod tests {
         for provider in ["claude", "agy", "deepseek"] {
             assert_eq!(allowed(declared_for(provider).as_deref()), ALL);
         }
-        for provider in ["grok", "cursor", "devin", "opencode"] {
+        for provider in ["grok", "cursor", "devin", "opencode", "sakana"] {
             assert_eq!(
                 allowed(declared_for(provider).as_deref()),
                 [PermissionMode::Supervised, PermissionMode::AutoEdits, PermissionMode::FullAccess]

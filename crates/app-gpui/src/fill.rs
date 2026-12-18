@@ -917,6 +917,7 @@ impl RootView {
             hisyocode_core::provider_login::ProviderLogin::OpenCode => "opencode",
             hisyocode_core::provider_login::ProviderLogin::Agy => "agy",
             hisyocode_core::provider_login::ProviderLogin::Grok => "grok",
+            hisyocode_core::provider_login::ProviderLogin::Sakana => "sakana",
             hisyocode_core::provider_login::ProviderLogin::Cursor => "cursor",
             hisyocode_core::provider_login::ProviderLogin::Devin => "devin",
         };

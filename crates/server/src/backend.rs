@@ -135,7 +135,7 @@ impl CoreBackend {
     }
 
     pub fn new() -> Self {
-        use hisyocode_core::agent::{AgyAdapter, ClaudeAdapter, CodexAdapter, DeepSeekAdapter, GrokAdapter, OpenCodeAdapter, Supervisor};
+        use hisyocode_core::agent::{AgyAdapter, ClaudeAdapter, CodexAdapter, DeepSeekAdapter, GrokAdapter, OpenCodeAdapter, SakanaAdapter, Supervisor};
         use std::sync::Arc;
         let mut adapters: Vec<Arc<dyn hisyocode_core::agent::Adapter>> = vec![
             Arc::new(CodexAdapter::new()),
@@ -144,6 +144,7 @@ impl CoreBackend {
             Arc::new(AgyAdapter::new()),
             Arc::new(GrokAdapter::new()),
             Arc::new(DeepSeekAdapter::new()),
+            Arc::new(SakanaAdapter),
             Arc::new(hisyocode_core::agent::acp::AcpAdapter::cursor()),
             Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
         ];

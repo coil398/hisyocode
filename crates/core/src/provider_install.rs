@@ -18,6 +18,7 @@ fn source(kind: ProviderLogin, windows: bool) -> Option<Source> {
         ProviderLogin::Codex => Some(Source::Npm("@openai/codex")),
         ProviderLogin::OpenCode => Some(Source::Npm("opencode-ai")),
         ProviderLogin::Cursor if !windows => Some(Source::Script("https://cursor.com/install")),
+        ProviderLogin::Sakana if !windows => Some(Source::Script("https://dl.code.sakana.ai/cli/install.sh")),
         _ => None,
     }
 }
@@ -51,12 +52,13 @@ pub fn launch(kind: ProviderLogin, place: &Location, cwd: &Path) -> Result<Launc
     let windows = cfg!(windows) && matches!(place, Location::Native);
     let source = source(kind, windows).ok_or("この AI は画面から入れられません")?;
     let login = provider_login::login_cmd(kind);
+    let login_path = if kind == ProviderLogin::Sakana { r#"PATH="$HOME/.local/bin:$PATH" "# } else { "" };
     match place {
         Location::Native => {
             let (program, args) = if windows {
                 ("cmd".to_owned(), windows_args(source, &login))
             } else {
-                let script = format!("{} && {}", install_line(source), provider_login::terminal_command(&login));
+                let script = format!("{} && {login_path}{}", install_line(source), provider_login::terminal_command(&login));
                 ("sh".to_owned(), vec!["-c".to_owned(), script])
             };
             Ok(LaunchSpec { program, args, cwd: Some(cwd.to_path_buf()), env: Vec::new() })
@@ -67,7 +69,7 @@ pub fn launch(kind: ProviderLogin, place: &Location, cwd: &Path) -> Result<Launc
                 .map(provider_login::shell_quote)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let script = format!("{} && {quoted}", install_line(source));
+            let script = format!("{} && {login_path}{quoted}", install_line(source));
             location::wsl_shell_launch(distro, &cwd.to_string_lossy(), &script).map_err(|error| error.to_string())
         }
     }
@@ -97,6 +99,17 @@ mod tests {
         assert!(installable(ProviderLogin::Claude, &Location::Native));
         assert!(!installable(ProviderLogin::Grok, &Location::Native));
         assert!(launch(ProviderLogin::Grok, &Location::Native, Path::new("/tmp")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installs_sakana_and_finds_it_in_the_same_shell() {
+        let spec = launch(ProviderLogin::Sakana, &Location::Native, Path::new("/tmp")).unwrap();
+        let login = provider_login::login_cmd(ProviderLogin::Sakana);
+        assert_eq!(spec.args, ["-c", &format!(
+            r#"curl -fsSL https://dl.code.sakana.ai/cli/install.sh | bash && PATH="$HOME/.local/bin:$PATH" {}"#,
+            provider_login::terminal_command(&login),
+        )]);
     }
 
     #[test]

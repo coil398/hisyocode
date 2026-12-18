@@ -136,6 +136,7 @@ provider_assets! {
     "devin" => "devin", false;
     "opencode" => "opencode", false;
     "deepseek" => "deepseek", false;
+    "sakana" => "sakana-color", true;
     "muse" => "muse", false;
     "openai" => "openai", false;
     "gemini" => "gemini-color", true;
@@ -207,6 +208,7 @@ fn provider_logos_resolve_to_embedded_assets() {
         ("devin", "devin"),
         ("opencode", "opencode"),
         ("deepseek", "deepseek"),
+        ("sakana", "sakana-color"),
         ("hermes", "nousresearch"),
         ("muse", "muse"),
         ("openai", "openai"),

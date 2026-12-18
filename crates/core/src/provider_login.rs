@@ -11,6 +11,7 @@ pub enum ProviderLogin {
     OpenCode,
     Agy,
     Grok,
+    Sakana,
     Cursor,
     Devin,
 }
@@ -30,6 +31,7 @@ pub fn from_name(raw: &str) -> Option<ProviderLogin> {
         "opencode" => Some(ProviderLogin::OpenCode),
         "agy" | "antigravity" => Some(ProviderLogin::Agy),
         "grok" => Some(ProviderLogin::Grok),
+        "sakana" | "sakana code" => Some(ProviderLogin::Sakana),
         "cursor" | "cursor-agent" => Some(ProviderLogin::Cursor),
         "devin" => Some(ProviderLogin::Devin),
         _ => None,
@@ -58,6 +60,7 @@ pub fn login_cmd(kind: ProviderLogin) -> LoginCmd {
             "Antigravity のログイン",
         ),
         ProviderLogin::Grok => ("HISYOCODE_GROK", "grok", &["login"], "Grok のログイン"),
+        ProviderLogin::Sakana => ("HISYOCODE_SAKANA", "sakana", &["login"], "Sakana Code のログイン"),
         ProviderLogin::Cursor => (
             "HISYOCODE_CURSOR",
             "cursor-agent",
@@ -86,6 +89,7 @@ pub fn logout_cmd(kind: ProviderLogin) -> LoginCmd {
         ProviderLogin::OpenCode => ("HISYOCODE_OPENCODE", "opencode", &["auth", "logout"], "OpenCode のログアウト"),
         ProviderLogin::Agy => ("HISYOCODE_AGY", "agy", &["logout"], "Antigravity のログアウト"),
         ProviderLogin::Grok => ("HISYOCODE_GROK", "grok", &["logout"], "Grok のログアウト"),
+        ProviderLogin::Sakana => ("HISYOCODE_SAKANA", "sakana", &["logout"], "Sakana Code のログアウト"),
         ProviderLogin::Cursor => ("HISYOCODE_CURSOR", "cursor-agent", &["logout"], "Cursor のログアウト"),
         ProviderLogin::Devin => ("HISYOCODE_DEVIN", "devin", &["auth", "logout"], "Devin のログアウト"),
     };
@@ -313,6 +317,7 @@ mod tests {
             ("opencode", vec!["auth", "login"]),
             ("agy", vec!["acp", "--login"]),
             ("grok", vec!["login"]),
+            ("sakana", vec!["login"]),
             ("cursor", vec!["login"]),
             ("devin", vec!["auth", "login"]),
         ] {
@@ -320,6 +325,7 @@ mod tests {
             assert_eq!(login_cmd(kind).args, args);
         }
         assert_eq!(from_name("Antigravity"), Some(ProviderLogin::Agy));
+        assert_eq!(from_name("Sakana Code"), Some(ProviderLogin::Sakana));
     }
 
     #[test]
@@ -330,6 +336,7 @@ mod tests {
             (ProviderLogin::OpenCode, vec!["auth", "logout"], "OpenCode のログアウト"),
             (ProviderLogin::Agy, vec!["logout"], "Antigravity のログアウト"),
             (ProviderLogin::Grok, vec!["logout"], "Grok のログアウト"),
+            (ProviderLogin::Sakana, vec!["logout"], "Sakana Code のログアウト"),
             (ProviderLogin::Cursor, vec!["logout"], "Cursor のログアウト"),
             (ProviderLogin::Devin, vec!["auth", "logout"], "Devin のログアウト"),
         ] {
@@ -341,7 +348,7 @@ mod tests {
 
     #[test]
     fn only_opencode_logout_is_interactive() {
-        for kind in [ProviderLogin::Claude, ProviderLogin::Codex, ProviderLogin::Agy, ProviderLogin::Grok, ProviderLogin::Cursor, ProviderLogin::Devin] {
+        for kind in [ProviderLogin::Claude, ProviderLogin::Codex, ProviderLogin::Agy, ProviderLogin::Grok, ProviderLogin::Sakana, ProviderLogin::Cursor, ProviderLogin::Devin] {
             assert!(!logout_interactive(kind));
         }
         assert!(logout_interactive(ProviderLogin::OpenCode));

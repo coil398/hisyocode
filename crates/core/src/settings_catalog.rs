@@ -474,8 +474,8 @@ impl Field {
     }
 }
 
-pub const PROVIDERS: [&str; 8] = [
-    "codex", "claude", "opencode", "agy", "grok", "cursor", "devin", "deepseek",
+pub const PROVIDERS: [&str; 9] = [
+    "codex", "claude", "opencode", "agy", "grok", "cursor", "devin", "deepseek", "sakana",
 ];
 
 pub fn provider_label(id: &str) -> &str {
@@ -488,6 +488,7 @@ pub fn provider_label(id: &str) -> &str {
         "cursor" => "Cursor",
         "devin" => "Devin",
         "deepseek" => "DeepSeek",
+        "sakana" => "Sakana Code",
         other => crate::acp_agents::label(other).unwrap_or(other),
     }
 }
@@ -506,6 +507,9 @@ pub fn provider_permission_text(provider: Option<&str>, mode: &crate::session::P
         (Some("deepseek"), AutoEdits) => (label, "許可フォルダ内の読み取りと編集は自動、コマンドは確認"),
         (Some("deepseek"), Auto) => (label, "許可フォルダ内の編集と読み取り専用のコマンドは自動"),
         (Some("deepseek"), FullAccess) => (label, "すべての操作を確認なしで実行"),
+        (Some("sakana"), Supervised) => ("読み取りのみ", "読み取り専用で実行"),
+        (Some("sakana"), AutoEdits) => ("フォルダ内の書き込み", "作業フォルダ内の書き込みを許可"),
+        (Some("sakana"), FullAccess) => ("フルアクセス", "読み取りと書き込みを制限せずに実行"),
         (Some("codex"), Supervised) => (label, "読み取りは自動、編集と通信は確認"),
         (Some("codex"), AutoEdits) => (label, "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
         (Some("codex"), Auto) => (label, "フォルダ内で編集・実行、範囲外の編集と通信は制限"),

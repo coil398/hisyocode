@@ -48,6 +48,7 @@ fn agent_label(agent: &AgentKind) -> String {
         AgentKind::OpenCode => "opencode".to_string(),
         AgentKind::Devin => "devin".to_string(),
         AgentKind::DeepSeek => "deepseek".to_string(),
+        AgentKind::Sakana => "sakana".to_string(),
         AgentKind::Other(name) => format!("other:{}", name.to_lowercase()),
     }
 }

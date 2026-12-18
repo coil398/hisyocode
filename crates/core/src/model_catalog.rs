@@ -347,6 +347,8 @@ fn prepare_refresh(
     });
     for location in locations {
         for (provider, kind) in provider_status::providers() {
+            // A provider without a model list still needs an installation result per location.
+            let provider = if kind == ProviderLogin::Sakana { "sakana" } else { provider };
             let mut entry = catalog
                 .get(provider, &location)
                 .cloned()
@@ -522,6 +524,8 @@ fn fetch(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Model>> {
         Devin => AcpAdapter::devin(),
         Grok => AcpAdapter::new(grok::profile()),
         OpenCode => AcpAdapter::new(opencode::profile()),
+        Sakana => return crate::agent::sakana::program_at(location)
+            .map_err(|_| "location")?.map(|_| Vec::new()).ok_or("not_installed"),
         Claude | Codex => return finish_catalog(fetch_non_acp(kind, location)?),
     };
     finish_catalog(acp.discover_models(location)?)
@@ -1126,6 +1130,7 @@ mod tests {
             let (jobs, skipped) = prepare_refresh(&mut catalog, Ok(vec![location.clone()]), &[], force, now);
             assert_eq!(skipped, usize::from(skip));
             assert_eq!(jobs.len() + skipped, provider_status::providers().count() + 1);
+            assert!(catalog.get("sakana", &location).unwrap().models.is_empty());
             let actual = catalog.get("Codex", &location).unwrap();
             assert_eq!(actual.state, if skip { ModelState::Ready } else { ModelState::Loading });
             assert_eq!(actual.models, entry.models);

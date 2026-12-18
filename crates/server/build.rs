@@ -114,6 +114,7 @@ fn main() {
         ("devin", "devin"),
         ("grok", "grok"),
         ("opencode", "opencode"),
+        ("sakana", "sakana-color"),
     ] {
         symbol(
             &mut sprite,
