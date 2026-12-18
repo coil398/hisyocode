@@ -10688,12 +10688,12 @@ impl RootView {
     }
 
     fn prune_storage(&mut self) -> Result<(), String> {
-        let dropped = hisyocode_core::events::prune(
+        let supervisor = self.live.supervisor_handle().ok_or("履歴を整理できません")?;
+        let dropped = supervisor.prune_events(
             &hisyocode_core::sys::home_dir(),
             self.sidebar.now_ms.max(1),
             hisyocode_core::events::Retention::default(),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         self.fill.note(format!("古い記録を消しました: {dropped} 件"));
         self.last_prune = Some(dropped);
         self.palette.close();

@@ -168,7 +168,7 @@ pub struct StartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectLaunch>,
     /// Set by the local side-session launcher or restored from its thread history.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub side_session: bool,
     #[serde(default, alias = "codex_profile", skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,
@@ -707,12 +707,12 @@ pub trait Adapter: Send + Sync {
     ) -> Result<Box<dyn Live>, AgentError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum McpConnection {
     Pending, Connected, Failed, NeedsAuth, Disabled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerStatus {
     pub name: String,
     pub connection: Option<McpConnection>,

@@ -49,7 +49,7 @@ struct Server {
     share_codes: Option<hisyocode_server::ws::RelayClaimer<OsIssuer, CoreBackend>>,
     serve: Arc<ServeProcess>,
     https_origin: Option<String>,
-    _supervisor: Option<Supervisor>,
+    supervisor: Option<Supervisor>,
     has_loopback: bool,
     late_serve_attempt: Option<(String, String)>,
     late_serve_starting: bool,
@@ -737,7 +737,9 @@ impl Settings {
         self.listen_retry = None;
         self.mcp.auth.set_https_origin(started.https_auth_origin);
         if started.server.has_loopback {
-            self.offer_own_mcp(started.port);
+            if let Some(supervisor) = &started.server.supervisor {
+                self.offer_own_mcp(supervisor, started.port);
+            }
         }
         self.error = None;
         self.listen_error = None;
@@ -825,7 +827,7 @@ impl Settings {
                 } else {
                     match outcome {
                         Ok(mut started) => {
-                            started.server._supervisor = Some(retry_supervisor);
+                            started.server.supervisor = Some(retry_supervisor);
                             self.apply_started(started);
                         }
                         Err(error) => {
@@ -923,7 +925,8 @@ impl Settings {
 
     fn stop_listener(&mut self) {
         self.listen_retry = None;
-        self.clear_share();
+        let supervisor = self.server.as_ref().and_then(|server| server.supervisor.as_ref()).map(Supervisor::handle);
+        self.clear_share(supervisor.as_ref());
         if let Some(ServerTransition::Starting { stop, serve, .. }) = &self.server_transition {
             stop.store(true, Ordering::SeqCst);
             serve.stop();
@@ -940,18 +943,20 @@ impl Settings {
             self.stop_background();
             return Ok(());
         }
-        if let Some(server) = self.server.take() {
+        let server = self.server.take();
+        let supervisor = server.as_ref().and_then(|server| server.supervisor.as_ref()).map(Supervisor::handle);
+        if let Some(server) = server {
             server.shutdown();
         }
         self.mcp.auth.clear_pending();
-        self.clear_share();
+        self.clear_share(supervisor.as_ref());
         self.status = "停止中".into();
         Ok(())
     }
 
     /// Lets agents started from hisyocode manage hisyocode's threads through its MCP server.
-    fn offer_own_mcp(&mut self, port: u16) {
-        use hisyocode_core::mcp_selection::{set_hisyocode_endpoint, Endpoint};
+    fn offer_own_mcp(&mut self, supervisor: &Supervisor, port: u16) {
+        use hisyocode_core::mcp_selection::Endpoint;
         use hisyocode_server::mcp_auth::Scope;
 
         const NAME: &str = "hisyocode 内のエージェント";
@@ -974,18 +979,20 @@ impl Settings {
                 if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), Some(&endpoint)) {
                     hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
                 }
-                set_hisyocode_endpoint(Some(endpoint));
+                supervisor.set_mcp_endpoint(Some(endpoint));
             }
             Err(error) => {
-                set_hisyocode_endpoint(None);
+                supervisor.set_mcp_endpoint(None);
                 hisyocode_core::dlog::err("mcp.own_endpoint", &format!("{error:?}"));
             }
         }
     }
 
-    fn clear_share(&mut self) {
+    fn clear_share(&mut self, supervisor: Option<&Supervisor>) {
         self.mcp.auth.set_https_origin(None);
-        hisyocode_core::mcp_selection::set_hisyocode_endpoint(None);
+        if let Some(supervisor) = supervisor {
+            supervisor.set_mcp_endpoint(None);
+        }
         if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), None) {
             hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
         }
@@ -1206,9 +1213,10 @@ fn start_server(
         &Env { bind: None, pairing_file: None, relay: None, relay_room: None, relay_token_file: None, relay_token: None, e2e_base: None },
     ).map_err(|_| "hisyocode-server を起動できません".to_string())?.with_loopback(lan);
     let thread_stop = stop.clone();
+    let worker_supervisor = supervisor.handle();
     let (tx, listening) = mpsc::channel::<Result<(std::net::SocketAddr, _, bool), String>>();
     let thread = std::thread::spawn(move || {
-        let outcome = launch::run_with_mcp(launch, OsIssuer, move || CoreBackend::with_supervisor(supervisor.handle())
+        let outcome = launch::run_with_mcp(launch, OsIssuer, move || CoreBackend::with_supervisor(worker_supervisor.handle())
                 .with_phone_sidebar(phone_sidebar.clone())
                 .with_mcp_remotes(Arc::new(crate::remote::RemoteAgent::mcp_call)),
             &thread_stop, &mut std::io::sink(), |server| {
@@ -1230,7 +1238,7 @@ fn start_server(
         Ok(Ok((addr, codes, loopback))) => {
             let server = Server {
                 stop, thread: Some(thread), share_codes: Some(codes), serve, https_origin: None,
-                _supervisor: None, has_loopback: loopback, late_serve_attempt: None, late_serve_starting: false,
+                supervisor: Some(supervisor), has_loopback: loopback, late_serve_attempt: None, late_serve_starting: false,
             };
             Ok(StartedServer {
                 server, addr: addr.to_string(), port: addr.port(), ips, selected_lan,
@@ -1245,7 +1253,7 @@ fn start_server(
         Err(_) => {
             Server {
                 stop, thread: Some(thread), share_codes: None, serve, https_origin: None,
-                _supervisor: None, has_loopback: false, late_serve_attempt: None, late_serve_starting: false,
+                supervisor: None, has_loopback: false, late_serve_attempt: None, late_serve_starting: false,
             }.shutdown();
             Err("接続サーバーを起動できませんでした".into())
         }
@@ -5594,7 +5602,7 @@ mod tests {
         settings.port = Some(DEFAULT_PORT);
         settings.server = Some(Server {
             stop: Arc::default(), thread: None, share_codes: None, serve: Arc::default(),
-            https_origin: Some("https://host.test.ts.net".into()), _supervisor: None,
+            https_origin: Some("https://host.test.ts.net".into()), supervisor: None,
             has_loopback: true, late_serve_attempt: None, late_serve_starting: false,
         });
         assert!(settings.supports_mcp_https());
@@ -5749,7 +5757,7 @@ mod tests {
         let thread = std::thread::spawn(move || while !thread_stop.load(Ordering::SeqCst) { std::thread::yield_now(); });
         s.server = Some(Server {
             stop, thread: Some(thread), share_codes: None, serve: Arc::default(), https_origin: None,
-            _supervisor: None, has_loopback: false, late_serve_attempt: None, late_serve_starting: false,
+            supervisor: None, has_loopback: false, late_serve_attempt: None, late_serve_starting: false,
         });
         s.select_lan(1, Supervisor::new(vec![]));
         assert_eq!(s.selected_lan, 1);
@@ -5785,7 +5793,7 @@ mod tests {
         started.send(Ok(StartedServer {
             server: Server {
                 stop, thread: None, share_codes: None, serve: Arc::default(), https_origin: None,
-                _supervisor: None, has_loopback: true, late_serve_attempt: None, late_serve_starting: false,
+                supervisor: None, has_loopback: true, late_serve_attempt: None, late_serve_starting: false,
             },
             addr: "127.0.0.1:17475".into(),
             port: 17475,

@@ -2805,6 +2805,7 @@ impl RootView {
             self.is_thread_anchor(&key).then(|| (key, self.active_switch_session(session).clone()))
         }).collect();
         let cwd = self.active_cwd();
+        let supervisor = self.live.supervisor_handle();
         cx.spawn(async move |this, cx| {
             let (before, after, features) = cx
                 .background_executor()
@@ -2818,11 +2819,11 @@ impl RootView {
                         now,
                         &hisyocode_core::prlink::SystemGh,
                     );
-                    let _ = hisyocode_core::events::prune(
-                        &home,
-                        now,
-                        hisyocode_core::events::Retention::default(),
-                    );
+                    if let Some(supervisor) = &supervisor {
+                        if let Err(error) = supervisor.prune_events(&home, now, hisyocode_core::events::Retention::default()) {
+                            hisyocode_core::dlog::err("events.prune", &error);
+                        }
+                    }
                     let mut resolved = hisyocode_core::extra::get_in(&home);
                     features.apply_to(&mut resolved);
                     (before, after, resolved)

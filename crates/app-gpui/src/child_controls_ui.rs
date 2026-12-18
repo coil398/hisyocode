@@ -3422,6 +3422,7 @@ mod tests {
 
     #[test]
     fn native_forks_and_transfers_are_excluded_from_both_group_stops() {
+        let home = tempfile::tempdir().unwrap();
         for command in ["thread.stop", "thread.stopChildren"] {
             let (mut root, ids, _) =
                 fixture(FakeScript::new("fork-native"), &[None, Some(0), None]);
@@ -3429,7 +3430,7 @@ mod tests {
             let (provider, mut params, _) = supervisor.start_meta(&ids[0]).unwrap();
             params.fork_from_native_id = Some("fork-native".into());
             let fork = supervisor
-                .fork_owned(&provider, params, ids[0].clone(), "分岐".into(), Vec::new())
+                .fork_owned(home.path(), &provider, params, ids[0].clone(), "分岐".into(), None)
                 .unwrap();
             let mut fork_row = session(&fork.0, "分岐", TurnStatus::Completed);
             let parent_id = root.list.selected_session().unwrap().id.clone();

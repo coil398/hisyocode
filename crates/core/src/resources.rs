@@ -17,7 +17,7 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentProcess {
     pub pid: u32,
     pub provider: ProviderId,

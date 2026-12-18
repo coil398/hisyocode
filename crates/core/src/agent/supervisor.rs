@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -19,9 +20,12 @@ use super::{
     RateLimitSnapshot, RateWindow, SessionStatus, SlashCommand,
     StartParams, ThreadEvent, ThreadId, UsageState, EVENT_RING,
 };
+use crate::account_transfer::{self, Conversation};
 use crate::agent_projects::{self, Delivered, Member, memory};
+use crate::event_replay::{self, ThreadMeta};
+use crate::events::{self, Retention};
 use crate::provider_login::{self, ProviderLogin};
-use crate::session::{PermissionMode, Timestamp};
+use crate::session::{PermissionMode, Session, Timestamp};
 use crate::threads::ThreadKey;
 use crate::work_split::UuidString;
 use serde::{Deserialize, Serialize};
@@ -89,7 +93,7 @@ pub enum LimitEvent {
 pub struct LimitEvents {
     receiver: Receiver<LimitEvent>,
     subscription: SubscriptionId,
-    inner: Weak<Mutex<Inner>>,
+    supervisor: WeakSupervisor,
 }
 
 impl std::ops::Deref for LimitEvents {
@@ -102,8 +106,8 @@ impl std::ops::Deref for LimitEvents {
 
 impl Drop for LimitEvents {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.upgrade() {
-            lock_of(&inner).subscribers.retain(|(id, _)| *id != self.subscription);
+        if let Some(supervisor) = self.supervisor.upgrade() {
+            supervisor.unsubscribe(self.subscription);
         }
     }
 }
@@ -355,13 +359,40 @@ impl Supervisor {
 
     pub fn fork_owned(
         &self,
+        base: &Path,
         provider: &ProviderId,
         params: StartParams,
         parent: ThreadId,
         title: String,
-        history: Vec<ThreadEvent>,
+        native_history: Option<&Session>,
     ) -> Result<ThreadId, AgentError> {
+        let history = event_replay::fork_history(base, &parent, native_history)
+            .map_err(|message| AgentError::Io { message })?;
         self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), Some((title, history)), false)
+    }
+
+    pub fn set_mcp_endpoint(&self, endpoint: Option<crate::mcp_selection::Endpoint>) {
+        crate::mcp_selection::set_hisyocode_endpoint(endpoint);
+    }
+
+    pub fn persist_failed_fresh_switch_anchor(
+        &self, base: &Path, meta: &ThreadMeta, error: String,
+    ) -> Result<(), String> {
+        let log = events::log_path(base, &meta.thread_id)?;
+        if log.try_exists().map_err(|error| error.to_string())? {
+            return Ok(());
+        }
+        event_replay::save_meta(base, meta)?;
+        events::append(base, &ThreadEvent {
+            thread_id: ThreadId(meta.thread_id.clone()),
+            seq: 1,
+            at_ms: now_ms(),
+            event: AgentEvent::Error { message: error, fatal: true },
+        }).map_err(str::to_owned)
+    }
+
+    pub fn prune_events(&self, base: &Path, now: Timestamp, retention: Retention) -> Result<u32, String> {
+        events::prune(base, now, retention).map_err(str::to_owned)
     }
 
     fn check_permission_provider(provider: &ProviderId, mode: &PermissionMode) -> Result<(), AgentError> {
@@ -937,10 +968,10 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Stop the thread's process, run `switch`, then keep `profile` for the next resume.
-    /// The process must be idle. Its last events are persisted before `switch` runs.
+    /// Stop the idle process and wait for persistence before copying the conversation.
     pub fn switch_account(
-        &self, thread_id: &ThreadId, profile: Option<String>, switch: impl FnOnce() -> Result<(), String>,
+        &self, base: &Path, thread_id: &ThreadId, conversation: Conversation<'_>,
+        current: Option<&str>, profile: Option<String>,
     ) -> Result<(), String> {
         let live = {
             let guard = self.lock();
@@ -964,7 +995,13 @@ impl Supervisor {
                 let _ = pump.join();
             }
         }
-        switch()?;
+        account_transfer::copy_conversation(
+            &crate::sys::home_dir(), &conversation, current, profile.as_deref(),
+        )?;
+        let mut meta = event_replay::load_meta(base, &thread_id.0)
+            .ok_or("会話の履歴を読めません")?;
+        meta.account_profile.clone_from(&profile);
+        event_replay::save_meta(base, &meta)?;
         if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
             session.params.account_profile = profile;
         }
@@ -1408,8 +1445,7 @@ impl Supervisor {
     /// Session-only limits arrive via RateLimits events.
     pub fn limit_events(&self) -> LimitEvents {
         let (tx, rx) = mpsc::channel();
-        let inner = Arc::downgrade(&self.inner);
-        let events = inner.clone();
+        let events = Arc::downgrade(&self.inner);
         let subscription = self.subscribe(Arc::new(move |event| {
             if !matches!(event.event, AgentEvent::TurnCompleted { .. } | AgentEvent::RateLimits { .. }) {
                 return;
@@ -1431,7 +1467,7 @@ impl Supervisor {
             };
             let _ = tx.send(update);
         }));
-        LimitEvents { receiver: rx, subscription, inner }
+        LimitEvents { receiver: rx, subscription, supervisor: self.downgrade() }
     }
 
     pub fn limit_probe_providers(&self) -> Vec<ProviderId> {
@@ -2088,11 +2124,11 @@ mod tests {
         sup.send(&coordinator, "クリア後の依頼").unwrap();
         assert!(matches!(fake.calls().last(), Some(FakeOp::Send(text)) if text.contains("# 調整役")));
 
-        let branch = sup.fork_owned(&provider(), StartParams {
+        let branch = sup.fork_owned(home, &provider(), StartParams {
             initial_prompt: None,
             fork_from_native_id: Some("native-project".into()),
             ..launch(true)
-        }, coordinator.clone(), "分岐".into(), vec![]).unwrap();
+        }, coordinator.clone(), "分岐".into(), None).unwrap();
         let child = sup.start_delegated(&provider(), launch(true), coordinator.clone()).unwrap();
         for thread in [branch, child] {
             let members = agent_projects::members(home).unwrap();
@@ -2390,10 +2426,10 @@ mod tests {
             ..params()
         }).unwrap();
         let current = agent_projects::update(home.path(), &project.id, |project| project.instructions = "更新した指示".into()).unwrap();
-        let fork = sup.fork_owned(&provider(), StartParams {
+        let fork = sup.fork_owned(home.path(), &provider(), StartParams {
             fork_from_native_id: Some("native-project".into()),
             ..params()
-        }, parent, "分岐".into(), Vec::new()).unwrap();
+        }, parent, "分岐".into(), None).unwrap();
 
         let key = ThreadKey::for_runtime(provider().as_str(), &fork.0);
         let member = &agent_projects::members(home.path()).unwrap()[&key];
@@ -2406,17 +2442,90 @@ mod tests {
 
     #[test]
     fn account_switch_stops_the_idle_process_and_keeps_the_new_account() {
+        let home = tempfile::tempdir().unwrap();
         let (_, sup) = boot(FakeScript::new("native-account"));
         let id = sup.start(&provider(), params()).unwrap();
-        assert!(sup.switch_account(&id, Some("work".into()), || Err("写せません".into())).is_err());
+        let switch = || sup.switch_account(home.path(), &id, Conversation {
+            provider: "fake", location: &Location::Native, cwd: Path::new("."), native_id: "native-account",
+        }, Some("work"), Some("work".into()));
+        assert_eq!(switch().unwrap_err(), "会話の履歴を読めません");
         assert!(sup.status(&id).unwrap().is_exited());
         assert!(sup.start_meta(&id).unwrap().1.account_profile.is_none());
-        let mut ran = false;
-        sup.switch_account(&id, Some("work".into()), || { ran = true; Ok(()) }).unwrap();
-        assert!(ran);
+        let meta = event_replay::live_meta(&sup, &sup.list()[0]).unwrap();
+        event_replay::save_meta(home.path(), &meta).unwrap();
+        switch().unwrap();
+        assert_eq!(event_replay::load_meta(home.path(), &id.0).unwrap().account_profile.as_deref(), Some("work"));
         assert_eq!(sup.start_meta(&id).unwrap().1.account_profile.as_deref(), Some("work"));
         assert_eq!(sup.list()[0].account_profile.as_deref(), Some("work"));
         sup.shutdown();
+    }
+
+    #[test]
+    fn failed_fresh_switch_anchor_keeps_meta_and_one_fatal_event() {
+        let home = tempfile::tempdir().unwrap();
+        let sup = Supervisor::new(vec![]);
+        let meta = ThreadMeta {
+            side_session: false,
+            account_profile: Some("work".into()),
+            thread_id: "h-failed".into(),
+            agent: "claude".into(),
+            cwd: Some("/work".into()),
+            location: Some(Location::Native),
+            title: Some("元の会話".into()),
+            native_session_id: None,
+            model: Some("model".into()),
+            parent: None,
+        };
+        let before = now_ms();
+        sup.persist_failed_fresh_switch_anchor(home.path(), &meta, "起動失敗".into()).unwrap();
+        let mut later = meta.clone();
+        later.title = Some("上書きしない".into());
+        sup.persist_failed_fresh_switch_anchor(home.path(), &later, "別の失敗".into()).unwrap();
+
+        assert_eq!(event_replay::load_meta(home.path(), &meta.thread_id), Some(meta.clone()));
+        let records = events::load(home.path(), &meta.thread_id).unwrap();
+        assert!(matches!(records.as_slice(), [ThreadEvent {
+            thread_id, seq: 1, at_ms, event: AgentEvent::Error { message, fatal: true },
+        }] if thread_id.0 == meta.thread_id && (before..=now_ms()).contains(at_ms) && message == "起動失敗"));
+    }
+
+    #[test]
+    fn supervisor_payloads_round_trip_through_json() {
+        fn round_trip<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(value: T) {
+            let json = serde_json::to_vec(&value).unwrap();
+            assert_eq!(serde_json::from_slice::<T>(&json).unwrap(), value);
+        }
+
+        round_trip(vec![super::super::PromptPart::Text("本文".into()),
+            super::super::PromptPart::LocalImage { path: "画像.png".into() }]);
+        round_trip(super::super::McpServerStatus {
+            name: "example".into(),
+            connection: Some(super::super::McpConnection::Failed),
+            error: Some("接続失敗".into()),
+            server: Some(crate::mcp_selection::Server {
+                source: crate::mcp_selection::Source::Hisyocode, name: "example".into(),
+            }),
+        });
+        round_trip(crate::resources::AgentProcess {
+            pid: 10, provider: provider(), thread: ThreadId("h-process".into()),
+            title: Some("会話".into()), native_session_id: Some("native".into()),
+            location: Location::Wsl { distro: "Ubuntu".into() }, guest_pid: Some(20),
+        });
+        let endpoint = crate::mcp_selection::Endpoint {
+            url: "http://127.0.0.1:1234/mcp".into(),
+            supervised_token: "test-supervised".into(),
+            full_token: "test-full".into(),
+        };
+        let json = serde_json::to_vec(&endpoint).unwrap();
+        let back: crate::mcp_selection::Endpoint = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back.url, endpoint.url);
+        assert_eq!(back.supervised_token, endpoint.supervised_token);
+        assert_eq!(back.full_token, endpoint.full_token);
+
+        round_trip(StartParams { side_session: true, ..params() });
+        let json = serde_json::to_value(params()).unwrap();
+        assert!(json.get("side_session").is_none());
+        assert!(!serde_json::from_value::<StartParams>(json).unwrap().side_session);
     }
 
     #[test]
@@ -3161,7 +3270,8 @@ mod tests {
     #[test]
     fn fork_snapshot_restores_history_title_native_id_and_location() {
         use crate::event_replay;
-        let home = std::env::temp_dir().join("owned-fork-snapshot");
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_owned();
         let (fake, sup) = boot(FakeScript::new("fork-native"));
         let provider = fake.id();
         event_replay::persist_supervised(home.clone(), &sup);
@@ -3186,7 +3296,10 @@ mod tests {
             thread_id: source.clone(), seq: index as u64 + 1, at_ms: 100 + index as u64, event,
         }).collect();
         let params = StartParams { fork_from_native_id: Some("source-native".into()), ..params() };
-        let thread = sup.fork_owned(&provider, params, source.clone(), "出発点（分岐）".into(), history.clone()).unwrap();
+        for event in &history {
+            events::append(&home, event).unwrap();
+        }
+        let thread = sup.fork_owned(&home, &provider, params, source.clone(), "出発点（分岐）".into(), None).unwrap();
         let fork = sup.events_since(&thread, 0).unwrap().events;
         let inherited = crate::usage_history::inherited_prefix(&fork, &history);
         let (_, parent_usage) = crate::usage_history::from_events(&source.0, None, &history, 0);
@@ -3206,15 +3319,15 @@ mod tests {
         sup.revert(&thread, "turn-1").unwrap();
         assert!(event_replay::replay(&home, &thread.0).unwrap().turns.is_empty());
         sup.shutdown();
-        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn thread_info_distinguishes_delegated_children_from_forks_and_legacy_rows() {
+        let home = tempfile::tempdir().unwrap();
         let (_, sup) = boot(FakeScript::new("native"));
         let parent = sup.start(&provider(), params()).unwrap();
         let child = sup.start_delegated(&provider(), params(), parent.clone()).unwrap();
-        let fork = sup.fork_owned(&provider(), params(), parent.clone(), "分岐".into(), Vec::new()).unwrap();
+        let fork = sup.fork_owned(home.path(), &provider(), params(), parent.clone(), "分岐".into(), None).unwrap();
         let threads = sup.list();
         let child_info = threads.iter().find(|info| info.thread_id == child).unwrap();
         assert!(child_info.delegated);
@@ -3248,7 +3361,7 @@ mod tests {
         let mut start = params();
         start.initial_prompt = Some("follow up".into());
         let child = original.start_delegated(&provider, start.clone(), parent.clone()).unwrap();
-        let fork = original.fork_owned(&provider, start, parent.clone(), "分岐".into(), Vec::new()).unwrap();
+        let fork = original.fork_owned(home.path(), &provider, start, parent.clone(), "分岐".into(), None).unwrap();
         original.shutdown();
         let fork_log = crate::events::log_path(home.path(), &fork.0).unwrap();
         assert!(!fork_log.with_extension("delegated").exists());

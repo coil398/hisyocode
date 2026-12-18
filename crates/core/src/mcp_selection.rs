@@ -38,7 +38,7 @@ pub(crate) fn is_preapproved_hisyocode_tool(server: &str, tool: &str) -> bool {
 pub(crate) const HISYOCODE_TOKEN_ENV: &str = "HISYOCODE_MCP_TOKEN";
 
 /// hisyocode's own MCP endpoint, reachable from agents on this machine.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Endpoint {
     pub url: String,
     pub supervised_token: String,
@@ -63,7 +63,7 @@ thread_local! {
 }
 
 /// Agents started after this call get (or lose) hisyocode's MCP tools.
-pub fn set_hisyocode_endpoint(endpoint: Option<Endpoint>) {
+pub(crate) fn set_hisyocode_endpoint(endpoint: Option<Endpoint>) {
     #[cfg(not(test))]
     {
         *HISYOCODE.write().unwrap_or_else(|error| error.into_inner()) = endpoint;

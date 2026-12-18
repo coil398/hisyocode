@@ -499,7 +499,7 @@ fn start_transfer(
             &[("thread", &id.0), ("fork", &fork.to_string())],
         );
         let thread = if let Some((native_id, supervisor)) = native {
-            let history = hisyocode_core::event_replay::fork_history(home, session)?;
+            let native_history = hisyocode_core::event_replay::fork_history_fallback(home, session)?;
             if dialog.target_provider.as_str() == "claude" && dialog.original.cwd != dest.cwd {
                 thread_actions::copy_claude_fork_history(
                     home,
@@ -513,11 +513,12 @@ fn start_transfer(
             params.fork_from_native_id = Some(native_id);
             supervisor
                 .fork_owned(
+                    home,
                     &dialog.target_provider,
                     params.clone(),
                     id.clone(),
                     dialog.title.clone(),
-                    history,
+                    native_history,
                 )
                 .map_err(|error| error.to_string())?
         } else {

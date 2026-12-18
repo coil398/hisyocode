@@ -165,18 +165,10 @@ impl RootView {
                 let work_thread = thread.clone();
                 self.limit_fallback_busy = true;
                 self.serial_command("thread.limitFallback", move || {
-                    supervisor.switch_account(&work_thread, target.clone(), || {
-                        let conversation = hisyocode_core::account_transfer::Conversation {
-                            provider: &provider, location: &params.location, cwd: &params.cwd, native_id: &native_id,
-                        };
-                        hisyocode_core::account_transfer::copy_conversation(
-                            &hisyocode_core::sys::home_dir(), &conversation, params.account_profile.as_deref(), target.as_deref(),
-                        )?;
-                        let mut meta = hisyocode_core::event_replay::load_meta(&base, &work_thread.0)
-                            .ok_or("会話の履歴を読めません")?;
-                        meta.account_profile = target.clone();
-                        hisyocode_core::event_replay::save_meta(&base, &meta)
-                    })
+                    let conversation = hisyocode_core::account_transfer::Conversation {
+                        provider: &provider, location: &params.location, cwd: &params.cwd, native_id: &native_id,
+                    };
+                    supervisor.switch_account(&base, &work_thread, conversation, params.account_profile.as_deref(), target)
                 }, move |root, result| {
                     root.limit_fallback_busy = false;
                     result?;

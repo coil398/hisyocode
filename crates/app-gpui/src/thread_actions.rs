@@ -861,11 +861,9 @@ impl RootView {
                 }
                 params.fork_from_native_id = Some(native_id);
                 let Some(supervisor) = supervisor.as_ref() else { return Err(cleanup_error("会話をフォークできません".into())); };
-                let history = match hisyocode_core::event_replay::fork_history(&home, &session) {
-                    Ok(history) => history,
-                    Err(error) => return Err(cleanup_error(error)),
-                };
-                match supervisor.fork_owned(&provider, params, ThreadId(parent.clone()), title.clone(), history) {
+                let native_history = hisyocode_core::event_replay::fork_history_fallback(&home, &session)
+                    .map_err(cleanup_error)?;
+                match supervisor.fork_owned(&home, &provider, params, ThreadId(parent.clone()), title.clone(), native_history) {
                     Ok(thread) => thread,
                     Err(error) => return Err(cleanup_error(error.to_string())),
                 }
@@ -2051,6 +2049,7 @@ mod tests {
         let mut live = live;
         live.refresh();
         let mut row = super::super::tests::session(&parent.0, "Parent", TurnStatus::Completed);
+        row.turns[0].items.push(TurnItem::AssistantMessage { text: "元の返事".into() });
         row.cwd = Some(repo.path().to_owned());
         row.location = Some(Location::Native);
         let mut root = RootView::with_sessions(vec![row]);
@@ -2063,6 +2062,10 @@ mod tests {
         assert_ne!(cwd, repo.path());
         assert!(cwd.join("README").is_file());
         assert_eq!(root.list.sessions.iter().find(|session| session.id.0 == parent.0).unwrap().cwd.as_deref(), Some(repo.path()));
+        let events = root.live.supervisor_handle().unwrap().events_since(&ThreadId(fork.id.0.clone()), 0).unwrap();
+        assert!(events.events.iter().any(|record| matches!(
+            &record.event, hisyocode_core::agent::AgentEvent::Item { text, .. } if text == "元の返事"
+        )));
     }
 
     #[test]

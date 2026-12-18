@@ -71,6 +71,7 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
     ensure_dir_once(dir, false)?;
     let mut line = serde_json::to_vec(&capped).map_err(|_| ENCODE)?;
     line.push(b'\n');
+    let _lease = write_lease(base)?;
     let mut file = match open_append(&path) {
         Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
             ensure_dir_once(dir, true)?;
@@ -291,9 +292,26 @@ pub fn prune(base: &Path, now: Timestamp, retention: Retention) -> Result<u32, &
     }
     let mut dropped = 0u32;
     for path in list_logs(&root)? {
+        let _lease = write_lease(base)?;
         dropped += prune_file(&path, cutoff)?;
     }
     Ok(dropped)
+}
+
+// Keep the lock on a separate file: pruning can replace or remove the journal.
+fn write_lease(base: &Path) -> Result<File, &'static str> {
+    let dir = base.join(".hisyocode");
+    let path = dir.join("events.lease");
+    let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
+    let lease = match open() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure_dir(&dir)?;
+            open()
+        }
+        result => result,
+    }.map_err(io)?;
+    lease.lock().map_err(io)?;
+    Ok(lease)
 }
 
 pub fn events_dir(base: &Path) -> PathBuf {
@@ -432,22 +450,26 @@ fn cap_approval(mut request: ApprovalRequest) -> ApprovalRequest {
     request
 }
 
-fn read_log(path: &Path) -> Result<Vec<ThreadEvent>, &'static str> {
+fn log_records(path: &Path) -> Result<impl Iterator<Item = Result<ThreadEvent, &'static str>>, &'static str> {
     let file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(file) => Some(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(io(err)),
     };
-    let mut out = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(io)?;
-        if line.trim().is_empty() {
-            continue;
+    Ok(file.into_iter().flat_map(|file| BufReader::new(file).lines()).filter_map(|line| {
+        match line {
+            Ok(line) => serde_json::from_str(&line).ok().map(Ok),
+            Err(error) => Some(Err(io(error))),
         }
-        if let Ok(event) = serde_json::from_str::<ThreadEvent>(&line) {
-            out.push(event);
-        }
-    }
+    }))
+}
+
+pub(crate) fn has_records(base: &Path, thread_id: &str) -> Result<bool, &'static str> {
+    Ok(log_records(&log_path(base, thread_id)?)?.next().transpose()?.is_some())
+}
+
+fn read_log(path: &Path) -> Result<Vec<ThreadEvent>, &'static str> {
+    let mut out = log_records(path)?.collect::<Result<Vec<_>, _>>()?;
     out.sort_by_key(|event| event.seq);
     out.dedup_by(|a, b| a.seq == b.seq && a.event == b.event);
     Ok(out)
@@ -777,6 +799,37 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_prune_preserves_appended_events() {
+        let tmp = Tmp::new("prune-concurrent");
+        let base = tmp.0.as_path();
+        let now = 2 * DAY_MS;
+        let retention = Retention { days: 1 };
+        let barrier = std::sync::Barrier::new(2);
+        for thread in ["expired", "mixed"] {
+            for seq in 0..64 {
+                append(base, &ev(thread, seq, 1, "old")).unwrap();
+            }
+        }
+        append(base, &ev("mixed", 64, now, "kept")).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for seq in 65..129 {
+                    for thread in ["expired", "mixed"] {
+                        append(base, &ev(thread, seq, now, "new")).unwrap();
+                    }
+                }
+            });
+            barrier.wait();
+            assert_eq!(prune(base, now, retention).unwrap(), 128);
+        });
+        for (thread, first) in [("expired", 65), ("mixed", 64)] {
+            let ids: Vec<_> = load(base, thread).unwrap().into_iter().map(|event| event.seq).collect();
+            assert_eq!(ids, (first..129).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn stream_updates_defer_sync_to_durability_boundaries() {
         use crate::agent::{DeltaStream, ItemKind, RateLimitSnapshot, RunStatus, TurnOutcome};
         use crate::session::{ContextWindow, TokenUsage};
@@ -834,6 +887,11 @@ mod tests {
             append(&tmp.0, &event).unwrap();
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        assert_eq!(load(&tmp.0, "nested/s").unwrap(), vec![event]);
+
+        fs::remove_dir_all(tmp.0.join(".hisyocode")).unwrap();
+        let event = ev("nested/s", 2, 20, "recreated");
+        append(&tmp.0, &event).unwrap();
         assert_eq!(load(&tmp.0, "nested/s").unwrap(), vec![event]);
     }
 

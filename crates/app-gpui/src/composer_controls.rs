@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{ScrollHandle, ScrollStrategy, UniformListScrollHandle};
-use hisyocode_core::agent::{AgentEvent, Availability, CodexSpeed, StartParams};
+use hisyocode_core::agent::{Availability, CodexSpeed, StartParams};
 use hisyocode_core::model_catalog::Model;
 use hisyocode_core::model_prefs::FavoriteModel;
 use hisyocode_core::session::PermissionMode;
@@ -1547,19 +1547,11 @@ impl RootView {
         let key = self.selected_key();
         self.serial_command("thread.account", move || {
             let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
-            supervisor.switch_account(&account.thread, target.clone(), || {
-                let conversation = hisyocode_core::account_transfer::Conversation {
-                    provider: account.provider.as_str(), location: &account.location,
-                    cwd: &account.cwd, native_id: &account.native_id,
-                };
-                hisyocode_core::account_transfer::copy_conversation(
-                    &hisyocode_core::sys::home_dir(), &conversation, account.current.as_deref(), target.as_deref(),
-                )?;
-                let mut meta = hisyocode_core::event_replay::load_meta(&base, &account.thread.0)
-                    .ok_or("会話の履歴を読めません")?;
-                meta.account_profile = target.clone();
-                hisyocode_core::event_replay::save_meta(&base, &meta)
-            })?;
+            let conversation = hisyocode_core::account_transfer::Conversation {
+                provider: account.provider.as_str(), location: &account.location,
+                cwd: &account.cwd, native_id: &account.native_id,
+            };
+            supervisor.switch_account(&base, &account.thread, conversation, account.current.as_deref(), target.clone())?;
             let remembered = if account.provider.as_str() == "claude" {
                 hisyocode_core::account_profiles::remember_claude(
                     &hisyocode_core::sys::home_dir(), &account.location, target.as_deref(),
@@ -3114,19 +3106,10 @@ impl RootView {
             self.fresh_launches.get(key) else { return Ok(()) };
         let home = self.worktree_home();
         let id = ThreadId(preview.id.0.clone());
-        let log = hisyocode_core::events::log_path(&home, &id.0)?;
-        if log.try_exists().map_err(|error| error.to_string())? {
-            return Ok(());
-        }
+        let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
         let mut meta = Self::fresh_thread_meta(&id, &request.provider, &request.params);
         meta.title = preview.title.clone();
-        hisyocode_core::event_replay::save_meta(&home, &meta)?;
-        hisyocode_core::events::append(&home, &hisyocode_core::agent::ThreadEvent {
-            thread_id: id,
-            seq: 1,
-            at_ms: crate::sidebar::now_ms(),
-            event: AgentEvent::Error { message: error.clone(), fatal: true },
-        }).map_err(str::to_owned)
+        supervisor.persist_failed_fresh_switch_anchor(&home, &meta, error.clone())
     }
 
     pub(super) fn restore_failed_fresh_draft(&mut self, key: &ThreadKey) {

@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use super::AgentError;
 
 pub const IMAGE_UNSUPPORTED: &str = "このプロバイダーは画像を受け取れません";
@@ -20,7 +22,7 @@ pub(crate) fn encode_image(path: &Path) -> Result<(&'static str, String), AgentE
     Ok((mime, base64(&data)))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptPart {
     Text(String),
     LocalImage { path: PathBuf },

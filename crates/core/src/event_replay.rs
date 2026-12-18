@@ -2214,17 +2214,28 @@ pub(crate) fn agent_kind(runtime: &str) -> AgentKind {
 }
 
 
-pub fn fork_history(base: &Path, session: &Session) -> Result<Vec<ThreadEvent>, String> {
-    let records = events::load(base, &session.id.0).map_err(|err| err.to_string())?;
+/// Only native turns without a journal need to be supplied with a fork request.
+pub fn fork_history_fallback<'a>(base: &Path, session: &'a Session) -> Result<Option<&'a Session>, String> {
+    if session.turns.is_empty() || events::has_records(base, &session.id.0)? {
+        return Ok(None);
+    }
+    Ok(Some(session))
+}
+
+pub(crate) fn fork_history(
+    base: &Path, thread_id: &crate::agent::ThreadId, native_history: Option<&Session>,
+) -> Result<Vec<ThreadEvent>, String> {
+    let records = events::load(base, &thread_id.0)?;
     if !records.is_empty() {
         return Ok(records);
     }
+    let Some(session) = native_history else { return Ok(records) };
     let mut records = Vec::new();
     for turn in &session.turns {
         let turn_id = format!("inherited-{}", turn.index);
         let at = turn.started_at.or(session.started_at).unwrap_or_default();
         let mut push = |event| records.push(ThreadEvent {
-            thread_id: crate::agent::ThreadId(session.id.0.clone()),
+            thread_id: thread_id.clone(),
             seq: records.len() as u64 + 1,
             at_ms: at,
             event,
