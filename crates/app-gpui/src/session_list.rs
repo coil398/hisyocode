@@ -295,7 +295,8 @@ impl TranscriptRow {
             Self::Item(turn, item) | Self::WorkItem(turn, item, _) =>
                 (session.turns[*turn].index, *item) == hit,
             Self::JoinedAssistant { turn, first, last } =>
-                session.turns[*turn].index == hit.0 && (*first..=*last).contains(&hit.1),
+                session.turns[*turn].index == hit.0 && (*first..=*last).contains(&hit.1)
+                    && matches!(session.turns[*turn].items.get(hit.1), Some(TurnItem::AssistantMessage { .. })),
             _ => false,
         }
     }
@@ -1061,12 +1062,43 @@ fn last_joined_assistant(items: &[TurnItem], first: usize) -> usize {
     }
 }
 
+// A tool can arrive between streamed fragments of one Japanese sentence.
+fn tool_continuation(items: &[TurnItem], previous: usize) -> Option<(usize, Range<usize>)> {
+    let TurnItem::AssistantMessage { text } = &items[previous] else { return None };
+    let end = text.chars().next_back()?;
+    if !matches!(end, '\u{3041}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}') {
+        return None;
+    }
+    let mut work_first = None;
+    let mut work_last = 0;
+    let mut has_tool = false;
+    for (i, item) in items.iter().enumerate().skip(previous + 1) {
+        if is_work(item) && !is_tool_image(item)
+            && !matches!(item, TurnItem::Reasoning { text } if !text.trim().is_empty())
+        {
+            work_first.get_or_insert(i);
+            work_last = i;
+            has_tool |= tool_view::is_tool(item);
+        } else if let TurnItem::AssistantMessage { text } = item {
+            return (has_tool && text.starts_with(|c: char| matches!(c, '\u{3041}'..='\u{3096}')))
+                .then(|| (i, work_first.unwrap()..work_last + 1));
+        } else if is_work(item) || shows_in_detail(item) || is_attachment(item) {
+            return None;
+        }
+    }
+    None
+}
+
 fn timeline_segments(all_items: &[TurnItem]) -> impl Iterator<Item = TimelineSegment> + '_ {
     let mut items = all_items.iter().enumerate()
         .filter(|(_, item)| is_work(item) || shows_in_detail(item) || is_attachment(item))
         .peekable();
     let mut prev_user = false;
+    let mut pending_work = std::collections::VecDeque::new();
     std::iter::from_fn(move || loop {
+        if let Some(range) = pending_work.pop_front() {
+            return Some(TimelineSegment::Work(range));
+        }
         let (first, item) = items.next()?;
         if is_attachment(item) {
             let mut last = first;
@@ -1086,7 +1118,11 @@ fn timeline_segments(all_items: &[TurnItem]) -> impl Iterator<Item = TimelineSeg
         if !is_work(item) {
             prev_user = matches!(item, TurnItem::UserMessage { .. });
             if matches!(item, TurnItem::AssistantMessage { .. }) {
-                let last = last_joined_assistant(all_items, first);
+                let mut last = last_joined_assistant(all_items, first);
+                while let Some((next, work)) = tool_continuation(all_items, last) {
+                    pending_work.push_back(work);
+                    last = last_joined_assistant(all_items, next);
+                }
                 if last > first {
                     while items.next_if(|&(index, _)| index <= last).is_some() {}
                     return Some(TimelineSegment::JoinedAssistant { first, last });
@@ -2692,6 +2728,28 @@ mod tool_filter_tests {
         assert_eq!(turn.items[2], answer(suffix));
         assert!(joined.matches(&session, (index, 2)));
         assert!(joined.same_slot(&TranscriptRow::Item(0, 0)));
+    }
+
+    #[test]
+    fn japanese_continuation_keeps_tool_logs_but_preserves_sentence_boundaries() {
+        let answer = |text: &str| TurnItem::AssistantMessage { text: text.into() };
+        let tool = || TurnItem::OtherTool { name: "読込".into() };
+        let items = [
+            answer("- 申し込み: い"), tool(), answer("まは1人だけです。\n- 途中参加: 部屋一覧"),
+            tool(), answer("から入れます。"), tool(), answer("ここは別の文です。"),
+        ];
+        assert_eq!(timeline_segments(&items).collect::<Vec<_>>(), [
+            TimelineSegment::JoinedAssistant { first: 0, last: 4 },
+            TimelineSegment::Work(1..2), TimelineSegment::Work(3..4),
+            TimelineSegment::Work(5..6), TimelineSegment::Item(6),
+        ]);
+        let mut session = crate::root::test_session("tool-break", "reply", TurnStatus::Completed);
+        session.turns[0].items = items.to_vec();
+        let row = TranscriptRow::JoinedAssistant { turn: 0, first: 0, last: 4 };
+        assert!(row.matches(&session, (session.turns[0].index, 4)));
+        assert!(!row.matches(&session, (session.turns[0].index, 3)));
+        assert_eq!(joined_assistant_text(&session.turns[0], 0, 4),
+            "- 申し込み: いまは1人だけです。\n- 途中参加: 部屋一覧から入れます。");
     }
 
     #[test]

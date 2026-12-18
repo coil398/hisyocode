@@ -25,6 +25,9 @@ jobs:
           cargo test --locked --release --target-dir target/dist -p hisyocode --lib transcript_image::tests::reserves_embedded_png_height_before_decode -- --exact | tee "$RUNNER_TEMP/png-scroll-test.log"
           grep -F 'test transcript_image::tests::reserves_embedded_png_height_before_decode ... ok' "$RUNNER_TEMP/png-scroll-test.log"
           grep -F 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/png-scroll-test.log"
+          cargo test --locked --release --target-dir target/dist -p hisyocode --lib session_list::tool_filter_tests::japanese_continuation_keeps_tool_logs_but_preserves_sentence_boundaries -- --exact | tee "$RUNNER_TEMP/tool-break-test.log"
+          grep -F 'test session_list::tool_filter_tests::japanese_continuation_keeps_tool_logs_but_preserves_sentence_boundaries ... ok' "$RUNNER_TEMP/tool-break-test.log"
+          grep -F 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/tool-break-test.log"
       - name: Bundle for local re-signing
         env:
           HISYOCODE_CODESIGN_IDENTITY: "-"
