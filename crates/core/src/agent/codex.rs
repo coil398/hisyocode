@@ -29,7 +29,7 @@
 //! 箱では未認証の initialize と thread/start、および rateLimits/read の
 //! 認証エラーまでを確認した（フィクスチャを同梱）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +46,7 @@ use super::{
     prompt::PromptPart,
     bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
     Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, HookStatus, ItemKind, ItemOutcome, ItemPhase,
-    ITEM_TEXT_MAX_BYTES, Live, ProviderId, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
+    ITEM_TEXT_MAX_BYTES, Live, ProviderId, QuestionAnswer, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
     TurnOutcome,
 };
 use crate::session::{PermissionMode, TokenUsage};
@@ -424,6 +424,10 @@ impl Live for CodexLive {
         self.rpc
             .respond(&pending.id, user_input_response(answers))
             .map_err(map_rpc)?;
+        let answers = question_answers(&pending.params, answers);
+        if !answers.is_empty() {
+            let _ = self.events.send(AgentEvent::QuestionsAnswered { answers });
+        }
         let _ = self.events.send(AgentEvent::ApprovalResolved {
             approval_id: approval_id.to_string(),
             decision: Some(ApprovalDecision::Accept),
@@ -1962,6 +1966,30 @@ fn user_input_response(answers: &std::collections::BTreeMap<String, Vec<String>>
     json!({ "answers": map })
 }
 
+fn question_answers(params: &Value, answers: &BTreeMap<String, Vec<String>>) -> Vec<QuestionAnswer> {
+    let questions = parse_user_input_questions(params);
+    answers
+        .iter()
+        .filter_map(|(id, values)| {
+            let values = values.iter().map(|value| value.trim()).filter(|value| !value.is_empty()).collect::<Vec<_>>();
+            if values.is_empty() {
+                return None;
+            }
+            let question = questions.iter().find(|question| question.id == *id);
+            let text = question.map_or(id.as_str(), |question| question.question.as_str());
+            let answer = if question.is_some_and(|question| question.is_secret) {
+                "（伏せました）".to_string()
+            } else {
+                values.join(", ")
+            };
+            Some(QuestionAnswer {
+                question: bound(text, ITEM_TEXT_MAX_BYTES),
+                answer: bound(&answer, ITEM_TEXT_MAX_BYTES),
+            })
+        })
+        .collect()
+}
+
 fn decision_payload(method: &str, decision: ApprovalDecision, params: &Value) -> Value {
     match method {
         "mcpServer/elicitation/request" => match decision {
@@ -3037,6 +3065,26 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         assert_eq!(qs[0].id, "q1");
         assert_eq!(qs[0].question, "Ship the recap?");
         assert_eq!(qs[0].options[0].label, "yes");
+    }
+
+    #[test]
+    fn question_answers_records_answers_and_hides_secrets() {
+        let params = json!({"questions": [
+            {"id": "q1", "question": "Which sections?"},
+            {"id": "q2", "question": "Password?", "isSecret": true},
+            {"id": "q3", "question": "Empty?"}
+        ]});
+        let answers = BTreeMap::from([
+            ("q1".into(), vec![" Introduction ".into(), " ".into(), "Conclusion".into()]),
+            ("q2".into(), vec!["private-value".into()]),
+            ("q3".into(), vec![" ".into()]),
+            ("unknown".into(), vec!["yes".into()]),
+        ]);
+        assert_eq!(question_answers(&params, &answers), vec![
+            QuestionAnswer { question: "Which sections?".into(), answer: "Introduction, Conclusion".into() },
+            QuestionAnswer { question: "Password?".into(), answer: "（伏せました）".into() },
+            QuestionAnswer { question: "unknown".into(), answer: "yes".into() },
+        ]);
     }
 
     fn auto_review_notification(review_id: &str, status: &str, action: Value) -> AgentEvent {
