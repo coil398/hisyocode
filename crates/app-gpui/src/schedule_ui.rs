@@ -263,11 +263,11 @@ impl ScheduleAttempt {
                 .supervisor_handle()
                 .ok_or("送り先の会話を開けませんでした")?;
             let thread = if supervisor
-                .status(&id)
+                .status_current(&id).map_err(|error| error.to_string())?
                 .is_some_and(|status| !status.is_exited())
             {
                 let (actual, params, _) = supervisor
-                    .start_meta(&id)
+                    .start_meta_current(&id).map_err(|error| error.to_string())?
                     .ok_or("送り先の会話を開けませんでした")?;
                 if run.target.as_ref() != Some(&schedule_started_key(&id, &actual, &params)) {
                     return Err("送り先の会話を開けませんでした".into());

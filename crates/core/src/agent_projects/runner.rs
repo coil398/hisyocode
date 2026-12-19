@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use super::tasks::{self, Report, ReportOutcome, Sending, Task, TaskState};
 use crate::agent::delegate::{FirstReply, FirstReplyResult};
 use crate::agent::{
-    AgentError, AgentEvent, DeltaStream, ITEM_TEXT_MAX_BYTES, ItemKind, SessionStatus,
+    AgentError, AgentEvent, DeltaStream, ITEM_TEXT_MAX_BYTES, ItemKind, PromptPart, SessionStatus, TurnOptions,
     SubscriptionId, Supervisor, ThreadEvent, ThreadId, TurnOutcome, WeakSupervisor, bound,
 };
 use crate::session::{ErrorClass, PermissionMode};
@@ -42,6 +42,7 @@ impl Runner {
                 let lease_path = home.join(".hisyocode/agent-projects-worker.lease");
                 let mut lease = None;
                 let mut startup = Some(failed_resume_sends);
+                let mut uncertain_resumes = HashSet::new();
                 while let Ok(Signal::Wake) = receiver.recv() {
                     let Some(supervisor) = weak.upgrade() else {
                         break;
@@ -59,21 +60,23 @@ impl Runner {
                             }
                         }
                     }
-                    if let Err(error) = drive_projects(&home, &supervisor, startup.as_ref()) {
+                    if let Err(error) = drive_projects(&home, &supervisor, startup.as_ref(), &mut uncertain_resumes) {
                         crate::dlog::err("agent_projects.drive_projects", &error);
                     }
                     startup = None;
                 }
             })?;
         let sender = signals.clone();
-        let subscription = supervisor.subscribe(Arc::new(move |event| {
+        let on_gap = signals.clone();
+        let resident = supervisor.is_resident();
+        let subscription = supervisor.subscribe_with_gap(Arc::new(move |event| {
             if matches!(
                 event.event,
                 AgentEvent::TurnCompleted { .. } | AgentEvent::Exited { .. }
-            ) {
+            ) || (resident && matches!(event.event, AgentEvent::Item { kind: ItemKind::UserMessage, .. })) {
                 let _ = sender.send(Signal::Wake);
             }
-        }));
+        }), Arc::new(move |_| { let _ = on_gap.send(Signal::Wake); }));
         let runner = Self {
             signals,
             worker: Some(worker),
@@ -105,6 +108,7 @@ fn drive_projects(
     home: &Path,
     supervisor: &Supervisor,
     startup: Option<&HashSet<ThreadId>>,
+    uncertain_resumes: &mut HashSet<ThreadId>,
 ) -> Result<(), String> {
     for project in super::list(home)? {
         if supervisor.is_closed() {
@@ -125,10 +129,8 @@ fn drive_projects(
                     );
                 }
                 let result = (|| {
-                    if startup.is_some() {
-                        recover_sending(home, supervisor, &project.id)?;
-                    }
-                    deliver_reports(home, supervisor, &project.id)
+                    recover_sending(home, supervisor, &project.id, startup.is_some())?;
+                    deliver_reports(home, supervisor, &project.id, uncertain_resumes)
                 })();
                 if let Err(error) = result {
                     crate::dlog::err(
@@ -219,20 +221,16 @@ fn collect_task(
         return Ok(());
     };
     let failed_resume = startup.is_some_and(|failed_sends| failed_sends.contains(thread));
-    let inactive = || {
-        failed_resume
-            || supervisor
-                .status(thread)
-                .is_none_or(|status| status.is_exited())
-    };
-    let inactive_at_startup = startup.is_some() && inactive();
+    let status = || supervisor.status_current(thread).map_err(|error| error.to_string());
+    let inactive = || status().map(|status| failed_resume || status.is_none_or(|status| status.is_exited()));
+    let inactive_at_startup = startup.is_some() && inactive()?;
     let events = events_after(home, supervisor, thread, task.seen)?;
     if startup.is_some()
         && task.seen == 0
         && events.is_empty()
         && !task.reported_before_start
         && task.updated_at < supervisor.created_at_ms().map_err(|error| error.to_string())?
-        && supervisor.status(thread).is_none()
+        && status()?.is_none()
     {
         task.reported_before_start = true;
         task.reports.push(Report {
@@ -284,7 +282,7 @@ fn collect_task(
                 }
                 let interrupted_before_start =
                     interrupted && at_ms < supervisor.created_at_ms().map_err(|error| error.to_string())?;
-                if (interrupted_before_start || (exited && has_turn)) && !inactive() {
+                if (interrupted_before_start || (exited && has_turn)) && !inactive()? {
                     return Ok(());
                 }
                 task.seen = reply.cursor;
@@ -340,7 +338,7 @@ fn collect_task(
                 ("next_seq", &seq.to_string()),
             ],
         );
-    } else if inactive_at_startup && has_turn && inactive() {
+    } else if inactive_at_startup && has_turn && inactive()? {
         task.seen = reply.cursor;
         task.reports.push(Report {
             seq: task.seen,
@@ -387,23 +385,30 @@ fn recover_sending(
     home: &Path,
     supervisor: &Supervisor,
     project: &UuidString,
+    startup: bool,
 ) -> Result<(), String> {
-    if supervisor.is_closed() {
+    if supervisor.is_closed() || (!startup && !supervisor.is_resident()) {
         return Ok(());
     }
     let Some(sending) = tasks::load(home, project)?.sending else {
         return Ok(());
     };
+    if sending.send_id.is_none() && !startup {
+        return Ok(());
+    }
     let capped = bound(&sending.text, ITEM_TEXT_MAX_BYTES);
     let delivered = events_after(home, supervisor, &sending.coordinator, sending.after_seq)?
         .into_iter()
         .any(|event| {
+            if let Some(send_id) = &sending.send_id {
+                return crate::agent::launch::observed_send(&event, send_id, &sending.text);
+            }
             matches!(event.event,
                 AgentEvent::Item { kind: ItemKind::UserMessage, text, .. }
                     if text == sending.text || text == capped
             )
         });
-    if supervisor.is_closed() {
+    if supervisor.is_closed() || (!delivered && sending.send_id.is_some()) {
         return Ok(());
     }
     finish_delivery(home, project, &sending, delivered, None)
@@ -413,6 +418,7 @@ fn deliver_reports(
     home: &Path,
     supervisor: &Supervisor,
     project: &UuidString,
+    uncertain_resumes: &mut HashSet<ThreadId>,
 ) -> Result<(), String> {
     if supervisor.is_closed() {
         return Ok(());
@@ -433,7 +439,12 @@ fn deliver_reports(
         return Ok(());
     };
     let thread = ThreadId(id.to_owned());
-    let status = supervisor.status(&thread);
+    let status = supervisor.status_current(&thread).map_err(|error| error.to_string())?;
+    if status.is_some_and(|status| !status.is_exited()) {
+        uncertain_resumes.remove(&thread);
+    } else if uncertain_resumes.contains(&thread) {
+        return Ok(());
+    }
     if matches!(
         status,
         Some(SessionStatus::Running | SessionStatus::WaitingApproval)
@@ -441,12 +452,11 @@ fn deliver_reports(
         return Ok(());
     }
     let store = MetaStore::load(home)?;
+    let start_meta = supervisor.start_meta_current(&thread).map_err(|error| error.to_string())?;
     let native = if status.is_none_or(|status| status.is_exited()) {
         crate::event_replay::native_session_id(home, id)
     } else {
-        supervisor
-            .start_meta(&thread)
-            .and_then(|(_, _, native)| native)
+        start_meta.as_ref().and_then(|(_, _, native)| native.clone())
     };
     let native_key = native.map(|native| ThreadKey(format!("{provider}/{native}")));
     let meta = store.threads.get(&key);
@@ -465,40 +475,43 @@ fn deliver_reports(
         {
             return Ok(());
         }
-        let resumed = crate::event_replay::replay(home, id).and_then(|session| {
-            let permission = [meta, native_meta]
-                .into_iter()
-                .flatten()
-                .find_map(|meta| meta.permission_mode.clone())
-                .or_else(|| {
-                    supervisor
-                        .start_meta(&thread)
-                        .map(|(_, params, _)| params.permission_mode)
-                })
-                .unwrap_or(PermissionMode::Supervised);
-            if supervisor.is_closed() {
-                return Ok(());
-            }
-            supervisor
-                .resume_saved(
-                    home,
-                    thread.clone(),
-                    &session,
-                    permission,
-                    &Default::default(),
-                )
-                .map(|_| ())
-        });
+        let resumed = crate::event_replay::replay(home, id)
+            .map_err(|message| AgentError::Io { message })
+            .and_then(|session| {
+                let permission = [meta, native_meta]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|meta| meta.permission_mode.clone())
+                    .or_else(|| {
+                        start_meta.map(|(_, params, _)| params.permission_mode)
+                    })
+                    .unwrap_or(PermissionMode::Supervised);
+                if supervisor.is_closed() {
+                    return Ok(());
+                }
+                supervisor
+                    .resume_saved(
+                        home,
+                        thread.clone(),
+                        &session,
+                        permission,
+                        &Default::default(),
+                    )
+                    .map(|_| ())
+            });
         if let Err(error) = resumed {
             if supervisor.is_closed() {
                 return Ok(());
+            }
+            if matches!(error, AgentError::SupervisorOutcomeUnknown { .. }) {
+                uncertain_resumes.insert(thread.clone());
             }
             log_delivery_failure(project, &thread, "resume");
             return tasks::edit_if_changed(home, project, |board| {
                 if supervisor.is_closed() || board.coordinator.as_ref() != Some(&key) {
                     return Ok(((), false));
                 }
-                board.delivery_error = Some(error);
+                board.delivery_error = Some(error.to_string());
                 Ok(((), true))
             });
         }
@@ -513,8 +526,19 @@ fn deliver_reports(
     if !coordinator_ready(supervisor, &sending.coordinator) {
         return finish_delivery(home, project, &sending, false, None);
     }
-    match supervisor.send(&sending.coordinator, &sending.text) {
+    let sent = match &sending.send_id {
+        Some(send_id) => supervisor.send_prompt_with_options(
+            &sending.coordinator, &[PromptPart::Text(sending.text.clone())],
+            &TurnOptions { send_id: Some(send_id.clone()), ..Default::default() },
+        ),
+        None => supervisor.send(&sending.coordinator, &sending.text),
+    };
+    match sent {
         Ok(()) => finish_delivery(home, project, &sending, true, None),
+        Err(AgentError::SupervisorOutcomeUnknown { .. }) => {
+            log_delivery_failure(project, &sending.coordinator, "outcome_unknown");
+            recover_sending(home, supervisor, project, false)
+        }
         Err(error) => {
             if supervisor.is_closed() {
                 return finish_delivery(home, project, &sending, false, None);
@@ -539,9 +563,9 @@ fn deliver_reports(
 
 fn coordinator_ready(supervisor: &Supervisor, thread: &ThreadId) -> bool {
     !supervisor.is_closed()
-        && supervisor.status(thread) == Some(SessionStatus::Idle)
+        && supervisor.status_current(thread).is_ok_and(|status| status == Some(SessionStatus::Idle))
         && supervisor
-            .pending_ids(thread)
+            .pending_ids_current(thread)
             .is_ok_and(|pending| pending.is_some_and(|pending| pending.is_empty()))
 }
 
@@ -607,6 +631,7 @@ fn stage_delivery(
             after_seq,
             text,
             reports,
+            send_id: supervisor.is_resident().then(|| UuidString::new_v4().to_string()),
         };
         board.sending = Some(sending.clone());
         Ok((Some(sending), true))
@@ -1361,8 +1386,11 @@ mod tests {
         }
 
         fn prompts(&self, thread: &ThreadId) -> Vec<String> {
-            crate::events::load(self.home.path(), thread.as_str())
-                .unwrap()
+            self.read_prompts(thread).unwrap()
+        }
+
+        fn read_prompts(&self, thread: &ThreadId) -> Result<Vec<String>, &'static str> {
+            Ok(crate::events::load(self.home.path(), thread.as_str())?
                 .into_iter()
                 .filter_map(|event| match event.event {
                     AgentEvent::Item {
@@ -1372,7 +1400,7 @@ mod tests {
                     } if text.starts_with("仕事の報告が届きました。") => Some(text),
                     _ => None,
                 })
-                .collect()
+                .collect())
         }
 
         fn pending(&self) -> tasks::Board {
@@ -1523,13 +1551,15 @@ mod tests {
             if previously_sent {
                 fixture.supervisor.send(&thread, &sending.text).unwrap();
                 wait_for(|| {
-                    fixture.prompts(&thread) == [bound(&sending.text, ITEM_TEXT_MAX_BYTES)]
+                    fixture.read_prompts(&thread).is_ok_and(|messages| {
+                        messages == [bound(&sending.text, ITEM_TEXT_MAX_BYTES)]
+                    })
                 });
             }
 
             let runner = fixture.runner();
             fixture.delivered();
-            wait_for(|| fixture.prompts(&thread).len() == 1);
+            wait_for(|| fixture.read_prompts(&thread).is_ok_and(|messages| messages.len() == 1));
             drop(runner);
             drop(fixture.runner());
             assert_eq!(

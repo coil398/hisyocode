@@ -127,9 +127,11 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "app.version",
     "app.update",
     DESKTOP_SHUTDOWN_WHEN_IDLE,
+    SUPERVISOR_CALL,
 ];
 
 pub const DESKTOP_SHUTDOWN_WHEN_IDLE: &str = "app.shutdownWhenIdle";
+pub(crate) use hisyocode_core::agent::supervisor_rpc::METHOD as SUPERVISOR_CALL;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,6 +274,7 @@ impl<B: Backend> Loopback<B> {
             })),
             "app.update" => app_update(id),
             DESKTOP_SHUTDOWN_WHEN_IDLE => fail(id, "desktop background only"),
+            SUPERVISOR_CALL => fail(id, "desktop background HTTP only"),
             _ => fail(id, "unknown method"),
         }
     }
@@ -1300,6 +1303,7 @@ mod tests {
                 "app.version",
                 "app.update",
                 DESKTOP_SHUTDOWN_WHEN_IDLE,
+                SUPERVISOR_CALL,
             ]
         );
         assert_eq!(body["steer"], false);

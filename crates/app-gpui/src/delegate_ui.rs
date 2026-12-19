@@ -517,13 +517,13 @@ fn resume_local_delegation_parent(
 ) -> Result<ThreadId, String> {
     let supervisor = client.supervisor_handle().ok_or("親スレッドを再開できませんでした")?;
     let session = hisyocode_core::event_replay::replay(home, &link.parent_thread.0)?;
-    let permission = supervisor.start_meta(&link.parent_thread).map(|(_, params, _)| params.permission_mode)
+    let permission = supervisor.start_meta_current(&link.parent_thread).map_err(|error| error.to_string())?.map(|(_, params, _)| params.permission_mode)
         .or_else(|| {
             let store = hisyocode_core::threads::MetaStore::load(home).ok()?;
             store.threads.get(&link.parent_key)
                 .or_else(|| store.threads.get(&ThreadKey::of(&session)))?.permission_mode.clone()
         }).unwrap_or(PermissionMode::Supervised);
-    supervisor.resume_saved(home, link.parent_thread.clone(), &session, permission, &Default::default())
+    supervisor.resume_saved(home, link.parent_thread.clone(), &session, permission, &Default::default()).map_err(|error| error.to_string())
 }
 
 impl RootView {

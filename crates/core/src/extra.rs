@@ -934,13 +934,12 @@ fn resume_secretary_thread(
     }
     let provider = session.agent.runtime_name();
     let declared = crate::mode_filter::declared_for(provider);
+    let current = supervisor.start_meta_current(thread).map_err(|error| error.to_string())?;
     let permission = owned_meta
         .and_then(|meta| meta.permission_mode.clone())
         .or_else(|| resume_meta.and_then(|meta| meta.permission_mode.clone()))
         .or_else(|| {
-            supervisor
-                .start_meta(thread)
-                .map(|(_, params, _)| params.permission_mode)
+            current.map(|(_, params, _)| params.permission_mode)
         })
         .filter(|mode| crate::mode_filter::allowed(declared.as_deref()).contains(mode))
         .unwrap_or(PermissionMode::Supervised);
@@ -950,7 +949,7 @@ fn resume_secretary_thread(
         &session,
         permission,
         &Default::default(),
-    )?;
+    ).map_err(|error| error.to_string())?;
     Ok(())
 }
 

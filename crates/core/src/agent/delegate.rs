@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use super::location::{self, HostOs, Location};
-use super::{AgentEvent, DeltaStream, ItemKind, ItemPhase, ProviderId, StartParams, Supervisor, ThreadEvent, ThreadId, TurnOutcome};
+use super::{AgentError, AgentEvent, DeltaStream, ItemKind, ItemPhase, ProviderId, StartParams, Supervisor, ThreadEvent, ThreadId, TurnOutcome};
 use crate::project_files::{filesystem_root, git_path};
 use crate::project_git::git;
 use crate::session::PermissionMode;
@@ -76,8 +76,10 @@ fn delegate_with_wait(
     req: DelegateRequest,
     mut wait_for_parent_event: impl FnMut(&mpsc::Receiver<ThreadEvent>) -> bool + Send + 'static,
 ) -> Result<Delegated, DelegateError> {
-    let parent_info = sup.list().into_iter().find(|t| t.thread_id == req.parent)
+    let parent_params = sup.start_meta_current(&req.parent)
+        .map_err(|error| error.to_string())?
         .ok_or_else(|| "親スレッドが見つかりません".to_string())?;
+    let child = sup.reserve_thread_id().map_err(|error| error.to_string())?;
     let (cwd, branch, created, branch_created) = if let Some(choice) = req.worktree {
         let (tree, _) = match prepare_worktree_with_setup(home, &req.location, &req.cwd, &req.task, choice.branch, None, false) {
             Ok(prepared) => prepared,
@@ -88,32 +90,35 @@ fn delegate_with_wait(
         };
         (tree.worktree_root, Some(tree.branch), tree.created, tree.branch_created)
     } else { (req.cwd.clone(), None, false, false) };
-    let parent_params = sup.start_meta(&req.parent);
     let account_profile = delegated_account(
         home, &req.provider, &req.location,
-        parent_params.as_ref().map(|(provider, params, _)| (provider, params)),
+        Some((&parent_params.0, &parent_params.1)),
     );
-    let permission_mode = parent_params.map(|(_, params, _)| params.permission_mode).unwrap_or(PermissionMode::Supervised);
+    let permission_mode = parent_params.1.permission_mode;
     let declared = crate::mode_filter::declared_for(req.provider.as_str());
     let allowed = crate::mode_filter::allowed(declared.as_deref());
     let permission_mode = allowed.iter().find(|mode| **mode == permission_mode)
         .cloned().or_else(|| allowed.first().cloned()).unwrap_or(PermissionMode::Supervised);
     let (tx, rx) = mpsc::channel();
     let observed_parent = req.parent.clone();
-    let child_slot: Arc<std::sync::OnceLock<ThreadId>> = Arc::new(std::sync::OnceLock::new());
-    let observed_child = Arc::clone(&child_slot);
-    let tx_events = tx.clone();
+    let observed_child = child.clone();
     let sub = sup.subscribe(Arc::new(move |event| {
-        let matches_child = match observed_child.get() {
-            Some(id) => event.thread_id == *id,
-            None => event.thread_id.0.starts_with("h-"),
-        };
-        if event.thread_id == observed_parent || matches_child {
-            let _ = tx_events.send(event.clone());
+        if event.thread_id == observed_parent || event.thread_id == observed_child {
+            let _ = tx.send(event.clone());
         }
     }));
-    let child = sup.start_delegated(&req.provider, StartParams { project: None, side_session: false, account_profile, cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: req.location.clone() }, req.parent.clone())
-        .map_err(|error| {
+    let launched = sup.start_delegated_reserved(
+        &req.provider,
+        StartParams { project: None, side_session: false, account_profile, cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: req.location.clone() },
+        req.parent.clone(), child.clone(),
+    );
+    if let Err(error) = launched {
+        if matches!(error, AgentError::SupervisorOutcomeUnknown { .. }) {
+            if !super::launch::confirmed_start(sup, home, &req.provider, &child) {
+                sup.unsubscribe(sub);
+                return Err(DelegateError::Uncertain(format!("{}（スレッド {}）", error, child.as_str())));
+            }
+        } else {
             sup.unsubscribe(sub);
             let mut message = error.to_string();
             if created {
@@ -124,9 +129,9 @@ fn delegate_with_wait(
                     message.push_str(&format!("（worktree の後始末にも失敗しました: {error}）"));
                 }
             }
-            message
-        })?;
-    let _ = child_slot.set(child.clone());
+            return Err(DelegateError::Message(message));
+        }
+    }
     let child_id = child.clone(); let parent_id = req.parent.clone();
     let provider = req.provider.0.clone(); let branch_name = branch.clone().unwrap_or_else(|| cwd.display().to_string());
     let supervisor = sup.handle();
@@ -149,16 +154,15 @@ fn delegate_with_wait(
                     _ => {}
                 },
                 Ok(_) => {},
-                Err(mpsc::RecvTimeoutError::Timeout) => { if supervisor.list().iter().find(|t| t.thread_id == parent_id).map(|t| t.status.is_exited()).unwrap_or(true) { break; } },
+                Err(mpsc::RecvTimeoutError::Timeout) => { if supervisor.status_current(&parent_id).is_ok_and(|status| status.is_none_or(|status| status.is_exited())) { break; } },
                 Err(_) => break,
             }
             if let Some(message) = result.take() {
                 loop {
-                    let parent = supervisor.list().into_iter().find(|t| t.thread_id == parent_id);
+                    let parent = supervisor.status_current(&parent_id);
                     match parent {
-                        None => { crate::dlog::kv("delegate.parent_closed", &[("id", &parent_id.0)]); break; }
-                        Some(p) if matches!(p.status, crate::agent::SessionStatus::Idle) => { let _ = supervisor.send(&parent_id, &message); break; }
-                        Some(p) if p.status.is_exited() => { crate::dlog::kv("delegate.parent_closed", &[("id", &parent_id.0)]); break; }
+                        Ok(Some(crate::agent::SessionStatus::Idle)) => { let _ = supervisor.send(&parent_id, &message); break; }
+                        Ok(status) if status.is_none_or(|status| status.is_exited()) => { crate::dlog::kv("delegate.parent_closed", &[("id", &parent_id.0)]); break; }
                         _ if wait_for_parent_event(&rx) => {}
                         _ => break,
                     }
@@ -168,7 +172,6 @@ fn delegate_with_wait(
         }
         supervisor.unsubscribe(sub);
     });
-    let _ = parent_info;
     Ok(Delegated { child, cwd, branch })
 }
 

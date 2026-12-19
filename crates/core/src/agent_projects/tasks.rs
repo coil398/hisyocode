@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AgentProject, accounts, read_json, save_json, transact};
 use crate::agent::{
-    ProjectLaunch, ProviderId, StartParams, Supervisor, ThreadId, delegate, launch,
+    AgentError, ProjectLaunch, ProviderId, StartParams, Supervisor, ThreadId, delegate, launch,
     location::Location,
 };
 use crate::session::{PermissionMode, Timestamp};
@@ -34,6 +34,8 @@ pub struct Sending {
     pub after_seq: u64,
     pub text: String,
     pub reports: Vec<(UuidString, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,8 +331,8 @@ pub fn start(
     home: &Path,
     project: &UuidString,
     request: StartTask,
-) -> Result<Task, String> {
-    let thread = supervisor.reserve_thread_id().map_err(|error| error.to_string())?;
+) -> Result<Task, AgentError> {
+    let thread = supervisor.reserve_thread_id()?;
     let (task, previous) = edit_with_project(home, project, |config, board| {
         let (mut task, previous) = match request {
             StartTask::New(request) => (request.into_task(), None),
@@ -361,7 +363,7 @@ pub fn start(
             board.tasks.push(task.clone());
         }
         Ok(((task, previous), true))
-    })?;
+    }).map_err(|message| AgentError::Io { message })?;
 
     let timer = std::time::Instant::now();
     let project_id = project.to_string();
@@ -380,6 +382,11 @@ pub fn start(
             "agent_projects.task_start",
             &format!("project={project_id} task={task_id} thread={thread:?} {error}"),
         );
+        if let AgentError::SupervisorOutcomeUnknown { message } = error {
+            return Err(AgentError::SupervisorOutcomeUnknown {
+                message: format!("{message}（仕事 {task_id} / スレッド {thread}）", thread = thread.as_str()),
+            });
+        }
         let rollback = edit(home, project, |board| {
             let index = board
                 .tasks
@@ -395,7 +402,7 @@ pub fn start(
         });
         return Err(match rollback {
             Ok(()) => error,
-            Err(rollback) => format!("{error}（仕事の記録を戻せませんでした: {rollback}）"),
+            Err(rollback) => AgentError::Io { message: format!("{error}（仕事の記録を戻せませんでした: {rollback}）") },
         });
     }
     crate::dlog::kv(
@@ -442,7 +449,7 @@ fn launch_task(
     project: &str,
     task: &Task,
     thread: &ThreadId,
-) -> Result<(), String> {
+) -> Result<(), AgentError> {
     let spec = &task.launch;
     let worktree = if spec.worktree {
         Some(
@@ -454,13 +461,13 @@ fn launch_task(
                 None,
                 None,
             )
-            .map_err(|error| match error {
+            .map_err(|error| AgentError::Io { message: match error {
                 delegate::WorktreePrepareError::Create(message) => message,
                 delegate::WorktreePrepareError::Setup(failure) => {
                     delegate::cleanup_failed_worktree_setup(home, &spec.location, failure)
                         .to_string()
                 }
-            })?,
+            } })?,
         )
     } else {
         None
@@ -495,7 +502,10 @@ fn launch_task(
         Some(&task.title),
         Some(thread.clone()),
     );
-    started.map(drop).map_err(|mut error| {
+    started.map(drop).map_err(|error| {
+        if matches!(error, AgentError::SupervisorOutcomeUnknown { .. }) {
+            return error;
+        }
         if let Some((path, branch, true, prepared)) = worktree {
             let cleanup =
                 ProjectDirectory::new(&spec.folder, spec.location.clone()).and_then(|source| {
@@ -507,7 +517,7 @@ fn launch_task(
                     )
                 });
             if let Err(cleanup) = cleanup {
-                error.push_str(&format!("（worktree の後始末にも失敗しました: {cleanup}）"));
+                return AgentError::Io { message: format!("{error}（worktree の後始末にも失敗しました: {cleanup}）") };
             }
         }
         error
@@ -518,7 +528,7 @@ fn launch_task(
 mod tests {
     use super::*;
     use crate::agent::{
-        Adapter, AgentError, AgentEvent, Availability, Capabilities, FakeAdapter, FakeScript, Live,
+        Adapter, AgentEvent, Availability, Capabilities, FakeAdapter, FakeScript, Live,
     };
     use std::sync::{Arc, Mutex, mpsc};
 
@@ -707,12 +717,12 @@ mod tests {
         crate::event_replay::persist_supervised(home.to_owned(), &sup);
 
         let error = start(&sup, home, &id, StartTask::New(request(&repo, true))).unwrap_err();
-        assert!(error.contains("仕事を起動できません"));
+        assert!(error.to_string().contains("仕事を起動できません"));
         assert!(load(home, &id).unwrap().tasks.is_empty());
 
         let proposal = propose(home, &id, request(&repo, true)).unwrap();
         let error = start(&sup, home, &id, StartTask::Proposed(proposal.id.clone())).unwrap_err();
-        assert!(error.contains("仕事を起動できません"));
+        assert!(error.to_string().contains("仕事を起動できません"));
         assert_eq!(load(home, &id).unwrap().tasks, [proposal]);
         let seen = fake.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);

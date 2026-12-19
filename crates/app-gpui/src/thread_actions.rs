@@ -797,9 +797,13 @@ impl RootView {
         let work = move || {
             use hisyocode_core::agent::SessionStatus;
             let supervisor = client.supervisor_handle();
-            let live_status = supervisor.as_ref().and_then(|supervisor| {
-                supervisor.status(live.as_ref().map_or(&ThreadId(parent.clone()), |info| &info.thread_id))
-            }).or_else(|| live.as_ref().map(|info| info.status));
+            let source_thread = ThreadId(parent.clone());
+            let live_status = match &supervisor {
+                Some(supervisor) => supervisor.status_current(
+                    live.as_ref().map_or(&source_thread, |info| &info.thread_id),
+                ).map_err(|error| error.to_string())?,
+                None => live.as_ref().map(|info| info.status),
+            };
             if live_status.is_some_and(|status| !status.is_exited() && status != SessionStatus::Idle) {
                 return Err("応答が終わってからフォーク".into());
             }
@@ -807,8 +811,11 @@ impl RootView {
             let native_id = live.as_ref().and_then(|info| info.native_session_id.clone())
                 .or_else(|| saved.as_ref().and_then(|meta| meta.native_session_id.clone()))
                 .or_else(|| (!parent.starts_with("h-")).then(|| parent.clone()));
-            let account_profile = supervisor.as_ref().and_then(|sup| sup.start_meta(&ThreadId(parent.clone())))
-                .and_then(|(_, params, _)| params.account_profile)
+            let source_meta = match &supervisor {
+                Some(supervisor) => supervisor.start_meta_current(&source_thread).map_err(|error| error.to_string())?,
+                None => None,
+            };
+            let account_profile = source_meta.and_then(|(_, params, _)| params.account_profile)
                 .or_else(|| saved.as_ref().and_then(|meta| meta.account_profile.clone()));
             if caps.fork && native_id.is_none() {
                 return Err("会話 ID がありません".into());
@@ -865,6 +872,9 @@ impl RootView {
                     .map_err(cleanup_error)?;
                 match supervisor.fork_owned(&home, &provider, params, ThreadId(parent.clone()), title.clone(), native_history) {
                     Ok(thread) => thread,
+                    Err(error @ hisyocode_core::agent::AgentError::SupervisorOutcomeUnknown { .. }) => {
+                        return Err(error.to_string());
+                    }
                     Err(error) => return Err(cleanup_error(error.to_string())),
                 }
             } else {

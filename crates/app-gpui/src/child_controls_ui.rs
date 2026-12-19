@@ -790,7 +790,10 @@ impl RootView {
                     remote.resume_child_and_send(&thread, parts, &options)
                 };
             }
-            let status = supervisor.as_ref().and_then(|supervisor| supervisor.status(&thread));
+            let status = match &supervisor {
+                Some(supervisor) => supervisor.status_current(&thread).map_err(|error| error.to_string())?,
+                None => None,
+            };
             if let Some(supervisor) = &supervisor {
                 if steer && status.is_some_and(super::queue_thread_busy) {
                     return supervisor.steer_prompt(&thread, parts).map_err(|error| error.to_string());
@@ -800,7 +803,7 @@ impl RootView {
                 let supervisor = supervisor.ok_or("この子スレッドは再開できません")?;
                 if status.is_none() {
                     let (home, session, permission, _) = resume.ok_or("この子スレッドは再開できません")?;
-                    supervisor.resume_saved(&home, thread.clone(), &session, permission, &options)?;
+                    supervisor.resume_saved(&home, thread.clone(), &session, permission, &options).map_err(|error| error.to_string())?;
                 }
                 return supervisor.send_prompt_resuming_delegated(&thread, parts, &options)
                     .map_err(|error| error.to_string());
@@ -811,7 +814,7 @@ impl RootView {
                 let (home, session, permission, parent) = resume.ok_or("この子スレッドは再開できません")?;
                 let supervisor = supervisor.ok_or("この子スレッドは再開できません")?;
                 let _span = hisyocode_core::dlog::slow("thread.childFollowUp.resume");
-                supervisor.resume_saved_child(&home, &session, parent, permission, &options)?
+                supervisor.resume_saved_child(&home, &session, parent, permission, &options).map_err(|error| error.to_string())?
             };
             client.send_prompt_with_options(&thread, parts, &options)
         })

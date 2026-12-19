@@ -242,25 +242,26 @@ impl AgentClient for LocalAgent {
     fn wait_for_cache_compaction(&self, thread: &ThreadId, cursor: u64) -> Result<&'static str, String> {
         let supervisor = self.connected()?;
         const THREAD_ENDED: &str = "スレッドが終了しました";
-        let generation = supervisor.session_generation(thread);
+        let generation = supervisor.session_generation_current(thread).map_err(|error| error.to_string())?;
         if generation.is_none() {
             return Err(THREAD_ENDED.into());
         }
         let (tx, rx) = mpsc::channel();
         let observed = thread.clone();
-        let subscription = supervisor.subscribe(Arc::new(move |event| {
+        let gap_tx = tx.clone();
+        let subscription = supervisor.subscribe_with_gap(Arc::new(move |event| {
             if event.thread_id == observed && event.seq > cursor && matches!(event.event,
                 AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
                 | AgentEvent::Error { .. } | AgentEvent::Exited { .. })
             {
-                let _ = tx.send(event.clone());
+                let _ = tx.send(Ok(event.clone()));
             }
-        }));
+        }), Arc::new(move |gap| { let _ = gap_tx.send(Err(gap)); }));
         let result = (|| {
             let mut progress = CacheCompactionProgress::new(cursor);
             // Subscribe first to cover events arriving while the initial window is read.
             let window = supervisor.events_for_replay(thread, cursor);
-            if supervisor.session_generation(thread) != generation {
+            if supervisor.session_generation_current(thread).map_err(|error| error.to_string())? != generation {
                 return Err(THREAD_ENDED.into());
             }
             let window = window.map_err(|err| err.to_string())?;
@@ -276,16 +277,18 @@ impl AgentClient for LocalAgent {
             tests::cache_compaction_wait_ready();
             loop {
                 match rx.recv_timeout(Duration::from_secs(2)) {
-                    Ok(event) => {
-                        if supervisor.session_generation(thread) != generation {
+                    Ok(Ok(event)) => {
+                        if supervisor.session_generation_current(thread).map_err(|error| error.to_string())? != generation {
                             return Err(THREAD_ENDED.into());
                         }
                         if let Some(result) = progress.observe(event) {
                             return result;
                         }
                     }
+                    Ok(Err(hisyocode_core::agent::SubscriptionGap::Restarted)) => return Err(THREAD_ENDED.into()),
+                    Ok(Err(hisyocode_core::agent::SubscriptionGap::Truncated)) => return Err(CACHE_COMPACTION_HISTORY_CHANGED.into()),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if supervisor.session_generation(thread) != generation {
+                        if supervisor.session_generation_current(thread).map_err(|error| error.to_string())? != generation {
                             return Err(THREAD_ENDED.into());
                         }
                     }
@@ -552,7 +555,8 @@ impl LivePanel {
         let exit_plans = Arc::new(Mutex::new(ExitPlanEvents::default()));
         let exit_plan_subscription = client.supervisor_handle().map(|supervisor| {
             let exit_plans = Arc::clone(&exit_plans);
-            supervisor.subscribe(Arc::new(move |event| {
+            let gap_plans = Arc::clone(&exit_plans);
+            supervisor.subscribe_with_gap(Arc::new(move |event| {
                 match &event.event {
                     AgentEvent::Approval { .. } | AgentEvent::ApprovalResolved { .. }
                     | AgentEvent::Started { .. } | AgentEvent::TurnCompleted { .. }
@@ -560,6 +564,12 @@ impl LivePanel {
                         exit_plans.lock().unwrap().observe(&event.thread_id, &event.event);
                     }
                     _ => {}
+                }
+            }), Arc::new(move |gap| {
+                let mut plans = gap_plans.lock().unwrap();
+                plans.pending.clear();
+                if gap == hisyocode_core::agent::SubscriptionGap::Restarted {
+                    plans.resolved_exit_plans.clear();
                 }
             }))
         });
@@ -729,7 +739,7 @@ impl LivePanel {
     ) -> Result<ThreadId, String> {
         let id = ThreadId(session.id.0.clone());
         let supervisor = client.supervisor_handle().ok_or("スレッドを再開できません")?;
-        supervisor.resume_saved(home, id, session, permission, options)
+        supervisor.resume_saved(home, id, session, permission, options).map_err(|error| error.to_string())
     }
 
     pub(crate) fn restart_session(
@@ -752,7 +762,7 @@ impl LivePanel {
         id: ThreadId,
     ) -> Result<(), String> {
         let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
-        supervisor.restart_session(home, id, session, permission)
+        supervisor.restart_session(home, id, session, permission).map_err(|error| error.to_string())
     }
 
     pub fn send(&mut self) -> Result<(), String> {
@@ -866,10 +876,10 @@ impl LivePanel {
         folders: &crate::root::project_terminal::CheckpointFolders,
     ) {
         let Some(supervisor) = client.supervisor_handle() else { return };
-        if supervisor.status(thread) != Some(SessionStatus::Idle) {
+        if !supervisor.status_current(thread).is_ok_and(|status| status == Some(SessionStatus::Idle)) {
             return;
         }
-        let Some((_, params, _)) = supervisor.start_meta(thread) else { return };
+        let Ok(Some((_, params, _))) = supervisor.start_meta_current(thread) else { return };
         let repos = folders.load(&params.cwd, &params.location);
         hisyocode_core::checkpoint::save_for_turn_repos_background_in(
             home, &repos, &params.location, &SessionId(thread.0.clone()), || {

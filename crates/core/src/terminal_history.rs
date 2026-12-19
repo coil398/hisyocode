@@ -19,7 +19,7 @@ pub const PROVIDERS: &[&str] = &["claude", "codex", "opencode"];
 const PREVIEW_MESSAGES: usize = 8;
 static IMPORT: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TerminalConversation {
     pub id: String,
     pub native_session_id: String,

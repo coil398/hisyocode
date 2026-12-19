@@ -154,8 +154,6 @@ impl RootView {
                     return Err("このプロバイダーではアカウントを替えられません".into());
                 }
                 let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
-                let (_, params, native) = supervisor.start_meta(&thread).ok_or("このスレッドはアプリから操作できません")?;
-                let native_id = native.ok_or("会話 ID がありません")?;
                 let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
                 let label = match &name {
                     Some(name) => format!("アカウント「{}」", self.account_label(&provider, Some(name))),
@@ -165,10 +163,13 @@ impl RootView {
                 let work_thread = thread.clone();
                 self.limit_fallback_busy = true;
                 self.serial_command("thread.limitFallback", move || {
+                    let (_, params, native) = supervisor.start_meta_current(&work_thread)
+                        .map_err(|error| error.to_string())?.ok_or("このスレッドはアプリから操作できません")?;
+                    let native_id = native.ok_or("会話 ID がありません")?;
                     let conversation = hisyocode_core::account_transfer::Conversation {
                         provider: &provider, location: &params.location, cwd: &params.cwd, native_id: &native_id,
                     };
-                    supervisor.switch_account(&base, &work_thread, conversation, params.account_profile.as_deref(), target)
+                    supervisor.switch_account(&base, &work_thread, conversation, params.account_profile.as_deref(), target).map_err(|error| error.to_string())
                 }, move |root, result| {
                     root.limit_fallback_busy = false;
                     result?;

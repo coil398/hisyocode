@@ -186,8 +186,10 @@ impl RootView {
                 match result {
                     Ok(_) => root.wake_project_runner(),
                     Err(error) => {
-                        root.project_board_error(&job.0, ERROR, error);
-                        if let Some(dialog) = root.project_board.as_mut().filter(|dialog| dialog.project == job.0) {
+                        root.project_board_error(&job.0, ERROR, error.to_string());
+                        if matches!(error, hisyocode_core::agent::AgentError::SupervisorOutcomeUnknown { .. }) {
+                            root.wake_project_runner();
+                        } else if let Some(dialog) = root.project_board.as_mut().filter(|dialog| dialog.project == job.0) {
                             dialog.target = Target::Start(job.1);
                         }
                     }

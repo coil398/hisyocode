@@ -1090,7 +1090,7 @@ fn session(
 ) -> Result<ThreadHistory, String> {
     let (session, events) = session_events(supervisor, home, id, info)?
         .ok_or("スレッドが見つかりません")?;
-    let mut pending = supervisor.pending_ids(id).map_err(|error| error.to_string())?.unwrap_or_default();
+    let mut pending = supervisor.pending_ids_current(id).map_err(|error| error.to_string())?.unwrap_or_default();
     let pending = events
         .into_iter()
         .rev()
@@ -1142,7 +1142,7 @@ fn call_project_memory(
 ) -> Result<Value, String> {
     let (thread, _) = lookup_caller(supervisor, caller)?
         .ok_or(PROJECT_MEMORY_CALLER)?;
-    let (provider, _, _) = supervisor.start_meta(&thread).ok_or(PROJECT_MEMORY_CALLER)?;
+    let (provider, _, _) = supervisor.start_meta_current(&thread).map_err(|error| error.to_string())?.ok_or(PROJECT_MEMORY_CALLER)?;
     let source = ThreadKey::for_runtime(provider.as_str(), &thread.0);
     let project = agent_projects::project_of(home, &source)?.ok_or(PROJECT_MEMORY_CALLER)?;
     agent_projects::load(home, &project)?.ok_or(PROJECT_MEMORY_CALLER)?;
@@ -1224,7 +1224,7 @@ fn call_project_task(
     let (coordinator, _) = lookup_caller(supervisor, caller)?
         .ok_or(PROJECT_COORDINATOR_CALLER)?;
     let (provider, params, _) = supervisor
-        .start_meta(&coordinator)
+        .start_meta_current(&coordinator).map_err(|error| error.to_string())?
         .ok_or(PROJECT_COORDINATOR_CALLER)?;
     let key = ThreadKey::for_runtime(provider.as_str(), coordinator.as_str());
     let members = agent_projects::members(home)?;
@@ -1359,7 +1359,7 @@ fn call_project_task(
             if project.confirm_tasks {
                 tasks::propose(home, project_id, request)?
             } else {
-                tasks::start(supervisor, home, project_id, tasks::StartTask::New(request))?
+                tasks::start(supervisor, home, project_id, tasks::StartTask::New(request)).map_err(|error| error.to_string())?
             }
         }
         "project_task_send" => {
@@ -1690,7 +1690,7 @@ fn launch(
         prompt,
         args.title.as_deref(),
         None,
-    )?;
+    ).map_err(|error| error.to_string())?;
     hisyocode_core::account_profiles::remember_launch(
         home, spec.provider.as_str(), &spec.location, spec.account.as_deref(),
     );
@@ -1792,8 +1792,8 @@ fn send_to_thread(
     }
     let prompt = with_sender(prompt.to_owned(), from);
     let info = live_thread(supervisor, thread_id);
-    let meta = supervisor.start_meta(thread_id);
-    if info.as_ref().is_none_or(|info| info.status.is_exited()) {
+    let meta = supervisor.start_meta_current(thread_id).map_err(|error| error.to_string())?;
+    if supervisor.status_current(thread_id).map_err(|error| error.to_string())?.is_none_or(|status| status.is_exited()) {
         let saved = session(supervisor, home, thread_id, info.as_ref())?.session;
         let provider = event_replay::load_meta(home, thread_id.as_str())
             .map(|meta| ProviderId(meta.agent))
@@ -1845,7 +1845,7 @@ fn send_prompt(
     prompt: &str,
     caller_mode: Option<&PermissionMode>,
 ) -> Result<(), String> {
-    let meta = supervisor.start_meta(thread);
+    let meta = supervisor.start_meta_current(thread).map_err(|error| error.to_string())?;
     let target_mode = current_permission(supervisor, home, thread, live_thread(supervisor, thread).as_ref())?;
     if let Some((_, params, _)) = &meta {
         if let Some(mode) = restore_permission_on_send(scope, &params.permission_mode, target_mode.as_ref(), caller_mode) {
@@ -1907,8 +1907,11 @@ fn caller_permission(
 fn current_permission(
     supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>,
 ) -> Result<Option<PermissionMode>, String> {
-    Ok(saved_permission(supervisor, home, id, info)?
-        .or_else(|| supervisor.start_meta(id).map(|(_, params, _)| params.permission_mode)))
+    if let Some(permission) = saved_permission(supervisor, home, id, info)? {
+        return Ok(Some(permission));
+    }
+    supervisor.start_meta_current(id).map(|meta| meta.map(|(_, params, _)| params.permission_mode))
+        .map_err(|error| error.to_string())
 }
 
 fn saved_permission(

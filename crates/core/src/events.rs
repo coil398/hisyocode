@@ -48,7 +48,7 @@ const DAY_MS: u64 = 86_400_000;
 /// 既定の保持日数。
 pub const DEFAULT_RETENTION_DAYS: u32 = 90;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Retention {
     pub days: u32,
 }

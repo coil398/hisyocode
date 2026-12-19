@@ -48,7 +48,8 @@ pub use deepseek::DeepSeekAdapter;
 pub(crate) use fake::FakeOp;
 pub use fake::{FakeAdapter, FakeRule, FakeScript};
 pub use prompt::{mime_of, parse_slash, PromptPart, SlashOp, IMAGE_UNSUPPORTED};
-pub use supervisor::{probe_limit_at, EventWindow, LimitEvent, LimitEvents, LocatedLimit, ProviderInfo, QueuedTurnAction, QueuedTurnOutcome, SubscriptionId, Supervisor, ThreadInfo};
+pub use supervisor::{probe_limit_at, EventWindow, LimitEvent, LimitEvents, LocatedLimit, ProviderInfo, QueuedTurnAction, QueuedTurnOutcome, SubscriptionGap, SubscriptionId, Supervisor, ThreadInfo};
+pub use supervisor::rpc as supervisor_rpc;
 pub(crate) use supervisor::WeakSupervisor;
 
 use std::sync::mpsc::Sender;
@@ -629,6 +630,7 @@ pub enum AgentError {
     Launch { message: String, detail: String },
     Protocol { message: String },
     SupervisorUnavailable { message: String },
+    SupervisorOutcomeUnknown { message: String },
     Rejected { message: String },
 }
 
@@ -642,6 +644,7 @@ impl std::fmt::Display for AgentError {
             Self::Io { message } => f.write_str(message),
             Self::Launch { message, detail } => write!(f, "{message}\n{detail}"),
             Self::Protocol { message } => write!(f, "通信エラー（{message}）"),
+            Self::SupervisorOutcomeUnknown { message } => write!(f, "操作の結果を確認できませんでした（{message}）"),
             Self::SupervisorUnavailable { message } => write!(f, "Supervisor と通信できませんでした（{message}）"),
             Self::Rejected { message } => f.write_str(message),
         }

@@ -782,7 +782,7 @@ fn deliver_prompt_with_resume(
     resume_child: bool,
 ) -> Result<(), String> {
     let thread_id = ThreadId(incoming.thread_id);
-    if resume_child && !steer && supervisor.status(&thread_id).is_none() {
+    if resume_child && !steer && supervisor.status_current(&thread_id).map_err(|error| agent_error(&error))?.is_none() {
         let home = hisyocode_core::sys::home_dir();
         if hisyocode_core::events::log_path(&home, &thread_id.0)
             .is_ok_and(|path| path.with_extension("delegated").is_file())
@@ -810,7 +810,7 @@ fn deliver_prompt_with_resume(
     let mut created = Vec::new();
     if !images.is_empty() {
         // 保存先には Supervisor が発行したスレッド ID だけを使う。
-        if supervisor.start_meta(&thread_id).is_none() {
+        if supervisor.start_meta_current(&thread_id).map_err(|error| agent_error(&error))?.is_none() {
             return Err(agent_error(&AgentError::NotFound { what: thread_id.0 }));
         }
         if std::fs::create_dir_all(&dir).is_err() {
@@ -835,7 +835,7 @@ fn deliver_prompt_with_resume(
     } else {
         supervisor.send_prompt_with_options(&thread_id, &parts, &incoming.options)
     };
-    if result.is_err() {
+    if matches!(&result, Err(error) if !matches!(error, AgentError::SupervisorOutcomeUnknown { .. })) {
         for path in created {
             let _ = std::fs::remove_file(path);
         }
@@ -915,7 +915,11 @@ struct AgentDelegateBody {
 fn delegate(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
     let Ok(req) = serde_json::from_value::<AgentDelegateBody>(body) else { return fail(id, "invalid request"); };
     let parent = ThreadId(req.parent_thread_id);
-    let Some((_, parent_params, _)) = supervisor.start_meta(&parent) else { return fail(id, "親スレッドが見つかりません"); };
+    let parent_params = match supervisor.start_meta_current(&parent) {
+        Ok(Some((_, params, _))) => params,
+        Ok(None) => return fail(id, "親スレッドが見つかりません"),
+        Err(error) => return fail(id, agent_error(&error)),
+    };
     let cwd = req.cwd.unwrap_or(parent_params.cwd);
     match hisyocode_core::agent::delegate::delegate(supervisor, hisyocode_core::agent::delegate::DelegateRequest {
         parent, provider: ProviderId(req.provider), task: req.task, model: req.model,
@@ -1049,8 +1053,10 @@ fn resume_thread(supervisor: &Supervisor, id: String, body: serde_json::Value) -
     let Ok(ResumeThread { thread_id }) = serde_json::from_value(body) else {
         return fail(id, "invalid request");
     };
-    if supervisor.status(&thread_id).is_some_and(|status| !status.is_exited()) {
-        return json_ok(id, ThreadStarted { thread_id });
+    match supervisor.status_current(&thread_id) {
+        Ok(Some(status)) if !status.is_exited() => return json_ok(id, ThreadStarted { thread_id }),
+        Ok(_) => {}
+        Err(error) => return fail(id, agent_error(&error)),
     }
     let home = hisyocode_core::sys::home_dir();
     match restore_thread(supervisor, &home, thread_id, &Default::default()) {
@@ -1063,13 +1069,13 @@ fn restore_thread(
     supervisor: &Supervisor, home: &Path, thread_id: ThreadId, options: &hisyocode_core::agent::TurnOptions,
 ) -> Result<ThreadId, String> {
     let session = hisyocode_core::event_replay::replay(home, &thread_id.0)?;
-    let permission = supervisor.start_meta(&thread_id).map(|(_, params, _)| params.permission_mode)
+    let permission = supervisor.start_meta_current(&thread_id).map_err(|error| agent_error(&error))?.map(|(_, params, _)| params.permission_mode)
         .or_else(|| hisyocode_core::threads::MetaStore::load(home).ok().and_then(|store| {
             let native = hisyocode_core::threads::ThreadKey::of(&session);
             let owned = hisyocode_core::threads::ThreadKey::with_id(&session, &thread_id.0);
             store.threads.get(&owned).or_else(|| store.threads.get(&native))?.permission_mode.clone()
         })).unwrap_or(PermissionMode::Supervised);
-    supervisor.resume_saved(home, thread_id, &session, permission, options)
+    supervisor.resume_saved(home, thread_id, &session, permission, options).map_err(|error| error.to_string())
 }
 
 fn send(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {

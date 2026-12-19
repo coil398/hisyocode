@@ -170,7 +170,7 @@ impl RootView {
         let options = self.thread_turn_options(&key);
         let thread = ThreadId(session.id.0.clone());
         match refresh::ThreadJob::spawn("provider_switch.reconnect", move || {
-            supervisor.resume_saved(&home, thread, &session, permission, &options)
+            supervisor.resume_saved(&home, thread, &session, permission, &options).map_err(|error| error.to_string())
         }) {
             Ok(job) => {
                 self.refresh.reconnecting.insert(key, job);

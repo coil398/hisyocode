@@ -1558,7 +1558,7 @@ impl RootView {
                 provider: account.provider.as_str(), location: &account.location,
                 cwd: &account.cwd, native_id: &account.native_id,
             };
-            supervisor.switch_account(&base, &account.thread, conversation, account.current.as_deref(), target.clone())?;
+            supervisor.switch_account(&base, &account.thread, conversation, account.current.as_deref(), target.clone()).map_err(|error| error.to_string())?;
             let remembered = if account.provider.as_str() == "claude" {
                 hisyocode_core::account_profiles::remember_claude(
                     &hisyocode_core::sys::home_dir(), &account.location, target.as_deref(),

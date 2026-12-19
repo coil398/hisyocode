@@ -1715,7 +1715,7 @@ pub(crate) fn project_task(
     match action {
         Action::Start { id } => tasks::start(
             supervisor.ok_or("起動できません")?, home, &project, tasks::StartTask::Proposed(id),
-        ).map(drop),
+        ).map(drop).map_err(|error| error.to_string()),
         Action::Cancel { id } => tasks::cancel(home, &project, &id),
         Action::Close { id } => tasks::close(home, &project, &id).map(drop),
         Action::Retry => {

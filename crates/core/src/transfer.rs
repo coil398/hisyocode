@@ -879,20 +879,20 @@ pub fn cleanup_worktree(
     if delete_branch.is_some() && delete_branch != record.branch.as_deref() {
         return Err("今回作成したブランチを確認できませんでした".into());
     }
-    let in_use = registry.starting.iter().any(|cwd| cwd.starts_with(&root))
-        || supervisor.is_some_and(|supervisor| {
-            supervisor.list().into_iter().any(|thread| {
-                matches!(
-                    thread.status,
-                    SessionStatus::Running | SessionStatus::WaitingApproval
-                ) && supervisor
-                    .start_meta(&thread.thread_id)
+    let in_use = || "この作業場所でスレッドが実行中です".to_owned();
+    if registry.starting.iter().any(|cwd| cwd.starts_with(&root)) {
+        return Err(in_use());
+    }
+    if let Some(supervisor) = supervisor {
+        for thread in supervisor.list_current().map_err(|error| error.to_string())? {
+            if matches!(thread.status, SessionStatus::Running | SessionStatus::WaitingApproval)
+                && supervisor.start_meta_current(&thread.thread_id).map_err(|error| error.to_string())?
                     .and_then(|(_, params, _)| launch_directory(&params))
                     .is_some_and(|cwd| cwd.starts_with(&root))
-            })
-        });
-    if in_use {
-        return Err("この作業場所でスレッドが実行中です".into());
+            {
+                return Err(in_use());
+            }
+        }
     }
     let result = delegate::cleanup_transfer_worktree(home, project, path, delete_branch);
     if result.is_ok() || !root.exists() {

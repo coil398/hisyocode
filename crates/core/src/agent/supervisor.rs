@@ -30,8 +30,20 @@ use crate::threads::ThreadKey;
 use crate::work_split::UuidString;
 use serde::{Deserialize, Serialize};
 
+pub mod rpc;
+mod resident;
+
+use resident::Resident;
+use rpc::SupervisorCall;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriptionId(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionGap {
+    Truncated,
+    Restarted,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +97,7 @@ pub struct LocatedLimit {
     pub state: UsageState,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub enum LimitEvent {
     TurnCompleted { location: Location, provider: ProviderId, account: Option<String> },
     Observed(LocatedLimit),
@@ -149,6 +162,77 @@ struct SessionRec {
     pump: Option<JoinHandle<()>>,
 }
 
+impl SessionRec {
+    fn info(&self) -> ThreadInfo {
+        ThreadInfo {
+            account_profile: self.params.account_profile.clone(),
+            thread_id: self.thread_id.clone(),
+            parent: self.parent.clone(),
+            delegated: self.delegated,
+            provider: self.provider.clone(),
+            native_session_id: self.native_session_id.clone(),
+            status: self.status,
+            pending_approvals_count: self.pending.len(),
+            started_at_ms: self.started_at_ms,
+            location: self.location.clone(),
+            supports_images: self.live.supports_images(),
+            prompt_title: self.prompt_title.clone(),
+            available_commands: self.available_commands.clone(),
+            sidebar: None,
+        }
+    }
+
+    fn process(&self) -> Option<crate::resources::AgentProcess> {
+        if self.status.is_exited() {
+            return None;
+        }
+        let (pid, guest_pid) = self.live.process_ids()?;
+        Some(crate::resources::AgentProcess {
+            pid,
+            guest_pid,
+            provider: self.provider.clone(),
+            thread: self.thread_id.clone(),
+            title: self.prompt_title.clone(),
+            native_session_id: self.native_session_id.clone(),
+            location: self.location.clone(),
+        })
+    }
+
+    fn pending_requests(&self) -> Vec<super::ApprovalRequest> {
+        if self.status.is_exited() {
+            return Vec::new();
+        }
+        self.pending.values().cloned().collect()
+    }
+
+    fn latest_limit(&self) -> Option<UsageState> {
+        self.ring.iter().rev().find_map(|event| match &event.event {
+            AgentEvent::RateLimits { snapshot } => Some(UsageState::Known {
+                snapshot: snapshot.clone(),
+                at_ms: event.at_ms,
+            }),
+            _ => None,
+        })
+    }
+
+    fn limit_event(&self, event: &ThreadEvent) -> Option<LimitEvent> {
+        match &event.event {
+            AgentEvent::RateLimits { snapshot } => Some(LimitEvent::Observed(LocatedLimit {
+                location: self.location.clone(),
+                provider: self.provider.clone(),
+                account: self.params.account_profile.clone(),
+                state: UsageState::Known { snapshot: snapshot.clone(), at_ms: event.at_ms },
+            })),
+            AgentEvent::TurnCompleted { .. } => Some(LimitEvent::TurnCompleted {
+                location: self.location.clone(),
+                provider: self.provider.clone(),
+                account: self.params.account_profile.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
 struct Inner {
     closed: bool,
     starting: usize,
@@ -158,9 +242,12 @@ struct Inner {
     next_generation: u64,
     next_sub: u64,
     sessions: Vec<SessionRec>,
-    subscribers: Vec<(SubscriptionId, Arc<dyn Fn(&ThreadEvent) + Send + Sync>)>,
+    subscribers: Vec<(SubscriptionId, EventSubscriber)>,
     usage: Vec<(ProviderId, Option<String>, UsageState)>,
+    event_journal: Option<rpc::EventJournal>,
 }
+
+type EventSubscriber = Arc<dyn Fn(&ThreadEvent) + Send + Sync>;
 
 struct Starting<'a>(&'a Supervisor);
 
@@ -170,14 +257,14 @@ impl Drop for Starting<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueuedTurnAction {
     Wait,
     SendWhileBusy,
     Interrupt,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueuedTurnOutcome {
     Idle,
     Inactive,
@@ -188,24 +275,39 @@ pub enum QueuedTurnOutcome {
 }
 
 pub struct Supervisor {
-    registered: Vec<Registered>,
-    inner: Arc<Mutex<Inner>>,
+    backend: Arc<Backend>,
     owner: bool,
 }
 
-pub(crate) struct WeakSupervisor {
-    registered: Vec<Registered>,
-    inner: Weak<Mutex<Inner>>,
+enum Backend {
+    Local(Local),
+    Resident(Resident),
 }
+
+struct Local {
+    registered: Vec<Registered>,
+    inner: Arc<Mutex<Inner>>,
+}
+
+pub(crate) struct WeakSupervisor(Weak<Backend>);
 
 impl WeakSupervisor {
     pub(crate) fn upgrade(&self) -> Option<Supervisor> {
-        Some(Supervisor {
-            registered: self.registered.clone(),
-            inner: self.inner.upgrade()?,
-            owner: false,
-        })
+        Some(Supervisor { backend: self.0.upgrade()?, owner: false })
     }
+}
+
+macro_rules! resident_call {
+    ($self:ident, $call:expr) => {
+        if let Backend::Resident(resident) = $self.backend.as_ref() {
+            return resident.call($call);
+        }
+    };
+    ($self:ident, $call:expr, string) => {
+        if let Backend::Resident(resident) = $self.backend.as_ref() {
+            return resident.call($call).map_err(|error| error.to_string());
+        }
+    };
 }
 
 impl Supervisor {
@@ -223,18 +325,21 @@ impl Supervisor {
             .map(|reg| (reg.id.clone(), None, UsageState::Unknown))
             .collect();
         Self {
-            registered,
-            inner: Arc::new(Mutex::new(Inner {
-                closed: false,
-                starting: 0,
-                created_at_ms: now_ms(),
-                history_home: None,
-                next_thread: 0,
-                next_generation: 1,
-                next_sub: 0,
-                sessions: Vec::new(),
-                subscribers: Vec::new(),
-                usage,
+            backend: Arc::new(Backend::Local(Local {
+                registered,
+                inner: Arc::new(Mutex::new(Inner {
+                    closed: false,
+                    starting: 0,
+                    created_at_ms: now_ms(),
+                    history_home: None,
+                    next_thread: 0,
+                    next_generation: 1,
+                    next_sub: 0,
+                    sessions: Vec::new(),
+                    subscribers: Vec::new(),
+                    usage,
+                    event_journal: None,
+                })),
             })),
             owner: true,
         }
@@ -242,37 +347,56 @@ impl Supervisor {
 
     /// 破棄してもエージェントを停止しないハンドルを返す。
     pub fn handle(&self) -> Supervisor {
-        Supervisor {
-            registered: self.registered.clone(),
-            inner: Arc::clone(&self.inner),
-            owner: false,
-        }
+        Supervisor { backend: self.backend.clone(), owner: false }
     }
 
     pub(crate) fn downgrade(&self) -> WeakSupervisor {
-        WeakSupervisor {
-            registered: self.registered.clone(),
-            inner: Arc::downgrade(&self.inner),
+        WeakSupervisor(Arc::downgrade(&self.backend))
+    }
+
+    /// The transport executes one authenticated desktop RPC with the supplied timeout.
+    /// It reports a failure after dispatch as SupervisorOutcomeUnknown.
+    pub fn resident(
+        transport: impl Fn(SupervisorCall, Duration) -> Result<serde_json::Value, AgentError> + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let resident = Resident::new(transport);
+        let backend = Arc::new(Backend::Resident(resident));
+        resident::start(Arc::downgrade(&backend))?;
+        Ok(Self { backend, owner: true })
+    }
+
+    pub(crate) fn is_resident(&self) -> bool {
+        matches!(self.backend.as_ref(), Backend::Resident(_))
+    }
+
+    fn local(&self) -> &Local {
+        match self.backend.as_ref() {
+            Backend::Local(local) => local,
+            Backend::Resident(_) => unreachable!("execution owner only"),
         }
     }
 
     // This query must use the execution owner's current start time.
     pub(crate) fn created_at_ms(&self) -> Result<Timestamp, AgentError> {
+        resident_call!(self, SupervisorCall::CreatedAtMs);
         Ok(self.lock().created_at_ms)
     }
 
     pub fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::Start { provider: provider.clone(), params });
         self.start_on(provider, params, HostOs::current())
     }
 
     /// Assign a thread ID before the provider is ready to start.
     pub fn reserve_thread_id(&self) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::ReserveThreadId);
         Ok(next_thread_id(&mut self.lock()))
     }
 
     pub fn start_reserved(
         &self, provider: &ProviderId, params: StartParams, thread: ThreadId,
     ) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::StartReserved { provider: provider.clone(), params, thread });
         self.start_inner(provider, params, HostOs::current(), LaunchId::Reserved(thread), None, None, false)
     }
 
@@ -283,7 +407,8 @@ impl Supervisor {
         session: &crate::session::Session,
         permission: PermissionMode,
         options: &super::TurnOptions,
-    ) -> Result<ThreadId, String> {
+    ) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::ResumeSaved { base: base.into(), thread, session: resume_session(session), permission, options: options.clone() });
         self.resume_saved_thread(base, thread, session, permission, options, None)
     }
 
@@ -294,7 +419,8 @@ impl Supervisor {
         parent: ThreadId,
         permission: PermissionMode,
         options: &super::TurnOptions,
-    ) -> Result<ThreadId, String> {
+    ) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::ResumeSavedChild { base: base.into(), session: resume_session(session), parent, permission, options: options.clone() });
         let thread = ThreadId(session.id.0.clone());
         self.resume_saved_thread(base, thread, session, permission, options, Some(parent))
     }
@@ -307,13 +433,12 @@ impl Supervisor {
         permission: PermissionMode,
         options: &super::TurnOptions,
         parent: Option<ThreadId>,
-    ) -> Result<ThreadId, String> {
+    ) -> Result<ThreadId, AgentError> {
         let (params, seq) = crate::event_replay::owned_start_params(
             base, &thread, session, permission, options, true,
-        )?;
+        ).map_err(|message| AgentError::Io { message })?;
         let provider = ProviderId(session.agent.runtime_name().into());
         self.start_inner(&provider, params, HostOs::current(), LaunchId::Restored(thread, seq), parent, None, false)
-            .map_err(|error| error.to_string())
     }
 
     pub fn resume_owned(
@@ -323,6 +448,7 @@ impl Supervisor {
         thread: ThreadId,
         seq: u64,
     ) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::ResumeOwned { provider: provider.clone(), params, thread, seq });
         params.initial_prompt = None;
         self.start_inner(provider, params, HostOs::current(), LaunchId::Restored(thread, seq), None, None, false)
     }
@@ -330,6 +456,7 @@ impl Supervisor {
     pub fn resume_delegated(
         &self, thread: &ThreadId, options: &super::TurnOptions,
     ) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::ResumeDelegated { thread: thread.clone(), options: options.clone() });
         let (provider, mut params, seq) = {
             let guard = self.lock();
             let session = find(&guard.sessions, thread).filter(|session| session.delegated)
@@ -350,7 +477,8 @@ impl Supervisor {
     pub fn reconnect_owned_if_needed(
         &self, base: &Path, thread: ThreadId, session: &Session, permission: PermissionMode,
         options: &super::TurnOptions,
-    ) -> Result<ThreadId, String> {
+    ) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::ReconnectOwnedIfNeeded { base: base.into(), thread, session: resume_session(session), permission, options: options.clone() });
         let previous = {
             let guard = self.lock();
             let record = find(&guard.sessions, &thread);
@@ -360,31 +488,33 @@ impl Supervisor {
             record.map(|record| record.params.additional_folders.clone())
         };
         let provider = ProviderId(session.agent.runtime_name().into());
-        let (mut params, seq) = event_replay::owned_start_params(base, &thread, session, permission, options, true)?;
+        let (mut params, seq) = event_replay::owned_start_params(base, &thread, session, permission, options, true).map_err(|message| AgentError::Io { message })?;
         if let Some(folders) = previous {
             params.additional_folders = folders;
         }
-        self.resume_owned(&provider, params, thread, seq).map_err(|error| error.to_string())
+        self.resume_owned(&provider, params, thread, seq)
     }
 
     pub fn restart_session(
         &self, base: &Path, thread: ThreadId, session: &Session, permission: PermissionMode,
-    ) -> Result<(), String> {
+    ) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::RestartSession { base: base.into(), thread, session: resume_session(session), permission });
         if self.start_meta(&thread).is_some() {
-            return self.clear(&thread).map_err(|error| error.to_string());
+            return self.clear(&thread);
         }
         if event_replay::thread_id_for(base, &thread.0).is_none() {
-            return Err("このスレッドはアプリから操作できません".into());
+            return Err(AgentError::Rejected { message: "このスレッドはアプリから操作できません".into() });
         }
         let provider = ProviderId(session.agent.runtime_name().into());
-        let (params, seq, previous) = event_replay::owned_restart_params(base, &thread, session, permission)?;
+        let (params, seq, previous) = event_replay::owned_restart_params(base, &thread, session, permission).map_err(|message| AgentError::Io { message })?;
         self.restart_owned(&provider, params, thread, seq, previous.as_deref())
-            .map(drop).map_err(|error| error.to_string())
+            .map(drop)
     }
 
     pub fn import_terminal_history(
         &self, base: &Path, item: &crate::terminal_history::TerminalConversation,
     ) -> Result<String, String> {
+        resident_call!(self, SupervisorCall::ImportTerminalHistory { base: base.into(), item: item.clone() }, string);
         crate::terminal_history::import_conversation(base, item)
     }
 
@@ -392,6 +522,7 @@ impl Supervisor {
     pub fn restart_owned(
         &self, provider: &ProviderId, params: StartParams, thread: ThreadId, seq: u64, previous: Option<&str>,
     ) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::RestartOwned { provider: provider.clone(), params, thread, seq, previous: previous.map(str::to_owned) });
         let _previous = previous.map(|id| super::session_lease::SessionLease::acquire(
             &provider.0, &params.location, id, true,
         )).transpose()?;
@@ -403,6 +534,14 @@ impl Supervisor {
         self.start_inner(provider, params, host, LaunchId::New, None, None, false)
     }
 
+    pub(super) fn start_delegated_reserved(
+        &self, provider: &ProviderId, params: StartParams, parent: ThreadId, thread: ThreadId,
+    ) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::StartDelegated { provider: provider.clone(), params, parent, thread });
+        self.start_inner(provider, params, HostOs::current(), LaunchId::Reserved(thread), Some(parent), None, false)
+    }
+
+    #[cfg(test)]
     pub(super) fn start_delegated(
         &self, provider: &ProviderId, params: StartParams, parent: ThreadId,
     ) -> Result<ThreadId, AgentError> {
@@ -413,6 +552,7 @@ impl Supervisor {
     pub fn start_remote_child(
         &self, provider: &ProviderId, params: StartParams,
     ) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::StartRemoteChild { provider: provider.clone(), params });
         self.start_inner(provider, params, HostOs::current(), LaunchId::New, None, None, true)
     }
 
@@ -425,12 +565,14 @@ impl Supervisor {
         title: String,
         native_history: Option<&Session>,
     ) -> Result<ThreadId, AgentError> {
+        resident_call!(self, SupervisorCall::ForkOwned { base: base.into(), provider: provider.clone(), params, parent, title, native_history: native_history.cloned() });
         let history = event_replay::fork_history(base, &parent, native_history)
             .map_err(|message| AgentError::Io { message })?;
         self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), Some((title, history)), false)
     }
 
     pub fn set_mcp_endpoint(&self, endpoint: Option<crate::mcp_selection::Endpoint>) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::SetMcpEndpoint { endpoint });
         crate::mcp_selection::set_hisyocode_endpoint(endpoint);
         Ok(())
     }
@@ -438,6 +580,7 @@ impl Supervisor {
     pub fn persist_failed_fresh_switch_anchor(
         &self, base: &Path, meta: &ThreadMeta, error: String,
     ) -> Result<(), String> {
+        resident_call!(self, SupervisorCall::PersistFailedFreshSwitchAnchor { base: base.into(), meta: meta.clone(), error }, string);
         let log = events::log_path(base, &meta.thread_id)?;
         if log.try_exists().map_err(|error| error.to_string())? {
             return Ok(());
@@ -452,6 +595,7 @@ impl Supervisor {
     }
 
     pub fn prune_events(&self, base: &Path, now: Timestamp, retention: Retention) -> Result<u32, String> {
+        resident_call!(self, SupervisorCall::PruneEvents { base: base.into(), now, retention }, string);
         events::prune(base, now, retention).map_err(str::to_owned)
     }
 
@@ -473,7 +617,7 @@ impl Supervisor {
         remote_child: bool,
     ) -> Result<ThreadId, AgentError> {
         Self::check_permission_provider(provider, &params.permission_mode)?;
-        let reg = self.registered.iter().find(|reg| &reg.id == provider).ok_or_else(|| {
+        let reg = self.local().registered.iter().find(|reg| &reg.id == provider).ok_or_else(|| {
             AgentError::NotFound { what: provider.0.clone() }.for_launch(provider, &params)
         })?;
         if params.resume_native_id.is_some() && !reg.caps.resume {
@@ -651,10 +795,10 @@ impl Supervisor {
                 // The inherited Started records delimit processes during replay. The
                 // provider's new Started record follows the snapshot.
                 if crate::usage_history::inherited_by_fork(&record.event) {
-                    deliver_at(&self.inner, &id, provider, record.event, record.at_ms);
+                    deliver_at(&self.local().inner, &id, provider, record.event, record.at_ms);
                 }
             }
-            deliver(&self.inner, &id, provider, AgentEvent::Title { title });
+            deliver(&self.local().inner, &id, provider, AgentEvent::Title { title });
         }
         if replayed {
             let mut guard = self.lock();
@@ -666,14 +810,14 @@ impl Supervisor {
         // Publish the adapter's queued start events before callers can send the first turn.
         for event in rx.try_iter().take(EVENT_RING) {
             let exited = matches!(event, AgentEvent::Exited { .. });
-            deliver(&self.inner, &id, provider, event);
+            deliver(&self.local().inner, &id, provider, event);
             if exited {
                 return Ok(id);
             }
         }
         let mut guard = self.lock();
         if let Some(session) = guard.sessions.iter_mut().find(|session| session.thread_id == id) {
-            let inner = Arc::clone(&self.inner);
+            let inner = Arc::clone(&self.local().inner);
             let pump_id = id.clone();
             let provider = provider.clone();
             session.pump = Some(std::thread::spawn(move || pump(inner, pump_id, provider, rx)));
@@ -682,6 +826,7 @@ impl Supervisor {
     }
 
     pub fn send(&self, thread_id: &ThreadId, text: &str) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::Send { thread: thread_id.clone(), text: text.into() });
         let (provider, live) = self.running_with_provider(thread_id)?;
         let delivery = self.project_delivery(thread_id, &provider, text);
         live.send(delivery.as_ref().and_then(|delivery| delivery.prompt.as_deref()).unwrap_or(text))?;
@@ -706,6 +851,7 @@ impl Supervisor {
         parts: &[super::PromptPart],
         options: &super::TurnOptions,
     ) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::SendPrompt { thread: thread_id.clone(), parts: parts.to_vec(), options: options.clone() });
         let (provider, live) = self.running_with_provider(thread_id)?;
         if let Some(mode) = &options.permission_mode {
             Self::check_permission_provider(&provider, mode)?;
@@ -733,7 +879,7 @@ impl Supervisor {
         if !live.publishes_prompt_attachments() {
             for part in parts {
                 if let super::PromptPart::LocalImage { path } = part {
-                    deliver(&self.inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
+                    deliver(&self.local().inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
                 }
             }
         }
@@ -786,6 +932,7 @@ impl Supervisor {
         parts: &[super::PromptPart],
         options: &super::TurnOptions,
     ) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::SendPromptResumingDelegated { thread: thread.clone(), parts: parts.to_vec(), options: options.clone() });
         match self.send_prompt_with_options(thread, parts, options) {
             Err(AgentError::NotRunning) => {}
             result => return result,
@@ -828,44 +975,54 @@ impl Supervisor {
     pub fn retry_approval_review(
         &self, thread_id: &ThreadId, review: &crate::session::ApprovalReview,
     ) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::RetryApprovalReview { thread: thread_id.clone(), review: review.clone() });
         self.running(thread_id)?.retry_approval_review(review)
     }
 
     pub fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::SetGoal { thread: thread_id.clone(), objective: objective.into() });
         self.running(thread_id)?.set_goal(objective)
     }
 
     pub fn pause_goal(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::PauseGoal { thread: thread_id.clone() });
         self.running(thread_id)?.pause_goal()
     }
 
     pub fn resume_goal(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::ResumeGoal { thread: thread_id.clone() });
         self.running(thread_id)?.resume_goal()
     }
 
     pub fn clear_goal(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::ClearGoal { thread: thread_id.clone() });
         self.running(thread_id)?.clear_goal()
     }
 
     pub fn mcp_status(&self, thread: &ThreadId) -> Result<Vec<super::McpServerStatus>, AgentError> {
+        resident_call!(self, SupervisorCall::McpStatus { thread: thread.clone() });
         self.running(thread)?.mcp_status()
     }
 
     pub fn reconnect_mcp(&self, thread: &ThreadId, name: &str) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::ReconnectMcp { thread: thread.clone(), name: name.into() });
         self.running(thread)?.reconnect_mcp(name)
     }
 
     pub fn authenticate_mcp(&self, thread: &ThreadId, name: &str) -> Result<Option<String>, AgentError> {
+        resident_call!(self, SupervisorCall::AuthenticateMcp { thread: thread.clone(), name: name.into() });
         self.running(thread)?.authenticate_mcp(name)
     }
 
     pub fn compact(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::Compact { thread: thread_id.clone() });
         self.running(thread_id)?.compact()
     }
 
     pub fn compact_automatically(
         &self, thread_id: &ThreadId, used_percent: f64, threshold_percent: u8,
     ) -> Result<bool, AgentError> {
+        resident_call!(self, SupervisorCall::CompactAutomatically { thread: thread_id.clone(), used_percent, threshold_percent });
         let (provider, live) = {
             let guard = self.lock();
             let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
@@ -877,7 +1034,7 @@ impl Supervisor {
             (session.provider.clone(), Arc::clone(&session.live))
         };
         live.compact()?;
-        deliver(&self.inner, thread_id, &provider, AgentEvent::AutoCompactionStarted {
+        deliver(&self.local().inner, thread_id, &provider, AgentEvent::AutoCompactionStarted {
             used_percent, threshold_percent,
         });
         Ok(true)
@@ -887,6 +1044,7 @@ impl Supervisor {
     pub fn compact_after_cache_expiry(
         &self, thread_id: &ThreadId, idle_cutoff_ms: u64,
     ) -> Result<Option<u64>, AgentError> {
+        resident_call!(self, SupervisorCall::CompactAfterCacheExpiry { thread: thread_id.clone(), idle_cutoff_ms });
         let (live, provider, seq) = {
             let mut guard = self.lock();
             let session = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id).ok_or_else(|| AgentError::NotFound {
@@ -902,13 +1060,13 @@ impl Supervisor {
             session.status = SessionStatus::Running;
             (Arc::clone(&session.live), session.provider.clone(), session.seq)
         };
-        deliver(&self.inner, thread_id, &provider, AgentEvent::CacheCompactionStarted);
+        deliver(&self.local().inner, thread_id, &provider, AgentEvent::CacheCompactionStarted);
         if let Err(error) = live.compact() {
-            deliver(&self.inner, thread_id, &provider, AgentEvent::Error {
+            deliver(&self.local().inner, thread_id, &provider, AgentEvent::Error {
                 message: format!("圧縮できませんでした（{error}）"),
                 fatal: false,
             });
-            deliver(&self.inner, thread_id, &provider, AgentEvent::Status {
+            deliver(&self.local().inner, thread_id, &provider, AgentEvent::Status {
                 status: super::RunStatus::Idle,
             });
             return Ok(None);
@@ -917,6 +1075,7 @@ impl Supervisor {
     }
 
     pub fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::Revert { thread: thread_id.clone(), before_turn_id: before_turn_id.into() });
         let (provider, mut params, native_id, title, old_live, mcp_caller, home) = {
             let guard = self.lock();
             if guard.closed {
@@ -968,21 +1127,21 @@ impl Supervisor {
                 save_delivery(home, &key, delivered);
             }
             if let Some(title) = title {
-                deliver(&self.inner, thread_id, &provider, AgentEvent::Title { title });
+                deliver(&self.local().inner, thread_id, &provider, AgentEvent::Title { title });
             }
-            deliver(&self.inner, thread_id, &provider, AgentEvent::TurnReverted {
+            deliver(&self.local().inner, thread_id, &provider, AgentEvent::TurnReverted {
                 before_turn_id: before_turn_id.into(), native_session_id,
             });
             let mut guard = self.lock();
             if let Some(session) = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
-                let inner = Arc::clone(&self.inner);
+                let inner = Arc::clone(&self.local().inner);
                 let id = thread_id.clone();
                 let provider = provider.clone();
                 session.pump = Some(std::thread::spawn(move || pump(inner, id, provider, rx)));
             }
         } else {
             old_live.revert(before_turn_id)?;
-            deliver(&self.inner, thread_id, &provider, AgentEvent::TurnReverted {
+            deliver(&self.local().inner, thread_id, &provider, AgentEvent::TurnReverted {
                 before_turn_id: before_turn_id.into(), native_session_id: None,
             });
         }
@@ -994,6 +1153,7 @@ impl Supervisor {
     }
 
     pub fn set_name(&self, thread_id: &ThreadId, name: &str) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::SetName { thread: thread_id.clone(), name: name.into() });
         if name.trim().is_empty() {
             return Err(AgentError::Rejected { message: "タイトルを入力してください".into() });
         }
@@ -1014,11 +1174,12 @@ impl Supervisor {
             session.local_title = local;
         }
         // Publish through the history subscriber so both replay and remote clients see the title.
-        deliver(&self.inner, thread_id, &provider, AgentEvent::Title { title: name.to_owned() });
+        deliver(&self.local().inner, thread_id, &provider, AgentEvent::Title { title: name.to_owned() });
         Ok(())
     }
 
     pub fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::SetPermissionMode { thread: thread_id.clone(), mode: mode.clone() });
         let (provider, live) = self.running_with_provider(thread_id)?;
         Self::check_permission_provider(&provider, mode)?;
         live.set_permission_mode(mode)?;
@@ -1032,13 +1193,14 @@ impl Supervisor {
     pub fn switch_account(
         &self, base: &Path, thread_id: &ThreadId, conversation: Conversation<'_>,
         current: Option<&str>, profile: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::SwitchAccount { base: base.into(), thread: thread_id.clone(), provider: conversation.provider.into(), location: conversation.location.clone(), cwd: conversation.cwd.into(), native_id: conversation.native_id.into(), current: current.map(str::to_owned), profile });
         let live = {
             let guard = self.lock();
             find(&guard.sessions, thread_id).map(|session| Arc::clone(&session.live))
         };
         if let Some(live) = live {
-            live.stop().map_err(|error| error.to_string())?;
+            live.stop()?;
             let pump = self.lock().sessions.iter_mut()
                 .find(|session| &session.thread_id == thread_id).and_then(|session| session.pump.take());
             if let Some(pump) = pump {
@@ -1050,18 +1212,18 @@ impl Supervisor {
                     if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
                         session.pump = Some(pump);
                     }
-                    return Err("前のプロセスを止められません".into());
+                    return Err(AgentError::Rejected { message: "前のプロセスを止められません".into() });
                 }
                 let _ = pump.join();
             }
         }
         account_transfer::copy_conversation(
             &crate::sys::home_dir(), &conversation, current, profile.as_deref(),
-        )?;
+        ).map_err(|message| AgentError::Io { message })?;
         let mut meta = event_replay::load_meta(base, &thread_id.0)
-            .ok_or("会話の履歴を読めません")?;
+            .ok_or_else(|| AgentError::Io { message: "会話の履歴を読めません".into() })?;
         meta.account_profile.clone_from(&profile);
-        event_replay::save_meta(base, &meta)?;
+        event_replay::save_meta(base, &meta).map_err(|message| AgentError::Io { message })?;
         if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
             session.params.account_profile = profile;
         }
@@ -1070,16 +1232,23 @@ impl Supervisor {
 
     /// Read the current caller binding and permission together from the execution owner.
     pub fn thread_for_mcp_caller(&self, key: &str) -> Result<Option<(ThreadId, PermissionMode)>, AgentError> {
+        resident_call!(self, SupervisorCall::ThreadForMcpCaller { key: key.into() });
         Ok(self.lock().sessions.iter().find(|session| session.mcp_caller == key)
             .map(|session| (session.thread_id.clone(), session.params.permission_mode.clone())))
     }
 
     pub fn mcp_caller(&self, thread: &ThreadId) -> Option<String> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.thread(thread).map(|entry| entry.mcp_caller.clone());
+        }
         self.lock().sessions.iter().find(|session| &session.thread_id == thread)
             .map(|session| session.mcp_caller.clone())
     }
 
     pub fn start_meta(&self, thread_id: &ThreadId) -> Option<(ProviderId, StartParams, Option<String>)> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.thread(thread_id).map(rpc::DisplayThread::start_meta);
+        }
         let guard = self.lock();
         guard.sessions.iter().find(|session| &session.thread_id == thread_id).map(|session| {
             (
@@ -1096,11 +1265,13 @@ impl Supervisor {
         approval_id: &str,
         answers: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::AnswerInput { thread: thread_id.clone(), approval_id: approval_id.into(), answers: answers.clone() });
         self.running(thread_id)?.answer_input(approval_id, answers)
     }
 
     /// 同じスレッドで新しいプロバイダセッションを始める。ログファイルは消さない。
     pub fn clear(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::Clear { thread: thread_id.clone() });
         let (provider, mut params, previous, old_live, mcp_caller, home) = {
             let guard = self.lock();
             if guard.closed {
@@ -1133,7 +1304,7 @@ impl Supervisor {
         let _previous = previous.as_deref().map(|id| super::session_lease::SessionLease::acquire(
             &provider.0, &params.location, id, true,
         )).transpose()?;
-        let reg = self
+        let reg = self.local()
             .registered
             .iter()
             .find(|reg| reg.id == provider)
@@ -1184,7 +1355,7 @@ impl Supervisor {
         }
         let mut guard = self.lock();
         if let Some(session) = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
-            let inner = Arc::clone(&self.inner);
+            let inner = Arc::clone(&self.local().inner);
             let pump_id = thread_id.clone();
             session.pump = Some(std::thread::spawn(move || pump(inner, pump_id, provider, rx)));
         }
@@ -1195,6 +1366,7 @@ impl Supervisor {
     pub fn act_on_queued_turn(
         &self, thread: &ThreadId, action: QueuedTurnAction, parts: &[super::PromptPart],
     ) -> Result<QueuedTurnOutcome, AgentError> {
+        resident_call!(self, SupervisorCall::ActOnQueuedTurn { thread: thread.clone(), action, parts: parts.to_vec() });
         use QueuedTurnOutcome as Outcome;
 
         let is_busy = |status| matches!(status, SessionStatus::Running | SessionStatus::WaitingApproval);
@@ -1228,6 +1400,7 @@ impl Supervisor {
     }
 
     pub fn steer(&self, thread_id: &ThreadId, text: &str) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::Steer { thread: thread_id.clone(), text: text.into() });
         let (provider, live) = self.running_with_provider(thread_id)?;
         if !self.caps(&provider)?.steer {
             return Err(AgentError::Unsupported {
@@ -1238,6 +1411,7 @@ impl Supervisor {
     }
 
     pub fn steer_prompt(&self, thread_id: &ThreadId, parts: &[super::PromptPart]) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::SteerPrompt { thread: thread_id.clone(), parts: parts.to_vec() });
         let (provider, live) = self.running_with_provider(thread_id)?;
         if !self.caps(&provider)?.steer {
             return Err(AgentError::Unsupported { op: "steer".into() });
@@ -1245,13 +1419,14 @@ impl Supervisor {
         live.steer_prompt(parts)?;
         for part in parts {
             if let super::PromptPart::LocalImage { path } = part {
-                deliver(&self.inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
+                deliver(&self.local().inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
             }
         }
         Ok(())
     }
 
     pub fn interrupt(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::Interrupt { thread: thread_id.clone() });
         let (provider, live) = self.running_with_provider(thread_id)?;
         if !self.caps(&provider)?.interrupt {
             return Err(AgentError::Unsupported {
@@ -1267,6 +1442,7 @@ impl Supervisor {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::Approve { thread: thread_id.clone(), approval_id: approval_id.into(), decision });
         let (provider, live) = {
             let guard = self.lock();
             let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
@@ -1291,6 +1467,7 @@ impl Supervisor {
     }
 
     pub fn stop(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::Stop { thread: thread_id.clone() });
         let live = {
             let guard = self.lock();
             let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
@@ -1304,6 +1481,7 @@ impl Supervisor {
     /// 待機のまま `idle_ms` 以上動きのないスレッドのプロセスを止め、止めたスレッドを返す。
     /// `keep` のスレッド、承認待ちのあるスレッド、動いている子を持つスレッドは止めない。
     pub fn hibernate_idle(&self, now_ms: Timestamp, idle_ms: u64, keep: &[ThreadId]) -> Result<Vec<ThreadId>, AgentError> {
+        resident_call!(self, SupervisorCall::HibernateIdle { now_ms, idle_ms, keep: keep.to_vec() });
         let targets: Vec<(ThreadId, Arc<dyn Live>)> = {
             let guard = self.lock();
             guard.sessions.iter()
@@ -1328,6 +1506,7 @@ impl Supervisor {
     }
 
     pub fn forget(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        resident_call!(self, SupervisorCall::Forget { thread: thread_id.clone() });
         let (live, handle) = {
             let mut guard = self.lock();
             let idx = guard
@@ -1348,7 +1527,10 @@ impl Supervisor {
     }
 
     pub fn providers(&self) -> Vec<ProviderInfo> {
-        self.registered
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.providers.clone();
+        }
+        self.local().registered
             .iter()
             .map(|reg| ProviderInfo {
                 id: reg.id.clone(),
@@ -1359,45 +1541,59 @@ impl Supervisor {
     }
 
     pub fn agent_processes(&self) -> Vec<crate::resources::AgentProcess> {
-        self.lock().sessions.iter().filter(|session| !session.status.is_exited())
-            .filter_map(|session| {
-                let (pid, guest_pid) = session.live.process_ids()?;
-                Some(crate::resources::AgentProcess {
-                    pid,
-                    guest_pid,
-                    provider: session.provider.clone(),
-                    thread: session.thread_id.clone(),
-                    title: session.prompt_title.clone(),
-                    native_session_id: session.native_session_id.clone(),
-                    location: session.location.clone(),
-                })
-            }).collect()
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.agent_processes.clone();
+        }
+        self.lock().sessions.iter().filter_map(SessionRec::process).collect()
+    }
+
+    pub fn list_current(&self) -> Result<Vec<ThreadInfo>, AgentError> {
+        resident_call!(self, SupervisorCall::List);
+        Ok(self.list())
     }
 
     pub fn list(&self) -> Vec<ThreadInfo> {
-        self.lock()
-            .sessions
-            .iter()
-            .map(|session| ThreadInfo {
-                account_profile: session.params.account_profile.clone(),
-                thread_id: session.thread_id.clone(),
-                parent: session.parent.clone(),
-                delegated: session.delegated,
-                provider: session.provider.clone(),
-                native_session_id: session.native_session_id.clone(),
-                status: session.status,
-                pending_approvals_count: session.pending.len(),
-                started_at_ms: session.started_at_ms,
-                location: session.location.clone(),
-                supports_images: session.live.supports_images(),
-                prompt_title: session.prompt_title.clone(),
-                available_commands: session.available_commands.clone(),
-                sidebar: None,
-            })
-            .collect()
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.threads.iter().map(|entry| entry.info.clone()).collect();
+        }
+        self.lock().sessions.iter().map(SessionRec::info).collect()
+    }
+
+    fn snapshot(&self, probe_providers: bool) -> rpc::Snapshot {
+        let providers = if probe_providers { self.providers() } else { Vec::new() };
+        let limit_probe_providers = self.limit_probe_providers();
+        let guard = self.lock();
+        rpc::Snapshot {
+            threads: guard.sessions.iter().map(|session| rpc::DisplayThread {
+                info: session.info(),
+                params: session.params.clone(),
+                generation: session.generation,
+                mcp_caller: session.mcp_caller.clone(),
+                pending_requests: session.pending_requests(),
+                latest_limit: session.latest_limit(),
+            }).collect(),
+            providers,
+            usage: guard.usage.clone(),
+            agent_processes: guard.sessions.iter().filter_map(SessionRec::process).collect(),
+            limit_probe_providers,
+        }
+    }
+
+    /// Keep the event tail from the start of a desktop server generation.
+    pub fn enable_subscription_journal(&self) {
+        if let Backend::Local(_) = self.backend.as_ref() {
+            self.lock().event_journal.get_or_insert_with(rpc::EventJournal::new);
+        }
+    }
+
+    fn subscription_events(&self, after: Option<rpc::EventCursor>) -> rpc::SubscriptionWindow {
+        self.lock().event_journal.get_or_insert_with(rpc::EventJournal::new).window(after)
     }
 
     pub fn has_active_work(&self) -> bool {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.call(SupervisorCall::HasActiveWork).unwrap_or(true);
+        }
         let guard = self.lock();
         guard.starting != 0 || guard.sessions.iter().any(|session| {
             !session.status.is_exited() && (session.status != SessionStatus::Idle
@@ -1406,38 +1602,69 @@ impl Supervisor {
     }
 
     pub fn pending_ids(&self, thread_id: &ThreadId) -> Result<Option<BTreeSet<String>>, AgentError> {
-        self.history_state(thread_id).map(|state| state.map(|(pending, _)| pending))
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return Ok(resident.state().snapshot.thread(thread_id).filter(|entry| !entry.info.status.is_exited()).map(|entry| entry.pending_requests.iter().map(|request| request.id.clone()).collect()));
+        }
+        self.pending_ids_current(thread_id)
+    }
+
+    pub fn pending_ids_current(&self, thread: &ThreadId) -> Result<Option<BTreeSet<String>>, AgentError> {
+        self.history_state(thread).map(|state| state.map(|(pending, _)| pending))
+    }
+
+    pub fn status_current(&self, thread: &ThreadId) -> Result<Option<SessionStatus>, AgentError> {
+        resident_call!(self, SupervisorCall::Status { thread: thread.clone() });
+        Ok(self.status(thread))
+    }
+
+    pub fn start_meta_current(&self, thread: &ThreadId) -> Result<Option<(ProviderId, StartParams, Option<String>)>, AgentError> {
+        resident_call!(self, SupervisorCall::StartMeta { thread: thread.clone() });
+        Ok(self.start_meta(thread))
     }
 
     pub(crate) fn history_state(&self, thread_id: &ThreadId) -> Result<Option<(BTreeSet<String>, Option<u64>)>, AgentError> {
+        resident_call!(self, SupervisorCall::HistoryState { thread: thread_id.clone() });
         let guard = self.lock();
         Ok(find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
             .map(|session| (session.pending.keys().cloned().collect(), session.resumed_after)))
     }
 
     pub fn pending_requests(&self, thread_id: &ThreadId) -> Vec<super::ApprovalRequest> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.thread(thread_id).map_or_else(Vec::new, |entry| entry.pending_requests.clone());
+        }
         let guard = self.lock();
-        find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
-            .map(|session| session.pending.values().cloned().collect())
-            .unwrap_or_default()
+        find(&guard.sessions, thread_id).map_or_else(Vec::new, SessionRec::pending_requests)
     }
 
     pub fn status(&self, thread_id: &ThreadId) -> Option<SessionStatus> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.thread(thread_id).map(|entry| entry.info.status);
+        }
         find(&self.lock().sessions, thread_id).map(|session| session.status)
     }
 
     // Execution cursors are queried from the owner, even when a display snapshot is available.
     pub(crate) fn last_event_seq(&self, thread_id: &ThreadId) -> Result<Option<u64>, AgentError> {
+        resident_call!(self, SupervisorCall::LastEventSeq { thread: thread_id.clone() });
         Ok(find(&self.lock().sessions, thread_id).map(|session| session.seq))
     }
 
+    pub fn session_generation_current(&self, thread: &ThreadId) -> Result<Option<u64>, AgentError> {
+        resident_call!(self, SupervisorCall::SessionGeneration { thread: thread.clone() });
+        Ok(self.session_generation(thread))
+    }
+
     pub fn session_generation(&self, thread_id: &ThreadId) -> Option<u64> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.thread(thread_id).map(|entry| entry.generation);
+        }
         find(&self.lock().sessions, thread_id).map(|session| session.generation)
     }
 
     pub(crate) fn subscribe_to_history(&self, base: std::path::PathBuf) {
         self.lock().history_home = Some(base.clone());
-        let inner = Arc::downgrade(&self.inner);
+        let inner = Arc::downgrade(&self.local().inner);
         self.subscribe(Arc::new(move |event| {
             let id = &event.thread_id;
             let (hint, hide_empty, launch_permission) = inner.upgrade().and_then(|inner| {
@@ -1482,11 +1709,13 @@ impl Supervisor {
     }
 
     pub fn events_since(&self, thread_id: &ThreadId, seq: u64) -> Result<EventWindow, AgentError> {
+        resident_call!(self, SupervisorCall::EventsSince { thread: thread_id.clone(), seq });
         self.event_window(thread_id, seq, false)
     }
 
     /// A display replay needs the current window when its cursor belongs to a replaced history.
     pub fn events_for_replay(&self, thread_id: &ThreadId, seq: u64) -> Result<EventWindow, AgentError> {
+        resident_call!(self, SupervisorCall::EventsForReplay { thread: thread_id.clone(), seq });
         self.event_window(thread_id, seq, true)
     }
 
@@ -1513,6 +1742,19 @@ impl Supervisor {
     }
 
     pub fn subscribe(&self, callback: Arc<dyn Fn(&ThreadEvent) + Send + Sync>) -> SubscriptionId {
+        self.subscribe_with_gap(callback, Arc::new(|_| {}))
+    }
+
+    pub fn subscribe_with_gap(
+        &self, callback: EventSubscriber, on_gap: Arc<dyn Fn(SubscriptionGap) + Send + Sync>,
+    ) -> SubscriptionId {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.subscribe(Arc::new(move |notice| match notice {
+                resident::Notice::Event(record) => callback(&record.event),
+                resident::Notice::Gap(gap) => on_gap(*gap),
+                resident::Notice::History(_) => {}
+            }));
+        }
         let mut guard = self.lock();
         guard.next_sub = guard.next_sub.wrapping_add(1);
         let id = SubscriptionId(guard.next_sub);
@@ -1520,56 +1762,72 @@ impl Supervisor {
         id
     }
 
+    pub fn subscribe_history_changes(
+        &self, callback: impl Fn(crate::watch::OwnedChanges) + Send + Sync + 'static,
+    ) -> Option<SubscriptionId> {
+        let Backend::Resident(resident) = self.backend.as_ref() else { return None };
+        Some(resident.subscribe(Arc::new(move |notice| {
+            if let resident::Notice::History(changes) = notice {
+                callback(changes.clone());
+            }
+        })))
+    }
+
     pub fn unsubscribe(&self, id: SubscriptionId) {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.unsubscribe(id);
+        }
         self.lock().subscribers.retain(|(existing, _)| *existing != id);
     }
 
     pub fn latest_thread_limit(&self, id: &ThreadId) -> Option<UsageState> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.thread(id).and_then(|entry| entry.latest_limit.clone());
+        }
         let guard = self.lock();
-        let session = find(&guard.sessions, id)?;
-        session.ring.iter().rev().find_map(|event| {
-            if let AgentEvent::RateLimits { snapshot } = &event.event {
-                Some(UsageState::Known { snapshot: snapshot.clone(), at_ms: event.at_ms })
-            } else {
-                None
-            }
-        })
+        find(&guard.sessions, id).and_then(SessionRec::latest_limit)
     }
 
     pub fn usage(&self) -> Vec<(ProviderId, Option<String>, UsageState)> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.usage.clone();
+        }
         self.lock().usage.clone()
     }
 
     /// Session-only limits arrive via RateLimits events.
     pub fn limit_events(&self) -> LimitEvents {
         let (tx, rx) = mpsc::channel();
-        let events = Arc::downgrade(&self.inner);
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            let subscription = resident.subscribe(Arc::new(move |notice| {
+                if let resident::Notice::Event(record) = notice {
+                    if let Some(limit) = &record.limit {
+                        let _ = tx.send(limit.clone());
+                    }
+                }
+            }));
+            return LimitEvents { receiver: rx, subscription, supervisor: self.downgrade() };
+        }
+        let events = Arc::downgrade(&self.local().inner);
         let subscription = self.subscribe(Arc::new(move |event| {
             if !matches!(event.event, AgentEvent::TurnCompleted { .. } | AgentEvent::RateLimits { .. }) {
                 return;
             }
             let Some(inner) = events.upgrade() else { return };
-            let (location, provider, account) = {
-                let guard = lock_of(&inner);
-                let Some(session) = find(&guard.sessions, &event.thread_id) else { return };
-                (session.location.clone(), session.provider.clone(), session.params.account_profile.clone())
-            };
-            let update = match &event.event {
-                AgentEvent::RateLimits { snapshot } => LimitEvent::Observed(LocatedLimit {
-                    location,
-                    provider,
-                    account,
-                    state: UsageState::Known { snapshot: snapshot.clone(), at_ms: event.at_ms },
-                }),
-                _ => LimitEvent::TurnCompleted { location, provider, account },
-            };
-            let _ = tx.send(update);
+            let update = find(&lock_of(&inner).sessions, &event.thread_id)
+                .and_then(|session| session.limit_event(event));
+            if let Some(update) = update {
+                let _ = tx.send(update);
+            }
         }));
         LimitEvents { receiver: rx, subscription, supervisor: self.downgrade() }
     }
 
     pub fn limit_probe_providers(&self) -> Vec<ProviderId> {
-        self.registered.iter().filter(|reg| {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.limit_probe_providers.clone();
+        }
+        self.local().registered.iter().filter(|reg| {
             matches!(
                 provider_login::from_name(reg.id.as_str()),
                 Some(ProviderLogin::Claude | ProviderLogin::Codex | ProviderLogin::Agy | ProviderLogin::OpenCode | ProviderLogin::Cursor | ProviderLogin::Grok)
@@ -1578,10 +1836,16 @@ impl Supervisor {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().closed;
+        }
         self.lock().closed
     }
 
     pub fn shutdown(&self) {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.shutdown();
+        }
         let (lives, handles) = {
             let mut guard = self.lock();
             guard.closed = true;
@@ -1620,17 +1884,23 @@ impl Supervisor {
     }
 
     pub fn provider_capabilities(&self, provider: &ProviderId) -> Option<Capabilities> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return resident.state().snapshot.providers.iter().find(|info| &info.id == provider).map(|info| info.capabilities);
+        }
         self.caps(provider).ok()
     }
 
     pub fn thread_capabilities(&self, thread_id: &ThreadId) -> Option<Capabilities> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            return { let state = resident.state(); let entry = state.snapshot.thread(thread_id)?; state.snapshot.providers.iter().find(|info| info.id == entry.info.provider).map(|info| info.capabilities) };
+        }
         let guard = self.lock();
         let session = find(&guard.sessions, thread_id)?;
         self.provider_capabilities(&session.provider)
     }
 
     fn caps(&self, provider: &ProviderId) -> Result<Capabilities, AgentError> {
-        self.registered
+        self.local().registered
             .iter()
             .find(|reg| &reg.id == provider)
             .map(|reg| reg.caps)
@@ -1640,7 +1910,7 @@ impl Supervisor {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+        self.local().inner.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -1650,6 +1920,10 @@ impl Drop for Supervisor {
             self.shutdown();
         }
     }
+}
+
+fn resume_session(session: &Session) -> Session {
+    Session { turns: Vec::new(), ..session.clone() }
 }
 
 fn find<'a>(sessions: &'a [SessionRec], thread_id: &ThreadId) -> Option<&'a SessionRec> {
@@ -1833,11 +2107,16 @@ fn deliver(inner: &Mutex<Inner>, thread_id: &ThreadId, provider: &ProviderId, ev
 }
 
 fn deliver_at(inner: &Mutex<Inner>, thread_id: &ThreadId, provider: &ProviderId, event: AgentEvent, at_ms: Timestamp) {
-    let Some((stamped, subscribers)) = accept(inner, thread_id, provider, event, at_ms) else {
+    let Some((stamped, subscribers, journal_seq)) = accept(inner, thread_id, provider, event, at_ms) else {
         return;
     };
     for callback in subscribers {
         let _ = panic::catch_unwind(AssertUnwindSafe(|| callback(&stamped)));
+    }
+    if let Some(seq) = journal_seq {
+        if let Some(journal) = &mut lock_of(inner).event_journal {
+            journal.publish(seq);
+        }
     }
 }
 
@@ -1971,7 +2250,7 @@ fn accept(
     provider: &ProviderId,
     mut event: AgentEvent,
     at_ms: Timestamp,
-) -> Option<(ThreadEvent, Vec<Arc<dyn Fn(&ThreadEvent) + Send + Sync>>)> {
+) -> Option<(ThreadEvent, Vec<EventSubscriber>, Option<u64>)> {
     if let AgentEvent::Item { kind: super::ItemKind::UserMessage, text, .. } = &mut event {
         let user_text = agent_projects::strip_prompt(text);
         if user_text.len() != text.len() {
@@ -1983,7 +2262,8 @@ fn accept(
         AgentEvent::RateLimits { snapshot } => Some(snapshot.clone()),
         _ => None,
     };
-    let (stamped, account) = {
+    let capture = guard.event_journal.is_some();
+    let (stamped, account, limit) = {
         let session = guard
             .sessions
             .iter_mut()
@@ -2005,8 +2285,11 @@ fn accept(
             session.ring.pop_front();
         }
         session.ring.push_back(stamped.clone());
-        (stamped, rate.as_ref().and_then(|_| session.params.account_profile.clone()))
+        let account = rate.as_ref().and_then(|_| session.params.account_profile.clone());
+        let limit = if capture { session.limit_event(&stamped) } else { None };
+        (stamped, account, limit)
     };
+    let journal_seq = guard.event_journal.as_mut().map(|journal| journal.push(&stamped, limit));
     if let Some(snapshot) = rate {
         let state = UsageState::Known { snapshot, at_ms };
         match guard.usage.iter_mut().find(|(id, profile, _)| id == provider && *profile == account) {
@@ -2023,7 +2306,7 @@ fn accept(
         .iter()
         .map(|(_, callback)| Arc::clone(callback))
         .collect();
-    Some((stamped, subscribers))
+    Some((stamped, subscribers, journal_seq))
 }
 
 fn apply(session: &mut SessionRec, event: &AgentEvent) {
@@ -2546,7 +2829,7 @@ mod tests {
         let switch = || sup.switch_account(home.path(), &id, Conversation {
             provider: "fake", location: &Location::Native, cwd: Path::new("."), native_id: "native-account",
         }, Some("work"), Some("work".into()));
-        assert_eq!(switch().unwrap_err(), "会話の履歴を読めません");
+        assert_eq!(switch().unwrap_err().to_string(), "会話の履歴を読めません");
         assert!(sup.status(&id).unwrap().is_exited());
         assert!(sup.start_meta(&id).unwrap().1.account_profile.is_none());
         let meta = event_replay::live_meta(&sup, &sup.list()[0]).unwrap();
@@ -3341,7 +3624,7 @@ mod tests {
         let thread = sup.start(&provider, params).unwrap();
         assert!(matches!(SilentLive.set_name("元の会話"), Err(AgentError::Unsupported { .. })));
         sup.set_name(&thread, "元の会話").unwrap();
-        deliver(&sup.inner, &thread, &provider, AgentEvent::Title { title: "移動先の最初の入力".into() });
+        deliver(&sup.local().inner, &thread, &provider, AgentEvent::Title { title: "移動先の最初の入力".into() });
         assert_eq!(sup.list()[0].prompt_title.as_deref(), Some("元の会話"));
         let meta = crate::event_replay::load_meta(home.path(), &thread.0).unwrap();
         assert_eq!(meta.title.as_deref(), Some("元の会話"));

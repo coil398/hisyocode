@@ -265,8 +265,17 @@ fn acp_lost_turn(session: &Session) -> bool {
 
 struct OwnedWatcher {
     _watcher: hisyocode_core::watch::OwnedEventWatcher,
+    resident_changes: Option<(hisyocode_core::agent::Supervisor, hisyocode_core::agent::SubscriptionId)>,
     results: OwnedResults,
     histories: Arc<Mutex<OwnedHistories>>,
+}
+
+impl Drop for OwnedWatcher {
+    fn drop(&mut self) {
+        if let Some((supervisor, subscription)) = &self.resident_changes {
+            supervisor.unsubscribe(*subscription);
+        }
+    }
 }
 
 struct OwnedUpdate {
@@ -426,6 +435,7 @@ struct HistoryStamp {
     log: Option<(u64, std::time::SystemTime, u64)>,
     meta: Option<(u64, std::time::SystemTime, u64)>,
     pending: Result<Option<BTreeSet<String>>, hisyocode_core::agent::AgentError>,
+    execution: Option<(hisyocode_core::agent::SessionStatus, u64)>,
 }
 
 impl HistoryStamp {
@@ -438,10 +448,14 @@ impl HistoryStamp {
             let file = std::os::windows::fs::MetadataExt::creation_time(&meta);
             Some((meta.len(), meta.modified().ok()?, file))
         };
+        let thread = ThreadId(id.to_owned());
         Self {
+            execution: supervisor.and_then(|supervisor| {
+                Some((supervisor.status(&thread)?, supervisor.session_generation(&thread)?))
+            }),
             log: stamp(hisyocode_core::events::log_path(home, id)),
             meta: stamp(hisyocode_core::event_replay::meta_path(home, id)),
-            pending: supervisor.map_or(Ok(None), |supervisor| supervisor.pending_ids(&ThreadId(id.to_owned()))),
+            pending: supervisor.map_or(Ok(None), |supervisor| supervisor.pending_ids(&thread)),
         }
     }
 }
@@ -534,6 +548,7 @@ impl OwnedWatcher {
         let watched = histories.clone();
         let mut first = true;
         let started_at = super::unread::now_ms();
+        let subscription_owner = supervisor.as_ref().map(|supervisor| supervisor.handle());
         let watcher = hisyocode_core::watch::start_owned_changes(home.clone(), move |changes| {
             let started = Instant::now();
             let mut changed = BTreeSet::new();
@@ -701,7 +716,11 @@ impl OwnedWatcher {
             !matches!(finished.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))
         })?;
         hisyocode_core::dlog::kv("app.owned.watch", &[("root", &watcher.root().to_string_lossy())]);
-        Ok(Self { _watcher: watcher, results: OwnedResults { latest, wake }, histories })
+        let resident_changes = subscription_owner.and_then(|supervisor| {
+            supervisor.subscribe_history_changes(watcher.change_notifier())
+                .map(|subscription| (supervisor, subscription))
+        });
+        Ok(Self { _watcher: watcher, resident_changes, results: OwnedResults { latest, wake }, histories })
     }
 }
 
@@ -953,7 +972,7 @@ impl RootView {
         let job = ThreadJob::spawn_notifying("agent.acp.reconnect", self.refresh.agent_job_wakeup(), move || {
             let started = std::time::Instant::now();
             let provider = ProviderId(session_list::runtime_name(&session.agent).into());
-            let result = supervisor.reconnect_owned_if_needed(&home, id.clone(), &session, permission, &options);
+            let result = supervisor.reconnect_owned_if_needed(&home, id.clone(), &session, permission, &options).map_err(|error| error.to_string());
             hisyocode_core::dlog::kv("agent.resume", &[
                 ("thread", &id.0), ("provider", &provider.0), ("reason", reason),
                 ("result", if result.is_ok() { "connected" } else { "failed" }),
@@ -3419,8 +3438,8 @@ impl RootView {
                                 QueuedTurnOutcome::Interrupted => unreachable!("queue delivery did not request interruption"),
                             }
                             if let Some(scheduled) = scheduled {
-                                let (provider, params, _) = supervisor.start_meta(thread)
-                                    .ok_or("送り先の会話を開けませんでした")?;
+                                let (provider, params, _) = supervisor.start_meta_current(thread)
+                                    .map_err(|error| error.to_string())?.ok_or("送り先の会話を開けませんでした")?;
                                 let (model, permission) = schedule_ui::schedule_options(
                                     scheduled.provider.as_ref(), &provider, scheduled.model, scheduled.permission,
                                 );
@@ -5578,6 +5597,38 @@ mod owned_watch_tests {
         assert_eq!(added.sessions.len(), 2);
         assert_eq!(added.sessions.iter().find(|session| session.id.0 == "h-added").unwrap()
             .title.as_deref(), Some("Added"));
+    }
+
+    #[test]
+    fn resident_snapshot_changes_wake_owned_history_without_a_file_write() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript, StartParams, Supervisor};
+        let home = tempfile::tempdir().unwrap();
+        let owner = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("runtime")))]);
+        let thread = owner.reserve_thread_id().unwrap();
+        seed_owned_thread(home.path(), thread.as_str());
+        let log = hisyocode_core::events::log_path(home.path(), thread.as_str()).unwrap();
+        let initial_bytes = std::fs::read(&log).unwrap();
+        let target = owner.handle();
+        let resident = Supervisor::resident(move |call, _| {
+            call.apply(&target).map_err(|error| hisyocode_core::agent::AgentError::Io {
+                message: error.to_string(),
+            })
+        }).unwrap();
+        let watcher = OwnedWatcher::start(home.path().into(), Some(resident.handle())).unwrap();
+        watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(watcher.histories.lock().unwrap().entries[thread.as_str()].stamp.execution.is_none());
+        owner.start_reserved(&ProviderId("fake".into()), StartParams {
+            project: None, side_session: false, account_profile: None,
+            cwd: home.path().into(), additional_folders: Vec::new(), model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            effort: None, service_tier: None, location: Default::default(),
+        }, thread.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watcher.histories.lock().unwrap().entries[thread.as_str()].stamp.execution.is_none() {
+            watcher.results.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        }
+        assert_eq!(std::fs::read(log).unwrap(), initial_bytes);
     }
 
     #[gpui::test]

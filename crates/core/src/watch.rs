@@ -83,6 +83,7 @@ pub struct OwnedEventWatcher {
     wake: SyncSender<()>,
     stopped: Arc<AtomicBool>,
     root: PathBuf,
+    pending: Arc<Mutex<OwnedChanges>>,
 }
 
 impl Drop for OwnedEventWatcher {
@@ -95,6 +96,20 @@ impl Drop for OwnedEventWatcher {
 impl OwnedEventWatcher {
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn change_notifier(&self) -> impl Fn(OwnedChanges) + Send + Sync + 'static {
+        let pending = self.pending.clone();
+        let wake = self.wake.clone();
+        move |changes| {
+            let mut pending = pending.lock().unwrap();
+            let was_empty = !pending.full && pending.ids.is_empty();
+            pending.full |= changes.full;
+            pending.ids.extend(changes.ids);
+            if was_empty && (pending.full || !pending.ids.is_empty()) {
+                let _ = wake.try_send(());
+            }
+        }
     }
 }
 
@@ -130,6 +145,7 @@ pub fn start_owned_changes(
         }
     }).map_err(std::io::Error::other)?;
     watcher.watch(&watched_root, RecursiveMode::Recursive).map_err(std::io::Error::other)?;
+    let worker_pending = pending.clone();
     std::thread::Builder::new().name("hisyocode-watch-owned".into()).spawn(move || {
         const OWNED_THROTTLE: Duration = Duration::from_millis(100);
         const OWNED_LEADING_COALESCE: Duration = Duration::from_millis(10);
@@ -149,14 +165,14 @@ pub fn start_owned_changes(
             if rx.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
                 return;
             }
-            let changes = std::mem::take(&mut *pending.lock().unwrap());
+            let changes = std::mem::take(&mut *worker_pending.lock().unwrap());
             if worker_stopped.load(Ordering::Acquire) || !publish(changes) {
                 return;
             }
             last_published = Some(Instant::now());
         }
     })?;
-    Ok(OwnedEventWatcher { wake, stopped, root })
+    Ok(OwnedEventWatcher { wake, stopped, root, pending })
 }
 
 fn collect_owned_changes(root: &Path, result: notify::Result<Event>, pending: &mut OwnedChanges) {

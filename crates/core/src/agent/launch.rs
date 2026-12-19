@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use super::{ProviderId, StartParams, Supervisor, ThreadId};
+use super::{
+    AgentError, AgentEvent, ItemKind, PromptPart, ProviderId, StartParams, Supervisor, ThreadId,
+    TurnOptions,
+};
 use crate::session::{PermissionMode, TurnItem};
 use crate::threads::{MetaStore, ThreadKey};
 use crate::{dlog, event_replay, events, storage};
@@ -15,24 +18,67 @@ pub fn start_thread(
     prompt: String,
     title: Option<&str>,
     reserved: Option<ThreadId>,
-) -> Result<ThreadId, String> {
+) -> Result<ThreadId, AgentError> {
     let permission = params.permission_mode.clone();
     let supervised = permission == PermissionMode::Supervised;
     params.initial_prompt = (!supervised).then(|| prompt.clone());
     let id = match reserved {
-        Some(id) => supervisor.start_reserved(provider, params, id),
-        None => supervisor.start(provider, params),
+        Some(id) => id,
+        None => supervisor.reserve_thread_id()?,
+    };
+    if let Err(error) = supervisor.start_reserved(provider, params, id.clone()) {
+        if !matches!(error, AgentError::SupervisorOutcomeUnknown { .. })
+            || !confirmed_start(supervisor, home, provider, &id)
+        {
+            return Err(error);
+        }
     }
-    .map_err(|error| error.to_string())?;
 
     if supervised {
         // Claude の SessionStart フックが終わるまでは、承認方法の制御要求に応答しない。
-        if let Err(error) = supervisor.send(&id, &prompt) {
-            if supervisor.stop(&id).is_err() {
-                dlog::kv("thread.launch_cleanup", &[("status", "stop_failed")]);
+        let sent = if supervisor.is_resident() {
+            let send_id = crate::work_split::UuidString::new_v4().to_string();
+            let after = supervisor
+                .last_event_seq(&id)
+                .map_err(|error| AgentError::SupervisorOutcomeUnknown {
+                    message: format!(
+                        "スレッド {} の初回送信を開始できませんでした（{error}）",
+                        id.as_str()
+                    ),
+                })?
+                .unwrap_or(0);
+            let result = supervisor.send_prompt_with_options(
+                &id,
+                &[PromptPart::Text(prompt.clone())],
+                &TurnOptions {
+                    send_id: Some(send_id.clone()),
+                    ..Default::default()
+                },
+            );
+            match result {
+                Err(AgentError::SupervisorOutcomeUnknown { .. })
+                    if supervisor.events_since(&id, after).is_ok_and(|window| {
+                        window
+                            .events
+                            .iter()
+                            .any(|event| observed_send(event, &send_id, &prompt))
+                    }) =>
+                {
+                    Ok(())
+                }
+                result => result,
             }
-            hide_if_empty(supervisor, home, &id);
-            return Err(error.to_string());
+        } else {
+            supervisor.send(&id, &prompt)
+        };
+        if let Err(error) = sent {
+            if !matches!(error, AgentError::SupervisorOutcomeUnknown { .. }) {
+                if supervisor.stop(&id).is_err() {
+                    dlog::kv("thread.launch_cleanup", &[("status", "stop_failed")]);
+                }
+                hide_if_empty(supervisor, home, &id);
+            }
+            return Err(error);
         }
     }
     if let Err(error) = crate::threads::remember_launch_permission(
@@ -57,6 +103,42 @@ pub fn start_thread(
     Ok(id)
 }
 
+pub(super) fn confirmed_start(
+    supervisor: &Supervisor,
+    home: &Path,
+    provider: &ProviderId,
+    id: &ThreadId,
+) -> bool {
+    supervisor
+        .start_meta_current(id)
+        .is_ok_and(|meta| meta.is_some_and(|(actual, _, _)| &actual == provider))
+        || event_replay::load_meta(home, id.as_str()).is_some_and(|meta| {
+            meta.agent == provider.as_str()
+                && events::load(home, id.as_str()).is_ok_and(|records| {
+                    records
+                        .iter()
+                        .any(|record| matches!(record.event, AgentEvent::Started { .. }))
+                })
+        })
+}
+
+pub(crate) fn observed_send(event: &super::ThreadEvent, send_id: &str, prompt: &str) -> bool {
+    let AgentEvent::Item {
+        item_id,
+        kind: ItemKind::UserMessage,
+        text,
+        ..
+    } = &event.event
+    else {
+        return false;
+    };
+    if let Some(observed) = item_id.strip_prefix(super::SEND_ITEM_PREFIX) {
+        return observed == send_id;
+    }
+    let prompt = super::bound(prompt, super::ITEM_TEXT_MAX_BYTES);
+    crate::agent_projects::strip_prompt(text) == prompt
+}
+
 /// 同じプロバイダー・フォルダ・場所・アカウントで最後に動いたスレッドの承認方法。
 /// 一番新しい1件だけを見る。その1件の承認方法が保存されていなければ None。
 pub fn previous_permission(
@@ -76,37 +158,55 @@ pub fn previous_permission(
         .filter_map(|info| event_replay::live_meta(supervisor, info))
         .map(|meta| (meta.thread_id.clone(), meta))
         .collect();
-    let mut ids: std::collections::BTreeSet<String> = event_replay::list_thread_ids(home).into_iter().collect();
+    let mut ids: std::collections::BTreeSet<String> =
+        event_replay::list_thread_ids(home).into_iter().collect();
     ids.extend(live.keys().cloned());
-    let (_, newest) = ids
-        .into_iter()
-        .filter_map(|id| {
-            let meta = live.get(&id).cloned().or_else(|| event_replay::load_meta(home, &id))?;
-            let saved = store.threads.get(&ThreadKey::for_runtime(provider, &id));
-            let same = meta.agent == provider
-                && !meta.side_session
-                && !saved.is_some_and(|saved| saved.side_session)
-                && !crate::threads::is_deleted(saved)
-                && meta.location.clone().unwrap_or_default() == *location
-                && meta.account_profile.as_deref().filter(|name| !name.trim().is_empty()) == account
-                && meta.cwd.as_deref().is_some_and(|folder| crate::workspaces::same_folder(folder, &cwd, location));
-            if !same {
-                return None;
-            }
-            // 最後に会話が動いた時刻で比べる。実行中ならメモリ上の会話、なければログから取る。
-            // 再開しただけのスレッドはメモリに会話がないので、ログの時刻になる。
-            // 起動直後でログもまだなければ、いま動き始めたものとする。
-            let running = live.contains_key(&id);
-            let active = running
-                .then(|| supervisor.events_since(&ThreadId(id.clone()), 0).ok()
-                    .and_then(|window| events::last_conversation_at(&window.events)))
-                .flatten()
-                .or_else(|| events::logged_activity_at(home, &id))
-                .or_else(|| running.then(storage::now_ms))?;
-            Some((active, id))
-        })
-        .max()?;
-    store.threads.get(&ThreadKey::for_runtime(provider, &newest))?.permission_mode.clone()
+    let (_, newest) =
+        ids.into_iter()
+            .filter_map(|id| {
+                let meta = live
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| event_replay::load_meta(home, &id))?;
+                let saved = store.threads.get(&ThreadKey::for_runtime(provider, &id));
+                let same = meta.agent == provider
+                    && !meta.side_session
+                    && !saved.is_some_and(|saved| saved.side_session)
+                    && !crate::threads::is_deleted(saved)
+                    && meta.location.clone().unwrap_or_default() == *location
+                    && meta
+                        .account_profile
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                        == account
+                    && meta.cwd.as_deref().is_some_and(|folder| {
+                        crate::workspaces::same_folder(folder, &cwd, location)
+                    });
+                if !same {
+                    return None;
+                }
+                // 最後に会話が動いた時刻で比べる。実行中ならメモリ上の会話、なければログから取る。
+                // 再開しただけのスレッドはメモリに会話がないので、ログの時刻になる。
+                // 起動直後でログもまだなければ、いま動き始めたものとする。
+                let running = live.contains_key(&id);
+                let active = running
+                    .then(|| {
+                        supervisor
+                            .events_since(&ThreadId(id.clone()), 0)
+                            .ok()
+                            .and_then(|window| events::last_conversation_at(&window.events))
+                    })
+                    .flatten()
+                    .or_else(|| events::logged_activity_at(home, &id))
+                    .or_else(|| running.then(storage::now_ms))?;
+                Some((active, id))
+            })
+            .max()?;
+    store
+        .threads
+        .get(&ThreadKey::for_runtime(provider, &newest))?
+        .permission_mode
+        .clone()
 }
 
 /// 本文が入った会話は残し、空の会話はイベントファイルとログを残して一覧から隠す。
