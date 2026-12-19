@@ -255,6 +255,95 @@ mod tests {
     use hisyocode_core::session::{ReportedUsage, TokenUsage};
 
     #[test]
+    fn desktop_update_decision_covers_versions_and_rpc_outcomes() {
+        use DesktopUpdate::{Keep, Replace, RequestShutdown};
+
+        let shutdown = [
+            None,
+            Some(Ok(())),
+            Some(Err(RemoteStartError::Rejected("unknown method".into()))),
+            Some(Err(RemoteStartError::Rejected("read only".into()))),
+            Some(Err(RemoteStartError::Uncertain("unknown method".into()))),
+        ];
+        let cases = [
+            (Some(true), [RequestShutdown, Keep, Replace, Keep, Keep]),
+            (Some(false), [Replace, Replace, Replace, Replace, Replace]),
+            (None, [Keep, Keep, Replace, Keep, Keep]),
+        ];
+        for (supervisor, mismatched) in cases {
+            for (result, expected) in shutdown.iter().zip(mismatched) {
+                assert_eq!(desktop_update("new", "new", result.as_ref(), supervisor), Keep);
+                assert_eq!(
+                    desktop_update("new", "old", result.as_ref(), supervisor),
+                    expected,
+                    "shutdown={result:?}, supervisor={supervisor:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_replaces_server_missing_supervisor_even_with_idle_shutdown() {
+        use hisyocode_core::{agent::supervisor_rpc::{METHOD, SupervisorCall}, links};
+        use hisyocode_server::{DESKTOP_SHUTDOWN_WHEN_IDLE, http, link_identity::{Challenge, PATH}};
+
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (link, token) = links::background_credential().unwrap();
+        links::publish_background_remote(home.path(), listener.local_addr().unwrap(), token).unwrap();
+        let worker = std::thread::spawn(move || {
+            let accept = || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+                stream
+            };
+            let mut stream = accept();
+            let identity = http::read_request(&mut stream).unwrap();
+            assert_eq!(identity.path, PATH);
+            let challenge: Challenge = serde_json::from_slice(&identity.body).unwrap();
+            let proof = serde_json::to_vec(&challenge.prove(&[link]).unwrap()).unwrap();
+            http::write_response(&mut stream, 200, "OK", "application/json", &proof).unwrap();
+            drop(stream);
+
+            let mut methods = Vec::new();
+            for _ in 0..2 {
+                let mut stream = accept();
+                let request = http::read_request(&mut stream).unwrap();
+                let rpc: hisyocode_server::RpcRequest = serde_json::from_slice(&request.body).unwrap();
+                let reply = match rpc.method.as_str() {
+                    "app.version" => json!({"id": rpc.id, "body": {"version": "0.11.24"}}),
+                    "server.capabilities" => json!({"id": rpc.id, "body": {
+                        "methods": ["app.version", "server.capabilities", DESKTOP_SHUTDOWN_WHEN_IDLE],
+                    }}),
+                    DESKTOP_SHUTDOWN_WHEN_IDLE => json!({"id": rpc.id, "body": {"ok": true}}),
+                    METHOD => json!({"id": rpc.id, "error": "unknown method"}),
+                    method => panic!("unexpected RPC: {method}"),
+                }.to_string();
+                http::write_response(&mut stream, 200, "OK", "application/json", reply.as_bytes()).unwrap();
+                methods.push(rpc.method);
+            }
+            methods
+        });
+        let background = Mutex::new(DesktopBackground::default());
+        let call = || DesktopBackground::call(
+            &background, home.path(), SupervisorCall::List, IO_TIMEOUT,
+        );
+        assert!(matches!(
+            call(),
+            Err(hisyocode_core::agent::AgentError::SupervisorUnavailable { message })
+                if message == DESKTOP_REPLACING
+        ));
+        assert_eq!(worker.join().unwrap(), ["app.version", "server.capabilities"]);
+        assert!(links::background_endpoint_at(home.path()).unwrap().is_none());
+        // The fake endpoint advertises this process, so the next call still has to wait.
+        assert!(matches!(
+            call(),
+            Err(hisyocode_core::agent::AgentError::SupervisorUnavailable { message })
+                if message == DESKTOP_REPLACING
+        ));
+    }
+
+    #[test]
     fn remote_cache_compaction_with_truncated_history_still_sends_the_prompt() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let agent = RemoteAgent::new(format!("http://{}", listener.local_addr().unwrap()), "test");
@@ -1718,102 +1807,160 @@ impl PartialEq for RemoteAgent {
 }
 impl Eq for RemoteAgent {}
 
-#[derive(Default, PartialEq, Eq)]
-enum DesktopShutdown {
-    #[default]
-    Available,
-    Requested,
-    Uncertain,
-    Unsupported,
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopUpdate {
+    Keep,
+    RequestShutdown,
+    Replace,
 }
+
+fn desktop_update(
+    current: &str,
+    server: &str,
+    shutdown: Option<&Result<(), RemoteStartError>>,
+    supervisor_supported: Option<bool>,
+) -> DesktopUpdate {
+    if current == server {
+        return DesktopUpdate::Keep;
+    }
+    match (shutdown, supervisor_supported) {
+        (_, Some(false)) => DesktopUpdate::Replace,
+        (Some(Err(RemoteStartError::Rejected(error))), _) if error == "unknown method" => {
+            DesktopUpdate::Replace
+        }
+        (None, Some(true)) => DesktopUpdate::RequestShutdown,
+        _ => DesktopUpdate::Keep,
+    }
+}
+
+const DESKTOP_REPLACING: &str = "バックグラウンドサーバーを入れ替え中です";
 
 #[derive(Default)]
 pub(super) struct DesktopBackground {
-    remote: Option<Remote>,
+    agent: Option<RemoteAgent>,
     server_version: Option<String>,
-    shutdown: DesktopShutdown,
-}
-
-fn should_request_desktop_shutdown(
-    current: &str, server: &str, requested: bool, unsupported: bool,
-) -> bool {
-    current != server && !requested && !unsupported
+    shutdown_requested: bool,
+    replacing: Option<hisyocode_core::links::BackgroundEndpoint>,
+    mcp_endpoint: Option<hisyocode_core::mcp_selection::Endpoint>,
+    mcp_pending: bool,
+    closed: bool,
 }
 
 impl DesktopBackground {
-    pub(super) fn refresh(&mut self, home: &std::path::Path) -> Result<Option<Remote>, String> {
-        use hisyocode_core::{links, resident};
-        let remote = match links::background_remote_at(home)? {
-            None if matches!(self.shutdown, DesktopShutdown::Requested | DesktopShutdown::Uncertain)
-                && resident::desktop_installed(home) =>
-            {
-                Some(RemoteAgent::desktop_background(home)?.0)
+    pub(super) fn call(
+        background: &std::sync::Mutex<Self>, home: &std::path::Path,
+        call: hisyocode_core::agent::supervisor_rpc::SupervisorCall, timeout: Duration,
+    ) -> Result<Value, hisyocode_core::agent::AgentError> {
+        use hisyocode_core::agent::{AgentError, supervisor_rpc::SupervisorCall};
+
+        let mut state = background.lock().unwrap_or_else(|error| error.into_inner());
+        let setting_mcp = matches!(&call, SupervisorCall::SetMcpEndpoint { .. });
+        if let SupervisorCall::SetMcpEndpoint { endpoint } = &call {
+            state.mcp_endpoint = endpoint.clone();
+            state.mcp_pending = true;
+        }
+        let agent = state.connect(home).map_err(|message| AgentError::SupervisorUnavailable { message })?;
+        if state.mcp_pending {
+            let result = agent.supervisor_call(SupervisorCall::SetMcpEndpoint {
+                endpoint: state.mcp_endpoint.clone(),
+            }, IO_TIMEOUT);
+            state.mcp_pending = result.is_err();
+            if setting_mcp {
+                return result;
             }
-            remote => remote,
-        };
-        if remote != self.remote {
-            self.remote = remote;
-            self.server_version = None;
-            self.shutdown = DesktopShutdown::Available;
+            if let Err(error) = result {
+                hisyocode_core::dlog::err("desktop_background.restore_mcp", &error.to_string());
+            }
         }
-        if let Err(error) = self.check_version(hisyocode_core::version()) {
-            hisyocode_core::dlog::err("desktop_background.check_version", &error);
-        }
-        Ok(self.remote.clone())
+        // Calls can run concurrently. Only discovery, replacement and MCP setup
+        // share the connection lock.
+        drop(state);
+        agent.supervisor_call(call, timeout)
     }
 
-    fn check_version(&mut self, current: &str) -> Result<(), String> {
-        let Some(remote) = &self.remote else { return Ok(()) };
-        let requested = self.shutdown == DesktopShutdown::Requested;
-        let unsupported = self.shutdown == DesktopShutdown::Unsupported;
-        if self.server_version.as_deref().is_some_and(|server| {
-            !should_request_desktop_shutdown(current, server, requested, unsupported)
-        }) {
-            return Ok(());
+    pub(super) fn stop(&mut self, home: &std::path::Path) -> Result<(), String> {
+        self.closed = true;
+        hisyocode_core::resident::remove_desktop(home)
+    }
+
+    fn connect(&mut self, home: &std::path::Path) -> Result<RemoteAgent, String> {
+        use hisyocode_core::resident;
+        if self.closed {
+            return Err("接続を終了しました".into());
         }
-        let agent = RemoteAgent::for_route(&Route::direct(remote.origin.clone()), &remote.token, true)?;
+        if let Some(old) = &self.replacing {
+            if old.is_running()? {
+                return Err(DESKTOP_REPLACING.into());
+            }
+            self.replacing = None;
+        }
+
+        let endpoint = RemoteAgent::desktop_background(home)?;
+        let remote = &endpoint.remote;
+        if self.agent.as_ref().is_none_or(|agent| agent.origin != remote.origin || agent.token != remote.token) {
+            self.agent = Some(RemoteAgent::for_route(&Route::direct(remote.origin.clone()), &remote.token, true)?);
+            self.server_version = None;
+            self.shutdown_requested = false;
+            self.mcp_pending |= self.mcp_endpoint.is_some();
+        }
+        let agent = self.agent.as_ref().unwrap().clone();
+        match self.check_version(&agent, hisyocode_core::version()) {
+            Ok(true) => {
+                // Capture the process identity before removal clears its publication.
+                resident::remove_desktop(home)?;
+                self.replacing = Some(endpoint);
+                return Err(DESKTOP_REPLACING.into());
+            }
+            Ok(false) => {}
+            Err(error) => hisyocode_core::dlog::err("desktop_background.check_version", &error),
+        }
+        Ok(agent)
+    }
+
+    /// True means the mismatched server lacks a required RPC method.
+    fn check_version(&mut self, agent: &RemoteAgent, current: &str) -> Result<bool, String> {
+        use hisyocode_core::agent::supervisor_rpc::METHOD;
+        use hisyocode_server::DESKTOP_SHUTDOWN_WHEN_IDLE;
+
+        if self.shutdown_requested {
+            return Ok(false);
+        }
         if self.server_version.is_none() {
             self.server_version = Some(agent.app_version()?.0);
         }
         let server = self.server_version.as_deref().unwrap();
-        if !should_request_desktop_shutdown(current, server, requested, unsupported) {
-            return Ok(());
+        if current == server {
+            return Ok(false);
         }
-        self.shutdown = match agent.rpc_with_timeout::<Value>(
-            hisyocode_server::DESKTOP_SHUTDOWN_WHEN_IDLE, json!({}), IO_TIMEOUT, None,
-        ) {
-            Ok(_) => {
-                hisyocode_core::dlog::kv("desktop_background.update_requested", &[("app", current), ("server", server)]);
-                DesktopShutdown::Requested
-            }
-            Err(RemoteStartError::Rejected(error)) if error == "unknown method" => {
-                hisyocode_core::dlog::kv("desktop_background.update_unsupported", &[("app", current), ("server", server)]);
-                DesktopShutdown::Unsupported
-            }
-            Err(error) => {
-                if matches!(error, RemoteStartError::Uncertain(_)) {
-                    self.shutdown = DesktopShutdown::Uncertain;
-                }
-                return Err(error.into_message());
-            }
-        };
-        Ok(())
-    }
-}
 
-#[cfg(test)]
-#[test]
-fn desktop_version_requests_shutdown_only_once_for_a_supported_mismatch() {
-    for requested in [false, true] {
-        for unsupported in [false, true] {
-            assert!(!should_request_desktop_shutdown("0.11.20", "0.11.20", requested, unsupported));
-            assert_eq!(
-                should_request_desktop_shutdown("0.11.20", "0.11.19", requested, unsupported),
-                !requested && !unsupported,
-            );
+        #[derive(serde::Deserialize)]
+        struct Capabilities {
+            methods: Vec<String>,
         }
+        let capabilities = agent.call::<Capabilities>("server.capabilities", json!({}));
+        let supervisor_supported = capabilities.as_ref().ok()
+            .map(|capabilities| capabilities.methods.iter().any(|method| method == METHOD));
+        let shutdown = if desktop_update(current, server, None, supervisor_supported) == DesktopUpdate::RequestShutdown {
+            Some(agent.rpc_with_timeout::<Value>(
+                DESKTOP_SHUTDOWN_WHEN_IDLE, json!({}), IO_TIMEOUT, None,
+            ).map(drop))
+        } else {
+            None
+        };
+
+        if desktop_update(current, server, shutdown.as_ref(), supervisor_supported) == DesktopUpdate::Replace {
+            let method = if supervisor_supported == Some(false) { METHOD } else { DESKTOP_SHUTDOWN_WHEN_IDLE };
+            hisyocode_core::dlog::kv("desktop_background.update_unsupported", &[("app", current), ("server", server), ("method", method)]);
+            return Ok(true);
+        }
+        capabilities?;
+        if let Some(result) = shutdown {
+            result.map_err(RemoteStartError::into_message)?;
+            hisyocode_core::dlog::kv("desktop_background.update_requested", &[("app", current), ("server", server)]);
+            self.shutdown_requested = true;
+        }
+        Ok(false)
     }
-    assert!(should_request_desktop_shutdown("0.11.20", "0.11.21", false, false));
 }
 
 #[derive(Debug)]
@@ -2233,29 +2380,45 @@ impl RemoteAgent {
         Ok(serde_json::from_value(response.body.unwrap_or(Value::Null)).map_err(|e| e.to_string())?)
     }
 
-    pub(super) fn desktop_background(home: &std::path::Path) -> Result<(Remote, Self), String> {
+    fn supervisor_call(
+        &self, call: hisyocode_core::agent::supervisor_rpc::SupervisorCall, timeout: Duration,
+    ) -> Result<Value, hisyocode_core::agent::AgentError> {
+        use hisyocode_core::agent::AgentError;
+        let body = RemoteStartError::serialize(call).map_err(|error| AgentError::Rejected {
+            message: error.into_message(),
+        })?;
+        let mut connect_failed = false;
+        self.rpc(hisyocode_core::agent::supervisor_rpc::METHOD, body, timeout, None, |error| {
+            connect_failed = true;
+            RemoteStartError::Rejected(error)
+        }).map_err(|error| match error {
+            RemoteStartError::Rejected(message) if connect_failed => AgentError::SupervisorUnavailable { message },
+            RemoteStartError::Rejected(message) => AgentError::Rejected { message },
+            RemoteStartError::Uncertain(message) => AgentError::SupervisorOutcomeUnknown { message },
+        })
+    }
+
+    fn desktop_background(home: &std::path::Path) -> Result<hisyocode_core::links::BackgroundEndpoint, String> {
         use hisyocode_core::{links, resident};
-        let mut remote = links::background_remote_at(home)?;
-        if remote.is_none() {
+        let mut endpoint = links::background_endpoint_at(home)?;
+        if endpoint.is_none() {
             static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            // A fresh send and a resume can reach the same cold server together.
+            // Multiple windows can reach the same cold server together.
             let _starting = STARTING.lock().unwrap_or_else(|error| error.into_inner());
-            remote = links::background_remote_at(home)?;
-            if remote.is_none() {
+            endpoint = links::background_endpoint_at(home)?;
+            if endpoint.is_none() {
                 let program = crate::settings::find_server_bin().ok_or("hisyocode-server が見つかりません")?;
                 resident::install_desktop(home, &program)?;
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while remote.is_none() && std::time::Instant::now() < deadline {
-                    remote = links::background_remote_at(home)?;
-                    if remote.is_none() {
+                while endpoint.is_none() && std::time::Instant::now() < deadline {
+                    endpoint = links::background_endpoint_at(home)?;
+                    if endpoint.is_none() {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
         }
-        let remote = remote.ok_or("バックグラウンドサーバーに接続できませんでした")?;
-        let agent = Self::for_route(&Route::direct(remote.origin.clone()), &remote.token, true)?;
-        Ok((remote, agent))
+        endpoint.ok_or_else(|| "バックグラウンドサーバーに接続できませんでした".into())
     }
 
     pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
@@ -3158,7 +3321,7 @@ impl RemotePanel {
 
     /// この PC より古いバージョンで動いているか。
     pub(crate) fn outdated(&self) -> bool {
-        self.remote.id != hisyocode_core::links::BACKGROUND_REMOTE_ID && self.app_version.as_ref().is_some_and(|(version, updatable)| *updatable && hisyocode_core::release_update::is_older(version, hisyocode_core::version()))
+        self.app_version.as_ref().is_some_and(|(version, updatable)| *updatable && hisyocode_core::release_update::is_older(version, hisyocode_core::version()))
     }
 
     pub(crate) fn is_updating(&self) -> bool {

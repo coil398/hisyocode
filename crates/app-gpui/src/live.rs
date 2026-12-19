@@ -11,9 +11,9 @@ use gpui::prelude::*;
 use gpui::{SharedString, div, px};
 use hisyocode_core::agent::location::{list_location_choices, HostOs, Location};
 use hisyocode_core::agent::{parse_slash, PromptPart, SlashOp,
-    Adapter, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, AgyAdapter, ClaudeAdapter,
-    CodexAdapter, EventWindow, FakeAdapter, GrokAdapter, FakeScript, OpenCodeAdapter, ProviderId, ProviderInfo,
-    McpServerStatus, SakanaAdapter, SessionStatus, StartParams, Supervisor, ThreadEvent, ThreadId, ThreadInfo, TurnOutcome, UsageState,
+    Adapter, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+    EventWindow, FakeAdapter, FakeScript, ProviderId, ProviderInfo,
+    McpServerStatus, SessionStatus, StartParams, Supervisor, ThreadEvent, ThreadId, ThreadInfo, TurnOutcome, UsageState,
 };
 use hisyocode_core::session::{PermissionMode, SessionId};
 use hisyocode_core::session::{ContextWindow, TokenUsage};
@@ -65,7 +65,9 @@ impl CacheCompactionProgress {
 
 pub trait AgentClient: Send + Sync {
     fn supervisor_handle(&self) -> Option<Supervisor> { None }
+    fn stop_desktop_background(&self) -> Result<(), String> { Ok(()) }
     fn providers(&self) -> Result<Vec<ProviderInfo>, String>;
+    fn provider_snapshot(&self) -> Option<Vec<ProviderInfo>> { None }
     fn locations(&self) -> Result<Vec<Location>, String>;
     fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, String>;
     fn delegate(&self, req: hisyocode_core::agent::delegate::DelegateRequest) -> Result<hisyocode_core::agent::delegate::Delegated, String>;
@@ -122,34 +124,31 @@ pub trait AgentClient: Send + Sync {
     fn events_since(&self, thread_id: &ThreadId, since: u64) -> Result<EventWindow, String>;
 }
 
-/// デスクトップと試験で使う、プロセス内の `Supervisor`。
+/// この PC のスレッドを操作する `Supervisor` ハンドル。
 pub struct LocalAgent {
     supervisor: Option<Supervisor>,
+    background: Option<Arc<Mutex<crate::remote::DesktopBackground>>>,
 }
 
 impl LocalAgent {
     pub fn new(adapters: Vec<Arc<dyn Adapter>>) -> Self {
         Self {
             supervisor: Some(Supervisor::new(adapters)),
+            background: None,
         }
     }
 
     pub fn desktop() -> Self {
-        let mut adapters: Vec<Arc<dyn Adapter>> = vec![
-            Arc::new(CodexAdapter::new()),
-            Arc::new(ClaudeAdapter::new()),
-            Arc::new(OpenCodeAdapter::new()),
-            Arc::new(AgyAdapter::new()),
-            Arc::new(GrokAdapter::new()),
-            Arc::new(hisyocode_core::agent::DeepSeekAdapter::new()),
-            Arc::new(SakanaAdapter),
-            Arc::new(hisyocode_core::agent::acp::AcpAdapter::cursor()),
-            Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
-        ];
-        adapters.extend(hisyocode_core::agent::acp::AcpAdapter::registered(&hisyocode_core::sys::home_dir()));
-        let supervisor = Supervisor::new(adapters);
-        hisyocode_core::event_replay::persist_supervised(hisyocode_core::sys::home_dir(), &supervisor);
-        Self { supervisor: Some(supervisor) }
+        Self::desktop_at(hisyocode_core::sys::home_dir())
+    }
+
+    pub(crate) fn desktop_at(home: PathBuf) -> Self {
+        let background = Arc::new(Mutex::new(crate::remote::DesktopBackground::default()));
+        let transport = background.clone();
+        let supervisor = Supervisor::resident(move |call, timeout| {
+            crate::remote::DesktopBackground::call(&transport, &home, call, timeout)
+        }).map_err(|error| hisyocode_core::dlog::err("desktop_background.transport", &error.to_string())).ok();
+        Self { supervisor, background: Some(background) }
     }
 
     fn connected(&self) -> Result<&Supervisor, String> {
@@ -163,6 +162,20 @@ impl LocalAgent {
 
 impl AgentClient for LocalAgent {
     fn supervisor_handle(&self) -> Option<Supervisor> { self.supervisor.as_ref().map(Supervisor::handle) }
+    fn stop_desktop_background(&self) -> Result<(), String> {
+        let Some(background) = &self.background else { return Ok(()) };
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.shutdown();
+        }
+        background.lock().unwrap_or_else(|error| error.into_inner())
+            .stop(&hisyocode_core::sys::home_dir())
+    }
+
+    fn provider_snapshot(&self) -> Option<Vec<ProviderInfo>> {
+        self.background.as_ref()?;
+        self.supervisor.as_ref().map(Supervisor::providers)
+    }
+
     fn providers(&self) -> Result<Vec<ProviderInfo>, String> {
         Ok(self.supervisor.as_ref().map_or_else(Vec::new, Supervisor::providers))
     }
@@ -457,6 +470,7 @@ pub(crate) struct LivePoll {
 }
 
 pub(crate) struct LiveSnapshot {
+    providers: Option<Vec<ProviderInfo>>,
     threads: Result<Vec<ThreadInfo>, String>,
     usage: Result<Vec<(ProviderId, Option<String>, UsageState)>, String>,
     pending: Vec<(ThreadId, ApprovalRequest)>,
@@ -481,7 +495,7 @@ impl LivePoll {
             };
             pending.extend(requests.into_iter().map(|request| (thread.thread_id.clone(), request)));
         }
-        LiveSnapshot { threads, usage, pending, revision: self.revision }
+        LiveSnapshot { providers: self.client.provider_snapshot(), threads, usage, pending, revision: self.revision }
     }
 }
 
@@ -609,13 +623,17 @@ impl LivePanel {
     }
 
     pub fn empty() -> Self {
-        let mut panel = Self::without_refresh(Box::new(LocalAgent { supervisor: None }));
+        let mut panel = Self::without_refresh(Box::new(LocalAgent { supervisor: None, background: None }));
         panel.locations.push(Location::Native);
         panel
     }
 
     pub fn supervisor_handle(&self) -> Option<Supervisor> {
         self.client.supervisor_handle()
+    }
+
+    pub(crate) fn stop_desktop_background(&self) -> Result<(), String> {
+        self.client.stop_desktop_background()
     }
 
     pub fn desktop() -> Self {
@@ -791,10 +809,6 @@ impl LivePanel {
             }
             Err(err) => self.fail(&err),
         }
-    }
-
-    pub(crate) fn send_input(client: &dyn AgentClient, thread_id: &ThreadId, text: &str, images: &[PathBuf]) -> Result<(), String> {
-        Self::send_input_with_options(client, thread_id, text, images, &hisyocode_core::agent::TurnOptions::default())
     }
 
     pub(crate) fn send_input_with_options(
@@ -1073,6 +1087,12 @@ impl LivePanel {
         match snapshot.usage {
             Ok(usage) => self.usage = usage,
             Err(err) => self.last_error = Some(err),
+        }
+        if let Some(providers) = snapshot.providers {
+            self.providers = providers;
+            if self.selected_provider >= self.providers.len() {
+                self.selected_provider = 0;
+            }
         }
         self.pending = snapshot.pending;
         self.selected_thread = selected.and_then(|id| {
@@ -1600,7 +1620,7 @@ exit 1
         let (calls, _captured) = mpsc::channel();
         let (compacting, started) = mpsc::channel();
         let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls })]);
-        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor: Some(supervisor) }));
+        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor: Some(supervisor), background: None }));
         panel.cwd = temp.path().display().to_string();
         let thread_id = panel.start().unwrap();
         let client = panel.client();
@@ -1626,7 +1646,7 @@ exit 1
         let (calls, _captured) = mpsc::channel();
         let (compacting, started) = mpsc::channel();
         let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls })]);
-        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor: Some(supervisor) }));
+        let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor: Some(supervisor), background: None }));
         panel.cwd = temp.path().display().to_string();
         let thread_id = panel.start().unwrap();
         let client = panel.client();

@@ -308,9 +308,11 @@ where
                             break;
                         }
                     }
-                    let (notices, states) = server.phone_tick();
-                    *activities.lock().unwrap_or_else(|error| error.into_inner()) = states;
-                    if !notices.is_empty() && notices_tx.send(notices).is_err() { break; }
+                    if !desktop_background {
+                        let (notices, states) = server.phone_tick();
+                        *activities.lock().unwrap_or_else(|error| error.into_inner()) = states;
+                        if !notices.is_empty() && notices_tx.send(notices).is_err() { break; }
+                    }
                     thread::park_timeout(Duration::from_secs(2));
                 }
             }

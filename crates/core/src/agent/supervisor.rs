@@ -572,8 +572,8 @@ impl Supervisor {
     }
 
     pub fn set_mcp_endpoint(&self, endpoint: Option<crate::mcp_selection::Endpoint>) -> Result<(), AgentError> {
+        crate::mcp_selection::set_hisyocode_endpoint(endpoint.clone());
         resident_call!(self, SupervisorCall::SetMcpEndpoint { endpoint });
-        crate::mcp_selection::set_hisyocode_endpoint(endpoint);
         Ok(())
     }
 

@@ -1876,6 +1876,7 @@ impl RootView {
                 let before = root.live.pending.clone();
                 let usage = root.live.usage.clone();
                 let threads = root.live.threads.clone();
+                let providers = root.live.providers.clone();
                 if !root.live.finish_poll(snapshot) {
                     return;
                 }
@@ -1900,7 +1901,7 @@ impl RootView {
                     }
                 }
                 let plan_changed = root.apply_resolved_exit_plans();
-                if root.sync_announce() || status_changed || root.live.usage != usage || provisional || plan_changed {
+                if root.sync_announce() || status_changed || root.live.usage != usage || root.live.providers != providers || provisional || plan_changed {
                     cx.notify();
                 }
             });
@@ -2583,7 +2584,7 @@ impl RootView {
         let client = self.live.client();
         let supervisor = client.supervisor_handle();
         cx.spawn(async move |this, cx| {
-            let (providers, locations) = cx
+            let locations = cx
                 .background_executor()
                 .spawn(async move {
                     if let Err(error) = hisyocode_core::pi::seed() {
@@ -2594,14 +2595,10 @@ impl RootView {
                             hisyocode_core::dlog::err("secretary.queue.start", &error.to_string());
                         }
                     }
-                    (client.providers(), client.locations())
+                    client.locations()
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                match providers {
-                    Ok(providers) => root.live.providers = providers,
-                    Err(error) => root.live.last_error = Some(error),
-                }
                 match locations {
                     Ok(locations) => {
                         root.live.locations = locations;

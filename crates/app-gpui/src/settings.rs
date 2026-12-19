@@ -3399,7 +3399,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .flex()
                 .flex_col()
                 .child(section_label(label, theme))
-                .children(root.remotes.iter().filter(|remote| remote.remote.id != hisyocode_core::links::BACKGROUND_REMOTE_ID).map(|remote| {
+                .children(root.remotes.iter().map(|remote| {
                     let id = remote.remote.id.clone();
                     let connection = remote.connection_summary(lang);
                     let state = match (&remote.app_version, remote.is_updating()) {

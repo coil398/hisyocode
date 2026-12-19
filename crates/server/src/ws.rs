@@ -324,7 +324,7 @@ where
         Self::bind_with_links(addr, issuer, backend, clock, mcp_auth, None)
     }
 
-    pub(crate) fn bind_with_links(
+    pub fn bind_with_links(
         addr: SocketAddr, issuer: I, backend: B,
         clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
         mcp_auth: crate::mcp_auth::Authorization,

@@ -428,6 +428,7 @@ impl RootView {
                         true,
                         theme,
                     )
+                    .debug_selector(|| "send-mode".into())
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         let _ = this.dispatch("composer.cycleSendMode");
                         this.ensure_focus(cx).focus(window);
@@ -1498,8 +1499,7 @@ impl RootView {
             (None, crate::live::location_label(&location), true, location)
         }).collect();
         if locations.is_empty() { locations.push((None, "この PC".into(), true, Location::Native)); }
-        for remote in self.remotes.iter().filter(|remote| self.project_editor.is_none()
-            && remote.remote.id != hisyocode_core::links::BACKGROUND_REMOTE_ID) {
+        for remote in self.remotes.iter().filter(|_| self.project_editor.is_none()) {
             if remote.panel.locations.is_empty() {
                 locations.push((Some(remote.remote.id.clone()), remote.destination_label(&Location::Native, self.fill.prefs.language), false, Location::Native));
             } else {
@@ -1535,8 +1535,7 @@ impl RootView {
                         })
                 },
             ))
-            .children(self.remotes.iter().filter(|remote| self.project_editor.is_none()
-                && remote.remote.id != hisyocode_core::links::BACKGROUND_REMOTE_ID).filter_map(|remote| {
+            .children(self.remotes.iter().filter(|_| self.project_editor.is_none()).filter_map(|remote| {
                 let routes = self.destination_route_buttons(&remote.remote.id, cx)?;
                 Some(div().flex().flex_col().p(crate::theme::SP_1)
                     .child(remote.remote.name.clone()).child(routes))

@@ -9,7 +9,8 @@ use super::rpc::{EventCursor, Snapshot, SubscriptionRecord, SubscriptionWindow, 
 use super::{AgentError, Backend, SubscriptionId};
 use crate::watch::OwnedChanges;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const EVENT_INTERVAL: Duration = Duration::from_millis(100);
+const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 const CATALOG_INTERVAL: Duration = Duration::from_secs(30);
 
 type Transport =
@@ -84,7 +85,7 @@ impl Resident {
             });
         }
         let mutation = call.is_mutation();
-        if mutation {
+        if mutation && !matches!(&call, SupervisorCall::SetMcpEndpoint { .. }) {
             // Establish the live-event baseline before the first operation can emit events.
             let mut cursor = self
                 .cursor
@@ -187,7 +188,7 @@ impl Resident {
         true
     }
 
-    fn poll_events(&self) -> bool {
+    fn poll_events(&self) -> Option<SubscriptionWindow> {
         let cursor = self
             .cursor
             .lock()
@@ -205,17 +206,21 @@ impl Resident {
             Ok(window) => window,
             Err(error) => {
                 crate::dlog::err("supervisor.events", &error.to_string());
-                return false;
+                return None;
             }
         };
         if let Some(mut cursor) = initial_cursor {
-            *cursor = Some(window.cursor);
+            *cursor = Some(window.cursor.clone());
         } else {
             *self
                 .cursor
                 .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(window.cursor);
+                .unwrap_or_else(|error| error.into_inner()) = Some(window.cursor.clone());
         }
+        Some(window)
+    }
+
+    fn publish_events(&self, window: SubscriptionWindow) {
         let gap = if window.restarted {
             Some(super::SubscriptionGap::Restarted)
         } else if window.truncated {
@@ -233,7 +238,6 @@ impl Resident {
         for record in window.events {
             self.notify(Notice::Event(record));
         }
-        window.restarted
     }
 
     fn notify(&self, notice: Notice) {
@@ -252,6 +256,7 @@ pub(super) fn start(backend: Weak<Backend>) -> std::io::Result<()> {
         .name("supervisor-resident".into())
         .spawn(move || {
             let mut last_catalog = None::<Instant>;
+            let mut last_snapshot = None::<Instant>;
             loop {
                 {
                     let Some(backend) = backend.upgrade() else {
@@ -263,18 +268,32 @@ pub(super) fn start(backend: Weak<Backend>) -> std::io::Result<()> {
                     if resident.state().closed {
                         break;
                     }
-                    if resident.poll_events() {
-                        last_catalog = None;
-                    }
-                    if !resident.state().closed {
-                        let probe =
-                            last_catalog.is_none_or(|last| last.elapsed() >= CATALOG_INTERVAL);
+                    let window = resident.poll_events();
+                    let state_changed = window.as_ref().is_some_and(|window| {
+                        use crate::agent::AgentEvent;
+                        if window.restarted {
+                            last_catalog = None;
+                        }
+                        window.restarted || window.truncated || window.events.iter().any(|record| {
+                            matches!(&record.event.event,
+                                AgentEvent::Started { .. } | AgentEvent::Status { .. } |
+                                AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. } |
+                                AgentEvent::Approval { .. } | AgentEvent::ApprovalResolved { .. } |
+                                AgentEvent::Exited { .. })
+                        })
+                    });
+                    if state_changed || last_snapshot.is_none_or(|last| last.elapsed() >= SNAPSHOT_INTERVAL) {
+                        let probe = last_catalog.is_none_or(|last| last.elapsed() >= CATALOG_INTERVAL);
                         if resident.refresh(probe) && probe {
                             last_catalog = Some(Instant::now());
                         }
+                        last_snapshot = Some(Instant::now());
+                    }
+                    if let Some(window) = window {
+                        resident.publish_events(window);
                     }
                 }
-                std::thread::sleep(POLL_INTERVAL);
+                std::thread::sleep(EVENT_INTERVAL);
             }
         })?;
     Ok(())

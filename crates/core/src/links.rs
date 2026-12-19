@@ -227,15 +227,15 @@ pub fn revoke_at(path: &Path, id: &str) -> Result<(), String> {
     rows.retain(|row| row.id != id);
     write_rows(path, &rows)
 }
-pub const BACKGROUND_REMOTE_ID: &str = "local-background";
+pub(crate) const BACKGROUND_REMOTE_ID: &str = "local-background";
 #[cfg(target_os = "macos")]
 const BACKGROUND_NAME: &str = "このMacのバックグラウンド";
 #[cfg(not(target_os = "macos"))]
 const BACKGROUND_NAME: &str = "このPCのバックグラウンド";
 
 #[derive(Serialize, Deserialize)]
-struct BackgroundEndpoint {
-    remote: Remote,
+pub struct BackgroundEndpoint {
+    pub remote: Remote,
     pid: u32,
     started: String,
 }
@@ -271,6 +271,17 @@ pub fn publish_background_remote(home: &Path, addr: std::net::SocketAddr, secret
 }
 
 pub fn background_remote_at(home: &Path) -> Result<Option<Remote>, String> {
+    Ok(background_endpoint_at(home)?.map(|endpoint| endpoint.remote))
+}
+
+impl BackgroundEndpoint {
+    pub fn is_running(&self) -> Result<bool, String> {
+        let live = crate::agent::process_start(self.pid).map_err(|error| error.to_string())?;
+        Ok(live.as_deref() == Some(self.started.as_str()))
+    }
+}
+
+pub fn background_endpoint_at(home: &Path) -> Result<Option<BackgroundEndpoint>, String> {
     let path = background_remote_path(home);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -298,8 +309,7 @@ pub fn background_remote_at(home: &Path) -> Result<Option<Remote>, String> {
     {
         return Err("バックグラウンド接続の設定を確認".into());
     }
-    let live = crate::agent::process_start(endpoint.pid).ok().flatten();
-    Ok((live.as_deref() == Some(endpoint.started.as_str())).then_some(endpoint.remote))
+    Ok(endpoint.is_running()?.then_some(endpoint))
 }
 
 pub fn unpublish_background_remote(home: &Path) {
@@ -330,7 +340,6 @@ pub fn clear_background_view(home: &Path) {
 }
 
 pub fn clear_background_remote(home: &Path) -> Result<(), String> {
-    clear_background_view(home);
     match fs::remove_file(background_remote_path(home)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result.map_err(|error| error.to_string()),
@@ -338,13 +347,7 @@ pub fn clear_background_remote(home: &Path) -> Result<(), String> {
 }
 
 pub fn remotes() -> Result<Vec<Remote>, String> {
-    let home = crate::sys::home_dir();
-    let mut rows = remotes_at_home(&home)?;
-    if let Some(background) = background_remote_at(&home).ok().flatten() {
-        rows.retain(|r| r.id != BACKGROUND_REMOTE_ID);
-        rows.push(background);
-    }
-    Ok(rows)
+    remotes_at_home(&crate::sys::home_dir())
 }
 pub fn remotes_at_home(home: &Path) -> Result<Vec<Remote>, String> {
     // Writers publish atomically, so readers can load the last complete list without a lease.
