@@ -35,15 +35,15 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin / Antigravity / Sakana Code �
 - 秘書ランタイム: Pi。ホーム `~/.hisyocode/home`。種は `crates/core/secretary-agent/`
 - 設定: `~/.hisyocode/` と sqlite
 
-バージョンは semver。正本は `Cargo.toml` の `[workspace.package]` の `version`。上げたら `cargo check -p hisyocode` などを一度走らせ、`Cargo.lock` の hisyocode 系のパッケージも同じ版にそろえる。並行する別のセッションも版を上げて push するので、push する直前の `origin/main` の次の版にする。**出す前に必ず上げる**。0.x は 1.0 まで自由。追加も直しも基本 PATCH。大きい機能だけ MINOR。勝手に 1.0 にしない。
+バージョンは semver。正本は `Cargo.toml` の `[workspace.package]` の `version`。上げたら `cargo check -p hisyocode` を一度走らせ、`Cargo.lock` の hisyocode 系のパッケージも同じ版にそろえる。並行する別のセッションも版を上げて push するので、push する直前の `origin/main` の次の版にする。**出す前に必ず上げる**。0.x は 1.0 まで自由。追加も直しも基本 PATCH。大きい機能だけ MINOR。勝手に 1.0 にしない。
 
 ## 日本語
 
-アプリの文言は話し言葉。ボタンや見出しは体言止め。通知やエラーは「圧縮しました」「送信できませんでした」のように「〜しました」で終える。「圧縮した」のような常体の過去形にしない。「済み」「許可待ち」みたいな翻訳調にしない。エラーも短く。
+アプリの文言は話し言葉。ボタンや見出しは体言止め。通知やエラーは「〜しました」で終え、常体の過去形や翻訳調にしない。エラーも短く。
 
 ## エージェント
 
-スキャンは `crates/core/src/scan.rs`。名前にシステムプロンプト（`skills_instructions` 等）を出さない。サブの終了はユーザーがフラグを付ける。トークンはホバーで内訳と概算。
+スキャンは `crates/core/src/scan.rs`。名前にシステムプロンプトを出さない。サブの終了はユーザーがフラグを付ける。トークンはホバーで内訳と概算。
 
 クラウドは OAuth。Google / Notion / Slack も OAuth。クライアントIDが要るものは案内を番号付きで。
 
