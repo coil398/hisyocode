@@ -152,6 +152,16 @@ const TOOLS: &[Tool] = &[
         scope: Scope::Supervised,
     },
     Tool {
+        name: "thread_pin",
+        description: "スレッドをピン留めする。デスクトップのピン留めと同じ状態になる。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "thread_unpin",
+        description: "スレッドのピン留めを外す。",
+        scope: Scope::Supervised,
+    },
+    Tool {
         name: "thread_rename",
         description: "スレッドのタイトルを変える。",
         scope: Scope::Supervised,
@@ -373,7 +383,7 @@ fn schema(name: &str) -> Value {
             &["thread_id", "request", "steps"][..],
         ),
         "work_split_list" => (json!({"thread_id":thread}), &["thread_id"][..]),
-        "thread_stop" | "thread_archive" | "thread_unarchive" => (json!({"thread_id":thread}), &["thread_id"][..]),
+        "thread_stop" | "thread_archive" | "thread_unarchive" | "thread_pin" | "thread_unpin" => (json!({"thread_id":thread}), &["thread_id"][..]),
         "thread_rename" => (
             json!({"thread_id":thread, "title":{"type":"string","minLength":1,"maxLength":200}}),
             &["thread_id", "title"][..],
@@ -984,6 +994,18 @@ fn call(
                 let changed = store.threads.get(&key) != undo.previous.as_ref();
                 (Ok(()), changed)
             }).map_err(str::to_owned)??;
+            Ok(json!({"ok":true}))
+        }
+        "thread_pin" | "thread_unpin" => {
+            let Thread { thread_id } = parse(args)?;
+            let key = work_split_parent(supervisor, home, thread_id)?;
+            let change = if name == "thread_pin" { hisyocode_core::threads::ThreadPin::Pin } else { hisyocode_core::threads::ThreadPin::Unpin };
+            let now = hisyocode_core::storage::now_ms();
+            hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
+                let before = store.threads.get(&key).cloned();
+                store.change_pin(key.clone(), change, now);
+                ((), store.threads.get(&key) != before.as_ref())
+            }).map_err(str::to_owned)?;
             Ok(json!({"ok":true}))
         }
         "thread_rename" => {
@@ -2937,7 +2959,7 @@ mod archive_tests {
 
     #[test]
     fn archive_tools_are_registered_as_supervised() {
-        for name in ["thread_archive", "thread_unarchive"] {
+        for name in ["thread_archive", "thread_unarchive", "thread_pin", "thread_unpin"] {
             assert_eq!(TOOLS.iter().find(|tool| tool.name == name).unwrap().scope, Scope::Supervised);
             assert_eq!(schema(name)["required"], json!(["thread_id"]));
         }
@@ -3024,6 +3046,49 @@ mod archive_tests {
         assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_archive", json!({"thread_id":"h-missing"}), || true, None).is_err());
         let after = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
         assert_eq!(after.threads.len(), before);
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn pin_and_unpin_share_the_desktop_pin_state() {
+        let (home, supervisor) = fixture();
+        let id = launch_thread(&supervisor, home.path());
+        let other = launch_thread(&supervisor, home.path());
+        let key = ThreadKey(format!("codex/{id}"));
+        let other_key = ThreadKey(format!("codex/{other}"));
+        let pinned = |id: &str| call(&supervisor, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None)
+            .unwrap()["pinned"].as_bool().unwrap();
+
+        assert_eq!(call_linked(&supervisor, home.path(), json!({"scope":"supervised", "tool":"thread_pin",
+            "arguments":{"thread_id":id}}), || true, None).unwrap(), json!({"ok":true}));
+        assert!(pinned(&id));
+        call(&supervisor, home.path(), Scope::Supervised, "thread_unpin", json!({"thread_id":id}), || true, None).unwrap();
+        assert!(!pinned(&id));
+        assert_eq!(call_linked(&supervisor, home.path(), json!({"scope":"read", "tool":"thread_pin",
+            "arguments":{"thread_id":id}}), || true, None).unwrap_err(), "権限がありません");
+        assert!(!pinned(&id));
+
+        call(&supervisor, home.path(), Scope::Supervised, "thread_pin", json!({"thread_id":id}), || true, None).unwrap();
+        call(&supervisor, home.path(), Scope::Supervised, "thread_pin", json!({"thread_id":id}), || true, None).unwrap();
+        let first = hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads[&key].pin;
+        assert!(first.is_some());
+        // デスクトップで付けたピンも MCP から外せる。
+        hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {
+            store.change_pin(other_key.clone(), hisyocode_core::threads::ThreadPin::Pin, 1);
+            ((), true)
+        }).unwrap();
+        assert!(pinned(&other));
+        let rows = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({}), || true, None).unwrap();
+        assert!(rows["threads"].as_array().unwrap().iter().all(|row| row["pinned"] == true));
+        call_linked(&supervisor, home.path(), json!({"scope":"supervised", "tool":"thread_unpin",
+            "arguments":{"thread_id":other}}), || true, None).unwrap();
+        let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(store.threads[&key].pin, first);
+        assert_eq!(store.threads[&other_key].pin, None);
+
+        let before = store.threads.len();
+        assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_pin", json!({"thread_id":"h-missing"}), || true, None).is_err());
+        assert_eq!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads.len(), before);
         supervisor.shutdown();
     }
 
