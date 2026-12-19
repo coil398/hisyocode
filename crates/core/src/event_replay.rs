@@ -142,7 +142,7 @@ pub struct Usage {
 pub fn usage(base: &Path) -> Usage {
     let root = events_dir(base);
     let mut out = Usage::default();
-    let Ok(entries) = list_event_files(&root) else {
+    let Ok(entries) = list_event_files(&root, false) else {
         return out;
     };
     for path in entries {
@@ -154,12 +154,12 @@ pub fn usage(base: &Path) -> Usage {
 
 pub fn list_thread_ids(base: &Path) -> Vec<String> {
     let root = events_dir(base);
-    let Ok(files) = list_event_files(&root) else {
+    let Ok(files) = list_event_files(&root, false) else {
         return Vec::new();
     };
     let mut ids = Vec::new();
     for path in files {
-        if let Some(id) = thread_id_from_path(&root, &path) {
+        if let Some(id) = thread_id_from_path(&root, &path, ".jsonl") {
             ids.push(id);
         }
     }
@@ -167,36 +167,52 @@ pub fn list_thread_ids(base: &Path) -> Vec<String> {
     ids
 }
 
-fn list_event_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn plan_candidate_ids(base: &Path) -> Result<Vec<String>, String> {
+    let root = events_dir(base);
+    let files = list_event_files(&root, true)?;
+    Ok(files.into_iter().filter_map(|path| {
+        let suffix = if path.extension().is_some_and(|ext| ext == "jsonl") {
+            ".jsonl"
+        } else {
+            ".meta.json"
+        };
+        thread_id_from_path(&root, &path, suffix)
+    }).collect())
+}
+
+fn list_event_files(root: &Path, include_meta: bool) -> Result<Vec<PathBuf>, String> {
     if !root.exists() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, include_meta: bool) -> Result<(), String> {
         let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
             if path.is_dir() {
-                walk(&path, out)?;
-            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                walk(&path, out, include_meta)?;
+            } else if path.extension().is_some_and(|ext| ext == "jsonl")
+                || (include_meta && path.file_name().and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".meta.json")))
+            {
                 out.push(path);
             }
         }
         Ok(())
     }
-    walk(root, &mut out)?;
+    walk(root, &mut out, include_meta)?;
     Ok(out)
 }
 
-fn thread_id_from_path(root: &Path, path: &Path) -> Option<String> {
+fn thread_id_from_path(root: &Path, path: &Path, suffix: &str) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let mut parts: Vec<String> = rel
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
     if let Some(last) = parts.last_mut() {
-        if let Some(stem) = last.strip_suffix(".jsonl") {
+        if let Some(stem) = last.strip_suffix(suffix) {
             *last = stem.to_string();
         }
     }

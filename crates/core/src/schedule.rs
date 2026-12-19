@@ -330,6 +330,60 @@ fn history_path(project: &Path) -> PathBuf {
     project.join(".hisyocode/schedule-history.json")
 }
 
+pub(crate) fn visit_thread_references(
+    home: &Path,
+    mut replacement: impl FnMut(&ThreadKey) -> Option<Option<ThreadKey>>,
+) -> Result<(), String> {
+    // Startup only. The registry is replaced atomically, so discovery does
+    // not need to create a lease just to read a missing or unchanged store.
+    for RegisteredProject { cwd, location } in read_projects(&home.join(".hisyocode/schedule-projects.json"))? {
+        let project = crate::terminal::ProjectDirectory::new(&cwd, location)?;
+        let root = crate::project_actions::config_root(&project)?;
+        let job_path = path(&root);
+        let history_path = history_path(&root);
+        let mut visit = |jobs: &mut JobList, history: &mut HistoryList| {
+            let mut jobs_changed = false;
+            let mut history_changed = false;
+            jobs.jobs.retain_mut(|job| {
+                if let Some(TaskKind::Ai { target_thread, .. }) = job.task.as_mut() {
+                    if let Some(next) = target_thread.as_ref().and_then(&mut replacement) {
+                        jobs_changed = true;
+                        if let Some(next) = next {
+                            *target_thread = Some(next);
+                        } else {
+                            // An absent AI target means launching a new thread.
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            for run in &mut history.runs {
+                if let Some(next) = run.thread_key.as_ref().and_then(&mut replacement) {
+                    run.thread_key = next;
+                    history_changed = true;
+                }
+            }
+            (jobs_changed, history_changed)
+        };
+        let mut jobs = read_json(&job_path)?;
+        let mut history = read_json(&history_path)?;
+        if visit(&mut jobs, &mut history) != (false, false) {
+            let _lease = project_lease(home, &root, LOCK_WAIT)?;
+            let mut jobs = read_json(&job_path)?;
+            let mut history = read_json(&history_path)?;
+            let (jobs_changed, history_changed) = visit(&mut jobs, &mut history);
+            if jobs_changed {
+                save_locked(&root, &jobs)?;
+            }
+            if history_changed {
+                write_json(&history_path, &history)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn owner_alive(run: &RunRecord) -> bool {
     run.pid.is_some_and(|pid| {
         if let Some(started) = &run.process_started {

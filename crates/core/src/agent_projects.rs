@@ -190,6 +190,19 @@ pub fn members(home: &Path) -> Result<BTreeMap<ThreadKey, Member>, String> {
     Ok(read_json(&directory(home).join("members.json"))?.unwrap_or_default())
 }
 
+pub(crate) fn edit_members(
+    home: &Path,
+    edit: impl FnOnce(&mut BTreeMap<ThreadKey, Member>) -> bool,
+) -> Result<(), String> {
+    transact(home, |dir| {
+        let mut members = members(home)?;
+        if edit(&mut members) {
+            save_json(dir, "members.json", &members)?;
+        }
+        Ok(())
+    })
+}
+
 pub fn project_of(home: &Path, thread: &ThreadKey) -> Result<Option<UuidString>, String> {
     Ok(members(home)?
         .get(thread)

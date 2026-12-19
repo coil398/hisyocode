@@ -316,6 +316,13 @@ pub fn update<T>(
     Ok((plan.expect("updated plan"), result))
 }
 
+pub(crate) fn remove_for_migration(home: &Path, id: &UuidString) -> Result<(), String> {
+    transact(home, id, |saved| {
+        *saved = None;
+        Ok(())
+    }).map(drop)
+}
+
 fn transact<T>(
     home: &Path,
     id: &UuidString,
@@ -342,6 +349,8 @@ fn transact<T>(
     if let Some(plan) = saved.as_ref().filter(|_| saved != previous) {
         let bytes = serde_json::to_vec_pretty(plan).map_err(|error| error.to_string())?;
         crate::events::save_atomic(&dir, &path, &bytes).map_err(str::to_owned)?;
+    } else if saved.is_none() && previous.is_some() {
+        fs::remove_file(&path).map_err(|error| error.to_string())?;
     }
     Ok((saved, result))
 }

@@ -46,6 +46,42 @@ pub fn save(home: &Path, key: &ThreadKey, plan: &ThreadPlan) -> Result<(), Strin
     crate::events::save_atomic(&dir, &dest, &bytes).map_err(str::to_owned)
 }
 
+pub(crate) fn discover_aliases(
+    home: &Path,
+    known_ids: impl IntoIterator<Item = String>,
+    prefix: &str,
+) -> Result<Vec<ThreadKey>, String> {
+    if !home.join(".hisyocode/plans").is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut keys = Vec::new();
+    for id in known_ids.into_iter().chain(crate::event_replay::plan_candidate_ids(home)?) {
+        let key = ThreadKey(format!("{prefix}{id}"));
+        if path(home, &key).try_exists().map_err(|error| error.to_string())? {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+pub(crate) fn migrate_key(home: &Path, old: &ThreadKey, next: Option<&ThreadKey>) -> Result<(), String> {
+    let Some(saved) = load(home, old)? else { return Ok(()) };
+    if let Some(next) = next {
+        match load(home, next)? {
+            None => save(home, next, &saved)?,
+            Some(mut target) if target.content.is_empty() && !saved.content.is_empty() => {
+                target.content = saved.content;
+                target.saved_at = target.saved_at.or(saved.saved_at);
+                target.source_key = target.source_key.or(saved.source_key);
+                target.edited = saved.edited;
+                save(home, next, &target)?;
+            }
+            Some(_) => {}
+        }
+    }
+    fs::remove_file(path(home, old)).map_err(|error| error.to_string())
+}
+
 pub fn is_exit_plan(request: &ApprovalRequest) -> bool {
     matches!(&request.kind, ApprovalKind::Other { summary } if summary == "ExitPlanMode")
 }

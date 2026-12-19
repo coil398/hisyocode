@@ -665,6 +665,12 @@ pub struct ThreadRead {
 }
 
 impl ThreadRead {
+    pub(crate) fn merge_alias(&mut self, old: Self) {
+        self.observed = self.observed.max(old.observed);
+        self.seen = self.seen.max(old.seen);
+        self.manual |= old.manual;
+    }
+
     pub fn unread(&self) -> bool {
         self.manual || self.observed > self.seen
     }

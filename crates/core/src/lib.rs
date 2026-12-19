@@ -87,6 +87,8 @@ pub mod settings_layers;
 pub mod settings_catalog;
 pub mod session;
 pub mod threads;
+pub mod background_keys;
+pub mod drafts;
 pub mod titles;
 mod provider_titles;
 pub mod secretary;

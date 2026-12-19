@@ -816,6 +816,16 @@ fn update_remote_delegations(
     home: &Path,
     update: impl FnOnce(&mut Vec<RemoteDelegation>),
 ) -> Result<Vec<RemoteDelegation>, String> {
+    edit_remote_delegations(home, |links| {
+        update(links);
+        true
+    })
+}
+
+pub(crate) fn edit_remote_delegations(
+    home: &Path,
+    edit: impl FnOnce(&mut Vec<RemoteDelegation>) -> bool,
+) -> Result<Vec<RemoteDelegation>, String> {
     let file = delegation_file(home);
     let dir = file.parent().expect("delegation directory");
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
@@ -824,9 +834,10 @@ fn update_remote_delegations(
         .open(file.with_extension("lease")).map_err(|error| error.to_string())?;
     lease.lock().map_err(|error| error.to_string())?;
     let mut links = remote_delegations(home)?;
-    update(&mut links);
-    let bytes = serde_json::to_vec_pretty(&links).map_err(|error| error.to_string())?;
-    crate::events::save_atomic(dir, &file, &bytes)?;
+    if edit(&mut links) {
+        let bytes = serde_json::to_vec_pretty(&links).map_err(|error| error.to_string())?;
+        crate::events::save_atomic(dir, &file, &bytes)?;
+    }
     Ok(links)
 }
 

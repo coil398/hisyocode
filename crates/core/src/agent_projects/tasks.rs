@@ -247,6 +247,15 @@ fn edit_with_project<T>(
     })
 }
 
+pub(crate) fn visit_coordinator(
+    home: &Path, project: &UuidString, mut visit: impl FnMut(&mut Option<ThreadKey>) -> bool,
+) -> Result<(), String> {
+    if visit(&mut load(home, project)?.coordinator) {
+        edit_if_changed(home, project, |board| Ok(((), visit(&mut board.coordinator))))?;
+    }
+    Ok(())
+}
+
 pub fn set_coordinator(home: &Path, project: &UuidString, thread: ThreadKey) -> Result<(), String> {
     edit(home, project, |board| {
         board.coordinator = Some(thread);

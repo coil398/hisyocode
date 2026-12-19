@@ -40,6 +40,28 @@ pub fn load(home: &Path, project: &UuidString) -> Result<Memory, String> {
     Ok(memory)
 }
 
+pub(crate) fn visit_sources(
+    home: &Path, project: &UuidString, mut visit: impl FnMut(&mut Option<ThreadKey>) -> bool,
+) -> Result<(), String> {
+    let mut visit_notes = |memory: &mut Memory| {
+        let mut changed = false;
+        for note in &mut memory.notes {
+            changed |= visit(&mut note.source);
+        }
+        changed
+    };
+    if visit_notes(&mut load(home, project)?) {
+        transact(home, |dir| {
+            let mut memory = load(home, project)?;
+            if visit_notes(&mut memory) {
+                save_json(&dir.join(project.to_string()), FILE, &memory)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 pub fn save(
     home: &Path,
     project: &UuidString,

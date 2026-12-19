@@ -2,8 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use hisyocode_core::threads::ThreadKey;
-use serde::{Deserialize, Serialize};
+use hisyocode_core::{drafts::{DraftFile, SavedDraft, load_drafts, save_drafts}, threads::ThreadKey};
 
 use super::{Attachment, PromptStash, RootView};
 
@@ -30,16 +29,6 @@ impl DraftSlot {
     }
 }
 
-/// ディスクに置く下書き 1 件。添付はパスだけ持ち、読み戻すときに大きさを取り直す。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct SavedDraft {
-    #[serde(default)]
-    text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    attachments: Vec<PathBuf>,
-}
-
-type DraftFile = BTreeMap<String, SavedDraft>;
 type StashFile = Vec<SavedDraft>;
 
 #[derive(Clone)]
@@ -48,27 +37,8 @@ struct DraftSave {
     stashes: StashFile,
 }
 
-fn drafts_path(home: &Path) -> PathBuf {
-    home.join(".hisyocode").join("drafts.json")
-}
-
 fn stashes_path(home: &Path) -> PathBuf {
     home.join(".hisyocode").join("prompt-stashes.json")
-}
-
-fn load_drafts(home: &Path) -> DraftFile {
-    std::fs::read_to_string(drafts_path(home))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn save_drafts(home: &Path, drafts: &DraftFile) -> Result<(), String> {
-    let dest = drafts_path(home);
-    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
-    hisyocode_core::events::ensure_dir(dir).map_err(str::to_owned)?;
-    let bytes = serde_json::to_vec_pretty(drafts).map_err(|e| e.to_string())?;
-    hisyocode_core::events::save_atomic(dir, &dest, &bytes).map_err(str::to_owned)
 }
 
 fn load_stashes(home: &Path) -> StashFile {
