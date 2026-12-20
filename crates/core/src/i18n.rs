@@ -1287,6 +1287,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
             "Send as image · Click to annotate"
         }
         "送信中" => "Sending…",
+        "受け取りを確認できません" => "Delivery not confirmed",
         "今すぐ送る" => "Send now",
         "アップデート" => "Update",
         "送信を予約" => "Queue message",
