@@ -14,6 +14,7 @@ pub(crate) struct PendingPrompt {
     pub(crate) id: usize,
     pub(crate) item: TurnItem,
     pub(crate) images: Vec<PathBuf>,
+    pub(crate) receipt_unconfirmed: bool,
     claude: bool,
     pub(super) send_id: Option<String>,
     // Only match items appended after the history visible when sending.
@@ -60,6 +61,7 @@ impl RootView {
                 from,
                 claude,
                 send_id: None,
+                receipt_unconfirmed: false,
                 item: TurnItem::UserMessage { text },
                 images: images.to_vec(),
             });
@@ -78,6 +80,13 @@ impl RootView {
         let id = id?;
         let prompt = self.pending_prompts.get_mut(key)?.iter_mut().find(|prompt| prompt.id == id)?;
         prompt.claude.then(|| prompt.send_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone())
+    }
+
+    pub(super) fn mark_remote_receipt_unconfirmed(&mut self, key: &ThreadKey, id: usize) -> bool {
+        let Some(prompt) = self.pending_prompts.get_mut(key)
+            .and_then(|prompts| prompts.iter_mut().find(|prompt| prompt.id == id))
+        else { return false };
+        !std::mem::replace(&mut prompt.receipt_unconfirmed, true)
     }
 
     pub(super) fn remove_pending_prompt(&mut self, key: &ThreadKey, id: Option<usize>) {
@@ -450,7 +459,12 @@ mod tests {
             (id, send_id, text)
         });
 
-        // The second send can be confirmed while the first still has no echo.
+        // An unconfirmed send stays recoverable and a late exact echo clears it,
+        // without clearing another pending send with the same text.
+        assert!(root.mark_remote_receipt_unconfirmed(&key, pending[0].0));
+        assert!(!root.mark_remote_receipt_unconfirmed(&key, pending[0].0));
+        assert!(root.pending_prompts[&key][0].receipt_unconfirmed);
+        assert!(!root.pending_prompts[&key][1].receipt_unconfirmed);
         pending.swap(0, 1);
         let prompts = root.pending_prompts.get_mut(&key).unwrap();
         for (index, (id, send_id, text)) in pending.iter().enumerate() {

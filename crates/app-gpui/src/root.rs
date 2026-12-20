@@ -6047,6 +6047,17 @@ impl RootView {
         let text = self.composer.prompt_text();
         self.composer.message()?;
         let slash = parse_slash(&draft);
+        let key = remote.key(&thread);
+        let busy = remote.panel.threads.iter().any(|info| info.thread_id == thread && queue_thread_busy(info.status))
+            || self.remote_sending.contains(&key)
+            || self.remote_send_queues.contains_key(&key);
+        if voice.is_none() && !independent && self.composer.send_mode == "queue" && busy {
+            let input = if slash.is_some() { &draft } else { &text };
+            self.enqueue_draft(input, images)?;
+            return Ok(());
+        }
+        let legacy_host = remote.app_version.as_ref()
+            .is_some_and(|(version, _)| hisyocode_core::release_update::is_older(version, "0.11.19"));
         let compact = matches!(&slash, Some(SlashOp::Compact));
         let mut options = self.composer_turn_options();
         let input = if slash.is_some() { &draft } else { &text };
@@ -6054,7 +6065,13 @@ impl RootView {
         let cutoff = self.cache_compact_cutoff(remote.session(&thread), input);
         let pending = selected.as_ref().filter(|_| slash.is_none())
             .and_then(|key| self.show_pending_prompt(key, &text, &images, false));
-        options.send_id = selected.as_ref().and_then(|key| self.track_pending_send(key, pending));
+        if !legacy_host {
+            options.send_id = selected.as_ref().and_then(|key| self.track_pending_send(key, pending));
+        }
+        if let Some((key, id)) = selected.as_ref().zip(pending) {
+            self.watch_remote_receipt(key.clone(), id);
+        }
+        let waits_for_history = pending.is_some();
 
         self.queue_remote_composer(selected.clone(), independent, voice, pending, move || {
             let input = if slash.is_some() { &draft } else { &text };
@@ -6075,12 +6092,27 @@ impl RootView {
                     if let Some(error) = compact_error {
                         root.fill.note(error);
                     }
-                    root.fill.announce(hisyocode_core::announce::sent());
+                    if !waits_for_history {
+                        root.fill.announce(hisyocode_core::announce::sent());
+                    }
                 }
                 Ok(())
             });
             Ok(finish)
         })
+    }
+
+    fn watch_remote_receipt(&self, key: ThreadKey, id: usize) {
+        let Some((root, cx)) = &self.send_job_context else { return };
+        let root = root.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+            let _ = root.update(cx, |root, cx| {
+                if root.mark_remote_receipt_unconfirmed(&key, id) {
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     fn queue_remote_composer(
@@ -20493,6 +20525,36 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "still pending: {:?}", root.live.pending);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn remote_composer_queues_when_requested_and_keeps_immediate_send() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.set_remotes(vec![hisyocode_core::links::Remote {
+            id: "mac".into(), name: "Mac".into(), origin: "http://127.0.0.1:1".into(),
+            token: String::new(), routes: Vec::new(),
+        }]);
+        let thread = ThreadId("remote-running".into());
+        root.remotes[0].panel.threads.push(hisyocode_core::agent::ThreadInfo {
+            parent: None, delegated: false, thread_id: thread.clone(), provider: ProviderId("claude".into()),
+            account_profile: None, native_session_id: None, status: SessionStatus::Running,
+            pending_approvals_count: 0, started_at_ms: 1, location: Location::Native,
+            supports_images: false, prompt_title: None, available_commands: None, sidebar: None,
+        });
+        root.select_remote("mac".into(), thread);
+        root.composer.send_mode = "queue".into();
+        root.composer.set_draft("続けて");
+        root.send_remote(false).unwrap();
+        assert_eq!(root.queue_items().len(), 1);
+        assert_eq!(root.queue_items()[0].text, "続けて");
+        assert!(root.composer.draft.is_empty());
+        assert!(!root.has_pending_remote_job());
+
+        root.composer.send_mode = "send".into();
+        root.composer.set_draft("すぐ続けて");
+        root.send_remote(false).unwrap();
+        assert_eq!(root.queue_items().len(), 1);
+        assert!(root.has_pending_remote_job());
     }
 
     #[test]

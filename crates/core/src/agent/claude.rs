@@ -739,7 +739,8 @@ impl Live for ClaudeLive {
         let keep_queued = state.lifecycle;
         write_json(&self.proc, &interrupt_request(&id, !keep_queued))?;
         if !keep_queued {
-            state.queued_turns.clear();
+            state.waiting_prompts.clear();
+            finish_queued_turns(&mut state, &self.events, "Claude を中断したため、このメッセージは取り消しました。");
         }
         state.interrupt_requested = true;
         Ok(())
@@ -1620,7 +1621,7 @@ fn pump(
                             });
                             st.turn = None;
                         }
-                        finish_queued_turns(&mut st, &events);
+                        finish_queued_turns(&mut st, &events, UNDELIVERED_ON_EXIT);
                         st.auth_failed = false;
                     }
                     (unexpected, fatal_seen, message)
@@ -2079,7 +2080,7 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
             let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Failed { message: failed_message } });
             state.turn = None;
         }
-        finish_queued_turns(&mut state, events);
+        finish_queued_turns(&mut state, events, UNDELIVERED_ON_EXIT);
         state.auth_failed = false;
         if had_open_turn { let _ = events.send(AgentEvent::Status { status: RunStatus::Idle }); }
         return true;
@@ -2155,13 +2156,15 @@ fn auth_failure_message(state: &LiveState, message: &str) -> String {
     }
 }
 
-fn finish_queued_turns(state: &mut LiveState, events: &Sender<AgentEvent>) {
+const UNDELIVERED_ON_EXIT: &str = "Claude が終了したため、このメッセージは届いていません。もう一度送ってください。";
+
+fn finish_queued_turns(state: &mut LiveState, events: &Sender<AgentEvent>, message: &str) {
     for turn in state.queued_turns.drain(..) {
         let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
         turn.publish_user(&turn.id, events);
         let _ = events.send(AgentEvent::TurnCompleted {
             turn_id: turn.id,
-            outcome: TurnOutcome::Failed { message: "Claude が終了したため、このメッセージは届いていません。もう一度送ってください。".into() },
+            outcome: TurnOutcome::Failed { message: message.into() },
         });
     }
 }
@@ -4629,7 +4632,9 @@ def out(o): print(json.dumps(o), flush=True)
 def life(u, st): out({"type": "command_lifecycle", "command_uuid": u, "state": st})
 def read():
     line = sys.stdin.readline(); log.write(line); log.flush(); return json.loads(line)
-first = read(); life(first["uuid"], "queued"); life(first["uuid"], "started")
+first = read()
+if mode != "legacy-interrupt":
+    life(first["uuid"], "queued"); life(first["uuid"], "started")
 out({"type": "system", "subtype": "init", "session_id": "s-1", "model": "m", "permissionMode": "default", "cwd": "/tmp"})
 if mode == "absorb":
     out({"type": "assistant", "session_id": "s-1", "message": {"id": "a1", "role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/tmp/x"}}]}})
@@ -4655,7 +4660,8 @@ elif mode == "detach":
     life(first["uuid"], "completed")
 else:
     out({"type": "stream_event", "session_id": "s-1", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "long"}}})
-    second = read(); life(second["uuid"], "queued")
+    second = read()
+    if mode != "legacy-interrupt": life(second["uuid"], "queued")
     interrupt = read()
     keep = not interrupt["request"].get("cancel_queued", True)
     out({"type": "control_response", "response": {"subtype": "success", "request_id": interrupt["request_id"], "response": {"still_queued": [second["uuid"]] if keep else [], "cancelled": [] if keep else [second["uuid"]]}}})
@@ -4903,6 +4909,36 @@ out({"type":"result","subtype":"success","is_error":False,"user_message_uuids":[
         assert!(users.iter().any(|(_, text)| text == "follow-up"), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, AgentEvent::Item { kind: ItemKind::AgentMessage, text, .. } if text.contains("second answered"))), "{events:?}");
         assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupting_legacy_claude_records_a_cancelled_follow_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(follow_up_claude(&log, "legacy-interrupt"), sample_start("/tmp/example"), tx).unwrap();
+        live.send("first").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::Delta { .. }));
+        let id = uuid::Uuid::new_v4().to_string();
+        live.send_prompt_with_options(
+            &[super::super::PromptPart::Text("follow-up".into())],
+            &super::super::TurnOptions { send_id: Some(id.clone()), ..Default::default() },
+        ).unwrap();
+        live.interrupt().unwrap();
+        let events = until_idle(&rx, 2);
+        let item_id = format!("hisyocode-send:{id}");
+        let turn = events.iter().find_map(|e| match e {
+            AgentEvent::Item { item_id: actual, turn_id, kind: ItemKind::UserMessage, .. }
+                if actual == &item_id => Some(turn_id),
+            _ => None,
+        }).expect("cancelled message remains in the transcript");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnCompleted {
+            turn_id, outcome: TurnOutcome::Failed { message },
+        } if turn_id == turn && message.contains("取り消しました"))), "{events:?}");
+        let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(wire[2]["request"]["cancel_queued"], json!(true));
         let _ = live.stop();
     }
 

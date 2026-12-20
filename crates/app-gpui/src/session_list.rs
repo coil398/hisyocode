@@ -572,10 +572,17 @@ pub(crate) fn render_rows(
                     .unwrap_or_else(|| prompt.images.iter().map(|path| {
                         PreparedAttachment::from_path(path, local.then(|| path.clone()))
                     }).collect());
-                div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
-                    div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
-                    expanded, false, session, &markdown, document.as_deref(), true, false, None, lang, None, previews, cx,
-                ))
+                div().debug_selector(|| "pending-user-message".into())
+                    .child(append_turn_item(
+                        div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
+                        expanded, false, session, &markdown, document.as_deref(), true, false, None, lang, None, previews, cx,
+                    ))
+                    .when(prompt.receipt_unconfirmed, |row| row.child(
+                        div().debug_selector(|| "unconfirmed-user-message".into())
+                            .w_full().text_right()
+                            .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                            .child(hisyocode_core::i18n::ui_label(lang, "受け取りを確認できません")),
+                    ))
             }
             TranscriptRow::Attachments { turn, range } => {
                 let turn_obj = &session.turns[*turn];
