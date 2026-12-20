@@ -733,11 +733,19 @@ impl RootView {
             return;
         };
         self.refresh_limit_cache(home, cx);
+        if let Some(providers) = self.live.supervisor_handle().map(|supervisor| supervisor.limit_probe_providers())
+            .filter(|providers| !providers.is_empty())
+        {
+            self.usage_page.limit_providers = providers;
+        }
         let show_thread_info = self.thread_limits_can_appear();
         let selected = (self.remote_selected.is_none() && show_thread_info)
             .then(|| self.list.selected_session()).flatten()
             .map(|session| (
-                runtime_name(&session.agent),
+                {
+                    let provider = runtime_name(&session.agent);
+                    if usage_history::is_agy(provider) { "agy" } else { provider }
+                },
                 self.live.session_location(session),
                 self.thread_account_profile(session).map(str::to_owned),
             ));
@@ -2301,11 +2309,15 @@ fn limit_timestamp(at_ms: u64, now_ms: u64, fetching: bool, theme: Theme) -> Div
         })
 }
 
+fn limit_reset_passed(state: Option<&UsageState>, now_ms: u64) -> bool {
+    matches!(state, Some(UsageState::Known { snapshot, at_ms }) if snapshot.windows.iter().any(|window|
+        window.resets_at_ms.is_some_and(|at| at > *at_ms && at <= now_ms)))
+}
+
 fn limit_refresh_due(state: Option<&UsageState>, now_ms: u64, interval: Duration) -> bool {
     match state {
-        Some(UsageState::Known { at_ms, .. }) => {
-            now_ms.saturating_sub(*at_ms) >= interval.as_millis() as u64
-        }
+        Some(UsageState::Known { at_ms, .. }) => now_ms.saturating_sub(*at_ms) >= interval.as_millis() as u64
+            || limit_reset_passed(state, now_ms),
         Some(UsageState::Unknown) | None => true,
     }
 }
@@ -2327,7 +2339,8 @@ fn start_stale_limit_probes<'a>(
         let missing_plan = probe.provider.as_str() == "claude"
             && matches!(state, Some(UsageState::Known { snapshot, .. }) if snapshot.plan.is_none());
         if probe.turn_pending || missing_plan || limit_refresh_due(state, now_ms, interval) {
-            probe.start(now, interval, |location, provider, account| run(location, provider, account));
+            let probe_interval = if limit_reset_passed(state, now_ms) { interval.min(LIMIT_TURN_INTERVAL) } else { interval };
+            probe.start(now, probe_interval, |location, provider, account| run(location, provider, account));
         }
     }
 }
@@ -2852,6 +2865,31 @@ mod limit_tests {
     }
 
     #[test]
+    fn limits_refresh_after_window_reset_before_background_interval() {
+        let fetched_at = 1_800_000_000_000;
+        let reset_at = fetched_at + LIMIT_TURN_INTERVAL.as_millis() as u64 + 1;
+        let mut state = known_limit(fetched_at, 90.);
+        let UsageState::Known { snapshot, .. } = &mut state else { unreachable!() };
+        snapshot.windows[0].resets_at_ms = Some(reset_at);
+        let now = reset_at + 1;
+        assert!(limit_reset_passed(Some(&state), now));
+        assert!(limit_refresh_due(Some(&state), now, LIMIT_BACKGROUND_INTERVAL));
+
+        let mut probe = LimitProbe::new(Location::Native, ProviderId("codex".into()), None);
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let mut rx = Some(rx);
+        start_stale_limit_probes(std::iter::once(&mut probe), &[
+            LocatedLimit { location: Location::Native, provider: ProviderId("codex".into()), account: None, state: state.clone() }
+        ], start, now, LIMIT_BACKGROUND_INTERVAL, |_, _, _| rx.take().unwrap());
+        assert_eq!(probe.last_started, Some(start));
+        tx.send(Ok(Some(known_limit(now, 10.)))).unwrap();
+        assert!(probe.finish(start + Duration::from_millis(1)).is_some());
+        assert!(!limit_reset_passed(Some(&known_limit(now, 10.)), now + 1));
+        assert!(!limit_refresh_due(Some(&known_limit(now, 10.)), now + 1, LIMIT_BACKGROUND_INTERVAL));
+    }
+
+    #[test]
     fn turn_refresh_shares_in_flight_dedupe_and_has_a_cooldown() {
         let start = Instant::now();
         let mut probe = LimitProbe::new(Location::Native, ProviderId("codex".into()), None);
@@ -2891,6 +2929,30 @@ mod limit_tests {
             root.refresh_limits(false, cx);
             let probe = root.usage_page.limit_probes.first().unwrap();
             assert!(probe.last_started.is_none() && probe.result.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn refresh_limits_imports_supervisor_providers_after_startup(cx: &mut gpui::TestAppContext) {
+        use crate::live::LocalAgent;
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("late-limit-provider");
+        script.provider_id = Some("codex".into());
+        let view = cx.new(|_| {
+            let mut root = RootView::new();
+            root.term_base = Some(home.path().to_path_buf());
+            root.desktop_services = true;
+            root.live = LivePanel::new(Box::new(LocalAgent::new(vec![Arc::new(FakeAdapter::new(script))])));
+            root.live.locations = vec![Location::Native];
+            root.usage_page.limit_cache_loaded = true;
+            root
+        });
+        view.update(cx, |root, cx| {
+            assert!(root.usage_page.limit_providers.is_empty());
+            root.refresh_limits(false, cx);
+            assert_eq!(root.usage_page.limit_providers, [ProviderId("codex".into())]);
+            assert_eq!(root.usage_page.limit_probes.len(), 1);
         });
     }
 
