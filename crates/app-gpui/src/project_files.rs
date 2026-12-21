@@ -1214,11 +1214,37 @@ impl RootView {
         let directory = self.project_files.active.as_ref().is_some_and(|tree| {
             tree.rows.iter().any(|row| row.path == path && row.directory)
         });
+        let html_path = (!directory
+            && !self.displaying_web_plugin()
+            && hisyocode_core::file_view::kind_for(path) == hisyocode_core::file_view::Kind::Html)
+            .then(|| self.project_files.active.as_ref()?.root.as_ref().ok()?.as_ref().map(|root| root.join(path)))
+            .flatten();
         ui::popover_surface(theme)
             .id("project-file-actions")
             .w(theme::MENU_W_MIN)
             .p(theme::SP_1)
             .flex().flex_col().overflow_y_scroll()
+            .when_some(html_path, |menu, path| menu.children(
+                [
+                    ("project-html-browser", "ブラウザで開く", None),
+                    ("project-html-source", "ソースを開く", Some(1)),
+                ].into_iter().map(|(id, label, line)| {
+                    let path = path.clone();
+                    ui::menu_row(id, Some(Icon::File), label, false, true, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(tree) = &mut root.project_files.active {
+                                tree.menu = None;
+                            }
+                            root.last_error = if line.is_some() {
+                                root.load_file_view_at(&path, line)
+                            } else {
+                                root.load_file_view(&path)
+                            }.err();
+                            cx.notify();
+                        }))
+                }),
+            ))
             .when(!directory && !self.terminal_remote(), |menu| menu.child(
                 ui::menu_row("project-file-seen", Some(if mark { Icon::Eye } else { Icon::EyeOff }),
                     if mark { "既読にする" } else { "既読を外す" }, false, true, theme)

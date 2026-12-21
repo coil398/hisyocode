@@ -170,7 +170,7 @@ struct PreviewRequest {
 }
 
 enum PreviewSource {
-    Local(PathBuf),
+    Local { path: PathBuf, browser: bool },
     Remote(RemoteThread, String),
     Head(hisyocode_core::terminal::ProjectDirectory, PathBuf),
     Review {
@@ -192,13 +192,15 @@ struct LoadedPreview {
 
 enum PreviewTarget {
     File(LoadedPreview),
+    Browser(String),
     Directory(PathBuf),
     External(PathBuf),
 }
 
 impl PreviewTarget {
-    fn load(path: &Path) -> Result<Self, String> {
+    fn load(path: &Path, browser: bool) -> Result<Self, String> {
         let _span = hisyocode_core::dlog::slow("file_preview.load");
+        let html = file_view::kind_for(path) == Kind::Html;
         let path = path.canonicalize().map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => "ファイルがありません",
             _ => "ファイルを開けません",
@@ -206,6 +208,9 @@ impl PreviewTarget {
         let path = hisyocode_core::checkpoint::strip_verbatim(path);
         if path.is_dir() {
             return Ok(Self::Directory(path));
+        }
+        if browser && (html || file_view::kind_for(&path) == Kind::Html) {
+            return Ok(Self::Browser(file_view::html_file_url(&path)?.into()));
         }
         if file_view::needs_external(&path) {
             return Ok(Self::External(path));
@@ -292,7 +297,7 @@ impl RootView {
     }
 
     pub(crate) fn load_file_view(&mut self, path: &Path) -> Result<(), String> {
-        self.load_file_view_at(path, None)
+        self.queue_local_file(path, None, None, !self.displaying_web_plugin())
     }
 
     pub(crate) fn open_transcript_file(
@@ -310,12 +315,20 @@ impl RootView {
             path, cwd, location, hisyocode_core::agent::location::HostOs::current(),
             Some(&hisyocode_core::sys::home_dir()), std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
         )?;
-        self.load_file_view_at(&path, line)
+        if line.is_some() {
+            self.load_file_view_at(&path, line)
+        } else {
+            self.load_file_view(&path)
+        }
     }
 
     pub(super) fn load_file_view_at(&mut self, path: &Path, line: Option<usize>) -> Result<(), String> {
+        self.queue_local_file(path, line, None, false)
+    }
+
+    fn queue_local_file(&mut self, path: &Path, line: Option<usize>, palette: Option<u64>, browser: bool) -> Result<(), String> {
         let path = std::path::absolute(path).map_err(|err| err.to_string())?;
-        self.queue_file_preview(PreviewSource::Local(path), line, None);
+        self.queue_file_preview(PreviewSource::Local { path, browser }, line, palette);
         Ok(())
     }
 
@@ -340,9 +353,7 @@ impl RootView {
     }
 
     pub(super) fn load_file_view_from_palette(&mut self, path: &Path) -> Result<(), String> {
-        let path = std::path::absolute(path).map_err(|err| err.to_string())?;
-        self.queue_file_preview(PreviewSource::Local(path), None, Some(self.palette.generation));
-        Ok(())
+        self.queue_local_file(path, None, Some(self.palette.generation), !self.displaying_web_plugin())
     }
 
     pub(super) fn load_remote_file(&mut self, source: RemoteThread, path: &str, line: Option<usize>) -> Result<(), String> {
@@ -387,7 +398,7 @@ impl RootView {
         self.displayed_key().and_then(|key| self.archived_worktree_previews.get(&key)).is_some_and(|path| {
             self.file_view().is_some_and(|file| file.path == *path)
                 || self.preview_loading.in_flight_archive
-                || self.preview_loading.requests.iter().any(|request| matches!(&request.source, PreviewSource::Local(p) if p == path))
+                || self.preview_loading.requests.iter().any(|request| matches!(&request.source, PreviewSource::Local { path: p, .. } if p == path))
         })
     }
 
@@ -398,7 +409,7 @@ impl RootView {
         {
             self.cancel_file_preview();
         } else {
-            self.preview_loading.requests.retain(|request| !matches!(&request.source, PreviewSource::Local(file) if file == path));
+            self.preview_loading.requests.retain(|request| !matches!(&request.source, PreviewSource::Local { path: file, .. } if file == path));
         }
         self.archived_worktree_previews.retain(|_, file| file != path);
         for tabs in self.file_tabs.values_mut() {
@@ -452,15 +463,15 @@ impl RootView {
         };
         let generation = self.preview_loading.generation;
         let archive_preview = self.displayed_key().and_then(|key| self.archived_worktree_previews.get(&key))
-            .is_some_and(|path| matches!(&source, PreviewSource::Local(p) if p == path));
+            .is_some_and(|path| matches!(&source, PreviewSource::Local { path: p, .. } if p == path));
         self.preview_loading.in_flight_palette = palette;
         self.preview_loading.in_flight_archive = archive_preview;
         self.preview_loading.job = Some(cx.spawn(async move |root, cx| {
             let worker = cx.background_executor().clone();
             let target = worker.spawn(async move {
                 match source {
-                    PreviewSource::Local(path) if archive_preview => PreviewTarget::load_archive_diff(&path),
-                    PreviewSource::Local(path) => PreviewTarget::load(&path),
+                    PreviewSource::Local { path, .. } if archive_preview => PreviewTarget::load_archive_diff(&path),
+                    PreviewSource::Local { path, browser } => PreviewTarget::load(&path, browser),
                     PreviewSource::Head(project, relative) => {
                         let text = hisyocode_core::project_git::head_file(&project, &relative)?;
                         let path = hisyocode_core::project_files::filesystem_root(&project)?.join(relative);
@@ -469,7 +480,7 @@ impl RootView {
                     PreviewSource::Review { project, scope, path, side, snapshot_label } => {
                         let absolute = hisyocode_core::project_files::filesystem_root(&project)?.join(&path);
                         if snapshot_label.is_none() {
-                            PreviewTarget::load(&absolute)
+                            PreviewTarget::load(&absolute, false)
                         } else {
                             let text = hisyocode_core::project_git::review_snapshot(&project, &scope, &path, side)?;
                             Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile::from_source(absolute, Kind::Text, text))))
@@ -501,7 +512,7 @@ impl RootView {
                     file_view::open_outside(&path).map(|()| None)
                 }).await,
                 Ok(PreviewTarget::External(_)) => Ok(None),
-                Ok(PreviewTarget::File(loaded)) => Ok(Some(loaded)),
+                Ok(preview) => Ok(Some(preview)),
                 Err(error) => Err(error),
             };
             let _ = root.update(cx, |root, cx| {
@@ -520,10 +531,14 @@ impl RootView {
                                     root.focus = if root.settings.open { super::Focus::Settings } else { super::Focus::Composer };
                                     root.settings.focus_nav = root.settings.open;
                                 }
-                                if let Some(preview) = preview {
-                                    root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), snapshot_label);
+                                match preview {
+                                    Some(PreviewTarget::File(preview)) => {
+                                        root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), snapshot_label);
+                                        None
+                                    }
+                                    Some(PreviewTarget::Browser(url)) => root.open_html_preview(url).err(),
+                                    _ => None,
                                 }
-                                None
                             }
                             Err(error) => Some(error),
                         };
@@ -1556,7 +1571,7 @@ mod tests {
         click_preview(cx, "file-toggle-source");
         assert!(cx.debug_bounds("file-preview-text").is_some());
         view.update(cx, |root, cx| {
-            root.load_file_view(&html).unwrap();
+            root.load_file_view_at(&html, None).unwrap();
             root.sync_file_preview(cx);
         });
         cx.run_until_parked();
@@ -1935,9 +1950,9 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let file = folder.join("before-after.jpg");
         std::fs::write(&file, b"stub image").unwrap();
-        assert!(matches!(PreviewTarget::load(&folder), Ok(PreviewTarget::Directory(path))
+        assert!(matches!(PreviewTarget::load(&folder, true), Ok(PreviewTarget::Directory(path))
             if path == hisyocode_core::checkpoint::strip_verbatim(folder.canonicalize().unwrap())));
-        assert!(matches!(PreviewTarget::load(&file), Ok(PreviewTarget::File(preview))
+        assert!(matches!(PreviewTarget::load(&file, true), Ok(PreviewTarget::File(preview))
             if preview.file.kind == Kind::Image));
     }
 
@@ -1946,7 +1961,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("audio.m4a");
         std::fs::File::create(&file).unwrap().set_len(file_view::MAX_BYTES + 1).unwrap();
-        assert!(matches!(PreviewTarget::load(&file), Ok(PreviewTarget::External(path))
+        assert!(matches!(PreviewTarget::load(&file, true), Ok(PreviewTarget::External(path))
             if path == hisyocode_core::checkpoint::strip_verbatim(file.canonicalize().unwrap())));
     }
 

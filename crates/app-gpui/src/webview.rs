@@ -828,11 +828,7 @@ impl WebViews {
             return Ok(());
         }
         gtk::init().map_err(|error| error.to_string())?;
-        let url = if id == preview::ID && url == "about:blank" {
-            url.to_owned()
-        } else {
-            sidebar_plugins::validate_web_url(url)?
-        };
+        let url = initial_url(id, url)?;
         let (context, directory) = self.profile(id, data_dir);
         let context = web_context(context, &directory)?;
         let window = gtk::Window::builder()
@@ -857,7 +853,7 @@ impl WebViews {
         dlog::kv("webview.create", &[("plugin", id)]);
         let builder = wry::WebViewBuilder::new_with_web_context(context).with_url(&url);
         let builder = if is_preview {
-            preview_builder(builder, nav_updates, host)
+            preview_builder(builder, nav_updates, host, &url)
         } else {
             builder.with_clipboard(true)
                 .with_on_page_load_handler(page_load_handler(id, nav_updates, move |event, _| {
@@ -906,12 +902,8 @@ impl WebViews {
         nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
         host: &RefCell<WebViewHost>,
     ) -> Result<PluginWebView, (&'static str, String, &'static str)> {
-        let url = if placement.id == preview::ID && url == "about:blank" {
-            url.to_owned()
-        } else {
-            sidebar_plugins::validate_web_url(url)
-                .map_err(|message| ("url", message, "URL が正しくありません"))?
-        };
+        let url = initial_url(&placement.id, url)
+            .map_err(|message| ("url", message, "URL が正しくありません"))?;
         let unread = Arc::new(Mutex::new(Vec::new()));
         #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
         {
@@ -940,7 +932,7 @@ impl WebViews {
                 .with_focused(false)
                 .with_background_color(bg);
             let builder = if placement.id == preview::ID {
-                preview_builder(builder, nav_updates, host)
+                preview_builder(builder, nav_updates, host, &url)
             } else {
                 builder.with_clipboard(true)
                     .with_initialization_script_for_main_only(include_str!("web_unread.js"), true)
@@ -1131,10 +1123,19 @@ fn page_load_handler(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
-fn preview_navigation_allowed(url: &str) -> bool {
+fn preview_navigation_allowed(url: &str, local_file: Option<&str>) -> bool {
     matches!(url, "about:blank" | "about:srcdoc")
+        || local_file.is_some_and(|file| url.split('#').next() == Some(file))
         || url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("blob"))
         || preview::url(url).is_ok()
+}
+
+fn initial_url(id: &str, url: &str) -> Result<String, String> {
+    if id == preview::ID && (url == "about:blank" || url.starts_with("file://")) {
+        // File URLs come from the resolved HTML file selected in the desktop UI.
+        return Ok(url.to_owned());
+    }
+    sidebar_plugins::validate_web_url(url)
 }
 
 #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
@@ -1142,6 +1143,7 @@ fn preview_builder<'a>(
     builder: wry::WebViewBuilder<'a>,
     nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
     host: &RefCell<WebViewHost>,
+    initial_url: &str,
 ) -> wry::WebViewBuilder<'a> {
     let (inbox, browser, surface) = {
         let host = host.borrow();
@@ -1150,12 +1152,13 @@ fn preview_builder<'a>(
     let navigation_inbox = Arc::clone(&inbox);
     let load_surface = surface.clone();
     let load_browser = browser.clone();
+    let local_file = initial_url.starts_with("file://").then(|| initial_url.to_owned());
     builder
         .with_initialization_script_for_main_only(include_str!("preview_automation.js"), true)
         .with_navigation_handler(move |url| {
             // WebView2 uses NavigationStarting. WebKit also calls this for subframes.
             let allowed = browser.allows_navigation(&url, cfg!(target_os = "windows"))
-                .unwrap_or_else(|| preview_navigation_allowed(&url));
+                .unwrap_or_else(|| preview_navigation_allowed(&url, local_file.as_deref()));
             if allowed {
                 surface.navigation();
             }
@@ -1401,7 +1404,7 @@ mod tests {
             "about:srcdoc",
             "blob:http://localhost:5173/preview",
         ] {
-            assert!(preview_navigation_allowed(url), "{url}");
+            assert!(preview_navigation_allowed(url, None), "{url}");
         }
         for url in [
             "about:config",
@@ -1409,8 +1412,14 @@ mod tests {
             "file:///tmp/index.html",
             "data:text/html,preview",
         ] {
-            assert!(!preview_navigation_allowed(url), "{url}");
+            assert!(!preview_navigation_allowed(url, None), "{url}");
         }
+        let selected = "file:///tmp/report%20%23.html";
+        assert!(preview_navigation_allowed(selected, Some(selected)));
+        assert!(preview_navigation_allowed("file:///tmp/report%20%23.html#chart", Some(selected)));
+        assert!(!preview_navigation_allowed("file:///tmp/other.html", Some(selected)));
+        assert!(initial_url(preview::ID, selected).is_ok());
+        assert!(initial_url("chatgpt", selected).is_err());
         assert!(preview::url("about:blank").is_err());
         assert!(preview::url("blob:http://localhost:5173/preview").is_err());
     }

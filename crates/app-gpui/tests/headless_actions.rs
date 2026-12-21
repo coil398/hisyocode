@@ -292,13 +292,11 @@ fn usage_limit_banner_follows_selection(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn opens_text_file_outside_folder(cx: &mut TestAppContext) {
+fn opens_text_and_pdf_files_outside_folder(cx: &mut TestAppContext) {
     let home = IsolatedHome::new();
     let outside = home.dir.join("outside.txt");
-    let html = home.dir.join("page.html");
     let pdf = home.dir.join("doc.pdf");
     std::fs::write(&outside, "hello-out").unwrap();
-    std::fs::write(&html, "<h1>Hi</h1><script>alert(1)</script><p>ok</p>").unwrap();
     std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
     let (view, cx) = cx.add_window_view(|_window, _cx| RootView::new());
     let settle = |cx: &mut gpui::VisualTestContext| {
@@ -318,17 +316,6 @@ fn opens_text_file_outside_folder(cx: &mut TestAppContext) {
         assert_eq!(file.kind, hisyocode_core::file_view::Kind::Text);
         model.dispatch("file.close").unwrap();
         assert!(model.file_view().is_none());
-        model.palette.query = html.display().to_string();
-        model.dispatch("file.open").unwrap();
-        cx.notify();
-    });
-    settle(cx);
-    view.update(cx, |model, cx| {
-        let file = model.file_view().expect("html view");
-        assert_eq!(file.kind, hisyocode_core::file_view::Kind::Html);
-        assert_eq!(file.text, "Hi\nok");
-        assert!(!file.text.contains("alert"));
-        model.dispatch("file.close").unwrap();
         model.palette.query = pdf.display().to_string();
         model.dispatch("file.open").unwrap();
         cx.notify();

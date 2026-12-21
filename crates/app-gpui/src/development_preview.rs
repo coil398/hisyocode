@@ -175,13 +175,26 @@ impl RootView {
     }
 
     pub(in crate::root) fn open_development_preview(&mut self, raw: &str) -> Result<(), String> {
-        let url = protocol::url(raw)?;
+        let url = if self.is_open_html_url(raw) { raw.to_owned() } else { protocol::url(raw)? };
         self.browser_session().manual_navigation();
         self.open_preview_surface(url, true)?;
         if self.focus == super::Focus::BrowserAddress {
             self.focus_composer();
         }
         Ok(())
+    }
+
+    pub(in crate::root) fn open_html_preview(&mut self, url: String) -> Result<(), String> {
+        self.browser_session().manual_navigation();
+        self.open_preview_surface(url, true)?;
+        self.show_panel_tab(PanelTab::Browser);
+        Ok(())
+    }
+
+    pub(super) fn is_open_html_url(&self, url: &str) -> bool {
+        url.starts_with("file://")
+            && self.preview_visible()
+            && self.right_panel.preview.page.as_ref().is_some_and(|(_, opened)| opened == url)
     }
 
     fn open_preview_surface(&mut self, url: String, activate: bool) -> Result<(), String> {
