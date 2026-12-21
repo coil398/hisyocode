@@ -1576,6 +1576,7 @@ impl RootView {
         &self,
         composer: impl IntoElement,
         composer_popups: Option<gpui::AnyElement>,
+        thread_info: Option<gpui::AnyElement>,
         readonly_focus: &gpui::FocusHandle,
         window: &Window,
         cx: &mut Context<Self>,
@@ -1649,6 +1650,12 @@ impl RootView {
                         // 折り返す下書きでも操作の行を入力欄の幅に合わせる。会話画面と同じく flex の列にする。
                         .child(div().relative().flex().flex_col().children(composer_popups).child(composer))),
             )
+            // 会話画面と同じく、右上のボタンの下にスレッド情報のフロートを重ねる。
+            .children(thread_info.filter(|_| !file_open).map(|card| {
+                div().absolute().top(crate::theme::SP_12).right(crate::theme::SP_4)
+                    .bottom(crate::theme::SP_3).left(crate::theme::SP_4)
+                    .flex().justify_end().items_start().child(card)
+            }))
     }
 
     pub(in crate::root) fn render_fresh_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {

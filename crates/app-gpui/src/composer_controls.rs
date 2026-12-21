@@ -789,7 +789,7 @@ impl RootView {
             .map_or(Location::Native, |(_, location)| location)
     }
 
-    fn composer_location_label(&self) -> String {
+    pub(super) fn composer_location_label(&self) -> String {
         let location = self.composer_location();
         self.composer_remote().map_or_else(
             || crate::live::location_label(&location),

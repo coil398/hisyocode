@@ -739,16 +739,25 @@ impl RootView {
             self.usage_page.limit_providers = providers;
         }
         let show_thread_info = self.thread_limits_can_appear();
-        let selected = (self.remote_selected.is_none() && show_thread_info)
-            .then(|| self.list.selected_session()).flatten()
-            .map(|session| (
-                {
-                    let provider = runtime_name(&session.agent);
-                    if usage_history::is_agy(provider) { "agy" } else { provider }
-                },
-                self.live.session_location(session),
-                self.thread_account_profile(session).map(str::to_owned),
-            ));
+        let fresh = self.new_thread.open && self.composer_remote().is_none();
+        let selected = if fresh {
+            show_thread_info.then(|| self.composer_provider()).flatten().map(|provider| (
+                if usage_history::is_agy(provider.as_str()) { "agy" } else { provider.as_str() }.to_owned(),
+                self.composer_location(),
+                self.new_thread.account_profile.clone(),
+            ))
+        } else {
+            (self.remote_selected.is_none() && show_thread_info && !self.new_thread.open)
+                .then(|| self.list.selected_session()).flatten()
+                .map(|session| (
+                    {
+                        let provider = runtime_name(&session.agent);
+                        if usage_history::is_agy(provider) { "agy" } else { provider }
+                    }.to_owned(),
+                    self.live.session_location(session),
+                    self.thread_account_profile(session).map(str::to_owned),
+                ))
+        };
         let page = &mut self.usage_page;
         if !page.limit_cache_loaded {
             return;
@@ -806,7 +815,7 @@ impl RootView {
             start_stale_limit_probes(
                 page.limit_probes.iter_mut().filter(|probe| {
                     visible || probe.turn_pending || selected.as_ref().is_some_and(|(provider, location, account)|
-                        probe.provider.as_str() == *provider && same_limit_location(&probe.location, location)
+                        probe.provider.as_str() == provider && same_limit_location(&probe.location, location)
                             && probe.account == *account)
                 }),
                 &page.limits.local,

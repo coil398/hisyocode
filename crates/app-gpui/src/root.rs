@@ -635,9 +635,11 @@ struct ThreadHeaderData<'a> {
     session: Option<&'a Session>,
     remote: Option<(&'a RemotePanel, &'a ThreadId)>,
     live: Option<&'a hisyocode_core::agent::ThreadInfo>,
-    agent: Option<(&'a str, String)>,
+    agent: Option<(std::borrow::Cow<'a, str>, String)>,
     limits: Option<usage_view::ThreadLimit<'a>>,
     usage: Option<ThreadHeaderUsage>,
+    /// 新規スレッド画面。入力欄で選んでいるエージェント・アカウント・フォルダを出す。
+    fresh: bool,
 }
 
 const THREAD_INFO_ITEMS: [(&str, &str, ThreadInfoItem); 9] = [
@@ -11595,6 +11597,9 @@ impl RootView {
     }
 
     fn thread_header_data(&self) -> ThreadHeaderData<'_> {
+        if self.new_thread.open {
+            return self.fresh_header_data();
+        }
         let remote = self.selected_remote();
         let session = self.transcript_session();
         let remote_info = remote.and_then(|(remote, thread)| {
@@ -11605,10 +11610,10 @@ impl RootView {
             None => session.and_then(|session| self.live.thread_info(&session.id.0)),
         };
         let agent = session.map(|session| {
-            (session_list::runtime_name(&session.agent), session_list::agent_label(&session.agent))
+            (session_list::runtime_name(&session.agent).into(), session_list::agent_label(&session.agent))
         }).or_else(|| live.map(|info| {
             let id = info.provider.as_str();
-            (id, crate::live::provider_label(id).to_owned())
+            (id.into(), crate::live::provider_label(id).to_owned())
         }));
         let limits = match remote {
             Some((remote, _)) => remote_info.and_then(|info| {
@@ -11620,7 +11625,27 @@ impl RootView {
             None => session.and_then(|session| self.local_thread_limit(session)),
         };
         let usage = session.map(|session| self.thread_header_usage(session, remote, limits.as_ref().map(|limit| limit.snapshot)));
-        ThreadHeaderData { session, remote, live, agent, limits, usage }
+        ThreadHeaderData { session, remote, live, agent, limits, usage, fresh: false }
+    }
+
+    fn fresh_header_data(&self) -> ThreadHeaderData<'_> {
+        let provider = self.composer_provider();
+        let agent = provider.as_ref().map(|id| {
+            (id.as_str().to_owned().into(), crate::live::provider_label(id.as_str()).to_owned())
+        });
+        let limits = provider.as_ref().filter(|id| {
+            // OpenCode の利用枠は Go だけ。
+            id.as_str() != "opencode" || self.current_model_id().is_some_and(|model| model.starts_with("opencode-go/"))
+        }).and_then(|id| {
+            let location = self.composer_location();
+            let account = self.new_thread.account_profile.as_deref();
+            match self.composer_remote() {
+                Some(remote) => self.usage_page.thread_limit(Some(&remote.remote.id), &remote.panel, &location, id.as_str(), account),
+                None => self.usage_page.thread_limit(None, &self.live, &location, id.as_str(), account),
+            }
+        });
+        let usage = ThreadHeaderUsage { context: None, agy_tokens: None, breakdown: None, turns: 0, lines: Vec::new() };
+        ThreadHeaderData { session: None, remote: None, live: None, agent, limits, usage: Some(usage), fresh: true }
     }
 
     fn render_thread_goal(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
@@ -11906,7 +11931,7 @@ impl RootView {
         prefs.visible && THREAD_INFO_ITEMS.iter().any(|(_, _, item)| {
             !prefs.hidden.contains(item) && (*item != ThreadInfoItem::Usage || has_limits)
         })
-            && self.displayed_key().is_some() && self.file_view().is_none()
+            && (self.displayed_key().is_some() || self.new_thread.open) && self.file_view().is_none()
             && !self.displaying_hermes() && !self.displaying_web_plugin()
     }
 
@@ -11916,7 +11941,7 @@ impl RootView {
     }
 
     fn thread_limits_can_appear(&self) -> bool {
-        !self.settings.open && !self.usage_page.open && !self.new_thread.open
+        !self.settings.open && !self.usage_page.open
             && (self.thread_info_open || self.show_thread_info_card(true))
     }
 
@@ -12040,12 +12065,15 @@ impl RootView {
         popover: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let ThreadHeaderData { session, remote, live, agent, limits, usage } = data;
+        let ThreadHeaderData { session, remote, live, agent, limits, usage, fresh } = data;
+        let fresh = *fresh;
         let visible = |item| popover || !self.fill.prefs.thread_info.hidden.contains(&item);
         let picker_open = self.project_git.picker && popover == self.thread_info_open;
         let theme = Theme::current();
+        let fresh_remote = fresh && self.composer_remote().is_some();
         let location = live.map(|info| &info.location).or_else(|| session.and_then(|session| session.location.as_ref()));
         let location_name = match remote {
+            _ if fresh => self.composer_location_label(),
             Some((remote, _)) => location.map_or_else(|| remote.remote.name.clone(), |loc| remote.location_label(loc)),
             None => crate::live::location_label(location.unwrap_or(&Location::Native)),
         };
@@ -12056,12 +12084,17 @@ impl RootView {
         let account = agent.as_ref()
             .filter(|(id, _)| visible(ThreadInfoItem::Account) && hisyocode_core::account_profiles::supported(id))
             .and_then(|(id, _)| match remote {
+                _ if fresh_remote => Some(hisyocode_core::account_profiles::display_name(
+                    &Default::default(), self.new_thread.account_profile.as_deref())),
+                _ if fresh => Some(self.account_label(id, self.new_thread.account_profile.as_deref())),
                 // Labels live on the other PC, so a remote thread shows the folder name.
                 Some(_) => live.map(|info| hisyocode_core::account_profiles::display_name(
                     &Default::default(), info.account_profile.as_deref())),
                 None => session.map(|session| self.account_label(id, self.thread_account_profile(session))),
             });
-        let cwd = session.and_then(|session| session.cwd.as_ref());
+        let fresh_cwd = fresh.then(|| PathBuf::from(self.new_thread.cwd.trim()));
+        let cwd = session.and_then(|session| session.cwd.as_ref()).or(fresh_cwd.as_ref());
+        let remote_target = remote.is_some() || fresh_remote;
         let branches = self.project_git.branches.as_ref();
         let branch = match (branches, session) {
             (Some(branches), _) => Some(branches.current.as_deref().unwrap_or("detached HEAD")),
@@ -12071,7 +12104,7 @@ impl RootView {
                 .or_else(|| session.git.as_ref().and_then(|git| git.branch.as_deref())),
             _ => None,
         };
-        let editor_path = cwd.filter(|_| remote.is_none() && visible(ThreadInfoItem::Editor)).and_then(|cwd| {
+        let editor_path = cwd.filter(|_| !remote_target && visible(ThreadInfoItem::Editor)).and_then(|cwd| {
             let project = Self::local_project(cwd, self.composer_location()).ok()?;
             hisyocode_core::project_files::filesystem_root(&project).ok()
         });
@@ -12112,7 +12145,7 @@ impl RootView {
             .when_some(branch.filter(|branch| visible(ThreadInfoItem::Branch) && !branch.trim().is_empty()), |panel, branch| {
                 panel.child(div().flex().items_center().justify_between().gap(crate::theme::SP_2).min_w_0()
                     .child(thread_header_context(cx, "chip-branch", "ブランチ", branch.to_owned(), branch.to_owned(), theme))
-                    .when(branches.is_some(), |row| {
+                    .when(branches.is_some() && !fresh, |row| {
                         let switching = self.project_git.switching;
                         row.child(icon_button("composer-branch", Icon::GitBranch,
                             if switching { "切り替え中…" } else { "ブランチを選ぶ" },
@@ -12126,13 +12159,13 @@ impl RootView {
                                 }))))
                     }))
             })
-            .when_some(branches.zip(branch).filter(|_| picker_open && visible(ThreadInfoItem::Branch)), |panel, (branches, branch)| {
+            .when_some(branches.zip(branch).filter(|_| picker_open && !fresh && visible(ThreadInfoItem::Branch)), |panel, (branches, branch)| {
                 panel.child(self.render_branch_picker(branches, branch, cx))
             })
-            .when(remote.is_none(), |panel| {
+            .when(!remote_target, |panel| {
                 let changes = visible(ThreadInfoItem::Changes);
                 let pr = changes.then(|| self.render_github_pr_status(theme, cx)).flatten();
-                let links = if changes { self.render_thread_links(theme, cx) } else { Vec::new() };
+                let links = if changes && !fresh { self.render_thread_links(theme, cx) } else { Vec::new() };
                 let branches = branches.filter(|_| changes);
                 if pr.is_none() && links.is_empty() && branches.is_none() && editor.is_none() {
                     return panel;
@@ -14243,11 +14276,14 @@ impl Render for RootView {
                         .when(!self.new_thread.open, |chat| chat
                             .child(self.render_thread_header(&sidebar_layout.statuses, px(content_width), &header_data, window, cx)))
                         .children(self.render_voice_conversation(cx))
-                        .when(self.new_thread.open, |chat| chat
-                            .children(self.render_file_tabs(pane_title.as_deref(), cx)).child(
-                            self.render_fresh_chat(
-                                views.composer.clone(), composer_popups.take(), &readonly_focus, window, cx,
-                            )))
+                        .when(self.new_thread.open, |chat| {
+                            let info = float_visible
+                                .then(|| self.render_thread_info_card(&header_data, window, cx).into_any_element());
+                            chat.children(self.render_file_tabs(pane_title.as_deref(), cx)).child(
+                                self.render_fresh_chat(
+                                    views.composer.clone(), composer_popups.take(), info, &readonly_focus, window, cx,
+                                ))
+                        })
                         .when(!self.new_thread.open, |chat| chat
                         .children(self.render_fanout_bar(cx))
                         .children(self.render_work_splits((viewport_height * 0.3).min(px(270.)), cx))
@@ -21373,6 +21409,31 @@ mod tests {
         let composer = cx.debug_bounds("composer").unwrap();
         assert!(heading.bottom() < composer.top());
         assert_eq!(chat.bottom() - composer.bottom(), crate::theme::SP_6);
+    }
+
+    #[gpui::test]
+    fn fresh_thread_shows_the_floating_thread_info(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.open_new_thread().unwrap();
+            root.new_thread.cwd = "/tmp/fresh-float".into();
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(size(px(1800.), px(720.)));
+        draw(cx);
+        let card = cx.debug_bounds("thread-info-float-card").expect("float card on a new thread");
+        assert!(cx.debug_bounds("thread-info-identity").is_some());
+        assert!(cx.debug_bounds("chip-cwd-fresh-float").is_some());
+        assert!(cx.debug_bounds("right-panel-toggle").is_none_or(|toggle| toggle.bottom() <= card.top()));
+        assert!(card.bottom() <= cx.debug_bounds("composer").unwrap().top());
+        cx.simulate_resize(size(px(900.), px(720.)));
+        draw(cx);
+        assert!(cx.debug_bounds("thread-info-pill").is_some());
+        view.update(cx, |root, _| {
+            root.fill.prefs.thread_info.visible = false;
+            assert!(!root.show_thread_info_card(true));
+        });
     }
 
     #[gpui::test]
