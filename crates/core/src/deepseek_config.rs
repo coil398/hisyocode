@@ -59,6 +59,7 @@ pub struct DeepSeekConfig {
     pub active_backend: String,
     pub backends: BTreeMap<String, DeepSeekBackendConfig>,
     pub priority: Vec<String>,
+    pub routing_enabled: bool,
 }
 
 impl Default for DeepSeekConfig {
@@ -75,6 +76,7 @@ impl Default for DeepSeekConfig {
         Self {
             active_backend: "deepseek".into(),
             priority: Vec::new(),
+            routing_enabled: true,
             backends: BTreeMap::from([
                 (
                     "deepseek".into(),
@@ -263,7 +265,7 @@ impl DeepSeekConfig {
         let mut seen = HashSet::new();
         std::iter::once(self.active_backend.as_str())
             .chain(self.ordered_backends().into_iter().filter(|id| {
-                *id != self.active_backend && self.routes_through(id)
+                self.routing_enabled && *id != self.active_backend && self.routes_through(id)
             }))
             .filter_map(|id| self.backends.get(id))
             .flat_map(|backend| std::iter::once(backend.default_model.as_str())
