@@ -82,6 +82,59 @@ pub(super) fn http_client() -> Result<Client, String> {
         .map_err(|_| "DeepSeek の接続を準備できませんでした".into())
 }
 
+#[derive(Debug)]
+pub(super) enum ChatError {
+    Connection(String),
+    RateLimit(String),
+    Quota(String),
+    Response(String),
+}
+
+impl ChatError {
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Connection(_) => Some("接続エラー"),
+            Self::RateLimit(_) => Some("レート制限"),
+            Self::Quota(_) => Some("クォータ切れ"),
+            Self::Response(_) => None,
+        }
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Connection(message) | Self::RateLimit(message) | Self::Quota(message)
+            | Self::Response(message) => message,
+        }
+    }
+}
+
+impl From<String> for ChatError {
+    fn from(message: String) -> Self {
+        Self::Response(message)
+    }
+}
+
+fn response_error(status: u16, body: &Value, message: String) -> ChatError {
+    let codes = ["/error/code", "/error/type", "/code", "/type"];
+    let detail = error_detail(body).unwrap_or_default().to_ascii_lowercase();
+    if status == 402 || codes.iter().any(|code| matches!(
+        body.pointer(code).and_then(Value::as_str),
+        Some("insufficient_quota" | "quota_exceeded" | "billing_hard_limit_reached" | "insufficient_balance")
+    )) || ["insufficient balance", "insufficient quota", "quota exceeded", "out of credits"]
+        .iter().any(|needle| detail.contains(needle))
+    {
+        ChatError::Quota(message)
+    } else if status == 429 || codes.iter().any(|code| matches!(
+        body.pointer(code).and_then(Value::as_str), Some("rate_limit_exceeded" | "rate_limit_error")
+    )) {
+        ChatError::RateLimit(message)
+    } else if matches!(status, 502..=504) {
+        ChatError::Connection(message)
+    } else {
+        ChatError::Response(message)
+    }
+}
+
 pub(super) fn stream_chat_completion(
     client: &Client,
     url: Url,
@@ -89,7 +142,7 @@ pub(super) fn stream_chat_completion(
     body: Value,
     interrupted: &AtomicBool,
     delta: impl FnMut(DeltaStream, &str),
-) -> Result<Completion, String> {
+) -> Result<Completion, ChatError> {
     let start = Instant::now();
     let mut authorization = header::HeaderValue::from_str(&format!("Bearer {key}"))
         .map_err(|_| "DeepSeek の API キーの形式が正しくありません".to_string())?;
@@ -116,12 +169,13 @@ pub(super) fn stream_chat_completion(
                     ("elapsed_ms", &start.elapsed().as_millis().to_string()),
                 ],
             );
-            if error.is_timeout() {
-                "DeepSeek の応答が時間内に届きませんでした"
+            if error.is_builder() {
+                ChatError::Response("DeepSeek のリクエストを作成できませんでした".into())
+            } else if error.is_timeout() {
+                ChatError::Connection("DeepSeek の応答が時間内に届きませんでした".into())
             } else {
-                "DeepSeek に接続できませんでした"
+                ChatError::Connection("DeepSeek に接続できませんでした".into())
             }
-            .to_string()
         })?;
     let status = response.status();
     crate::dlog::kv(
@@ -134,14 +188,14 @@ pub(super) fn stream_chat_completion(
     if !status.is_success() {
         let mut bytes = Vec::new();
         let _ = response.take(32 * 1024).read_to_end(&mut bytes);
-        let detail = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|body| error_detail(&body).map(|text| redact_error(text, key)));
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let detail = error_detail(&body).map(|text| redact_error(text, key));
         let message = format!(
             "DeepSeek のリクエストが失敗しました（HTTP {}）",
             status.as_u16()
         );
-        return Err(detail.map_or(message.clone(), |detail| format!("{message} {detail}")));
+        let message = detail.map_or_else(|| message.clone(), |detail| format!("{message} {detail}"));
+        return Err(response_error(status.as_u16(), &body, message));
     }
     let is_json = response
         .headers()
@@ -158,17 +212,22 @@ pub(super) fn stream_chat_completion(
         response
             .take(16 * 1024 * 1024)
             .read_to_end(&mut bytes)
-            .map_err(|_| "DeepSeek の応答を読み取れませんでした".to_string())?;
+            .map_err(|_| ChatError::Connection("DeepSeek の応答を読み取れませんでした".into()))?;
         let body = decode(&bytes)?;
-        if let Some(detail) = error_detail(&body) {
-            return Err(format!(
-                "DeepSeek の応答が失敗しました。{}",
-                redact_error(detail, key)
-            ));
+        if body.get("error").is_some_and(|error| !error.is_null()) || error_detail(&body).is_some() {
+            return Err(body_error(&body, key));
         }
-        return parse_json(&body, delta, key);
+        return parse_json(&body, delta, key).map_err(Into::into);
     }
     parse_sse_stream(BufReader::new(response), interrupted, delta, key)
+}
+
+fn body_error(body: &Value, key: &str) -> ChatError {
+    let message = error_detail(body).map_or_else(
+        || "DeepSeek の応答が失敗しました".into(),
+        |detail| format!("DeepSeek の応答が失敗しました。{}", redact_error(detail, key)),
+    );
+    response_error(200, body, message)
 }
 
 fn error_detail(body: &Value) -> Option<&str> {
@@ -283,7 +342,7 @@ fn parse_sse_stream(
     interrupted: &AtomicBool,
     mut delta: impl FnMut(DeltaStream, &str),
     key: &str,
-) -> Result<Completion, String> {
+) -> Result<Completion, ChatError> {
     let mut completion = Completion::default();
     let mut calls = BTreeMap::<u64, ToolCall>::new();
     let mut line = String::new();
@@ -292,7 +351,7 @@ fn parse_sse_stream(
         line.clear();
         if reader
             .read_line(&mut line)
-            .map_err(|_| "DeepSeek の応答を読み取れませんでした")?
+            .map_err(|_| ChatError::Connection("DeepSeek の応答を読み取れませんでした".into()))?
             == 0
         {
             break;
@@ -311,11 +370,8 @@ fn parse_sse_stream(
             continue;
         }
         let chunk = decode(data.as_bytes())?;
-        if let Some(detail) = error_detail(&chunk) {
-            return Err(format!(
-                "DeepSeek の応答が失敗しました。{}",
-                redact_error(detail, key)
-            ));
+        if chunk.get("error").is_some_and(|error| !error.is_null()) || error_detail(&chunk).is_some() {
+            return Err(body_error(&chunk, key));
         }
         if let Some(tokens) = usage(&chunk) {
             completion.usage = Some(tokens);
@@ -330,7 +386,7 @@ fn parse_sse_stream(
         for part in message["tool_calls"].as_array().into_iter().flatten() {
             let index = part["index"]
                 .as_u64()
-                .ok_or("DeepSeek のツール呼び出しに番号がありません")?;
+                .ok_or_else(|| ChatError::Response("DeepSeek のツール呼び出しに番号がありません".into()))?;
             let call = calls.entry(index).or_insert_with(|| ToolCall {
                 kind: "function".into(),
                 ..Default::default()
@@ -345,10 +401,10 @@ fn parse_sse_stream(
         }
     }
     if interrupted.load(Ordering::Acquire) {
-        return Err("DeepSeek の応答を中断しました".into());
+        return Err(ChatError::Response("DeepSeek の応答を中断しました".into()));
     }
     if !finished {
-        return Err("DeepSeek の応答が途中で終了しました".into());
+        return Err(ChatError::Connection("DeepSeek の応答が途中で終了しました".into()));
     }
     completion.calls = calls.into_values().collect();
     Ok(completion)
@@ -410,11 +466,11 @@ mod tests {
             let chunk = json!({"choices": [{"delta": {}, "finish_reason": reason}]});
             let stream = format!("data: {chunk}\n\ndata: [DONE]\n\n");
             let result = parse_sse_stream(stream.as_bytes(), &AtomicBool::new(false), |_, _| {}, "");
-            assert_eq!(result.err().as_deref(), error, "{reason}");
+            assert_eq!(result.err().map(ChatError::into_message).as_deref(), error, "{reason}");
         }
         let incomplete = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":null}]}\n\n";
         let result = parse_sse_stream(&incomplete[..], &AtomicBool::new(false), |_, _| {}, "");
-        assert_eq!(result.err().as_deref(), Some("DeepSeek の応答が途中で終了しました"));
+        assert_eq!(result.err().map(ChatError::into_message).as_deref(), Some("DeepSeek の応答が途中で終了しました"));
     }
 
     #[test]

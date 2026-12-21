@@ -145,7 +145,8 @@ pub struct Settings {
     pub open: bool,
     pub(crate) data_generation: u64,
     pub(crate) deepseek_config: DeepSeekConfig,
-    pub(crate) deepseek_key_status: ApiKeyStatus,
+    pub(crate) deepseek_key_status: std::collections::BTreeMap<String, ApiKeyStatus>,
+    pub(crate) deepseek_edit_backend: Option<String>,
     pub(crate) mcp: crate::mcp_settings::McpSettings,
     pub(crate) bundles: crate::bundle_settings::State,
     pub(crate) agent_mcp: crate::agent_mcp_settings::State,
@@ -267,10 +268,16 @@ impl Settings {
         Self::from_startup(pairing_file, theme, lan_ips, connection)
     }
 
-    pub(crate) fn load_deepseek_config(home: &Path) -> (DeepSeekConfig, ApiKeyStatus) {
+    pub(crate) fn load_deepseek_config(home: &Path) -> (DeepSeekConfig, std::collections::BTreeMap<String, ApiKeyStatus>) {
         let config = deepseek_config::load(home).unwrap_or_default();
-        let key_status = config.api_key_status(home, &Location::Native);
+        let key_status = config.backend_key_statuses(home, &Location::Native);
         (config, key_status)
+    }
+
+    pub(crate) fn deepseek_edit_id(&self) -> &str {
+        self.deepseek_edit_backend.as_deref()
+            .filter(|id| self.deepseek_config.backends.contains_key(*id))
+            .unwrap_or(&self.deepseek_config.active_backend)
     }
 
     pub(crate) fn startup_preferences(
@@ -302,6 +309,7 @@ impl Settings {
             data_generation: 0,
             deepseek_config,
             deepseek_key_status,
+            deepseek_edit_backend: None,
             mcp: crate::mcp_settings::McpSettings::new(),
             agent_mcp: Default::default(),
             bundles: Default::default(),
@@ -3762,48 +3770,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             ("instructions.edit", "指示ファイルを編集"), ("hooks.edit", "フックを編集"),
         ], theme).into_any_element(),
         "deepseek-harness" => {
-            let cfg = &root.settings.deepseek_config;
-            let active = cfg.active_backend.as_str();
-            let choices = div().flex().flex_wrap().items_center().justify_end().gap_1()
-                .children(hisyocode_core::deepseek_config::BACKENDS.iter().map(|(backend, label)| {
-                let backend_id = *backend;
-                control_button(format!("deepseek-{backend}"), *label, active == backend_id, theme)
-                    .debug_selector(move || format!("deepseek-backend-{backend_id}"))
-                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                        let _ = root.dispatch(&format!("deepseek.backend:{backend_id}"));
-                        cx.notify();
-                    }))
-            }));
-            details = details.child(setting_row("接続先".to_owned(), "", choices, theme));
-            let empty_backend = Default::default();
-            let backend = cfg.active_backend_config().unwrap_or(&empty_backend);
-            details = details.child(setting_row("接続先 URL".to_owned(), if backend.base_url.is_empty() { "未設定" } else { &backend.base_url },
-                commands(lang, cx, &[("deepseek.setBaseUrl", "編集")], theme), theme));
-            let model_choices = div().flex().flex_wrap().items_center().justify_end().gap_1()
-                .children(backend.models.iter().cloned().map(|model| {
-                    let selected = backend.default_model == model;
-                    let command = format!("deepseek.default:{model}");
-                    control_button(format!("deepseek-model-{model}"), model.clone(), selected, theme)
-                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                            let _ = root.dispatch(&command);
-                            cx.notify();
-                        }))
-                }));
-            let models = div().flex().flex_wrap().items_center().justify_end().gap_1()
-                .child(model_choices)
-                .child(crate::root::command_button(cx, "deepseek.setModels", "編集", theme));
-            details = details.child(setting_row("モデル".to_owned(), "", models, theme));
-            let status = match &root.settings.deepseek_key_status {
-                ApiKeyStatus::Configured => "設定済み".to_owned(),
-                ApiKeyStatus::Environment(name) => format!("環境変数（{name}）"),
-                ApiKeyStatus::OpenCodeAuth => "OpenCode 認証".to_owned(),
-                ApiKeyStatus::Missing => "未設定".to_owned(),
-            };
-            let mut key_controls = div().flex().items_center().gap_1().child(crate::root::command_button(cx, "deepseek.setApiKey", "設定", theme));
-            if !backend.api_key.trim().is_empty() {
-                key_controls = key_controls.child(crate::root::command_button(cx, "deepseek.clearApiKey", "削除", theme));
-            }
-            details = details.child(setting_row("API キー".to_owned(), &status, key_controls, theme));
+            details = details.child(deepseek_settings(root, cx, theme));
             div().into_any_element()
         }
         "automation" => commands(lang, cx, &[("automation.open", "自動化を管理")], theme).into_any_element(),
@@ -4094,6 +4061,96 @@ pub(crate) fn divided_rows(
 
 pub(crate) fn section_label(text: impl Into<SharedString>, theme: Theme) -> gpui::Div {
     ui::section_heading(text, theme).pt(SP_8).pb(SP_2)
+}
+
+fn deepseek_settings(root: &RootView, cx: &mut Context<RootView>, theme: Theme) -> gpui::Div {
+    let cfg = &root.settings.deepseek_config;
+    let edit = root.settings.deepseek_edit_id();
+    let order = cfg.ordered_backends();
+    let mut list = div().w_full().flex().flex_col().gap_1().child(setting_row(
+        "API の優先順位",
+        if cfg.priority.is_empty() { "料金順（入力＋出力）" } else { "手動順" },
+        div().flex().flex_wrap().justify_end().gap_1()
+            .when(!cfg.priority.is_empty(), |row| row.child(
+                crate::root::command_button(cx, "deepseek.autoOrder", "料金順に戻す", theme)))
+            .child(crate::root::command_button(cx, "deepseek.add", "API を追加", theme)),
+        theme,
+    ));
+    let candidates: Vec<_> = order.iter().copied().filter(|id| cfg.routes_through(id)).collect();
+    // 候補の下に、まだ料金を設定していないプリセットを表示する。
+    for id in candidates.iter().copied().chain(order.into_iter().filter(|id| !cfg.routes_through(id))) {
+        let backend = &cfg.backends[id];
+        let selected = id == edit;
+        let rank = candidates.iter().position(|&candidate| candidate == id);
+        let key_status = match root.settings.deepseek_key_status.get(id) {
+            Some(ApiKeyStatus::Configured) => "キー設定済み".to_owned(),
+            Some(ApiKeyStatus::Environment(name)) => format!("環境変数（{name}）"),
+            Some(ApiKeyStatus::OpenCodeAuth) => "OpenCode 認証".to_owned(),
+            _ => "キー未設定".to_owned(),
+        };
+        let price = backend.price.map_or_else(|| "単価未設定".to_owned(), |price| {
+            format!("入力 ${} / 出力 ${}", price.input, price.output)
+        });
+        let description = match rank {
+            Some(rank) => format!("優先 {} · {price} · {key_status}", rank + 1),
+            None => format!("候補外 · {key_status}"),
+        };
+        let mut controls = div().flex().flex_wrap().justify_end().gap_1();
+        if let Some(rank) = rank {
+            for (direction, label, enabled) in [
+                ("up", "上へ", rank > 0),
+                ("down", "下へ", rank + 1 < candidates.len()),
+            ] {
+                if enabled {
+                    let command = format!("deepseek.move:{direction}:{id}");
+                    controls = controls.child(control_button(command.clone(), label, false, theme)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.dispatch(&command).err();
+                            cx.notify();
+                        })));
+                }
+            }
+        }
+        let selector = format!("deepseek-backend-{id}");
+        let command = format!("deepseek.backend:{id}");
+        controls = controls.child(control_button(selector.clone(), if selected { "編集中" } else { "編集" }, selected, theme)
+            .debug_selector(move || selector.clone())
+            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                root.last_error = root.dispatch(&command).err();
+                cx.notify();
+            })));
+        list = list.child(setting_row(cfg.backend_name(id).to_owned(), &description, controls, theme));
+    }
+    let Some(backend) = cfg.backends.get(edit) else { return list };
+    let model_choices = div().flex().flex_wrap().items_center().justify_end().gap_1()
+        .children(backend.models.iter().cloned().map(|model| {
+            let selected = backend.default_model == model;
+            let command = format!("deepseek.default:{model}");
+            control_button(format!("deepseek-model-{model}"), model, selected, theme)
+                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                    root.last_error = root.dispatch(&command).err();
+                    cx.notify();
+                }))
+        }))
+        .child(crate::root::command_button(cx, "deepseek.setModels", "編集", theme));
+    let key_controls = div().flex().items_center().gap_1()
+        .child(crate::root::command_button(cx, "deepseek.setApiKey", "設定", theme))
+        .when(!backend.api_key.trim().is_empty(), |row| row.child(
+            crate::root::command_button(cx, "deepseek.clearApiKey", "削除", theme)));
+    list.child(setting_row(cfg.backend_name(edit).to_owned(),
+            if edit == cfg.active_backend { "既定のモデルの接続先" } else { "" },
+            div().flex().flex_wrap().justify_end().gap_1()
+                .when(edit != cfg.active_backend, |row| row.child(
+                    crate::root::command_button(cx, "deepseek.useDefault", "既定に設定", theme)))
+                .when(!deepseek_config::BACKENDS.iter().any(|(id, _)| *id == edit), |row| row.child(
+                    crate::root::command_button(cx, "deepseek.remove", "接続先を削除", theme))),
+            theme))
+        .child(setting_row("接続先 URL", if backend.base_url.is_empty() { "未設定" } else { &backend.base_url },
+            crate::root::command_button(cx, "deepseek.setBaseUrl", "編集", theme), theme))
+        .child(setting_row("単価", "入力と出力（USD / 100 万トークン）",
+            crate::root::command_button(cx, "deepseek.setPrice", "設定", theme), theme))
+        .child(setting_row("API キー", "", key_controls, theme))
+        .child(setting_row("モデル", "", model_choices, theme))
 }
 
 pub(crate) fn setting_row(
@@ -4518,7 +4575,7 @@ mod tests {
             root.set_worktree_test_home(home.path());
             root
         });
-        cx.simulate_resize(gpui::size(px(900.), px(900.)));
+        cx.simulate_resize(gpui::size(px(900.), px(1200.)));
         cx.update(|window, cx| window.draw(cx).clear());
         view.update(cx, |root, cx| {
             root.settings.scroll().scroll_to_bottom();
@@ -4534,7 +4591,48 @@ mod tests {
         let button = cx.debug_bounds("deepseek-backend-commandcode").unwrap();
         cx.simulate_click(button.center(), gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
-        assert_eq!(view.read_with(cx, |root, _| root.settings.deepseek_config.active_backend.as_str().to_owned()), "commandcode");
+        assert_eq!(view.read_with(cx, |root, _| root.settings.deepseek_edit_id().to_owned()), "commandcode");
+    }
+
+    #[gpui::test]
+    fn deepseek_api_settings_keep_editing_default_and_routing_separate(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.set_worktree_test_home(home.path());
+            root
+        });
+        let (first, second) = view.update(cx, |root, _| {
+            let mut add = |name: &str, price: &str| {
+                for (command, value) in [
+                    ("deepseek.add", name),
+                    ("deepseek.setBaseUrl", "https://example.test/v1"),
+                    ("deepseek.setApiKey", "fixture-api-key"),
+                    ("deepseek.setPrice", price),
+                ] {
+                    root.activate_command(command).unwrap();
+                    root.palette.edit_query(value.into());
+                    if command == "deepseek.setApiKey" {
+                        assert!(root.palette.secret_argument());
+                        assert_eq!(root.palette.selected_item().unwrap().id, command);
+                    }
+                    root.dispatch("confirm").unwrap();
+                }
+                root.settings.deepseek_edit_id().to_owned()
+            };
+            let first = add("API A", "1, 3");
+            let second = add("API B", "2, 3");
+            assert_eq!(root.settings.deepseek_config.ordered_backends()[0], first);
+            root.dispatch(&format!("deepseek.move:up:{second}")).unwrap();
+            assert_eq!(root.settings.deepseek_config.ordered_backends()[0], second);
+            root.dispatch("deepseek.autoOrder").unwrap();
+            (first, second)
+        });
+        let config = deepseek_config::load(home.path()).unwrap();
+        assert_eq!(config.active_backend, "deepseek");
+        assert_eq!(config.ordered_backends()[0], first);
+        assert_eq!(config.backend_name(&second), "API B");
+        assert_eq!(config.backends[&second].api_key, "fixture-api-key");
     }
 
     #[gpui::test]

@@ -18,14 +18,30 @@ pub const BACKENDS: [(&str, &str); 5] = [
     ("custom", "カスタム"),
 ];
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DeepSeekBackendConfig {
+    pub name: String,
+    pub price: Option<ApiPrice>,
     pub base_url: String,
     pub api_key: String,
     pub api_key_env: String,
     pub default_model: String,
     pub models: Vec<String>,
+}
+
+/// USD per million tokens.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ApiPrice {
+    pub input: f64,
+    pub output: f64,
+}
+
+impl ApiPrice {
+    pub fn effective(self) -> Option<f64> {
+        let total = self.input + self.output;
+        (self.input >= 0.0 && self.output >= 0.0 && total.is_finite()).then_some(total)
+    }
 }
 
 impl fmt::Debug for DeepSeekBackendConfig {
@@ -37,11 +53,12 @@ impl fmt::Debug for DeepSeekBackendConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DeepSeekConfig {
     pub active_backend: String,
     pub backends: BTreeMap<String, DeepSeekBackendConfig>,
+    pub priority: Vec<String>,
 }
 
 impl Default for DeepSeekConfig {
@@ -57,6 +74,7 @@ impl Default for DeepSeekConfig {
         };
         Self {
             active_backend: "deepseek".into(),
+            priority: Vec::new(),
             backends: BTreeMap::from([
                 (
                     "deepseek".into(),
@@ -202,13 +220,54 @@ impl DeepSeekConfig {
         self.backends.get(&self.active_backend)
     }
 
-    pub fn catalog_models(&self) -> Vec<Model> {
-        let Some(backend) = self.active_backend_config() else {
-            return Vec::new();
-        };
-        let mut seen = HashSet::new();
-        std::iter::once(backend.default_model.as_str())
+    pub fn backend_name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.backends.get(id).map(|backend| backend.name.as_str())
+            .filter(|name| !name.is_empty())
+            .or_else(|| BACKENDS.iter().find_map(|(key, label)| (*key == id).then_some(*label)))
+            .unwrap_or(id)
+    }
+
+    pub fn ordered_backends(&self) -> Vec<&str> {
+        let mut ids: Vec<_> = self.backends.keys().map(String::as_str).collect();
+        ids.sort_by(|&a, &b| {
+            let rank = |id: &str| self.priority.iter().position(|candidate| candidate == id).unwrap_or(usize::MAX);
+            let price = |id: &str| self.backends[id].price.and_then(ApiPrice::effective).unwrap_or(f64::INFINITY);
+            rank(a).cmp(&rank(b)).then_with(|| price(a).total_cmp(&price(b)))
+        });
+        ids
+    }
+
+    pub fn routes_through(&self, id: &str) -> bool {
+        let backend = &self.backends[id];
+        id == self.active_backend || !backend.name.is_empty()
+            || backend.price.and_then(ApiPrice::effective).is_some()
+    }
+
+    pub fn model_on<'a>(&'a self, id: &str, model: &'a str) -> Option<&'a str> {
+        let backend = &self.backends[id];
+        if backend.models.is_empty() && backend.default_model.is_empty() {
+            return Some(model);
+        }
+        let candidates = || std::iter::once(backend.default_model.as_str())
             .chain(backend.models.iter().map(String::as_str))
+            .map(str::trim).filter(|name| !name.is_empty());
+        fn model_name(id: &str) -> &str {
+            id.rsplit('/').next().unwrap_or(id)
+        }
+        candidates().find(|&name| name == model).or_else(|| {
+            candidates().find(|name| model_name(name).eq_ignore_ascii_case(model_name(model)))
+        })
+    }
+
+    pub fn catalog_models(&self) -> Vec<Model> {
+        let mut seen = HashSet::new();
+        std::iter::once(self.active_backend.as_str())
+            .chain(self.ordered_backends().into_iter().filter(|id| {
+                *id != self.active_backend && self.routes_through(id)
+            }))
+            .filter_map(|id| self.backends.get(id))
+            .flat_map(|backend| std::iter::once(backend.default_model.as_str())
+                .chain(backend.models.iter().map(String::as_str)))
             .map(str::trim)
             .filter(|id| !id.is_empty() && seen.insert(*id))
             .enumerate()
@@ -231,19 +290,28 @@ impl DeepSeekConfig {
     }
 
     fn key_and_source(&self, home: &Path, location: &Location) -> Option<(String, ApiKeyStatus)> {
-        resolve_api_key_with(
-            &self.active_backend,
-            self.active_backend_config()?,
-            |key| std::env::var(key).ok(),
-            || {
-                let paths = ProviderPaths::resolve(home, location).ok()?;
-                let raw = fs::read(paths.opencode_data().join("auth.json")).ok()?;
-                let json: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-                let pointer = if self.active_backend == "commandcode" { "/commandcode/key" } else { "/opencode-go/key" };
-                Some(json.pointer(pointer)?.as_str()?.to_owned())
-            },
-        )
+        self.backend_key_and_source(&self.active_backend, home, location)
     }
+
+    pub fn backend_key_and_source(
+        &self, id: &str, home: &Path, location: &Location,
+    ) -> Option<(String, ApiKeyStatus)> {
+        resolve_api_key_with(id, self.backends.get(id)?, |key| std::env::var(key).ok(), || {
+            let paths = ProviderPaths::resolve(home, location).ok()?;
+            let raw = fs::read(paths.opencode_data().join("auth.json")).ok()?;
+            let json: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+            Some(json.get(id)?.get("key")?.as_str()?.to_owned())
+        })
+    }
+
+    pub fn backend_key_statuses(&self, home: &Path, location: &Location) -> BTreeMap<String, ApiKeyStatus> {
+        self.backends.keys().map(|id| {
+            let status = self.backend_key_and_source(id, home, location)
+                .map_or(ApiKeyStatus::Missing, |(_, status)| status);
+            (id.clone(), status)
+        }).collect()
+    }
+
 }
 
 pub fn resolve_api_key_with(
