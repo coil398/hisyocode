@@ -527,7 +527,8 @@ mod tests {
             assert!(root.file_view().is_none());
         });
 
-        right_click(cx, cx.debug_bounds("transcript-link").unwrap().center());
+        let link = cx.debug_bounds("transcript-link").unwrap().center();
+        right_click(cx, link);
         assert!(cx.debug_bounds("link-menu-open").is_some());
         choose(cx, "link-menu-source");
         cx.run_until_parked();
