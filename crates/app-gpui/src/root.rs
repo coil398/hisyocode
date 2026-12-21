@@ -2112,8 +2112,8 @@ impl RootView {
         // スレッドへの操作のエラーは、そのスレッドを開いている間だけ出す。
         let error_owner = (sends_prompt || thread_scoped_command(command)).then(|| self.displayed_key()).flatten();
         let result = match command {
-            "queue.sendNow" => self.queue_send_now(shown),
-            "queue.interruptAndSend" => self.queue_interrupt_and_send(),
+            "queue.sendNow" => self.queue_send_now(shown, true),
+            "queue.interruptAndSend" => self.queue_interrupt_and_send(true),
             _ => self.dispatch_inner(command),
         };
         match &result {
@@ -4288,6 +4288,24 @@ impl RootView {
             && !self.composer_secret()
     }
 
+    fn just_do_interrupts_for_permission(&self) -> bool {
+        if self.remote_selected.is_some() || self.pending_provider_switch().is_some() {
+            return false;
+        }
+        let Some((thread, SessionStatus::WaitingApproval)) = self.local_thread_state(self.list.selected_session()) else {
+            return false;
+        };
+        self.thread_provider_location().is_some_and(|(provider, _)| provider.as_str() == "codex")
+            && self.current_permission() == hisyocode_core::session::PermissionMode::FullAccess
+            && self.composer_turn_options().plan_mode != Some(true)
+            && self.conversation_supervisor().is_some_and(|supervisor| {
+                let pending = supervisor.pending_requests(&thread);
+                !pending.is_empty() && pending.iter().all(|approval| matches!(approval.kind,
+                    ApprovalKind::Command { .. } | ApprovalKind::FileChange { .. } | ApprovalKind::Permissions { .. }
+                ))
+            })
+    }
+
     fn send_just_do(&mut self) -> Result<(), String> {
         if !self.can_just_do() {
             return Err("この会話には送信できません".into());
@@ -4332,6 +4350,16 @@ impl RootView {
         }
 
         let key = self.selected_key().ok_or("この会話には送信できません")?;
+        if self.queue_send_now_item.get(&key).is_some_and(|id| {
+            self.queue_items().iter().any(|item| &item.id == id && item.text == JUST_DO_PROMPT)
+        }) {
+            return Ok(());
+        }
+        if self.just_do_interrupts_for_permission() {
+            let item = self.enqueue_queue_prompt(key, JUST_DO_PROMPT, Vec::new(), self.sidebar.now_ms)?;
+            self.queue_selected = Some(item.id);
+            return self.queue_interrupt_and_send(false);
+        }
         if self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key) || self.thread_send_pending(&key) {
             let now = self.sidebar.now_ms;
             let item = self.enqueue_queue_prompt(key, JUST_DO_PROMPT, Vec::new(), now)?;
@@ -4603,7 +4631,7 @@ impl RootView {
         let item = self.enqueue_queue_prompt(key, &text, images, now)?;
         self.composer.take_sent()?;
         self.queue_selected = Some(item.id);
-        self.queue_interrupt_and_send()
+        self.queue_interrupt_and_send(true)
     }
 
     pub(super) fn can_interrupt_and_send_composer(&self) -> bool {
@@ -5337,7 +5365,7 @@ impl RootView {
         Ok((action, Some(thread)))
     }
 
-    fn queue_send_now(&mut self, shown: Option<QueueSendAction>) -> Result<(), String> {
+    fn queue_send_now(&mut self, shown: Option<QueueSendAction>, cancel_queue_edit: bool) -> Result<(), String> {
         let _span = ui_diagnostics::span("queue.send_now");
         let selected = self.selected_queue_item()?;
         let mut plan = self.queue_send_plan(selected);
@@ -5349,7 +5377,7 @@ impl RootView {
         }
         if matches!(plan, Ok((QueueSendAction::Interrupt, _))) {
             if shown == Some(QueueSendAction::Interrupt) {
-                return self.queue_interrupt_and_send();
+                return self.queue_interrupt_and_send(cancel_queue_edit);
             }
             plan = Ok((QueueSendAction::Wait, None));
         }
@@ -5360,7 +5388,7 @@ impl RootView {
         self.queue_selected = Some(id.clone());
         let result = (|| {
             let (action, thread) = plan?;
-            if self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
+            if cancel_queue_edit && self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
                 self.cancel_queue_edit();
             }
             if self.remote_selected.is_some() {
@@ -5399,7 +5427,7 @@ impl RootView {
             }
             if action == QueueSendAction::Wait {
                 self.defer_queue_send(&id)?;
-                if self.queue_is_held() {
+                if !cancel_queue_edit || self.queue_is_held() {
                     self.queue_send_now_item.insert(key.clone(), id.clone());
                 }
                 return Ok(());
@@ -5422,23 +5450,27 @@ impl RootView {
             .is_some_and(|caps| caps.interrupt)
     }
 
-    fn queue_interrupt_and_send(&mut self) -> Result<(), String> {
+    fn queue_interrupt_and_send(&mut self, cancel_queue_edit: bool) -> Result<(), String> {
         let selected = self.selected_queue_item()?;
         let (id, key) = (selected.id.clone(), selected.thread.clone());
-        let plan = self.queue_send_plan(selected)?;
-        match plan.0 {
-            QueueSendAction::Send | QueueSendAction::Wait => return self.queue_send_now(None),
-            QueueSendAction::Steer | QueueSendAction::Interrupt => {}
+        let (action, thread) = self.queue_send_plan(selected)?;
+        if matches!(action, QueueSendAction::Send | QueueSendAction::Wait)
+            && (cancel_queue_edit || !self.desktop_services)
+        {
+            return self.queue_send_now(None, cancel_queue_edit);
         }
-        let thread = plan.1.ok_or("このスレッドはアプリから操作できません")?;
         let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
-        if !supervisor.thread_capabilities(&thread).is_some_and(|caps| caps.interrupt) {
+        if thread.as_ref().is_some_and(|thread| {
+            !supervisor.thread_capabilities(thread).is_some_and(|caps| caps.interrupt)
+        }) {
             return Err("このスレッドは中断できません".into());
         }
         let queue_id = id.clone();
         self.update_queue(move |queue| queue.send_now(&queue_id))?;
         self.queue_selected = Some(id.clone());
-        if self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) { self.cancel_queue_edit(); }
+        if cancel_queue_edit && self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
+            self.cancel_queue_edit();
+        }
         if self.desktop_services {
             self.queue_send_now_item.insert(key.clone(), id.clone());
             self.queue_interrupt_item.insert(key.clone(), id.clone());
@@ -5449,9 +5481,12 @@ impl RootView {
                 return Err(error);
             }
         } else {
+            let thread = thread.ok_or("このスレッドはアプリから操作できません")?;
             let item = self.queue_items().first().cloned().ok_or("キューに項目がありません")?;
             let delivered = force_queued_prompt(&supervisor, &thread, &item, QueueSendAction::Interrupt);
-            if matches!(delivered, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready)) && self.queue_is_held() {
+            if matches!(delivered, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready))
+                && (!cancel_queue_edit || self.queue_is_held())
+            {
                 self.queue_send_now_item.insert(key.clone(), id.clone());
             }
             let error = delivered.as_ref().err().cloned();
@@ -5476,13 +5511,12 @@ impl RootView {
         if self.child_queue_resume_pending(key) {
             return None;
         }
-        if self.queue_editing.as_ref().is_some_and(|edit| &edit.key == key) {
-            return None;
-        }
         let queue = self.queue.threads.get(key)?;
-        if queue.held {
+        let editing = self.queue_editing.as_ref().filter(|edit| &edit.key == key);
+        if queue.held || editing.is_some() {
             let item = queue.items.first()?;
             return (self.queue_send_now_item.get(key) == Some(&item.id)
+                && editing.is_none_or(|edit| edit.id != item.id)
                 && (state == ThreadState::Idle || (item.front && !item.text.starts_with('/'))))
                 .then(|| item.clone());
         }
@@ -23179,6 +23213,69 @@ mod tests {
             assert_eq!(supervisor.status(&thread), Some(SessionStatus::Running));
             assert!(root.queue.list(&key).is_empty());
         }
+    }
+
+    #[test]
+    fn just_do_restarts_codex_waiting_under_previous_permissions() {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, TurnOutcome};
+        use hisyocode_core::session::PermissionMode;
+
+        let mut script = FakeScript::new("native-codex-approval");
+        script.provider_id = Some("codex".into());
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events: vec![
+                AgentEvent::TurnStarted { turn_id: "original".into() },
+                AgentEvent::Status { status: hisyocode_core::agent::RunStatus::WaitingApproval },
+                AgentEvent::Approval { request: ApprovalRequest {
+                    id: "command".into(), turn_id: "original".into(), item_id: None,
+                    kind: ApprovalKind::Command { command: "pwd".into(), cwd: "/tmp".into() },
+                    detail: None, reason: None, diff: None,
+                } },
+            ],
+        });
+        let mut root = RootView::new();
+        root.live = LivePanel::fake(script);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let (tx, rx) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+        let thread = supervisor.start(&ProviderId("codex".into()), StartParams {
+            project: None, side_session: false, account_profile: None,
+            cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+            permission_mode: PermissionMode::Supervised, initial_prompt: None,
+            resume_native_id: None, fork_from_native_id: None, service_tier: None,
+            effort: None, location: Location::Native,
+        }).unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::Approval { .. }) {}
+        root.live.refresh();
+        let mut row = session(&thread.0, "Codex", TurnStatus::WaitingApproval);
+        row.agent = AgentKind::Codex;
+        root.list = SessionList::new(vec![row]);
+        root.list.select(0);
+        let key = root.selected_key().unwrap();
+        root.save_thread_permission(key.clone(), PermissionMode::FullAccess);
+        root.composer.set_draft("下書き");
+        let edit = root.queue.enqueue(key.clone(), "後で送る", 1).unwrap();
+        root.queue_selected = Some(edit.id.clone());
+        root.queue_edit().unwrap();
+        root.composer.set_draft("編集中の文");
+        root.desktop_services = true;
+
+        assert!(root.just_do_interrupts_for_permission());
+        root.dispatch("composer.justDo").unwrap();
+        root.dispatch("composer.justDo").unwrap();
+        refresh::wait_agent_jobs(&mut root);
+
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Interrupted, ..
+        }));
+        assert_eq!(root.composer.draft, "編集中の文");
+        assert_eq!(root.queue_editing.as_ref().unwrap().id, edit.id);
+        assert_eq!(root.queue.list(&key).len(), 2);
+        let next = root.next_queued_prompt(&key, ThreadState::Idle).unwrap();
+        assert_eq!(next.text, JUST_DO_PROMPT);
+        assert_eq!(root.thread_turn_options(&key).permission_mode, Some(PermissionMode::FullAccess));
     }
 
     #[test]

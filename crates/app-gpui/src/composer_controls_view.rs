@@ -480,11 +480,16 @@ impl RootView {
                         cx.notify();
                     })))
             })
-            .when(self.can_just_do(), |bar| bar.child(
-                crate::ui::command_icon_button(
+            .when(self.can_just_do(), |bar| {
+                let (icon, label) = if self.just_do_interrupts_for_permission() {
+                    (Icon::RefreshCw, "中断して確認なしで進めさせる")
+                } else {
+                    (Icon::Send, "確認なしで進めさせる")
+                };
+                bar.child(crate::ui::command_icon_button(
                     "composer-just-do",
-                    Icon::Send,
-                    self.label("確認なしで進めさせる"),
+                    icon,
+                    self.label(label),
                     "composer.justDo",
                     ButtonVariant::Ghost,
                     false,
@@ -496,8 +501,8 @@ impl RootView {
                     let _ = root.dispatch("composer.justDo");
                     root.ensure_focus(cx).focus(window);
                     cx.notify();
-                })),
-            ))
+                })))
+            })
             .child(self.render_composer_send(ready, pending && !has_prompt, theme, cx))
     }
 
