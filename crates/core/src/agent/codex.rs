@@ -223,7 +223,13 @@ impl Live for CodexLive {
         let mut params = json!({"threadId": thread, "detail": "toolsAndAuthOnly"});
         let mut rows = Vec::new();
         loop {
-            let response = self.rpc.request("mcpServerStatus/list", params.clone(), THREAD_TIMEOUT).map_err(map_rpc)?;
+            let response = self.rpc.request("mcpServerStatus/list", params.clone(), THREAD_TIMEOUT)
+                .map_err(|error| match error {
+                    RpcError::Timeout => AgentError::Io {
+                        message: format!("Codex から {} 秒以内に応答がありませんでした", THREAD_TIMEOUT.as_secs()),
+                    },
+                    other => map_rpc(other),
+                })?;
             let (page, cursor) = parse_mcp_status_page(&response)?;
             rows.extend(page);
             let Some(cursor) = cursor else { return Ok(rows) };

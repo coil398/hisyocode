@@ -44,9 +44,7 @@ pub(super) struct McpPanel {
     source: Option<McpSource>,
     generation: u64,
     rows: Option<Result<Vec<SessionServer>, String>>,
-    runtime: Vec<McpServerStatus>,
-    runtime_confirmed: bool,
-    status_error: bool,
+    runtime: Option<Result<Vec<McpServerStatus>, String>>,
     cli: Option<Result<Vec<hisyocode_core::provider_status::CliMcpServer>, String>>,
     reconnecting: Option<(String, McpAction)>,
     error: Option<String>,
@@ -142,8 +140,7 @@ impl RootView {
     ) {
         self.right_panel.mcp.source = self.mcp_source();
         self.right_panel.mcp.generation = self.right_panel.mcp.generation.wrapping_add(1);
-        self.right_panel.mcp.runtime = runtime;
-        self.right_panel.mcp.runtime_confirmed = true;
+        self.right_panel.mcp.runtime = Some(Ok(runtime));
         self.right_panel.mcp.rows = Some(Ok(rows));
     }
 
@@ -161,22 +158,8 @@ impl RootView {
             return;
         }
         let state = &mut self.right_panel.mcp;
-        let changed = match result {
-            Ok(runtime) => {
-                let changed = state.runtime != runtime || !state.runtime_confirmed || state.status_error;
-                state.runtime = runtime;
-                state.runtime_confirmed = true;
-                state.status_error = false;
-                changed
-            }
-            Err(_) => {
-                let changed = state.runtime_confirmed || !state.status_error;
-                state.runtime_confirmed = false;
-                state.status_error = true;
-                changed
-            }
-        };
-        if changed {
+        if state.runtime.as_ref() != Some(&result) {
+            state.runtime = Some(result);
             self.notify_right_panel(cx);
         }
     }
@@ -276,15 +259,7 @@ impl RootView {
                 let state = &mut root.right_panel.mcp;
                 state.rows = rows;
                 state.cli = cli;
-                if let Some(runtime) = runtime {
-                    match runtime {
-                        Ok(runtime) => {
-                            state.runtime = runtime;
-                            state.runtime_confirmed = true;
-                        }
-                        Err(_) => state.status_error = true,
-                    }
-                }
+                state.runtime = runtime;
                 root.notify_right_panel(cx);
             });
             let Some(thread) = local_live else { return };
@@ -433,9 +408,15 @@ impl RootView {
                         root.notify_right_panel(cx);
                     }))));
         }
-        if state.status_error {
-            body = body.child(ui::error_banner_shell(theme).child("MCP の接続状態を読み込めませんでした"));
-        }
+        let runtime = match &state.runtime {
+            Some(Ok(servers)) => servers.as_slice(),
+            Some(Err(error)) => {
+                body = body.child(ui::error_banner_shell(theme)
+                    .child(format!("MCP の接続状態を読み込めませんでした（{error}）")));
+                &[]
+            }
+            None => &[],
+        };
         if let Some(error) = &state.error {
             body = body.child(ui::error_banner_shell(theme).child(error.clone()));
         }
@@ -446,7 +427,7 @@ impl RootView {
                 &[]
             }
         };
-        let mut remaining: Vec<_> = if state.runtime_confirmed { state.runtime.iter().collect() } else { Vec::new() };
+        let mut remaining: Vec<_> = runtime.iter().collect();
         let mut display = Vec::new();
         for row in configured {
             let name = row.server.display_name(provider);
@@ -593,16 +574,14 @@ mod tests {
         });
         view.update(cx, |root, cx| {
             root.apply_live_mcp_status(&first_source, first_generation, Err("temporary".into()), cx);
-            assert!(!root.right_panel.mcp.runtime_confirmed);
-            assert!(root.right_panel.mcp.status_error);
+            assert_eq!(root.right_panel.mcp.runtime, Some(Err("temporary".into())));
             root.apply_live_mcp_status(
                 &first_source,
                 first_generation,
                 Ok(runtime(McpConnection::Connected)),
                 cx,
             );
-            assert_eq!(connection_label(root.right_panel.mcp.runtime[0].connection.unwrap()), "接続しました");
-            assert!(!root.right_panel.mcp.status_error);
+            assert_eq!(root.right_panel.mcp.runtime, Some(Ok(runtime(McpConnection::Connected))));
         });
 
         view.update(cx, |root, cx| {
@@ -615,7 +594,7 @@ mod tests {
                 Ok(runtime(McpConnection::Connected)),
                 cx,
             );
-            assert_eq!(root.right_panel.mcp.runtime[0].connection, Some(McpConnection::NeedsAuth));
+            assert_eq!(root.right_panel.mcp.runtime, Some(Ok(runtime(McpConnection::NeedsAuth))));
         });
     }
 }
