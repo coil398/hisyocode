@@ -568,7 +568,7 @@ impl Worker {
         let mut legacy_route = None;
         for id in cfg.ordered_backends() {
             let active = id == cfg.active_backend;
-            if !cfg.routes_through(id) || self.base_url_override.is_some() && !active {
+            if !active && (!cfg.routing_enabled || self.base_url_override.is_some() || !cfg.routes_through(id)) {
                 continue;
             }
             let Some((key, _)) = cfg.backend_key_and_source(id, &self.home, &self.location) else { continue };
@@ -596,7 +596,11 @@ impl Worker {
         if routes.is_empty() {
             return Err(config_error);
         }
-        crate::dlog::kv("deepseek-routing", &[("turn", &turn.id), ("candidates", &routes.len().to_string())]);
+        crate::dlog::kv("deepseek-routing", &[
+            ("turn", &turn.id),
+            ("mode", if cfg.routing_enabled { "routing" } else { "single" }),
+            ("candidates", &routes.len().to_string()),
+        ]);
         let mut route_index = 0;
         let client = client::http_client()?;
         let tools = tools::definitions();
@@ -1138,7 +1142,13 @@ mod tests {
         let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
         let offline_url = format!("http://{}/v1", unavailable.local_addr().unwrap());
         drop(unavailable);
-        let (last, last_requests, last_http) = server(vec![Reply::text("finished")]);
+        let (last, last_requests, last_http) = server(vec![
+            Reply {
+                status: "429 Too Many Requests",
+                ..Reply::json(json!({"error":{"message":"single endpoint limit"}}))
+            },
+            Reply::text("finished"),
+        ]);
         let (_, params) = setup(home.path(), last.clone(), PermissionMode::Supervised);
         let mut cfg = deepseek_config::load(home.path()).unwrap();
         cfg.backends.get_mut("deepseek").unwrap().base_url = last;
@@ -1151,9 +1161,22 @@ mod tests {
                 ..Default::default()
             });
         }
+        cfg.routing_enabled = false;
         deepseek_config::save(home.path(), &cfg).unwrap();
         let adapter = DeepSeekAdapter { home: home.path().to_owned(), base_url_override: None };
         let (live, events) = start(&adapter, params);
+        live.send("single").unwrap();
+        let single_events = turn_events(&events);
+        assert!(single_events.iter().any(|event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Failed { .. }, ..
+        })));
+        assert!(!single_events.iter().any(|event| matches!(event, AgentEvent::GuardianWarning { .. })));
+        assert!(matches!(first_requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let request = last_requests.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(request["messages"].as_array().unwrap().last().unwrap()["content"], "single");
+
+        cfg.routing_enabled = true;
+        deepseek_config::save(home.path(), &cfg).unwrap();
         live.send("hello").unwrap();
         let events = turn_events(&events);
         assert_completed(&events);

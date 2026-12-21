@@ -4067,21 +4067,30 @@ fn deepseek_settings(root: &RootView, cx: &mut Context<RootView>, theme: Theme) 
     let cfg = &root.settings.deepseek_config;
     let edit = root.settings.deepseek_edit_id();
     let order = cfg.ordered_backends();
-    let mut list = div().w_full().flex().flex_col().gap_1().child(setting_row(
-        "API の優先順位",
-        if cfg.priority.is_empty() { "料金順（入力＋出力）" } else { "手動順" },
-        div().flex().flex_wrap().justify_end().gap_1()
-            .when(!cfg.priority.is_empty(), |row| row.child(
-                crate::root::command_button(cx, "deepseek.autoOrder", "料金順に戻す", theme)))
-            .child(crate::root::command_button(cx, "deepseek.add", "API を追加", theme)),
-        theme,
-    ));
+    let mode = if cfg.routing_enabled {
+        "ルーティングモード".to_owned()
+    } else {
+        format!("単一モード · {}", cfg.backend_name(&cfg.active_backend))
+    };
+    let mut list = div().w_full().flex().flex_col().gap_1()
+        .child(setting_row("API ルーティング", &mode,
+            toggle(cx, "deepseek.toggleRouting", "API ルーティング", cfg.routing_enabled, theme, "deepseek.toggleRouting"),
+            theme))
+        .child(setting_row(
+            if cfg.routing_enabled { "API の優先順位" } else { "API 接続先" },
+            if !cfg.routing_enabled { "" } else if cfg.priority.is_empty() { "料金順（入力＋出力）" } else { "手動順" },
+            div().flex().flex_wrap().justify_end().gap_1()
+                .when(cfg.routing_enabled && !cfg.priority.is_empty(), |row| row.child(
+                    crate::root::command_button(cx, "deepseek.autoOrder", "料金順に戻す", theme)))
+                .child(crate::root::command_button(cx, "deepseek.add", "API を追加", theme)),
+            theme,
+        ));
     let candidates: Vec<_> = order.iter().copied().filter(|id| cfg.routes_through(id)).collect();
     // 候補の下に、まだ料金を設定していないプリセットを表示する。
     for id in candidates.iter().copied().chain(order.into_iter().filter(|id| !cfg.routes_through(id))) {
         let backend = &cfg.backends[id];
         let selected = id == edit;
-        let rank = candidates.iter().position(|&candidate| candidate == id);
+        let rank = cfg.routing_enabled.then(|| candidates.iter().position(|&candidate| candidate == id)).flatten();
         let key_status = match root.settings.deepseek_key_status.get(id) {
             Some(ApiKeyStatus::Configured) => "キー設定済み".to_owned(),
             Some(ApiKeyStatus::Environment(name)) => format!("環境変数（{name}）"),
@@ -4093,7 +4102,9 @@ fn deepseek_settings(root: &RootView, cx: &mut Context<RootView>, theme: Theme) 
         });
         let description = match rank {
             Some(rank) => format!("優先 {} · {price} · {key_status}", rank + 1),
-            None => format!("候補外 · {key_status}"),
+            None if cfg.routing_enabled => format!("候補外 · {key_status}"),
+            None if id == cfg.active_backend => format!("使用中 · {key_status}"),
+            None => key_status,
         };
         let mut controls = div().flex().flex_wrap().justify_end().gap_1();
         if let Some(rank) = rank {
@@ -4138,10 +4149,12 @@ fn deepseek_settings(root: &RootView, cx: &mut Context<RootView>, theme: Theme) 
         .when(!backend.api_key.trim().is_empty(), |row| row.child(
             crate::root::command_button(cx, "deepseek.clearApiKey", "削除", theme)));
     list.child(setting_row(cfg.backend_name(edit).to_owned(),
-            if edit == cfg.active_backend { "既定のモデルの接続先" } else { "" },
+            if edit == cfg.active_backend && !cfg.routing_enabled { "単一モードの接続先" }
+            else if edit == cfg.active_backend { "既定のモデルの接続先" } else { "" },
             div().flex().flex_wrap().justify_end().gap_1()
                 .when(edit != cfg.active_backend, |row| row.child(
-                    crate::root::command_button(cx, "deepseek.useDefault", "既定に設定", theme)))
+                    crate::root::command_button(cx, "deepseek.useDefault",
+                        if cfg.routing_enabled { "既定に設定" } else { "この API を使う" }, theme)))
                 .when(!deepseek_config::BACKENDS.iter().any(|(id, _)| *id == edit), |row| row.child(
                     crate::root::command_button(cx, "deepseek.remove", "接続先を削除", theme))),
             theme))
@@ -4625,6 +4638,12 @@ mod tests {
             assert_eq!(root.settings.deepseek_config.ordered_backends()[0], first);
             root.dispatch(&format!("deepseek.move:up:{second}")).unwrap();
             assert_eq!(root.settings.deepseek_config.ordered_backends()[0], second);
+            root.dispatch("deepseek.toggleRouting").unwrap();
+            let saved = deepseek_config::load(home.path()).unwrap();
+            assert!(!saved.routing_enabled);
+            assert_eq!(saved.priority[0], second);
+            root.dispatch("deepseek.toggleRouting").unwrap();
+            assert!(root.settings.deepseek_config.routing_enabled);
             root.dispatch("deepseek.autoOrder").unwrap();
             (first, second)
         });

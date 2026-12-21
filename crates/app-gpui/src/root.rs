@@ -2681,6 +2681,10 @@ impl RootView {
             "deepseek.add" => self.add_deepseek_backend(),
             "deepseek.remove" => self.remove_deepseek_backend(),
             "deepseek.setPrice" => self.set_deepseek_price(),
+            "deepseek.toggleRouting" => self.update_deepseek_config(|config| {
+                config.routing_enabled = !config.routing_enabled;
+                Ok(())
+            }),
             "deepseek.autoOrder" => self.update_deepseek_config(|config| {
                 config.priority.clear();
                 Ok(())
