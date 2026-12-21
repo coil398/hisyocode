@@ -120,6 +120,7 @@ impl Page {
                         Row("side.toggleCarryOver", "スレッドを切り替えてもサイドセッションを引き継ぐ", "オフならスレッドごとに別のサイドセッションになる"),
                         Row("voice-input", "音声入力", ""),
                         Row("features.toggleSuggest", "次に送る文を提案", ""),
+                        Row("features.toggleNextSentence", "次文予測", "Claude Code と Codex の返答後に、会話から次の一文を提案する"),
                     ],
                 ),
                 Group::Settings(
@@ -375,6 +376,7 @@ impl Row {
             "features.toggleAutoTitle" => Some("title"),
             "features.toggleAutoPrLink" => Some("pr"),
             "features.toggleSuggest" => Some("suggest"),
+            "features.toggleNextSentence" => Some("prediction"),
             "features.toggleAutoSettle" => Some("settle"),
             "features.toggleAutoCompact" => Some("compact"),
             "features.toggleAutoArchive" => Some("archive"),

@@ -5327,6 +5327,7 @@ mod tests {
                     "side.toggleCarryOver",
                     "voice-input",
                     "features.toggleSuggest",
+                    "features.toggleNextSentence",
                     "features.toggleAutoTitle",
                     "titles.setInstructions",
                     "features.toggleWorking",

@@ -39,6 +39,8 @@ pub struct LayerPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggest_prompts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predict_next_sentence: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_settle: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact: Option<bool>,
@@ -53,6 +55,7 @@ impl From<&Features> for LayerPatch {
             auto_title: Some(features.auto_title),
             auto_pr_link: Some(features.auto_pr_link),
             suggest_prompts: Some(features.suggest_prompts),
+            predict_next_sentence: Some(features.predict_next_sentence),
             auto_settle: Some(features.auto_settle),
             auto_compact: Some(features.auto_compact),
             auto_archive: Some(features.auto_archive),
@@ -67,6 +70,7 @@ impl LayerPatch {
             "title" | "auto_title" => self.auto_title,
             "pr" | "auto_pr_link" => self.auto_pr_link,
             "suggest" | "suggest_prompts" => self.suggest_prompts,
+            "prediction" | "predict_next_sentence" => self.predict_next_sentence,
             "settle" | "auto_settle" => self.auto_settle,
             "compact" | "auto_compact" => self.auto_compact,
             "archive" | "auto_archive" => self.auto_archive,
@@ -80,6 +84,7 @@ impl LayerPatch {
             "title" | "auto_title" => self.auto_title = value,
             "pr" | "auto_pr_link" => self.auto_pr_link = value,
             "suggest" | "suggest_prompts" => self.suggest_prompts = value,
+            "prediction" | "predict_next_sentence" => self.predict_next_sentence = value,
             "settle" | "auto_settle" => self.auto_settle = value,
             "compact" | "auto_compact" => self.auto_compact = value,
             "archive" | "auto_archive" => self.auto_archive = value,
@@ -93,6 +98,7 @@ impl LayerPatch {
             && self.auto_title.is_none()
             && self.auto_pr_link.is_none()
             && self.suggest_prompts.is_none()
+            && self.predict_next_sentence.is_none()
             && self.auto_settle.is_none()
             && self.auto_compact.is_none()
             && self.auto_archive.is_none()
@@ -132,6 +138,7 @@ pub struct Resolved {
     pub auto_title: ResolvedFlag,
     pub auto_pr_link: ResolvedFlag,
     pub suggest_prompts: ResolvedFlag,
+    pub predict_next_sentence: ResolvedFlag,
     pub auto_settle: ResolvedFlag,
     pub auto_compact: ResolvedFlag,
     pub auto_archive: ResolvedFlag,
@@ -143,6 +150,7 @@ impl Resolved {
         features.auto_title = self.auto_title.value;
         features.auto_pr_link = self.auto_pr_link.value;
         features.suggest_prompts = self.suggest_prompts.value;
+        features.predict_next_sentence = self.predict_next_sentence.value;
         features.auto_settle = self.auto_settle.value;
         features.auto_compact = self.auto_compact.value;
         features.auto_archive = self.auto_archive.value;
@@ -154,6 +162,7 @@ impl Resolved {
             "title" | "auto_title" => Some(&self.auto_title),
             "pr" | "auto_pr_link" => Some(&self.auto_pr_link),
             "suggest" | "suggest_prompts" => Some(&self.suggest_prompts),
+            "prediction" | "predict_next_sentence" => Some(&self.predict_next_sentence),
             "settle" | "auto_settle" => Some(&self.auto_settle),
             "compact" | "auto_compact" => Some(&self.auto_compact),
             "archive" | "auto_archive" => Some(&self.auto_archive),
@@ -200,6 +209,7 @@ fn user_patch(home: &Path) -> LayerPatch {
             auto_title: feat.get("autoTitle").and_then(|item| item.as_bool()),
             auto_pr_link: feat.get("autoPrLink").and_then(|item| item.as_bool()),
             suggest_prompts: feat.get("suggestPrompts").and_then(|item| item.as_bool()),
+            predict_next_sentence: feat.get("predictNextSentence").and_then(|item| item.as_bool()),
             auto_settle: feat.get("autoSettle").and_then(|item| item.as_bool()),
             auto_compact: feat.get("autoCompact").and_then(|item| item.as_bool()),
             auto_archive: feat.get("autoArchive").and_then(|item| item.as_bool()),
@@ -235,6 +245,10 @@ fn env_var_patch() -> LayerPatch {
             .ok()
             .as_deref()
             .and_then(parse_bool),
+        predict_next_sentence: std::env::var("HISYOCODE_PREDICT_NEXT_SENTENCE")
+            .ok()
+            .as_deref()
+            .and_then(parse_bool),
         auto_compact: std::env::var("HISYOCODE_AUTO_COMPACT")
             .ok()
             .as_deref()
@@ -256,6 +270,7 @@ fn merge_env(file: LayerPatch, vars: LayerPatch) -> LayerPatch {
         auto_title: vars.auto_title.or(file.auto_title),
         auto_pr_link: vars.auto_pr_link.or(file.auto_pr_link),
         suggest_prompts: vars.suggest_prompts.or(file.suggest_prompts),
+        predict_next_sentence: vars.predict_next_sentence.or(file.predict_next_sentence),
         auto_settle: vars.auto_settle.or(file.auto_settle),
         auto_compact: vars.auto_compact.or(file.auto_compact),
         auto_archive: vars.auto_archive.or(file.auto_archive),
@@ -316,6 +331,12 @@ pub fn resolve_in(home: &Path, cwd: Option<&Path>) -> Resolved {
             env.suggest_prompts,
             project.suggest_prompts,
         ),
+        predict_next_sentence: resolve_key(
+            defaults.predict_next_sentence,
+            user.predict_next_sentence,
+            env.predict_next_sentence,
+            project.predict_next_sentence,
+        ),
         auto_settle: resolve_key(
             defaults.auto_settle,
             user.auto_settle,
@@ -355,6 +376,7 @@ pub fn write_layer(
                 "title" | "auto_title" => features.auto_title = value.unwrap_or(true),
                 "pr" | "auto_pr_link" => features.auto_pr_link = value.unwrap_or(false),
                 "suggest" | "suggest_prompts" => features.suggest_prompts = value.unwrap_or(false),
+                "prediction" | "predict_next_sentence" => features.predict_next_sentence = value.unwrap_or(true),
                 "settle" | "auto_settle" => features.auto_settle = value.unwrap_or(true),
                 "compact" | "auto_compact" => features.auto_compact = value.unwrap_or(false),
                 "archive" | "auto_archive" => features.auto_archive = value.unwrap_or(false),
@@ -445,6 +467,7 @@ mod tests {
             "HISYOCODE_AUTO_WORKTREE",
             "HISYOCODE_AUTO_PR_LINK",
             "HISYOCODE_SUGGEST_PROMPTS",
+            "HISYOCODE_PREDICT_NEXT_SENTENCE",
             "HISYOCODE_AUTO_SETTLE",
             "HISYOCODE_AUTO_COMPACT",
         ] {

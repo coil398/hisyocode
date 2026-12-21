@@ -419,6 +419,8 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "Shift+Enter で送信" => "Send with Shift+Enter",
         "音声入力" => "Voice input",
         "次に送る文を提案" => "Suggest the next message",
+        "次文予測" => "Predict the next message",
+        "Claude Code と Codex の返答後に、会話から次の一文を提案する" => "Suggest a follow-up from the conversation after Claude Code and Codex replies",
         "タイトルを自動で付ける" => "Generate titles automatically",
         "タイトルの付け方" => "Title instructions",
         "作業内容を一覧に出す" => "Show activity in the thread list",

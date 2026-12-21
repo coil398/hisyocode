@@ -44,6 +44,8 @@ use crate::theme::{Theme, ThemePreset};
 use crate::ui::{icon, icon_button, ButtonVariant, Icon};
 use hisyocode_core::ui_prefs::{TextSize, TranscriptDetail};
 
+#[path = "next_sentence.rs"]
+mod next_sentence;
 #[path = "pending_prompt.rs"]
 mod pending_prompt;
 pub(crate) use pending_prompt::PendingPrompt;
@@ -967,6 +969,7 @@ pub struct RootView {
     pub last_prune: Option<u32>,
     pub last_service: Option<hisyocode_core::resident::Status>,
     pub suggestions: Vec<String>,
+    next_sentence: next_sentence::Prediction,
     pub expanded_tools: BTreeSet<(u32, usize)>,
     work_logs: BTreeMap<ThreadKey, session_list::WorkLogs>,
     expanded_reasoning: BTreeSet<(u32, usize, bool)>,
@@ -1524,6 +1527,7 @@ impl RootView {
             last_prune: None,
             last_service: None,
             suggestions: Vec::new(),
+            next_sentence: next_sentence::Prediction::default(),
             expanded_tools: BTreeSet::new(),
             work_logs: BTreeMap::new(),
             expanded_reasoning: BTreeSet::new(),
@@ -1930,6 +1934,19 @@ impl RootView {
         if normalized == "escape" && self.input_target() == Some(InputField::Composer) && self.queue_editing.is_some() {
             self.cancel_queue_edit();
             return Ok(());
+        }
+        if normalized == "tab" && self.slash_keys_active() && !self.is_composing()
+            && self.accept_next_sentence()
+        {
+            return Ok(());
+        }
+        if normalized == "escape" && matches!(self.focus, Focus::List | Focus::Composer)
+            && !self.settings.open && !self.palette.open && !self.usage_page.open
+            && self.pending_confirm.is_none() && !self.is_composing()
+        {
+            let visible = self.next_sentence_text().is_some();
+            self.dismiss_next_sentence();
+            if visible { return Ok(()); }
         }
         if normalized == "enter" && self.slash_keys_active() && self.slash_highlight == 0
             && !self.fill.prefs.shift_enter_sends && self.app_slash_route().is_some()
@@ -2561,6 +2578,7 @@ impl RootView {
             "features.toggleAutoTitle" => self.toggle_feature("title"),
             "features.toggleAutoPrLink" => self.toggle_feature("pr"),
             "features.toggleSuggest" => self.toggle_feature("suggest"),
+            "features.toggleNextSentence" => self.toggle_feature("prediction"),
             "features.toggleAutoSettle" => self.toggle_feature("settle"),
             "features.toggleAutoCompact" => self.toggle_feature("compact"),
             "features.setCompactThreshold" => self.set_compact_threshold(),
@@ -4325,6 +4343,7 @@ impl RootView {
     }
 
     fn send_composer_prompt(&mut self, independent: bool) -> Result<(), String> {
+        self.dismiss_next_sentence();
         if self.composer_secret() && self.composer_has_prompt() {
             return self.answer_user_input();
         }
@@ -13037,8 +13056,10 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let slash = self.render_slash(viewport_height * 0.5, window, cx);
-        let suggestions = (!self.new_thread.open && !self.displaying_hermes())
-            .then(|| self.render_suggestions(cx)).flatten();
+        let suggestions = self.render_next_sentence(cx).or_else(|| {
+            (!self.new_thread.open && !self.displaying_hermes())
+                .then(|| self.render_suggestions(cx)).flatten()
+        });
         if slash.is_none() && suggestions.is_none() {
             return None;
         }
@@ -13550,6 +13571,7 @@ impl Render for RootView {
         self.sync_thread_draft();
         self.sync_plan_panel();
         self.restore_failed_send_draft();
+        self.refresh_next_sentence(cx);
         self.log_first_list_paint(window);
         self.drive_app_update(cx);
         self.drive_terminal_history(cx);
