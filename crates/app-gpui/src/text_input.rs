@@ -1180,6 +1180,7 @@ pub(crate) struct TextInput {
     /// 秘密の値を聞かれている間、送信欄を伏せ字で出す。描画のたびに root が決める。
     pub(super) composer_secret: std::cell::Cell<bool>,
     child_answer_secret: std::cell::Cell<bool>,
+    palette_secret: std::cell::Cell<bool>,
 }
 
 impl TextInput {
@@ -1187,6 +1188,7 @@ impl TextInput {
         field_display_text(field, text, match field {
             InputField::Composer => self.composer_secret.get(),
             InputField::ChildApprovalAnswer => self.child_answer_secret.get(),
+            InputField::Palette => self.palette_secret.get(),
             _ => false,
         })
     }
@@ -1227,6 +1229,13 @@ pub(crate) fn input_field(
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
     input_field_with_id(input, field, None, None, committed, hint, false, false, cx)
+}
+
+pub(crate) fn palette_input_field(
+    input: &TextInput, draft: &str, hint: &str, secret: bool, cx: &mut Context<RootView>,
+) -> Stateful<Div> {
+    input.palette_secret.set(secret);
+    input_field_with_id(input, InputField::Palette, None, None, draft, hint, false, secret, cx)
 }
 
 pub(super) fn child_answer_field(
@@ -1959,7 +1968,7 @@ impl RootView {
             let (text, selection, marked) = self.current_input(field);
             (Some(utf16_range(text, selection.range())), marked.map(|range| utf16_range(text, range)))
         });
-        if target.is_some_and(private_settings_field) { return; }
+        if target.is_some_and(|field| self.private_input(field)) { return; }
         let (classes, symbols) = ime_text_profile(inserted);
         let target = format!("{target:?}");
         let range = format!("{range:?}");
@@ -2148,8 +2157,12 @@ impl RootView {
         (field, filter)
     }
 
+    fn private_input(&self, field: InputField) -> bool {
+        private_settings_field(field) || (field == InputField::Palette && self.palette.secret_argument())
+    }
+
     fn record_text_history(&mut self, field: InputField, old_text: String, old_caret: usize, new_text: &str) {
-        if field == InputField::Terminal || private_settings_field(field) || old_text == new_text
+        if field == InputField::Terminal || self.private_input(field) || old_text == new_text
             || (field == InputField::Composer && self.composer_secret())
             || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
             || field == InputField::Automation(super::automation_ui::Field::Secret)
@@ -2171,7 +2184,7 @@ impl RootView {
     }
 
     pub(super) fn apply_text_history(&mut self, field: InputField, redo: bool) -> bool {
-        if field == InputField::Terminal || private_settings_field(field) || !self.input_editable(field) {
+        if field == InputField::Terminal || self.private_input(field) || !self.input_editable(field) {
             return false;
         }
         let key = self.history_key(field);
@@ -2899,7 +2912,7 @@ impl RootView {
         match action {
             EditMenuAction::SelectAll => self.set_input_selection(field, Selection::all(self.committed_input(field)), None),
             EditMenuAction::Copy | EditMenuAction::Cut => {
-                if private_settings_field(field) || (field == InputField::Composer && self.composer_secret())
+                if self.private_input(field) || (field == InputField::Composer && self.composer_secret())
                     || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
                     || field == InputField::Automation(super::automation_ui::Field::Secret)
                 {
@@ -2982,7 +2995,7 @@ impl EntityInputHandler for RootView {
         let (text, _, _) = self.current_input(field);
         let bytes = byte_range(text, range);
         *actual = Some(utf16_range(text, bytes.clone()));
-        if private_settings_field(field) {
+        if self.private_input(field) {
             return Some("*".repeat(text[bytes].encode_utf16().count()));
         }
         Some(text[bytes].to_owned())

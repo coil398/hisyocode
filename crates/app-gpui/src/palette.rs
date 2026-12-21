@@ -10,7 +10,7 @@ use hisyocode_core::session::Session;
 use hisyocode_core::threads::{MetaStore, ThreadKey};
 
 use crate::session_list::{self, display_title, RowStatus};
-use crate::root::{InputField, QueueSendAction, RootView, TextInput, input_field};
+use crate::root::{QueueSendAction, RootView, TextInput, palette_input_field};
 use crate::theme::{CONTROL_H, CONTROL_SM_H, SP_1, SP_2, SP_3, TEXT_XS, Theme};
 use crate::ui::{self, Icon};
 
@@ -114,7 +114,10 @@ impl Palette {
         } else {
             commands().iter().find(|(command, _)| *command == id).map_or(id, |(_, label)| *label)
         };
-        Some(command_item(id, label, "接続", format!("{id}:{}", self.query.trim())))
+        let item_id = if self.secret_argument() { id.to_owned() } else {
+            format!("{id}:{}", self.query.trim())
+        };
+        Some(command_item(id, label, "接続", item_id))
     }
 
     pub(crate) fn apply(&mut self, generation: u64, items: Vec<PaletteItem>) -> bool {
@@ -142,6 +145,10 @@ impl Palette {
 
     pub fn selected_item(&self) -> Option<&PaletteItem> {
         self.items.get(self.selected)
+    }
+
+    pub(crate) fn secret_argument(&self) -> bool {
+        self.argument.is_some_and(|(command, _)| command == "deepseek.setApiKey")
     }
 
     pub(crate) fn element(
@@ -218,11 +225,11 @@ impl Palette {
                 .when(self.argument.is_none(), |query| {
                     query.child(ui::icon(Icon::Search, crate::theme::SP_4, theme.fg[1]).flex_shrink_0())
                 })
-                .child(input_field(input, InputField::Palette, &self.query,
+                .child(palette_input_field(input, &self.query,
                     self.argument_hint.as_deref().unwrap_or_else(|| self.argument.map_or(
                         ui_label(lang, if self.threads_only { "スレッドを検索" } else { "コマンドやスレッドを検索" }),
                         |(_, hint)| ui_label(lang, hint),
-                    )), cx))
+                    )), self.secret_argument(), cx))
                 .when(!self.query.is_empty(), |query| query.child(
                     crate::ui::icon_close_button("palette-query-clear", ui_label(lang, "検索をクリア"), theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
@@ -592,6 +599,8 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "thread.addToChat" => Some(("thread.addToChat", "スレッド ID を入力")),
         "thread.pickFanout" => Some(("thread.pickFanout", "送り先を空白かカンマで区切って入力（例 claude:opus, codex）")),
         "models.setPrice" => Some(("models.setPrice", "モデル ID、入力価格、出力価格を空白で区切って入力")),
+        "deepseek.add" => Some(("deepseek.add", "接続先の名前を入力")),
+        "deepseek.setPrice" => Some(("deepseek.setPrice", "入力と出力の単価を入力（例 0.25, 0.80。空欄で解除）")),
         "deepseek.setBaseUrl" => Some(("deepseek.setBaseUrl", "接続先 URL を入力")),
         "deepseek.setModels" => Some(("deepseek.setModels", "モデル ID をカンマか空白で区切って入力")),
         "deepseek.setApiKey" => Some(("deepseek.setApiKey", "API キーを入力（空欄で削除）")),
