@@ -3112,9 +3112,6 @@ impl EntityInputHandler for RootView {
             }
             return;
         }
-        if field == InputField::Composer && self.dismiss_next_sentence() {
-            cx.notify();
-        }
         if self.composition_for(Some(field)).is_none() {
             self.text_input.composition_ended = None;
             if self.text_input.composition.is_some() {

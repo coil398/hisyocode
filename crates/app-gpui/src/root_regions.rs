@@ -350,9 +350,6 @@ impl RootView {
     }
 
     pub(super) fn notify_text_input(&self, field: Option<InputField>, cx: &mut Context<Self>) {
-        if field == Some(InputField::Composer) && self.has_next_sentence_candidate() {
-            cx.notify();
-        }
         let view = self.input_view_id(field, cx);
         App::notify(cx, view);
     }

@@ -59,8 +59,6 @@ pub struct Features {
     /// 既定オフ。直前の疑問から次の入力候補を出す。
     #[serde(default)]
     pub suggest_prompts: bool,
-    #[serde(default = "on")]
-    pub predict_next_sentence: bool,
     /// 既定オン。7日などの自動完了。オフで Never。
     #[serde(default = "on")]
     pub auto_settle: bool,
@@ -163,7 +161,6 @@ mod tests {
         assert!(f.auto_title);
         assert!(!f.auto_pr_link);
         assert!(!f.suggest_prompts);
-        assert!(f.predict_next_sentence);
         assert!(f.auto_settle);
         assert!(!f.auto_compact);
         assert_eq!(f.auto_compact_threshold, 80);
@@ -268,7 +265,6 @@ impl Default for Features {
             auto_title: true,
             auto_pr_link: false,
             suggest_prompts: false,
-            predict_next_sentence: true,
             auto_settle: true,
             auto_compact: false,
             auto_compact_threshold: 80,
