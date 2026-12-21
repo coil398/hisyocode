@@ -4781,6 +4781,61 @@ mod queue_tests {
         expect_prompt(&events);
     }
 
+    #[test]
+    fn antigravity_composer_send_now_bypasses_cache_compaction() {
+        for initial_mode in ["now", "queue"] {
+            let mut row = super::super::test_session(THREAD, "cache compaction", TurnStatus::Completed);
+            row.agent = AgentKind::Other("agy".into());
+            row.context = Some(hisyocode_core::session::ContextWindow {
+                used: 250_000, max: Some(400_000), auto_compact_threshold: None,
+            });
+            row.turns[0].completed_at = Some(1);
+            row.turns[0].usage = Some(Default::default());
+            let mut script = FakeScript::new("native-agy");
+            script.provider_id = Some("agy".into());
+            script.rules.push(FakeRule {
+                text: "/compact".into(),
+                events: vec![AgentEvent::TurnStarted { turn_id: "compact".into() }],
+            });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.live = LivePanel::fake(script);
+            root.list.select(0);
+            root.desktop_services = true;
+            root.fill.prefs.cache_compact.antigravity_enabled = true;
+            let key = root.selected_key().unwrap();
+            root.queue.enqueue(key.clone(), "existing queue item", 1).unwrap();
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let (tx, events) = mpsc::channel();
+            supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+            let thread = resume(&root);
+
+            root.composer.send_mode = initial_mode.into();
+            root.composer.set_draft(MESSAGE);
+            root.dispatch("composer.send").unwrap();
+            if initial_mode == "queue" {
+                expect_event(&events, |event| matches!(event, AgentEvent::TurnStarted { turn_id } if turn_id == "compact"));
+                assert!(root.thread_send_pending(&key));
+                root.list.selected_session_mut().unwrap().compacting_since = Some(1);
+
+                root.composer.send_mode = "now".into();
+                root.composer.set_draft("follow-up during compaction");
+                root.dispatch("composer.send").unwrap();
+                let (_, steer) = root.local_jobs.pop().unwrap();
+                steer().unwrap()(&mut root).unwrap();
+                expect_event(&events, |event| matches!(event,
+                    AgentEvent::Warning { message } if message == "follow-up during compaction"));
+                assert!(root.thread_send_pending(&key));
+                assert_eq!(supervisor.status(&thread), Some(SessionStatus::Running));
+                supervisor.interrupt(&thread).unwrap();
+            }
+
+            expect_prompt(&events);
+            wait_agent_jobs(&mut root);
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["existing queue item"]);
+        }
+    }
+
     #[gpui::test]
     fn composer_queues_click_and_enter_while_waiting_for_acceptance(cx: &mut gpui::TestAppContext) {
         let (mut root, key, _) = queued_root(TurnStatus::Running);

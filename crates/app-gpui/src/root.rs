@@ -4500,9 +4500,21 @@ impl RootView {
         let text = if is_slash { draft } else { self.composer.prompt_text() };
         // 開始・再接続中・送信中に送った文はキューで預かる。
         let waiting = self.selected_key().is_some_and(|key| {
-            self.refresh.reconnecting.contains_key(&key)
-                || self.fresh_launch_waiting(&key)
-                || self.thread_send_pending(&key)
+            if self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key) {
+                return true;
+            }
+            if !self.thread_send_pending(&key) {
+                return false;
+            }
+            // Antigravity は圧縮のターンにも追送できる。
+            let can_steer_compaction = !switching && !is_slash && self.composer.send_mode == "now"
+                && self.transcript_session().is_some_and(|session| {
+                    session.compacting_since.is_some() && session_list::runtime_name(&session.agent) == "agy"
+                });
+            if can_steer_compaction {
+                hisyocode_core::dlog::kv("composer.send", &[("thread", &key.0), ("route", "steer_during_compaction")]);
+            }
+            !can_steer_compaction
         });
         let busy = self.is_selected_busy();
         if waiting || ((switching || self.composer.send_mode == "queue") && busy) {
@@ -4745,7 +4757,15 @@ impl RootView {
             return Ok(());
         }
         let session = self.list.selected_session().map(|session| self.active_switch_session(session));
-        let cutoff = self.cache_compact_cutoff(session, &text);
+        let mut cutoff = self.cache_compact_cutoff(session, &text);
+        if cutoff.is_some() && draft.is_some() && self.composer.send_mode == "now"
+            && session.is_some_and(|session| session_list::runtime_name(&session.agent) == "agy")
+        {
+            hisyocode_core::dlog::kv("agent.cache_compact.skip", &[
+                ("thread", &key.0), ("reason", "send_now"),
+            ]);
+            cutoff = None;
+        }
         let send_id = self.track_pending_send(&key, pending);
         options.send_id = send_id.clone();
         let job = match self.spawn_composer_send(&key, target, text, images, options, cutoff, send_id) {
