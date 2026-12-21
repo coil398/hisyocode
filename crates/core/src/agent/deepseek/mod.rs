@@ -556,17 +556,6 @@ impl Worker {
         produced_assistant: &mut bool,
     ) -> Result<(), String> {
         let cfg = deepseek_config::load(&self.home)?;
-        let backend = cfg
-            .active_backend_config()
-            .ok_or("DeepSeek の接続先が設定されていません")?;
-        let key = cfg.resolve_api_key(&self.home, &self.location).ok_or(
-            "DeepSeek の API キーが設定されていません。設定の「プロバイダー」または環境変数で設定してください",
-        )?;
-        let url = deepseek_config::chat_completions_url(
-            self.base_url_override
-                .as_deref()
-                .unwrap_or(&backend.base_url),
-        )?;
         let model = model_for(
             options.model.as_deref().or(self.default_model.as_deref()),
             Some(&cfg),
@@ -574,6 +563,41 @@ impl Worker {
         if model.is_empty() {
             return Err("DeepSeek のモデルが指定されていません".into());
         }
+        let mut routes = Vec::new();
+        let mut config_error = "DeepSeek の API キーが設定されていません。設定の「DeepSeek ハーネス」または環境変数で設定してください".to_string();
+        let mut legacy_route = None;
+        for id in cfg.ordered_backends() {
+            let active = id == cfg.active_backend;
+            if !cfg.routes_through(id) || self.base_url_override.is_some() && !active {
+                continue;
+            }
+            let Some((key, _)) = cfg.backend_key_and_source(id, &self.home, &self.location) else { continue };
+            let url = match deepseek_config::chat_completions_url(
+                self.base_url_override.as_deref().unwrap_or(&cfg.backends[id].base_url),
+            ) {
+                Ok(url) => url,
+                Err(error) => {
+                    if active {
+                        config_error = error;
+                    }
+                    continue;
+                }
+            };
+            if let Some(route_model) = cfg.model_on(id, &model) {
+                routes.push((id, route_model, url, key));
+            } else if active {
+                // 単一接続先では、一覧にないモデル ID を直接指定する既存の使い方も通す。
+                legacy_route = Some((id, model.as_str(), url, key));
+            }
+        }
+        if routes.is_empty() {
+            routes.extend(legacy_route);
+        }
+        if routes.is_empty() {
+            return Err(config_error);
+        }
+        crate::dlog::kv("deepseek-routing", &[("turn", &turn.id), ("candidates", &routes.len().to_string())]);
+        let mut route_index = 0;
         let client = client::http_client()?;
         let tools = tools::definitions();
         let mut usage = TokenUsage::default();
@@ -582,50 +606,44 @@ impl Worker {
             if turn.is_interrupted() {
                 return Ok(());
             }
-            let body = client::build_chat_request(&model, &self.history, &tools);
             let message_id = format!("{}-{step}-message", turn.id);
             let reasoning_id = format!("{}-{step}-reasoning", turn.id);
-
-            // blocking の受信は別スレッドに置き、サーバーからの次の行を
-            // 待っている間もターンを中断できるようにする。
-            let (send, receive) = mpsc::sync_channel(32);
-            let request_client = client.clone();
-            let request_url = url.clone();
-            let request_key = key.clone();
-            let interrupted = Arc::clone(&turn.interrupted);
-            thread::Builder::new()
-                .name("deepseek-http".into())
-                .spawn(move || {
-                    let result = client::stream_chat_completion(
-                        &request_client,
-                        request_url,
-                        &request_key,
-                        body,
-                        &interrupted,
-                        |stream, text| {
-                            let _ = send.send(HttpEvent::Delta(stream, text.into()));
-                        },
-                    );
-                    let _ = send.send(HttpEvent::Done(result));
-                })
-                .map_err(|_| "DeepSeek のリクエストを開始できませんでした")?;
             let result = loop {
                 if turn.is_interrupted() {
                     return Ok(());
                 }
-                match receive.recv_timeout(WAKE_INTERVAL) {
-                    Ok(HttpEvent::Delta(stream, text)) => {
-                        let id = if stream == DeltaStream::Reasoning {
-                            &reasoning_id
-                        } else {
-                            &message_id
+                let (id, model, url, key) = &routes[route_index];
+                let body = client::build_chat_request(model, &self.history, &tools);
+                let has_fallback = route_index + 1 < routes.len();
+                crate::dlog::kv("deepseek-attempt", &[
+                    ("turn", &turn.id), ("backend", id), ("step", &step.to_string()),
+                    ("attempt", &(route_index + 1).to_string()),
+                ]);
+                let result = self.request_completion(turn, &client, url.clone(), key.clone(), body,
+                    |stream, text| {
+                        // 別 API で再試行できる間は、失敗した応答の断片を会話に流さない。
+                        if !has_fallback {
+                            let id = if stream == DeltaStream::Reasoning { &reasoning_id } else { &message_id };
+                            turn.delta(id, stream, &text);
+                        }
+                    });
+                match result {
+                    Ok(Some(completion)) => break completion,
+                    Ok(None) => return Ok(()),
+                    Err(error) => {
+                        let Some(reason) = error.reason().filter(|_| has_fallback) else {
+                            return Err(error.into_message());
                         };
-                        turn.delta(id, stream, &text);
-                    }
-                    Ok(HttpEvent::Done(result)) => break result?,
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err("DeepSeek の応答が途中で終了しました".into());
+                        route_index += 1;
+                        let next = routes[route_index].0;
+                        crate::dlog::kv("deepseek-fallback", &[
+                            ("turn", &turn.id), ("from", id), ("to", next), ("reason", reason),
+                            ("attempt", &(route_index + 1).to_string()),
+                        ]);
+                        self.emit(AgentEvent::GuardianWarning {
+                            message: bound(&format!("DeepSeek の接続先を {} から {} に切り替えました（{reason}）",
+                                cfg.backend_name(id), cfg.backend_name(next)), ITEM_TEXT_MAX_BYTES),
+                        });
                     }
                 }
             };
@@ -718,6 +736,39 @@ impl Worker {
         Err(format!(
             "DeepSeek の応答が {MAX_STEPS} ステップの上限に達しました"
         ))
+    }
+
+    fn request_completion(
+        &self, turn: &Turn, client: &reqwest::blocking::Client, url: reqwest::Url, key: String,
+        body: serde_json::Value, mut delta: impl FnMut(DeltaStream, String),
+    ) -> Result<Option<Completion>, client::ChatError> {
+        // blocking の受信中も、ワーカーはターンを中断できる。
+        let (send, receive) = mpsc::sync_channel(32);
+        let client = client.clone();
+        let interrupted = Arc::clone(&turn.interrupted);
+        thread::Builder::new()
+            .name("deepseek-http".into())
+            .spawn(move || {
+                let result = client::stream_chat_completion(&client, url, &key, body, &interrupted,
+                    |stream, text| {
+                        let _ = send.send(HttpEvent::Delta(stream, text.into()));
+                    });
+                let _ = send.send(HttpEvent::Done(result));
+            })
+            .map_err(|_| client::ChatError::Response("DeepSeek のリクエストを開始できませんでした".into()))?;
+        loop {
+            if turn.is_interrupted() {
+                return Ok(None);
+            }
+            match receive.recv_timeout(WAKE_INTERVAL) {
+                Ok(HttpEvent::Delta(stream, text)) => delta(stream, text),
+                Ok(HttpEvent::Done(result)) => return result.map(Some),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(client::ChatError::Response("DeepSeek の応答が途中で終了しました".into()));
+                }
+            }
+        }
     }
 
     fn tool(
@@ -848,7 +899,7 @@ impl Worker {
 
 enum HttpEvent {
     Delta(DeltaStream, String),
-    Done(Result<Completion, String>),
+    Done(Result<Completion, client::ChatError>),
 }
 
 #[cfg(test)]
@@ -1064,6 +1115,65 @@ mod tests {
             })
             .collect();
         crate::event_replay::session_from_events(&thread_id.0, None, &events)
+    }
+
+    #[test]
+    fn routes_in_price_order_and_replays_fallback_not_failed_stream_text() {
+        use crate::deepseek_config::{ApiPrice, DeepSeekBackendConfig};
+
+        let home = tempfile::tempdir().unwrap();
+        let (first, first_requests, first_http) = server(vec![Reply {
+            status: "429 Too Many Requests",
+            ..Reply::json(json!({"error":{"message":"slow down"}}))
+        }]);
+        let (second, second_requests, second_http) = server(vec![Reply {
+            status: "200 OK",
+            mime: "text/event-stream",
+            body: format!("data: {}\n\ndata: {}\n\n",
+                json!({"choices":[{"delta":{"content":"partial"}}]}),
+                json!({"error":{"code":"insufficient_quota"}}),
+            ),
+            release: None,
+        }]);
+        let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+        let offline_url = format!("http://{}/v1", unavailable.local_addr().unwrap());
+        drop(unavailable);
+        let (last, last_requests, last_http) = server(vec![Reply::text("finished")]);
+        let (_, params) = setup(home.path(), last.clone(), PermissionMode::Supervised);
+        let mut cfg = deepseek_config::load(home.path()).unwrap();
+        cfg.backends.get_mut("deepseek").unwrap().base_url = last;
+        for (name, url, price) in [("First", first, 1.0), ("Second", second, 2.0), ("Offline", offline_url, 3.0)] {
+            cfg.backends.insert(name.into(), DeepSeekBackendConfig {
+                name: name.into(),
+                base_url: url,
+                api_key: TEST_KEY.into(),
+                price: Some(ApiPrice { input: price, output: price }),
+                ..Default::default()
+            });
+        }
+        deepseek_config::save(home.path(), &cfg).unwrap();
+        let adapter = DeepSeekAdapter { home: home.path().to_owned(), base_url_override: None };
+        let (live, events) = start(&adapter, params);
+        live.send("hello").unwrap();
+        let events = turn_events(&events);
+        assert_completed(&events);
+        for requests in [first_requests, second_requests, last_requests] {
+            let request = requests.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(request["model"], "deepseek-chat");
+            assert_eq!(request["messages"].as_array().unwrap().last().unwrap()["content"], "hello");
+        }
+        let session = replay(&events);
+        let notices: Vec<_> = session.turns.iter().flat_map(|turn| &turn.items)
+            .filter_map(|item| if let TurnItem::Notice { text } = item { Some(text.as_str()) } else { None })
+            .collect();
+        for (actual, expected) in notices.iter().zip(["レート制限", "クォータ切れ", "接続エラー"]) {
+            assert!(actual.contains(expected), "{notices:?}");
+        }
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert!(!format!("{events:?}").contains("partial"));
+        for server in [first_http, second_http, last_http] {
+            server.join().unwrap();
+        }
     }
 
     fn approval(events: &Receiver<AgentEvent>) -> ApprovalRequest {
