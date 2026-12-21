@@ -694,6 +694,35 @@ impl RootView {
             .into_any_element()
     }
 
+    fn model_picker_catalog_status(&self, tabs: &[ProviderTab], empty: bool) -> (bool, Option<String>) {
+        let tab = self.picker.tab.clone().or_else(|| self.composer_provider());
+        let location = self.composer_location();
+        let catalog = self.composer_catalog();
+        let searching = !self.picker.query.trim().is_empty();
+        let provider_tab = tab.as_ref().filter(|_| !searching && !self.picker.favorites && !self.picker.recent);
+        let entries = tabs.iter()
+            .filter(|candidate| provider_tab.map_or(candidate.in_scope, |id| &candidate.id == id))
+            .map(|candidate| catalog.get(candidate.id.as_str(), &location));
+        let missing_entry = entries.clone().any(|entry| entry.is_none());
+        let catalog_loading = entries.clone().flatten().any(|entry| entry.state == ModelState::Loading)
+            || missing_entry && catalog.refreshing;
+        if empty && self.composer_remote().is_some_and(|remote| !remote.connected()) {
+            return (false, Some("実行場所に接続できません".into()));
+        }
+        if catalog_loading {
+            return (true, None);
+        }
+        if provider_tab.is_some() || empty {
+            let failed = entries.flatten().find(|entry| entry.state == ModelState::Unavailable);
+            if failed.is_some() || missing_entry {
+                let reason = failed.and_then(|entry| entry.failure_label())
+                    .unwrap_or_else(|| "モデル一覧を取得できませんでした".into());
+                return (false, Some(reason));
+            }
+        }
+        (false, None)
+    }
+
     fn render_model_picker(&self, max_width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::current();
         let tabs = self.composer_provider_tabs();
@@ -703,20 +732,17 @@ impl RootView {
         let effort_column = self.picker_effort_model(&rows)
             .filter(|(_, row)| !row.model.efforts.is_empty() || !row.model.service_tiers.is_empty())
             .map(|(index, row)| self.render_effort_column(index, row, rows.clone(), theme, cx));
-        let query = &self.picker.query;
-        let searching = !query.trim().is_empty();
+        let searching = !self.picker.query.trim().is_empty();
         let tab = self.picker.tab.clone().or_else(|| self.composer_provider());
         let location = self.composer_location();
-        let catalog = self.composer_catalog();
-        let entry = tab
-            .as_ref()
-            .and_then(|id| catalog.get(id.as_str(), &location));
-        let status = match entry.map(|entry| entry.state) {
-            Some(ModelState::Loading) => Some("読み込み中…".to_owned()),
-            Some(ModelState::Unavailable) if entry.is_some_and(|entry| entry.failure.as_deref() == Some("not_installed")) => None,
-            Some(ModelState::Unavailable) => Some("モデル一覧を取得できません".into()),
-            None if catalog.refreshing => Some("読み込み中…".into()),
-            _ => None,
+        let (catalog_loading, catalog_error) = self.model_picker_catalog_status(&tabs, empty);
+        let loading = catalog_loading || !self.model_rows_current(&rows);
+        let empty_message = if loading {
+            "読み込み中…"
+        } else if searching {
+            "見つかりません"
+        } else {
+            "選べるモデルがありません"
         };
         let active = self.composer_provider();
         let active_model = self.current_model_id();
@@ -966,9 +992,13 @@ impl RootView {
                                 theme,
                                 cx,
                             ))
+                            .when_some(catalog_error.as_ref(), |pane, reason| pane.child(
+                                crate::ui::error_banner_shell(theme)
+                                    .child(div().flex_1().min_w_0().child(reason.clone())),
+                            ))
                             .when(!empty, |pane| pane.child(list))
-                            .when(empty, |pane| pane.child(crate::ui::empty_message(
-                                Some(status.unwrap_or_else(|| if searching { "見つかりません" } else { "選べるモデルがありません" }.into()).into()),
+                            .when(empty && catalog_error.is_none(), |pane| pane.child(crate::ui::empty_message(
+                                Some(empty_message.into()),
                                 theme,
                             ))),
                     )

@@ -120,6 +120,7 @@ struct ProviderTab {
     id: ProviderId,
     disabled: Option<String>,
     missing: bool,
+    in_scope: bool,
 }
 
 #[derive(Clone)]
@@ -414,7 +415,7 @@ pub(super) fn ranked_catalog_models(
     query: &str,
 ) -> Vec<Model> {
     let filter = ModelFilter { location: location.clone(), ..Default::default() };
-    let tab = ProviderTab { id: provider.clone(), disabled: None, missing: false };
+    let tab = ProviderTab { id: provider.clone(), disabled: None, missing: false, in_scope: true };
     ranked_models(filter.visible_models(catalog, &tab, prefs), query)
         .into_iter().map(|row| row.model).collect()
 }
@@ -851,7 +852,8 @@ impl RootView {
                 } else {
                     provider_disabled(available, enabled, lock.as_ref(), &id).map(str::to_owned)
                 };
-                ProviderTab { id, disabled, missing }
+                let in_scope = enabled && !missing && lock.as_ref().is_none_or(|active| active == &id);
+                ProviderTab { id, disabled, missing, in_scope }
             })
             .collect();
         tabs.sort_by_key(|tab| (tab.missing, tab.disabled.is_some()));
@@ -4023,16 +4025,19 @@ mod tests {
                 id: codex.clone(),
                 disabled: None,
                 missing: false,
+                in_scope: true,
             },
             ProviderTab {
                 id: devin,
                 disabled: Some("利用できません".into()),
                 missing: false,
+                in_scope: true,
             },
             ProviderTab {
                 id: opencode.clone(),
                 disabled: None,
                 missing: false,
+                in_scope: true,
             },
         ];
         assert_eq!(

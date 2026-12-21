@@ -102,6 +102,7 @@ pub(super) struct RefreshState {
     agy_usage_checked: Option<std::time::Instant>,
     thresholds: Arc<Mutex<Thresholds>>,
     frame_busy: bool,
+    picker_prefs_loading: bool,
     frame_started: Option<Instant>,
     pub frame: FrameData,
     project_revision: u64,
@@ -1559,10 +1560,28 @@ impl RootView {
     pub(super) fn sync_settings_data(&mut self, cx: &mut Context<Self>) {
         let panel = self.settings_request();
         let reload_panel = panel.is_some() && self.refresh.frame.settings.request != panel;
-        let reload_models = (self.composer_menu == Some(ComposerMenu::Model) || self.project_assignments.is_some())
-            && self.refresh.frame.model_prefs.as_ref().is_none_or(|(generation, _)| {
-                *generation != self.settings.data_generation
-            });
+        let needs_model_prefs = self.refresh.frame.model_prefs.as_ref().is_none_or(|(generation, _)| {
+            *generation != self.settings.data_generation
+        });
+        if needs_model_prefs && self.composer_menu == Some(ComposerMenu::Model) && !self.refresh.picker_prefs_loading {
+            self.refresh.picker_prefs_loading = true;
+            let generation = self.settings.data_generation;
+            let home = self.refresh.home.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+            cx.spawn(async move |this, cx| {
+                let prefs = cx.background_executor().spawn(async move {
+                    let _span = hisyocode_core::dlog::slow("settings.model_prefs.load");
+                    Arc::new(hisyocode_core::model_prefs::load_from(&home))
+                }).await;
+                let _ = this.update(cx, |root, cx| {
+                    root.refresh.picker_prefs_loading = false;
+                    if generation == root.settings.data_generation {
+                        root.refresh.frame.model_prefs = Some((generation, prefs));
+                    }
+                    cx.notify();
+                });
+            }).detach();
+        }
+        let reload_models = needs_model_prefs && self.project_assignments.is_some();
         if reload_panel || reload_models || self.refresh.frame.default_permission.is_none() && (self.empty_composer() || self.new_thread.open) {
             self.refresh_frame(cx);
         }
@@ -1620,8 +1639,7 @@ impl RootView {
         let comment_home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let comments_revision = self.project_git.comments_revision;
         let request = self.settings_request();
-        let wants_models = request.is_some() || self.composer_menu == Some(ComposerMenu::Model)
-            || self.project_assignments.is_some();
+        let wants_models = request.is_some() || self.project_assignments.is_some();
         let prefs_generation = self.settings.data_generation;
         let show_accounts = request.as_ref().is_some_and(|request| request.page == crate::settings::Page::Providers);
         let desktop_services = self.desktop_services;
@@ -5294,6 +5312,27 @@ mod owned_watch_tests {
         }), Some(&MetaHint {
             agent: "claude".into(), title: Some(id.into()), ..Default::default()
         })).unwrap();
+    }
+
+    #[gpui::test]
+    fn model_picker_loads_preferences_while_the_settings_frame_is_busy(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::new();
+            root.refresh.home = Some(home.path().to_owned());
+            root.refresh.frame_busy = true;
+            root.open_model_picker();
+            root
+        });
+        view.update(cx, |root, cx| root.sync_settings_data(cx));
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            assert!(root.refresh.frame_busy);
+            assert_eq!(
+                root.refresh.frame.model_prefs.as_ref().map(|(generation, _)| *generation),
+                Some(root.settings.data_generation),
+            );
+        });
     }
 
     #[gpui::test]

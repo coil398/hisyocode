@@ -13,11 +13,12 @@ use serde_json::{json, Value};
 
 use crate::agent::location::{self, CommandSpec, HostOs, LaunchSpec, Location};
 use crate::agent::proc::{ChildProc, ProcLine};
-use crate::agent::rpc::{RpcClient, WireStyle};
+use crate::agent::rpc::{RpcClient, RpcError, WireStyle};
 use crate::provider_login::{self, ProviderLogin};
 use crate::{dlog, provider_status, sys};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+const RETRY_DELAY: Duration = Duration::from_secs(15);
 const AUTO_REFRESH_TTL_MS: u64 = 6 * 60 * 60 * 1_000;
 const CACHE: &str = "model-catalog.json";
 const CLI_CACHE: &str = "models-cache.json";
@@ -98,6 +99,12 @@ pub struct ModelList {
 }
 
 impl ModelList {
+    fn should_retry(&self) -> bool {
+        self.state == ModelState::Unavailable && matches!(self.failure.as_deref(),
+            Some("location" | "spawn" | "timeout" | "initialize" | "model_list" |
+                "model_list_response" | "empty_catalog" | "cli_exit" | "stdout"))
+    }
+
     pub fn failure_label(&self) -> Option<String> {
         self.failure.as_deref().map(|reason| match reason {
             "not_installed" => return match &self.location {
@@ -108,6 +115,7 @@ impl ModelList {
             "location" => "実行場所に接続できません",
             "timeout" => "応答がタイムアウト",
             "initialize" => "CLI の初期化に失敗",
+            "model_list" => "CLI からモデル一覧を取得できませんでした",
             "model_list_response" => "モデル一覧の形式を読めません",
             "empty_catalog" => "モデル一覧を取得できませんでした",
             "auth_required" => "CLI にログインが必要",
@@ -154,6 +162,7 @@ impl ModelCatalog {
 struct Discovery {
     started: bool,
     pending_force: bool,
+    locations_failed: bool,
     catalog: ModelCatalog,
 }
 
@@ -189,11 +198,23 @@ impl Discovery {
             first = false;
         }
     }
+
+    fn request_retry(&mut self) -> bool {
+        if self.catalog.refreshing
+            || !self.locations_failed && !self.catalog.entries.iter().any(ModelList::should_retry)
+        {
+            return false;
+        }
+        self.catalog.refreshing = true;
+        self.catalog.revision += 1;
+        true
+    }
 }
 
 static DISCOVERY: Mutex<Discovery> = Mutex::new(Discovery {
     started: false,
     pending_force: false,
+    locations_failed: false,
     catalog: ModelCatalog {
         revision: 0,
         refreshing: false,
@@ -216,14 +237,27 @@ fn discovery_enabled() -> bool {
     }
 }
 
-/// Refresh is explicit for Settings. Other callers only start the initial fetch.
+/// Start discovery, or explicitly refresh all providers from Settings.
 pub fn request_refresh(force: bool) {
     if !discovery_enabled() {
         return;
     }
     let first = discovery().request(force);
     if let Some(first) = first {
-        thread::spawn(move || Discovery::run_refreshes(&DISCOVERY, first, force, refresh));
+        thread::spawn(move || Discovery::run_refreshes(&DISCOVERY, first, force, |first, force| {
+            refresh(first, if force { RefreshMode::Force } else { RefreshMode::Normal });
+        }));
+        if first {
+            thread::spawn(|| loop {
+                thread::sleep(RETRY_DELAY);
+                let requested = discovery().request_retry();
+                if requested {
+                    Discovery::run_refreshes(&DISCOVERY, false, false, |first, force| {
+                        refresh(first, if force { RefreshMode::Force } else { RefreshMode::Retry });
+                    });
+                }
+            });
+        }
     }
 }
 
@@ -233,7 +267,26 @@ pub fn snapshot(after: Option<u64>) -> Option<ModelCatalog> {
     (after != Some(state.catalog.revision)).then(|| state.catalog.clone())
 }
 
-fn refresh(first: bool, force: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefreshMode {
+    Normal,
+    Force,
+    Retry,
+}
+
+impl RefreshMode {
+    fn should_probe(self, entry: &ModelList, now_ms: u64) -> bool {
+        match self {
+            Self::Force => true,
+            Self::Retry => entry.state == ModelState::Loading || entry.should_retry(),
+            Self::Normal => entry.state != ModelState::Ready || !entry.fetched_at_ms
+                .and_then(|fetched| now_ms.checked_sub(fetched))
+                .is_some_and(|age| age < AUTO_REFRESH_TTL_MS),
+        }
+    }
+}
+
+fn refresh(first: bool, mode: RefreshMode) {
     let started = Instant::now();
     let home = sys::home_dir();
     if first {
@@ -249,7 +302,12 @@ fn refresh(first: bool, force: bool) {
     }
     let locations = location::try_list_location_choices(HostOs::current());
     let registered = crate::acp_agents::list(&home);
-    let (jobs, skipped) = prepare_refresh(&mut discovery().catalog, locations, &registered, force, epoch_ms());
+    let (jobs, skipped) = {
+        let mut state = discovery();
+        state.locations_failed = matches!(&locations,
+            Err(location::LocationError::Timeout | location::LocationError::Spawn(_)));
+        prepare_refresh(&mut state.catalog, locations, &registered, mode, epoch_ms())
+    };
     let probes = jobs.len();
 
     thread::scope(|scope| {
@@ -317,7 +375,8 @@ fn refresh(first: bool, force: bool) {
         }
     }
     dlog::kv("models-refresh", &[
-        ("forced", &force.to_string()),
+        ("forced", &(mode == RefreshMode::Force).to_string()),
+        ("retry", &(mode == RefreshMode::Retry).to_string()),
         ("probes", &probes.to_string()),
         ("fresh_cache", &skipped.to_string()),
         ("elapsed_ms", &started.elapsed().as_millis().to_string()),
@@ -335,7 +394,7 @@ fn prepare_refresh(
     catalog: &mut ModelCatalog,
     locations: Result<Vec<Location>, location::LocationError>,
     registered: &[crate::acp_agents::AcpAgent],
-    force: bool,
+    mode: RefreshMode,
     now_ms: u64,
 ) -> (Vec<(usize, Target, Location)>, usize) {
     let mut entries = Vec::new();
@@ -360,19 +419,17 @@ fn prepare_refresh(
                     fetched_at_ms: None,
                     models: Vec::new(),
                 });
-            let fresh = entry.state == ModelState::Ready && entry.fetched_at_ms
-                .and_then(|fetched| now_ms.checked_sub(fetched))
-                .is_some_and(|age| age < AUTO_REFRESH_TTL_MS);
-            if force || !fresh {
+            if mode.should_probe(&entry, now_ms) {
                 entry.state = ModelState::Loading;
                 jobs.push((entries.len(), Target::Provider(kind), location.clone()));
             }
             entries.push(entry);
         }
-        jobs.push((entries.len(), Target::DeepSeek, location.clone()));
-        entries.push(catalog.get("deepseek", &location).cloned().unwrap_or_else(|| {
-            deepseek_entry(location.clone())
-        }));
+        let deepseek = catalog.get("deepseek", &location);
+        if mode != RefreshMode::Retry || deepseek.is_none() {
+            jobs.push((entries.len(), Target::DeepSeek, location.clone()));
+        }
+        entries.push(deepseek.cloned().unwrap_or_else(|| deepseek_entry(location.clone())));
         // 登録した ACP の AI は、この PC だけで探す。
         if location != Location::Native {
             continue;
@@ -386,8 +443,10 @@ fn prepare_refresh(
                 fetched_at_ms: None,
                 models: Vec::new(),
             });
-            entry.state = ModelState::Loading;
-            jobs.push((entries.len(), Target::Registered(agent.clone()), location.clone()));
+            if mode != RefreshMode::Retry || mode.should_probe(&entry, now_ms) {
+                entry.state = ModelState::Loading;
+                jobs.push((entries.len(), Target::Registered(agent.clone()), location.clone()));
+            }
             entries.push(entry);
         }
     }
@@ -691,7 +750,12 @@ pub(crate) fn codex_model_list(rpc: &RpcClient) -> ProbeResult<Vec<Model>> {
                 params,
                 deadline.saturating_duration_since(Instant::now()),
             )
-            .map_err(|_| "model_list")?;
+            .map_err(|error| match error {
+                RpcError::Timeout => "timeout",
+                RpcError::Closed => "cli_exit",
+                RpcError::Protocol { .. } => "model_list_response",
+                RpcError::Remote { .. } => "model_list",
+            })?;
         let (page, cursor) = parse_codex_models(response)?;
         models.extend(page);
         let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) else {
@@ -1075,7 +1139,7 @@ mod tests {
             fetched_at_ms: Some(123),
         };
         let mut catalog = ModelCatalog { entries: vec![wsl.clone()], ..Default::default() };
-        let (jobs, _) = prepare_refresh(&mut catalog, Err(location::LocationError::Unsupported), &[], false, 123);
+        let (jobs, _) = prepare_refresh(&mut catalog, Err(location::LocationError::Unsupported), &[], RefreshMode::Normal, 123);
         assert!(!jobs.is_empty());
         assert!(jobs.iter().all(|(index, _, location)| *location == Location::Native
             && catalog.entries[*index].location == Location::Native));
@@ -1083,7 +1147,7 @@ mod tests {
         save_cache(home.path(), &catalog.entries).unwrap();
         let cached = ModelList { state: ModelState::Ready, failure: None, ..wsl.clone() };
         assert_eq!(load_cache(home.path()).unwrap(), [cached]);
-        prepare_refresh(&mut catalog, Ok(vec![Location::Native]), &[], false, 123);
+        prepare_refresh(&mut catalog, Ok(vec![Location::Native]), &[], RefreshMode::Normal, 123);
         assert!(catalog.get("Codex", &wsl.location).is_none());
     }
 
@@ -1095,7 +1159,7 @@ mod tests {
         crate::deepseek_config::save(home.path(), &config).unwrap();
         let locations = vec![Location::Native, Location::Wsl { distro: "Ubuntu".into() }];
         let mut catalog = ModelCatalog::default();
-        let (jobs, _) = prepare_refresh(&mut catalog, Ok(locations.clone()), &[], false, 123);
+        let (jobs, _) = prepare_refresh(&mut catalog, Ok(locations.clone()), &[], RefreshMode::Normal, 123);
         let deepseek_locations: Vec<_> = jobs.into_iter().filter_map(|(index, target, location)| {
             matches!(target, Target::DeepSeek).then(|| {
                 assert_eq!(catalog.entries[index].provider, "deepseek");
@@ -1127,7 +1191,8 @@ mod tests {
         ] {
             let entry = ModelList { fetched_at_ms: Some(fetched_at_ms), ..cached.clone() };
             let mut catalog = ModelCatalog { entries: vec![entry.clone()], ..Default::default() };
-            let (jobs, skipped) = prepare_refresh(&mut catalog, Ok(vec![location.clone()]), &[], force, now);
+            let mode = if force { RefreshMode::Force } else { RefreshMode::Normal };
+            let (jobs, skipped) = prepare_refresh(&mut catalog, Ok(vec![location.clone()]), &[], mode, now);
             assert_eq!(skipped, usize::from(skip));
             assert_eq!(jobs.len() + skipped, provider_status::providers().count() + 1);
             assert!(catalog.get("sakana", &location).unwrap().models.is_empty());
@@ -1152,6 +1217,7 @@ mod tests {
         let state = Mutex::new(Discovery {
             started: false,
             pending_force: false,
+            locations_failed: false,
             catalog: ModelCatalog { entries: vec![fresh], ..Default::default() },
         });
         let first = state.lock().unwrap().request(false).unwrap();
@@ -1163,7 +1229,8 @@ mod tests {
                 assert_eq!(state.request(true), None);
                 assert_eq!(state.request(true), None);
             }
-            let (jobs, _) = prepare_refresh(&mut state.catalog, Ok(vec![location.clone()]), &[], force, now);
+            let mode = if force { RefreshMode::Force } else { RefreshMode::Normal };
+            let (jobs, _) = prepare_refresh(&mut state.catalog, Ok(vec![location.clone()]), &[], mode, now);
             let queries_codex = jobs.iter().any(|(_, target, _)| {
                 matches!(target, Target::Provider(ProviderLogin::Codex))
             });
@@ -1171,6 +1238,40 @@ mod tests {
         });
         assert_eq!(passes, [(true, false, false), (false, true, true)]);
         assert!(!state.lock().unwrap().catalog.refreshing);
+    }
+
+    #[test]
+    fn transient_catalog_failure_is_retried_until_recovery_without_requerying_other_providers() {
+        let mut catalog = ModelCatalog::default();
+        prepare_refresh(&mut catalog, Ok(vec![Location::Native]), &[], RefreshMode::Normal, 1);
+        for entry in &mut catalog.entries {
+            entry.state = ModelState::Ready;
+            if entry.provider.eq_ignore_ascii_case("cursor") {
+                entry.state = ModelState::Unavailable;
+                entry.failure = Some("auth_required".into());
+            }
+        }
+        let codex = catalog.entries.iter().position(|entry| entry.provider.eq_ignore_ascii_case("codex")).unwrap();
+        catalog.entries[codex].models = vec![Model { id: "sol".into(), name: "GPT-6.2-Sol".into(), ..Default::default() }];
+        catalog.entries[codex].state = ModelState::Unavailable;
+        catalog.entries[codex].failure = Some("timeout".into());
+        let state = Mutex::new(Discovery { started: true, pending_force: false, locations_failed: false, catalog });
+        for recovered in [false, false, true] {
+            assert!(state.lock().unwrap().request_retry());
+            assert!(!state.lock().unwrap().request_retry());
+            Discovery::run_refreshes(&state, false, false, |_, _| {
+                let mut state = state.lock().unwrap();
+                let (jobs, _) = prepare_refresh(&mut state.catalog, Ok(vec![Location::Native]), &[], RefreshMode::Retry, 2);
+                assert!(matches!(jobs.as_slice(), [(index, Target::Provider(ProviderLogin::Codex), Location::Native)] if *index == codex));
+                let entry = &mut state.catalog.entries[codex];
+                assert_eq!(entry.models[0].display_name(), "GPT-6.2-Sol");
+                entry.state = if recovered { ModelState::Ready } else { ModelState::Unavailable };
+                if recovered {
+                    entry.failure = None;
+                }
+            });
+        }
+        assert!(!state.lock().unwrap().request_retry());
     }
 
     #[test]
