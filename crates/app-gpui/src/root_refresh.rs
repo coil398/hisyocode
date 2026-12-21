@@ -90,6 +90,8 @@ pub(super) struct RefreshState {
     replay_usage: Option<(ThreadKey, u64, Arc<ThreadUsage>)>,
     history: Option<WindowedHistory>,
     window: Range<usize>,
+    /// The window currently shown; the next load keeps it resident so a reversed scroll finds it loaded.
+    retain: Range<usize>,
     window_follows_tail: bool,
     history_selected: bool,
     history_selection_revision: u64,
@@ -1038,10 +1040,14 @@ impl RootView {
         let preserve_tail = follow_tail && self.refresh.window_follows_tail;
         let window = history_viewport_window(window, &self.refresh.window, end, preserve_tail);
         self.refresh.window_follows_tail = follow_tail;
-        if self.refresh.window == window {
+        // Once the viewport settles, reload the same window once more to release the previous one.
+        let retain = &self.refresh.retain;
+        if self.refresh.window == window
+            && (retain.is_empty() || (window.start <= retain.start && retain.end <= window.end))
+        {
             return;
         }
-        self.refresh.window = window;
+        self.refresh.retain = std::mem::replace(&mut self.refresh.window, window);
         self.refresh.detail = None;
         self.refresh.detail_failed = None;
         self.refresh_detail(cx);
@@ -1056,6 +1062,7 @@ impl RootView {
         self.refresh.history = None;
         self.refresh.detail = None;
         self.refresh.window = 0..0;
+        self.refresh.retain = 0..0;
         self.refresh.window_follows_tail = false;
         self.list.take_detail();
         self.markdown_cache.borrow_mut().retain_turns(|_| false);
@@ -1280,8 +1287,8 @@ impl RootView {
             && self.refresh.usage_loaded.as_ref() != Some(&(key.clone(), revision));
         let home = self.refresh.home.clone().or_else(|| self.term_base.clone())
             .unwrap_or_else(hisyocode_core::sys::home_dir);
-        let window = self.refresh.history.as_ref().filter(|history| history.key == key)
-            .map_or(0..0, |_| self.refresh.window.clone());
+        let (window, retain) = self.refresh.history.as_ref().filter(|history| history.key == key)
+            .map_or((0..0, 0..0), |_| (self.refresh.window.clone(), self.refresh.retain.clone()));
         let window_after = window.clone();
         let supervisor = self.live.supervisor_handle();
         let find_query = if self.find.open { self.find.query.trim().to_owned() } else { String::new() };
@@ -1306,7 +1313,7 @@ impl RootView {
                 // Windows runs this task inside a WinRT callback that cannot unwind.
                 let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let history = detail.refresh_detail_history(&home)?;
-                    history.set_window(window)?;
+                    history.set_window_retaining(window, retain)?;
                     let query = hisyocode_core::search::Query::parse(&find_query);
                     let archived_hits = history.search_archived(query).unwrap_or_else(|error| {
                         hisyocode_core::dlog::err("app.owned.find", &error);
@@ -6749,6 +6756,101 @@ mod owned_watch_tests {
         for (window, rows) in &frames[loaded + 1..] {
             assert_eq!(rows, &frames[loaded].1, "rows moved after loading; history window {window:?}");
         }
+    }
+
+    #[gpui::test]
+    fn reversing_scroll_while_history_loads_keeps_visible_turns(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::TurnOutcome;
+        use session_list::TranscriptRow;
+
+        let clock = cx.executor();
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-reverse-scroll".into());
+        let mut seq = 0;
+        for turn in 0..40 {
+            let turn_id = format!("turn-{turn}");
+            let mut append = |event| {
+                seq += 1;
+                event_replay::append(home.path(), &ThreadEvent {
+                    thread_id: id.clone(), seq, at_ms: seq, event,
+                }).unwrap();
+            };
+            let message = |item_id: &str, kind, text| AgentEvent::Item {
+                turn_id: turn_id.clone(), item_id: item_id.into(), phase: ItemPhase::Completed,
+                kind, text, exit_code: None, outcome: None,
+            };
+            append(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
+            append(message("prompt", ItemKind::UserMessage, format!("Prompt {turn}")));
+            append(message("reply", ItemKind::AgentMessage, format!("Reply {turn}\n\n").repeat(3)));
+            append(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed });
+        }
+        let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(list.sessions);
+            root.list.select(0);
+            root.desktop_services = true;
+            root.refresh.home = Some(home.path().to_owned());
+            root.refresh.owned_watcher = Some(watcher);
+            root.fill.prefs.transcript_detail = TranscriptDetail::Replies;
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..6 {
+                draw(cx);
+                cx.run_until_parked();
+            }
+        };
+        settle(cx);
+        let position = cx.debug_bounds("detail").unwrap().center();
+        let wheel = |delta| gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+            ..Default::default()
+        };
+        // Read older turns until the viewport is fully loaded.
+        for _ in 0..3 {
+            cx.simulate_event(wheel(500.));
+            settle(cx);
+        }
+        let visible = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            let list = &root.detail_list;
+            let viewport = list.viewport_bounds();
+            root.detail_rows.iter().enumerate().filter_map(|(ix, row)| {
+                let bounds = list.bounds_for_item(ix + 1)?;
+                (bounds.top() < viewport.bottom() && bounds.bottom() > viewport.top()).then(|| row.clone())
+            }).collect::<Vec<_>>()
+        });
+        let before = visible(cx);
+        assert!(!before.is_empty());
+        assert!(!before.iter().any(|row| matches!(row, TranscriptRow::History(_))), "{before:?}");
+
+        // Keep scrolling up, then turn back down before that window finishes loading.
+        cx.update(|window, cx| window.dispatch_scroll_wheel(wheel(1500.), cx));
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.refresh.detail_busy), "the upward scroll should request older turns");
+        cx.update(|window, cx| window.dispatch_scroll_wheel(wheel(-1500.), cx));
+        draw(cx);
+        let returned: BTreeSet<_> = visible(cx).iter()
+            .filter(|row| !matches!(row, TranscriptRow::History(_)))
+            .map(TranscriptRow::turn_pos).collect();
+        assert!(!returned.is_empty());
+        let mut frames = 0;
+        loop {
+            let rows = visible(cx);
+            let stubbed: Vec<_> = rows.iter().filter(|row| matches!(row, TranscriptRow::History(pos) if returned.contains(pos))).collect();
+            assert!(stubbed.is_empty(), "frame {frames}: visible turns fell back to placeholders: {stubbed:?}");
+            frames += 1;
+            if !clock.tick() {
+                break;
+            }
+            draw(cx);
+        }
+        settle(cx);
+        let after = visible(cx);
+        assert!(!after.iter().any(|row| matches!(row, TranscriptRow::History(_))), "{after:?}");
     }
 
     #[gpui::test]

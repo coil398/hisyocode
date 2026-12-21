@@ -78,6 +78,7 @@ pub struct History {
     stubs: BTreeMap<usize, TurnStub>,
     resident: std::collections::BTreeSet<usize>,
     keep: Range<usize>,
+    retain: Range<usize>,
     selected: bool,
     search: Option<ArchivedSearch>,
 }
@@ -105,6 +106,7 @@ impl History {
             stubs: BTreeMap::new(),
             resident: Default::default(),
             keep: 0..0,
+            retain: 0..0,
             selected: false,
             search: None,
         }
@@ -271,6 +273,12 @@ impl History {
 
     /// Keep a scroll window in addition to the recent streaming turns.
     pub fn set_window(&mut self, keep: Range<usize>) -> Result<(), String> {
+        self.set_window_retaining(keep, 0..0)
+    }
+
+    /// Like `set_window`, but resident turns in `retain` stay loaded without restoring its stubs.
+    /// The viewport can return to the previous window before this one is shown.
+    pub fn set_window_retaining(&mut self, keep: Range<usize>, retain: Range<usize>) -> Result<(), String> {
         if self.version.is_none() {
             self.refresh()?;
         }
@@ -292,6 +300,7 @@ impl History {
         };
         if result.is_ok() {
             self.keep = keep;
+            self.retain = retain;
         } else {
             self.selected = was_selected;
             self.version = None;
@@ -401,6 +410,7 @@ impl History {
         self.selected = false;
         self.search = None;
         self.keep = 0..0;
+        self.retain = 0..0;
         self.evict();
     }
 
@@ -421,7 +431,7 @@ impl History {
             .resident
             .range(..recent.start)
             .copied()
-            .filter(|pos| !self.keep.contains(pos))
+            .filter(|pos| !self.keep.contains(pos) && !self.retain.contains(pos))
             .collect();
         for pos in evict {
             self.resident.remove(&pos);
@@ -1210,7 +1220,10 @@ mod tests {
             .map(|turn| (&turn.usage, &turn.reported_usage))
             .collect::<Vec<_>>();
 
-        history.set_window(4..7).unwrap();
+        history.set_window_retaining(4..7, 0..3).unwrap();
+        assert!(history.resident.contains(&0));
+        assert!(!history.snapshot(None).1.contains_key(&0));
+        history.set_window_retaining(4..7, 4..7).unwrap();
         let (visible_after, stubs) = history.snapshot(None);
         assert!(stubs.contains_key(&0));
         assert_eq!(visible_after.turns[4..7], saved.turns[4..7]);
