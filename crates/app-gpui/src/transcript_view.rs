@@ -1,9 +1,11 @@
-use std::{rc::Rc, sync::Arc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    canvas, div, point, px, rgb, size, App, Bounds, ClickEvent, Context, DispatchPhase,
+    Div, FontWeight, HitboxBehavior, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, RenderOnce,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use hisyocode_core::agent::location::{unc_linux, Location};
 use hisyocode_core::session::Session;
@@ -321,31 +323,41 @@ impl<'a> MarkdownView<'a> {
         let toolbar = div()
             .flex()
             .items_center()
-            .justify_between()
+            .gap(theme::SP_3)
             .px(theme::SP_3)
             .h(theme::CODE_HEADER_H)
             .border_b_1()
             .border_color(rgb(theme.line))
             .text_size(theme::TEXT_XS)
             .text_color(rgb(theme.fg[2]))
-            .child(language.unwrap_or("コード").to_owned())
-            .child(crate::ui::button_shell(("copy-code", id), crate::ui::ButtonVariant::Ghost, false, true, theme)
-                .debug_selector(|| "transcript-copy-code".into())
-                .h(theme::CONTROL_SM_H).px(theme::SP_2).gap(theme::SP_1)
-                .text_size(theme::TEXT_XS)
-                .child(crate::ui::icon(if checked { crate::ui::Icon::Check } else { crate::ui::Icon::Copy }, theme::SP_3, theme.fg[1]))
-                .child(if checked { "コピーしました" } else { "コピー" })
-                .on_click(move |_: &ClickEvent, _, cx| {
-                    let _ = entity.update(cx, |root, cx| root.copy_markdown_block(region.clone(), id, &copied, cx));
-                }));
-        let mut scroll = div()
+            .child(language.unwrap_or("コード").to_owned());
+        let copy = crate::ui::button_shell(("copy-code", id), crate::ui::ButtonVariant::Ghost, false, true, theme)
+            .debug_selector(|| "transcript-copy-code".into())
+            .h(theme::CONTROL_SM_H).px(theme::SP_2).gap(theme::SP_1)
+            .text_size(theme::TEXT_XS)
+            .child(crate::ui::icon(if checked { crate::ui::Icon::Check } else { crate::ui::Icon::Copy }, theme::SP_3, theme.fg[1]))
+            .child(if checked { "コピーしました" } else { "コピー" })
+            .on_click(move |_: &ClickEvent, _, cx| {
+                let _ = entity.update(cx, |root, cx| root.copy_markdown_block(region.clone(), id, &copied, cx));
+            });
+        let viewport = div()
             .id(("code-scroll", id))
             .debug_selector(|| "transcript-code".into())
-            .flex()
-            .w_full()
-            .min_w_0()
-            .overflow_x_scroll();
-        scroll.style().restrict_scroll_to_axis = Some(true);
+            .child(
+                div()
+                    .id("code-text")
+                    .debug_selector(|| "transcript-code-text".into())
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .min_w(gpui::relative(1.))
+                    .px_3()
+                    .py_2()
+                    .font_family(self.mono.clone())
+                    .text_size(theme::TEXT_XS)
+                    .whitespace_nowrap()
+                    .children(lines.iter().map(|line| self.line(line, selection, Some(text.clone())))),
+            );
         let block = div()
             .flex()
             .flex_col()
@@ -355,28 +367,7 @@ impl<'a> MarkdownView<'a> {
             .border_color(rgb(theme.line))
             .rounded(theme::R_MD)
             .bg(rgb(theme.log))
-            .child(toolbar)
-            .child(
-                scroll.child(
-                    div()
-                        .id("code-text")
-                        .debug_selector(|| "transcript-code-text".into())
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .min_w(gpui::relative(1.))
-                        .px_3()
-                        .py_2()
-                        .font_family(self.mono.clone())
-                        .text_size(theme::TEXT_XS)
-                        .whitespace_nowrap()
-                        .children(
-                            lines
-                                .iter()
-                                .map(|line| self.line(line, selection, Some(text.clone()))),
-                        ),
-                ),
-            );
+            .child(HorizontalMarkdownBlock { theme, toolbar, copy, viewport });
         selection.with_context_menu(block, Some(text.clone()))
     }
 
@@ -390,33 +381,29 @@ impl<'a> MarkdownView<'a> {
         selection: &SelectableText,
     ) -> Div {
         let theme = self.theme;
-        let mut scroll = div()
+        let scroll = div()
             .id("table-scroll")
-            .debug_selector(|| "transcript-table".into())
-            .flex()
-            .w_full()
-            .min_w_0()
-            .overflow_x_scroll();
-        scroll.style().restrict_scroll_to_axis = Some(true);
+            .debug_selector(|| "transcript-table".into());
         let entity = self.entity.clone();
         let region = selection.region().clone();
         let checked = self.copied.as_ref().is_some_and(|(copied, index)| *copied == region && *index == id);
         let cells: Vec<Vec<Arc<Line>>> = rows.to_vec();
-        div().w_full().min_w_0().flex().flex_col().gap(theme::SP_1)
-            .child(div().flex().justify_end().child(
-                crate::ui::button_shell(("copy-table", id), crate::ui::ButtonVariant::Ghost, false, true, theme)
-                    .debug_selector(|| "transcript-copy-table".into())
-                    .h(theme::CONTROL_SM_H).px(theme::SP_2).gap(theme::SP_1)
-                    .text_size(theme::TEXT_XS)
-                    .child(crate::ui::icon(if checked { crate::ui::Icon::Check } else { crate::ui::Icon::Copy }, theme::SP_3, theme.fg[1]))
-                    .child(if checked { "コピーしました" } else { "表をコピー" })
-                    .on_click(move |_: &ClickEvent, _, cx| {
-                        let text = table_text(&cells);
-                        let _ = entity.update(cx, |root, cx| root.copy_markdown_block(region.clone(), id, &text, cx));
-                    }),
-            ))
-            .child(
-            scroll.child(
+        let copy = crate::ui::button_shell(("copy-table", id), crate::ui::ButtonVariant::Ghost, false, true, theme)
+            .debug_selector(|| "transcript-copy-table".into())
+            .h(theme::CONTROL_SM_H).px(theme::SP_2).gap(theme::SP_1)
+            .text_size(theme::TEXT_XS)
+            .child(crate::ui::icon(if checked { crate::ui::Icon::Check } else { crate::ui::Icon::Copy }, theme::SP_3, theme.fg[1]))
+            .child(if checked { "コピーしました" } else { "表をコピー" })
+            .on_click(move |_: &ClickEvent, _, cx| {
+                let text = table_text(&cells);
+                let _ = entity.update(cx, |root, cx| root.copy_markdown_block(region.clone(), id, &text, cx));
+            });
+        let toolbar = div().flex().items_center().gap(theme::SP_3).pb(theme::SP_1);
+        div().w_full().min_w_0().child(HorizontalMarkdownBlock {
+            theme,
+            toolbar,
+            copy,
+            viewport: scroll.child(
                 div()
                     .id("table-grid")
                     .debug_selector(|| "transcript-table-grid".into())
@@ -456,7 +443,103 @@ impl<'a> MarkdownView<'a> {
                             ))
                     })),
             ),
-        )
+        })
+    }
+}
+
+#[derive(IntoElement)]
+struct HorizontalMarkdownBlock {
+    theme: Theme,
+    toolbar: Div,
+    copy: Stateful<Div>,
+    viewport: Stateful<Div>,
+}
+
+impl RenderOnce for HorizontalMarkdownBlock {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_state(cx, |_, _| (ScrollHandle::new(), Rc::new(Cell::new(None))));
+        let (scroll, drag) = state.read(cx).clone();
+        let mut viewport = self.viewport.flex().w_full().min_w_0().overflow_x_scroll().track_scroll(&scroll);
+        viewport.style().restrict_scroll_to_axis = Some(true);
+        let theme = self.theme;
+        let scrollbar = div()
+            .debug_selector(|| "markdown-horizontal-scrollbar".into())
+            .flex_1()
+            .min_w_0()
+            .h(theme::CONTROL_SM_H)
+            .child(canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds, hitbox, window, _| {
+                    let max = scroll.max_offset().width;
+                    if max <= px(0.) || bounds.size.width <= px(0.) {
+                        return;
+                    }
+                    let visible = scroll.bounds().size.width;
+                    let thumb_width = (bounds.size.width * (visible / (visible + max)))
+                        .clamp(theme::SP_4.min(bounds.size.width / 2.), bounds.size.width);
+                    let travel = bounds.size.width - thumb_width;
+                    if travel <= px(0.) {
+                        return;
+                    }
+                    window.set_cursor_style(gpui::CursorStyle::PointingHand, &hitbox);
+                    let thumb_left = bounds.left() + travel * (-scroll.offset().x / max);
+                    let track = Bounds::new(
+                        point(bounds.left(), bounds.center().y - theme::SP_1_5 / 2.),
+                        size(bounds.size.width, theme::SP_1_5),
+                    );
+                    window.paint_quad(gpui::fill(track, rgb(theme.line)).corner_radii(theme::R_FULL));
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(thumb_left, track.top()), size(thumb_width, track.size.height)),
+                        rgb(theme.fg[2]),
+                    ).corner_radii(theme::R_FULL));
+
+                    let view = window.current_view();
+                    let scroll_to = move |x: Pixels, grab: Pixels, cx: &mut App| {
+                        let fraction = ((x - bounds.left() - grab) / travel).clamp(0., 1.);
+                        scroll.set_offset(point(-max * fraction, px(0.)));
+                        cx.notify(view);
+                    };
+                    window.on_mouse_event({
+                        let drag = drag.clone();
+                        let scroll_to = scroll_to.clone();
+                        move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left
+                                || !hitbox.is_hovered(window)
+                            {
+                                return;
+                            }
+                            let grab = event.position.x - thumb_left;
+                            let grab = if (px(0.)..=thumb_width).contains(&grab) {
+                                grab
+                            } else {
+                                thumb_width / 2.
+                            };
+                            drag.set(Some(grab));
+                            scroll_to(event.position.x, grab, cx);
+                            cx.stop_propagation();
+                        }
+                    });
+                    window.on_mouse_event({
+                        let drag = drag.clone();
+                        move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture && event.dragging() {
+                                if let Some(grab) = drag.get() {
+                                    scroll_to(event.position.x, grab, cx);
+                                }
+                            }
+                        }
+                    });
+                    let drag = drag.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                            drag.set(None);
+                        }
+                    });
+                },
+            ).size_full());
+        div().w_full().min_w_0().flex().flex_col()
+            .child(self.toolbar.child(scrollbar).child(self.copy.flex_shrink_0()))
+            .child(viewport)
     }
 }
 

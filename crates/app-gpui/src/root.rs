@@ -19090,7 +19090,7 @@ mod tests {
             root
         });
         cx.simulate_resize(size(px(960.), px(720.)));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let viewport = cx.debug_bounds("transcript-table").unwrap();
         let grid = cx.debug_bounds("transcript-table-grid").unwrap();
         let before = view.read_with(cx, |root, _| root.detail_scroll.offset());
@@ -19100,9 +19100,57 @@ mod tests {
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(-100.), px(0.))),
             ..Default::default()
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("transcript-table-grid").unwrap().left() < grid.left());
         assert_eq!(view.read_with(cx, |root, _| root.detail_scroll.offset()), before);
+
+        let bar = cx.debug_bounds("markdown-horizontal-scrollbar").unwrap();
+        let detail = cx.debug_bounds("detail").unwrap();
+        assert!(detail.contains(&bar.center()), "bar={bar:?}, detail={detail:?}");
+        let modifiers = gpui::Modifiers::default();
+        let left = gpui::point(bar.left() + px(1.), bar.center().y);
+        let right = gpui::point(bar.right() + px(10.), bar.center().y);
+        cx.simulate_mouse_down(left, gpui::MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(right, gpui::MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(right, gpui::MouseButton::Left, modifiers);
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let scrolled = cx.debug_bounds("transcript-table-grid").unwrap();
+        assert!((scrolled.right() - viewport.right()).abs() <= px(1.),
+            "grid={grid:?}, scrolled={scrolled:?}, viewport={viewport:?}, bar={bar:?}");
+        assert_eq!(view.read_with(cx, |root, _| root.detail_scroll.offset()), before);
+    }
+
+    #[gpui::test]
+    fn tall_markdown_table_scrolls_vertically_with_the_conversation(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = session("tall-table", "表", TurnStatus::Completed);
+            session.turns[0].items.push(TurnItem::AssistantMessage {
+                text: format!("| 見出し |\n| --- |{}", "\n| データ |".repeat(40)),
+            });
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let detail = cx.debug_bounds("detail").unwrap();
+        let table = cx.debug_bounds("transcript-table").unwrap();
+        let grid = cx.debug_bounds("transcript-table-grid").unwrap();
+        assert!(table.top() < detail.top() && table.bottom() <= detail.bottom());
+        assert_eq!(table.size.height, grid.size.height);
+
+        let bottom = view.read_with(cx, |root, _| root.detail_scroll.offset().y);
+        assert!(bottom < px(0.));
+        for (delta, expected_y) in [(-bottom, px(0.)), (bottom, bottom)] {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(table.center().x, detail.center().y),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), delta)),
+                ..Default::default()
+            });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            assert_eq!(view.read_with(cx, |root, _| root.detail_scroll.offset().y), expected_y);
+            assert_eq!(cx.debug_bounds("transcript-table-grid").unwrap().left(), grid.left());
+        }
     }
 
     #[gpui::test]
