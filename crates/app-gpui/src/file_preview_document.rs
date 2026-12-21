@@ -527,7 +527,7 @@ impl RootView {
         };
         state.confirmation = None;
         if matches!(action, Discard::Reload) {
-            match PreviewTarget::load(&preview.file.path) {
+            match PreviewTarget::load(&preview.file.path, false) {
                 Ok(PreviewTarget::File(loaded)) => {
                     let source = state.source;
                     state.edit = None;
@@ -788,7 +788,7 @@ impl RootView {
                 let html = preview.file.kind == Kind::Html;
                 toolbar.child(button(
                     "file-open-external",
-                    tr(if html { "ブラウザで開く" } else { "外部で開く" }),
+                    tr("外部で開く"),
                     true,
                     false,
                     theme,

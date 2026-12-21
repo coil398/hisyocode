@@ -470,8 +470,12 @@ fn decode_entities(raw: &str) -> String {
     out
 }
 
+pub fn html_file_url(path: &Path) -> Result<url::Url, String> {
+    url::Url::from_file_path(path).map_err(|_| "ブラウザで開けませんでした".to_string())
+}
+
 pub fn open_html_in_browser(path: &Path) -> Result<(), String> {
-    let url = url::Url::from_file_path(path).map_err(|_| "ブラウザで開けませんでした".to_string())?;
+    let url = html_file_url(path)?;
     crate::sys::open_url(url.as_str()).map_err(|error| format!("ブラウザで開けませんでした: {error}"))
 }
 

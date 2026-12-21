@@ -226,7 +226,7 @@ impl RootView {
         }).detach();
     }
 
-    fn open_link_item(&mut self, item: &LinkItem) -> Result<(), String> {
+    fn open_link_item(&mut self, item: &LinkItem, file_line: Option<usize>) -> Result<(), String> {
         match &item.kind {
             LinkKind::Web { url } => {
                 let url = hisyocode_core::thread_details::browser_url(url)
@@ -235,10 +235,10 @@ impl RootView {
             }
             LinkKind::File {
                 path,
-                line,
                 cwd,
                 location,
-            } => self.open_transcript_file(path, *line, cwd.as_deref(), location),
+                ..
+            } => self.open_transcript_file(path, file_line, cwd.as_deref(), location),
         }
     }
 
@@ -312,17 +312,35 @@ impl RootView {
             MenuTarget::Link(link) => Some(link),
         };
         if let Some(link) = link {
+            let (html, line) = match &link.kind {
+                LinkKind::File { path, line, .. } => (
+                    self.remote_selected.is_none()
+                        && !self.displaying_web_plugin()
+                        && hisyocode_core::file_view::kind_for(std::path::Path::new(path))
+                            == hisyocode_core::file_view::Kind::Html,
+                    *line,
+                ),
+                LinkKind::Web { .. } => (false, None),
+            };
             let (open, copy, note) = if link.is_web() {
                 ("ブラウザで開く", "URL をコピー", "URL をコピーしました")
             } else {
-                ("ファイルを開く", "パスをコピー", "パスをコピーしました")
+                (if html { "ブラウザで開く" } else { "ファイルを開く" }, "パスをコピー", "パスをコピーしました")
             };
             add(
                 "link-menu-open",
                 open.into(),
                 link.can_open(),
-                MenuAction::OpenLink(link.clone()),
+                MenuAction::OpenLink(link.clone(), if html { None } else { line }),
             );
+            if html {
+                add(
+                    "link-menu-source",
+                    "ソースを開く".into(),
+                    true,
+                    MenuAction::OpenLink(link.clone(), Some(line.unwrap_or(1))),
+                );
+            }
             let has_text = !link.text.is_empty();
             add(
                 "link-menu-copy",
@@ -380,7 +398,7 @@ enum MenuAction {
     SelectAll,
     CopyText(Arc<str>),
     CopyCode(Arc<str>),
-    OpenLink(LinkItem),
+    OpenLink(LinkItem, Option<usize>),
     CopyLink(String, String),
     InsertLink(String),
 }
@@ -408,7 +426,7 @@ impl MenuAction {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()))
             }
             Self::CopyCode(text) => root.copy_transcript_code(text, cx),
-            Self::OpenLink(link) => root.last_error = root.open_link_item(link).err(),
+            Self::OpenLink(link, line) => root.last_error = root.open_link_item(link, *line).err(),
             Self::CopyLink(text, note) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 root.fill.note(note);
@@ -431,7 +449,7 @@ fn menu_action_row(
         MenuAction::CopySelection | MenuAction::CopyText(_) | MenuAction::CopyCode(_)
         | MenuAction::CopyLink(..) | MenuAction::Edit(_, EditMenuAction::Copy) => Some(Icon::Copy),
         MenuAction::CiteSelection | MenuAction::InsertLink(_) => Some(Icon::MessageSquare),
-        MenuAction::OpenLink(link) => Some(if link.is_web() { Icon::ExternalLink } else { Icon::File }),
+        MenuAction::OpenLink(link, _) => Some(if link.is_web() { Icon::ExternalLink } else { Icon::File }),
         _ => None,
     };
     crate::ui::menu_row(id, glyph, label, false, enabled, theme)
@@ -479,6 +497,45 @@ mod tests {
                 Some(expected)
             );
         });
+    }
+
+    #[gpui::test]
+    fn html_link_opens_in_the_browser_and_offers_source(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report #1.HTM");
+        let html = "<h1>Report</h1><script>document.title = 'Loaded'</script>";
+        std::fs::write(&report, html).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = crate::root::tests::session("html-link", "Report", TurnStatus::Completed);
+            session.cwd = Some(dir.path().to_owned());
+            session.turns[0].items.push(TurnItem::AssistantMessage {
+                text: "[report](report%20%231.HTM)".into(),
+            });
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(760.)));
+        draw(cx);
+        choose(cx, "transcript-link");
+        cx.run_until_parked();
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.panel_tab(), Some(PanelTab::Browser));
+            assert!(root.preview_visible());
+            assert!(root.right_panel.address.ends_with("/report%20%231.HTM"));
+            assert!(root.file_view().is_none());
+        });
+
+        right_click(cx, cx.debug_bounds("transcript-link").unwrap().center());
+        assert!(cx.debug_bounds("link-menu-open").is_some());
+        choose(cx, "link-menu-source");
+        cx.run_until_parked();
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.file_view().unwrap().source_text(), html);
+        });
+        assert!(cx.debug_bounds("file-preview-text").is_some());
     }
 
     #[gpui::test]

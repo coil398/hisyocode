@@ -1260,6 +1260,9 @@ impl RootView {
     }
 
     fn open_browser_address(&self) -> Result<(), String> {
+        if self.is_open_html_url(&self.right_panel.address) {
+            return hisyocode_core::sys::open_url(&self.right_panel.address);
+        }
         let url = thread_details::browser_url(&self.right_panel.address)
             .ok_or("http または https の URL を入力")?;
         hisyocode_core::sys::open_url(&url)
