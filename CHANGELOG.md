@@ -1,5 +1,9 @@
 # 変更
 
+## 0.11.45 — 2026-12-22
+
+- Codex のスレッド一覧に、途中で切り替えたモデルが反映されるようにしました。
+
 ## 0.11.44 — 2026-12-22
 
 - DeepSeek ハーネスの接続先プリセットに「Nexus (Fireworks)」を追加しました。`deepseek-flash-latest`、`auto`、`accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast` を選べ、標準と Ultra-fast の検証済み単価で料金順ルーティングできます。

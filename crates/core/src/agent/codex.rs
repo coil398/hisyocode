@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -543,6 +543,53 @@ impl CodexLive {
         state.native_id.clone().ok_or(AgentError::NotRunning)
     }
 }
+pub(crate) fn transcript_path(codex: &Path, id: &str, started_at: Option<u64>) -> Option<PathBuf> {
+    let id = uuid::Uuid::parse_str(id).ok()?;
+    let suffix = format!("-{id}.jsonl");
+    let sessions = codex.join("sessions");
+    if let Some(at) = started_at {
+        let day = sessions.join(crate::sys::local_date(at).replace('-', "/"));
+        if let Some(path) = std::fs::read_dir(day).ok().into_iter().flatten().filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file())
+            .map(|entry| entry.path())
+        {
+            return Some(path);
+        }
+    }
+    [sessions, codex.join("archived_sessions")].into_iter().find_map(|root| {
+        let mut visited = HashMap::new();
+        walkdir::WalkDir::new(root).max_depth(4).follow_links(true).into_iter()
+            .filter_entry(|entry| !entry.file_type().is_dir()
+                || crate::scan::visit_session_dir(entry.path(), entry.depth(), &mut visited))
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file())
+            .map(walkdir::DirEntry::into_path)
+    })
+}
+
+pub(crate) fn native_model(
+    home: &Path, location: &Location, id: &str, profile: Option<&str>, started_at: Option<u64>,
+) -> Option<String> {
+    let codex = match profile {
+        Some(name) => crate::account_profiles::AccountHome::for_location(home, location).ok()?
+            .resolve("codex", name).ok()?.host,
+        None => crate::provider_paths::ProviderPaths::resolve(home, location).ok()?.codex().to_owned(),
+    };
+    let file = std::fs::File::open(transcript_path(&codex, id, started_at)?).ok()?;
+    crate::events::find_from_log_end(file, |line| {
+        if !line.windows(b"\"model\"".len()).any(|field| field == b"\"model\"") {
+            return None;
+        }
+        let record = serde_json::from_slice::<Value>(line).ok()?;
+        match record["type"].as_str()? {
+            "turn_context" | "token_usage_record" => {}
+            _ => return None,
+        }
+        let model = record["payload"]["model"].as_str()?.trim();
+        crate::scan::usable_model(model).then(|| model.to_owned())
+    }).ok().flatten()
+}
+
 pub(crate) const SPEED_FEATURE_ARGS: &[&str] = &[
     "-c", "features.fast_mode=true", "-c", "features.ultrafast_mode=true",
 ];

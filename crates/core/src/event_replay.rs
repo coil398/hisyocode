@@ -548,6 +548,15 @@ fn finish_replay(
         });
         restore_legacy_codex_location(session, roots);
     }
+    if session.agent == AgentKind::Codex && session.id.0 != thread_id {
+        let profile = load_meta(base, thread_id).and_then(|meta| meta.account_profile);
+        if let Some(model) = crate::agent::codex::native_model(
+            base, session.location.as_ref().unwrap_or(&Location::Native), &session.id.0,
+            profile.as_deref(), session.started_at,
+        ) {
+            session.model.model = Some(model);
+        }
+    }
     let live = supervisor.map_or(Ok(None), |supervisor| {
         supervisor.history_state(&crate::agent::ThreadId(thread_id.into()))
     });
@@ -3794,6 +3803,39 @@ mod tests {
             assert_eq!(&spec.args[..4], ["-d", "Ubuntu", "--cd", "/tmp/hs-flow"]);
             assert!(spec.cwd.is_none());
         }
+    }
+
+    #[test]
+    fn codex_replay_shows_the_latest_native_model_after_a_switch() {
+        use std::io::Write;
+
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path();
+        let id = "h-1";
+        let native = "01990000-0000-7000-8000-000000000001";
+        let started = ev(1, AgentEvent::Started {
+            native_session_id: native.into(), model: "gpt-6.2-sol".into(),
+        });
+        persist(base, &started, Some(&MetaHint {
+            agent: "codex".into(), location: Some(Location::Native), ..Default::default()
+        })).unwrap();
+        let mut history = History::new(base, id);
+        history.refresh().unwrap();
+        assert_eq!(history.summary(None).model.model.as_deref(), Some("gpt-6.2-sol"));
+
+        let dir = base.join(".codex/sessions").join(crate::sys::local_date(started.at_ms).replace('-', "/"));
+        fs::create_dir_all(&dir).unwrap();
+        let mut rollout = fs::File::create(dir.join(format!("rollout-test-{native}.jsonl"))).unwrap();
+        writeln!(rollout, r#"{{"type":"turn_context","payload":{{"model":"gpt-6.2-sol"}}}}"#).unwrap();
+        writeln!(rollout, r#"{{"type":"turn_context","payload":{{"model":"gpt-6.3-astra"}}}}"#).unwrap();
+        assert_eq!(history.summary(None).model.model.as_deref(), Some("gpt-6.3-astra"));
+
+        writeln!(rollout, r#"{{"type":"token_usage_record","payload":{{"model":"gpt-6.2-sol"}}}}"#).unwrap();
+        writeln!(rollout, r#"{{"type":"response_item","payload":{{"output":"{}","model":"unrelated"}}}}"#,
+            "x".repeat(40_000)).unwrap();
+        assert_eq!(history.summary(None).model.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(history.snapshot(None).0.model.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(replay(base, id).unwrap().model.model.as_deref(), Some("gpt-6.2-sol"));
     }
 
     #[test]

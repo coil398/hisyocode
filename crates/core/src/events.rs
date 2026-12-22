@@ -142,20 +142,36 @@ pub(crate) fn load_after(
     base: &Path, thread_id: &str, seq: u64,
 ) -> Result<Vec<ThreadEvent>, &'static str> {
     let _timer = crate::dlog::slow("events.read_tail");
-    let mut file = match File::open(log_path(base, thread_id)?) {
+    let file = match File::open(log_path(base, thread_id)?) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(io(err)),
     };
-    let mut offset = file.metadata().map_err(io)?.len();
+    let mut events = Vec::new();
+    find_from_log_end(file, |line| {
+        let event = serde_json::from_slice::<ThreadEvent>(line).ok()?;
+        if event.seq <= seq {
+            return Some(());
+        }
+        events.push(event);
+        None
+    }).map_err(io)?;
+    events.reverse();
+    events.sort_by_key(|event| event.seq);
+    Ok(events)
+}
+
+pub(crate) fn find_from_log_end<T>(
+    mut file: File, mut find: impl FnMut(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
+    let mut offset = file.metadata()?.len();
     let mut block = [0; 16 * 1024];
     let mut line = Vec::new();
-    let mut events = Vec::new();
-    'blocks: while offset > 0 {
+    while offset > 0 {
         let size = offset.min(block.len() as u64) as usize;
         offset -= size as u64;
-        file.seek(SeekFrom::Start(offset)).map_err(io)?;
-        file.read_exact(&mut block[..size]).map_err(io)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut block[..size])?;
         let mut fragments = block[..size].rsplit(|byte| *byte == b'\n').peekable();
         while let Some(fragment) = fragments.next() {
             // A line can span several blocks. Keep its fragments in reverse byte order.
@@ -164,18 +180,13 @@ pub(crate) fn load_after(
                 break;
             }
             line.reverse();
-            if let Ok(event) = serde_json::from_slice::<ThreadEvent>(&line) {
-                if event.seq <= seq {
-                    break 'blocks;
-                }
-                events.push(event);
+            if let Some(result) = find(&line) {
+                return Ok(Some(result));
             }
             line.clear();
         }
     }
-    events.reverse();
-    events.sort_by_key(|event| event.seq);
-    Ok(events)
+    Ok(None)
 }
 
 /// 保存済み会話の最後のターン失敗を、イベントログ末尾だけから調べる。

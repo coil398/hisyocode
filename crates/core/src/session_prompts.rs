@@ -1033,27 +1033,7 @@ fn transcript_path(home: &Path, query: &Query, paths: &SessionPaths) -> Option<P
             paths.cwd.as_deref().map(source_path).as_deref(),
             id,
         ),
-        Provider::Codex => {
-            let id = uuid::Uuid::parse_str(id).ok()?;
-            let suffix = format!("-{id}.jsonl");
-            ["sessions", "archived_sessions"]
-                .into_iter()
-                .find_map(|dir| {
-                    let mut visited = HashMap::new();
-                    walkdir::WalkDir::new(paths.config.join(dir))
-                        .max_depth(4)
-                        .follow_links(true)
-                        .into_iter()
-                        .filter_entry(|entry| !entry.file_type().is_dir()
-                            || scan::visit_session_dir(entry.path(), entry.depth(), &mut visited))
-                        .filter_map(Result::ok)
-                        .find(|entry| {
-                            entry.file_name().to_string_lossy().ends_with(&suffix)
-                                && entry.path().is_file()
-                        })
-                        .map(walkdir::DirEntry::into_path)
-                })
-        }
+        Provider::Codex => crate::agent::codex::transcript_path(&paths.config, id, None),
         _ => None,
     }
 }
