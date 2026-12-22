@@ -72,3 +72,5 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin / Antigravity / Sakana Code �
 ヘッドレス実機は `xvfb-run` だけでは足りない。**`env -u WAYLAND_DISPLAY` も不十分**: GTK は `$XDG_RUNTIME_DIR`(`WSLg` なら `/mnt/wslg/runtime-dir`) 配下の `wayland-0` ソケットを変数なしで自動発見して実画面に繋ぐ。DBus も同じく `/run/user/UID/bus` を自動発見する。確実に隔離するには `GDK_BACKEND=x11 XDG_RUNTIME_DIR=/tmp/空dir DBUS_SESSION_BUS_ADDRESS=/dev/null DISPLAY=:99 XAUTHORITY=<xvfbのクッキー> HISYOCODE_NO_BANNER=1` を全部指定する。Xvfb を自分で立てるなら `Xvfb :99 -screen 0 1600x1000x24` を認証なしで起動すれば XAUTHORITY は要らない。マウスとキーは隔離した Xvfb の窓へ外から送る。`halt`/`permit` は実端末にキーを書くので QA では実行しない。窓が載ったかは `DISPLAY=:99 xwininfo -root -children` で確認できる。
 
 検証を通したら確認なしで短く日本語でコミットし、`origin/main` に push する。`coil398/hisyocode`。
+
+アプリを変更したら、同じターンで配布まで進める。版を上げたコミットに `v<version>` タグを付けて `origin` に push し、GitHub Actions の `release` が終わるまで確認する。macOS 版の配布手順は `AI.md` を参照。GitHub Releases で各 OS の更新ファイルと `SHA256SUMS` を照合し、未公開のものがあれば明記する。
