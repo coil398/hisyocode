@@ -5240,7 +5240,7 @@ fn push_terminal_message(turns: &mut Vec<Turn>, role: &str, text: String, at: u6
     });
 }
 
-fn usable_model(m: &str) -> bool {
+pub(crate) fn usable_model(m: &str) -> bool {
     let t = m.trim();
     if t.is_empty() {
         return false;
