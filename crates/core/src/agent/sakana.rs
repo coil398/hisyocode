@@ -481,7 +481,7 @@ impl Turn<'_> {
             ),
             phase: ItemPhase::Completed,
             kind: ItemKind::UserMessage,
-            text: bound(self.text, ITEM_TEXT_MAX_BYTES),
+            text: bound(super::prompt::side_input(self.text), ITEM_TEXT_MAX_BYTES),
             exit_code: None,
             outcome: None,
         });

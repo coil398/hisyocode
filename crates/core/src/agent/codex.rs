@@ -1469,13 +1469,14 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         Vec::new()
     };
     let (kind, text) = item_kind_text(typ, item);
+    let text = if matches!(kind, ItemKind::UserMessage) { super::prompt::side_input(&text) } else { &text };
     let (exit_code, outcome) = item_result(typ, item);
     let event = AgentEvent::Item {
         turn_id,
         item_id,
         phase,
         kind,
-        text: bound(&text, ITEM_TEXT_MAX_BYTES),
+        text: bound(text, ITEM_TEXT_MAX_BYTES),
         exit_code,
         outcome,
     };
@@ -2515,6 +2516,23 @@ mod tests {
                 Mapped::Event(AgentEvent::Item { kind: ItemKind::UserMessage, text, .. })
                     if text == original));
         }
+    }
+
+    #[test]
+    fn side_context_is_removed_before_bounding_user_messages() {
+        let prompt = format!(
+            "<hisyocode-session-context title=\"相談\">\n{}\n</hisyocode-session-context>\n\n\
+             <hisyocode-diff-context title=\"差分\">\n+変更\n</hisyocode-diff-context>\n\n確認して",
+            "長い会話".repeat(2000),
+        );
+        let item = json!({"id": "user-1", "type": "userMessage", "content": [
+            {"type": "text", "text": prompt}
+        ]});
+        assert!(matches!(map_item(&item, ItemPhase::Completed),
+            Mapped::Event(AgentEvent::Item { kind: ItemKind::UserMessage, text, .. })
+                if text == "確認して"));
+        let old = bound(&prompt, ITEM_TEXT_MAX_BYTES);
+        assert_eq!(crate::agent::prompt::side_input(&old), "");
     }
 
     #[test]

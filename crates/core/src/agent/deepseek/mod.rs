@@ -388,6 +388,7 @@ impl Turn {
         exit_code: Option<i32>,
         outcome: Option<ItemOutcome>,
     ) {
+        let text = if matches!(kind, ItemKind::UserMessage) { super::prompt::side_input(text) } else { text };
         let _ = self.events.send(AgentEvent::Item {
             turn_id: self.id.clone(),
             item_id: id.into(),

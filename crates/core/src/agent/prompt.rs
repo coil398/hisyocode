@@ -9,6 +9,30 @@ use super::AgentError;
 
 pub const IMAGE_UNSUPPORTED: &str = "このプロバイダーは画像を受け取れません";
 
+pub const CONTEXT_OPEN: &str = "<hisyocode-session-context";
+pub const CONTEXT_CLOSE: &str = "</hisyocode-session-context>";
+pub const DIFF_CONTEXT_OPEN: &str = "<hisyocode-diff-context";
+pub const DIFF_CONTEXT_CLOSE: &str = "</hisyocode-diff-context>";
+
+/// 表示用の履歴を切り詰める前に、サイドセッションに添えた会話と差分を外す。
+pub fn side_input(mut text: &str) -> &str {
+    loop {
+        let close = if text.starts_with(CONTEXT_OPEN) {
+            CONTEXT_CLOSE
+        } else if text.starts_with(DIFF_CONTEXT_OPEN) {
+            DIFF_CONTEXT_CLOSE
+        } else {
+            return text;
+        };
+        let Some((index, _)) = text.match_indices(close)
+            .find(|(index, _)| text[..*index].ends_with('\n')) else {
+            // 以前の履歴で添付の途中までしか残っていない場合。
+            return if text.ends_with(super::BOUND_MARKER) { "" } else { text };
+        };
+        text = text[index + close.len()..].trim_start();
+    }
+}
+
 pub(crate) fn encode_image(path: &Path) -> Result<(&'static str, String), AgentError> {
     let mime = mime_of(path).ok_or_else(|| AgentError::Rejected {
         message: "画像の形式を確認".into(),
