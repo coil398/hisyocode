@@ -163,7 +163,7 @@ impl<'a> MarkdownView<'a> {
 
     pub(crate) fn images(&self, images: &[hisyocode_core::conversation_image::ConversationImage], id: &str) -> Div {
         if self.local {
-            crate::transcript_image::Gallery::new(images, self.image_context.clone(), self.thread.clone())
+            crate::transcript_image::Gallery::new(images, self.image_context.clone(), self.thread.clone(), id)
                 .thumbnails(self.entity.clone(), self.theme, id)
         } else {
             div().flex().flex_col().children(images.iter().map(|image| div()
@@ -226,7 +226,13 @@ impl<'a> MarkdownView<'a> {
                 widths,
                 numeric,
             } => self.table(id, align, rows, widths, numeric, selection),
-            Block::Images(images) => self.images(images, &format!("markdown-{id}")),
+            Block::Images(images) => {
+                let group = match selection.region() {
+                    TextRegion::Message(_, turn, item) => format!("markdown-{turn}-{item}-{id}"),
+                    _ => format!("markdown-{id}"),
+                };
+                self.images(images, &group)
+            }
             Block::Rule => div().my_2().h(px(1.)).bg(rgb(theme.line)),
         };
         div()
