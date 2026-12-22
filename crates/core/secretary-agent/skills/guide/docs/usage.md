@@ -893,7 +893,7 @@ Serve が設定済みなら、アプリの起動後に Tailscale がつながっ
 
 `hisyocode_thread_set_permission` に `thread_id` と `permission_mode` を渡すと、承認方法を変更する。動作中はすぐ適用し、停止中は次の送信から使う。「操作（承認は手動）」では「毎回確認」か呼び出し元と同じ方法まで選べる。それ以外は「すべて許可」が必要。
 
-`hisyocode_thread_list` はアーカイブしたスレッドを含めない。`include_archived` を `true` にすると含める。一覧と読み取りは `pinned`、`archived`、サイドバーと同じタイトルを返す。
+`hisyocode_thread_list` はアーカイブしたスレッドを含めない。`include_archived` を `true` にすると含める。一覧と読み取りは `pinned`、`archived`、サイドバーと同じタイトルに加えて、使っているモデル（`model`）、思考量（`effort`）、アカウント（`account` と表示名の `account_name`）を返す。`account` が空なら既定のアカウント、`effort` が空なら思考量の指定なし。アカウントを選べないプロバイダーでは `account_name` も空になる。
 
 ### AI と会話しながら設定する
 

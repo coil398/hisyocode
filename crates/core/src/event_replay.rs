@@ -93,6 +93,21 @@ pub fn live_meta(supervisor: &crate::agent::Supervisor, info: &crate::agent::Thr
     })
 }
 
+/// スレッドが最後に使ったモデル。まだ記録がなければ起動時の指定を返す。
+pub fn current_model(base: &Path, meta: &ThreadMeta) -> Option<String> {
+    let native = (meta.agent == "codex").then_some(meta.native_session_id.as_deref()).flatten().and_then(|id| {
+        // Codex の会話 ID は UUIDv7 で、先頭 48 ビットが作成時刻。
+        let started_at = uuid::Uuid::parse_str(id).ok().filter(|id| id.get_version_num() == 7)
+            .map(|id| (id.as_u128() >> 80) as u64);
+        crate::agent::codex::native_transcript(
+            base, meta.location.as_ref().unwrap_or(&Location::Native), id,
+            meta.account_profile.as_deref(), started_at,
+        ).and_then(|path| crate::agent::codex::native_model(&path))
+    });
+    native.or_else(|| load_meta(base, &meta.thread_id).and_then(|saved| saved.model))
+        .or_else(|| meta.model.clone())
+}
+
 /// 本文が届かなかったスレッドを一覧から隠す。履歴と入力待ちの内容は保持する。
 pub fn hide_if_no_prompt(base: &Path, thread_id: &str) -> bool {
     let Ok(records) = events::load(base, thread_id) else { return false };
