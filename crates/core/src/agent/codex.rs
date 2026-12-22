@@ -887,10 +887,12 @@ fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) 
     }
     if let Some(id) = &params.resume_native_id {
         body["threadId"] = json!(id);
+        body["excludeTurns"] = json!(true);
         return ("thread/resume", body);
     }
     if let Some(id) = &params.fork_from_native_id {
         body["threadId"] = json!(id);
+        body["excludeTurns"] = json!(true);
         return ("thread/fork", body);
     }
     ("thread/start", body)
@@ -2653,6 +2655,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let params = StartParams { fork_from_native_id: Some("source".into()), ..sample_start("/tmp/example") };
         let (method, body) = thread_open_params(&params, "/tmp/example");
         assert_eq!(method, "thread/fork");
+        assert_eq!(body["excludeTurns"], true);
         assert_eq!(body["threadId"], "source");
         let (method, body) = thread_revert_params("fork", "turn-2").unwrap();
         assert_eq!(method, "thread/revert");
@@ -2716,13 +2719,15 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let (method, body) = thread_open_params(&resume, "/tmp/example");
         assert_eq!(method, "thread/resume");
         assert_eq!(body["threadId"], "abc");
+        assert_eq!(body["excludeTurns"], true);
 
         let fork = StartParams {
             fork_from_native_id: Some("abc".into()),
             ..start
         };
-        let (method, _) = thread_open_params(&fork, "/tmp/example");
+        let (method, body) = thread_open_params(&fork, "/tmp/example");
         assert_eq!(method, "thread/fork");
+        assert_eq!(body["excludeTurns"], true);
     }
 
     #[test]
