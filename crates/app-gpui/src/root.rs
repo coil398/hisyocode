@@ -2157,9 +2157,11 @@ impl RootView {
         }
         if let Some(direction) = command.strip_prefix("deepseek.move:") {
             let (direction, id) = direction.split_once(':').ok_or("DeepSeek の優先順位を変更できませんでした")?;
+            let home = self.deepseek_home();
             return self.update_deepseek_config(|config| {
-                let mut order: Vec<_> = config.ordered_backends().into_iter()
-                    .filter(|id| config.routes_through(id)).map(str::to_owned).collect();
+                let has_key = |id: &str| config.backend_key_and_source(id, &home, &Location::Native).is_some();
+                let mut order: Vec<_> = config.ordered_backends_with_keys(None, &has_key).into_iter()
+                    .filter(|id| config.routes_through_with_key(id, has_key(id))).map(str::to_owned).collect();
                 let index = order.iter().position(|entry| entry == id).ok_or("DeepSeek の接続先がありません")?;
                 let offset = if direction == "up" { -1 } else { 1 };
                 if let Some(next) = index.checked_add_signed(offset).filter(|&next| next < order.len()) {
@@ -8033,16 +8035,22 @@ impl RootView {
             let mut fields = value.split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|field| !field.is_empty());
             let mut read = || fields.next().and_then(|field| field.parse().ok()).ok_or_else(invalid);
-            let price = ApiPrice { input: read()?, output: read()? };
+            let price = ApiPrice { input: read()?, output: read()?, cached_input: None };
             if fields.next().is_some() || price.effective().is_none() {
                 return Err(invalid());
             }
             Some(price)
         };
         let id = self.settings.deepseek_edit_id().to_owned();
+        let home = self.deepseek_home();
         self.update_deepseek_config(|config| {
-            config.backends.get_mut(&id).ok_or("DeepSeek の接続先がありません")?.price = price;
-            if !config.routes_through(&id) {
+            let backend = config.backends.get_mut(&id).ok_or("DeepSeek の接続先がありません")?;
+            let model = backend.default_model.trim().to_owned();
+            if !backend.model_prices.is_empty() && !model.is_empty() {
+                match price { Some(price) => { backend.model_prices.insert(model, price); }, None => { backend.model_prices.remove(&model); backend.price = None; } }
+            } else { backend.price = price; }
+            let has_key = |id: &str| config.backend_key_and_source(id, &home, &Location::Native).is_some();
+            if !config.routes_through_with_key(&id, has_key(&id)) {
                 config.priority.retain(|entry| entry != &id);
             }
             Ok(())
@@ -8052,10 +8060,7 @@ impl RootView {
     }
 
     fn update_deepseek_config(&mut self, edit: impl FnOnce(&mut hisyocode_core::deepseek_config::DeepSeekConfig) -> Result<(), String>) -> Result<(), String> {
-        #[cfg(not(test))]
-        let home = hisyocode_core::sys::home_dir();
-        #[cfg(test)]
-        let home = self.worktree_home();
+        let home = self.deepseek_home();
         let mut config = hisyocode_core::deepseek_config::load(&home)?;
         edit(&mut config)?;
         hisyocode_core::deepseek_config::save(&home, &config)?;
@@ -8065,6 +8070,13 @@ impl RootView {
         self.models = hisyocode_core::model_catalog::snapshot(None).unwrap_or_default();
         self.settings.data_generation += 1;
         Ok(())
+    }
+
+    fn deepseek_home(&self) -> PathBuf {
+        #[cfg(not(test))]
+        { hisyocode_core::sys::home_dir() }
+        #[cfg(test)]
+        { self.worktree_home() }
     }
 
     fn set_deepseek_base_url(&mut self) -> Result<(), String> {

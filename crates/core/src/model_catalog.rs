@@ -473,7 +473,7 @@ fn deepseek_entry(location: Location) -> ModelList {
 }
 
 fn deepseek_models(home: &Path) -> Result<Vec<Model>, &'static str> {
-    crate::deepseek_config::load(home).map(|cfg| cfg.catalog_models())
+    crate::deepseek_config::load(home).map(|cfg| cfg.catalog_models_in(home, &Location::Native))
         .map_err(|_| "deepseek_config")
 }
 

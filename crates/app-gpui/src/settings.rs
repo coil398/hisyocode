@@ -4063,10 +4063,21 @@ pub(crate) fn section_label(text: impl Into<SharedString>, theme: Theme) -> gpui
     ui::section_heading(text, theme).pt(SP_8).pb(SP_2)
 }
 
+fn format_deepseek_price(price: Option<deepseek_config::ApiPrice>) -> String {
+    match price {
+        None => "単価未設定".into(),
+        Some(price) => match price.cached_input {
+            Some(cached) => format!("入力 ${} / キャッシュ ${} / 出力 ${}", price.input, cached, price.output),
+            None => format!("入力 ${} / 出力 ${}", price.input, price.output),
+        },
+    }
+}
+
 fn deepseek_settings(root: &RootView, cx: &mut Context<RootView>, theme: Theme) -> gpui::Div {
     let cfg = &root.settings.deepseek_config;
     let edit = root.settings.deepseek_edit_id();
-    let order = cfg.ordered_backends();
+    let has_key = |id: &str| !matches!(root.settings.deepseek_key_status.get(id), None | Some(ApiKeyStatus::Missing));
+    let order = cfg.ordered_backends_with_keys(None, &has_key);
     let mode = if cfg.routing_enabled {
         "ルーティングモード".to_owned()
     } else {
@@ -4085,10 +4096,9 @@ fn deepseek_settings(root: &RootView, cx: &mut Context<RootView>, theme: Theme) 
                 .child(crate::root::command_button(cx, "deepseek.add", "API を追加", theme)),
             theme,
         ));
-    let candidates: Vec<_> = order.iter().copied().filter(|id| cfg.routes_through(id)).collect();
+    let candidates: Vec<_> = order.iter().copied().filter(|id| cfg.routes_through_with_key(id, has_key(id))).collect();
     // 候補の下に、まだ料金を設定していないプリセットを表示する。
-    for id in candidates.iter().copied().chain(order.into_iter().filter(|id| !cfg.routes_through(id))) {
-        let backend = &cfg.backends[id];
+    for id in candidates.iter().copied().chain(order.into_iter().filter(|id| !cfg.routes_through_with_key(id, has_key(id)))) {
         let selected = id == edit;
         let rank = cfg.routing_enabled.then(|| candidates.iter().position(|&candidate| candidate == id)).flatten();
         let key_status = match root.settings.deepseek_key_status.get(id) {
@@ -4097,9 +4107,7 @@ fn deepseek_settings(root: &RootView, cx: &mut Context<RootView>, theme: Theme) 
             Some(ApiKeyStatus::OpenCodeAuth) => "OpenCode 認証".to_owned(),
             _ => "キー未設定".to_owned(),
         };
-        let price = backend.price.map_or_else(|| "単価未設定".to_owned(), |price| {
-            format!("入力 ${} / 出力 ${}", price.input, price.output)
-        });
+        let price = format_deepseek_price(cfg.price_for(id, None));
         let description = match rank {
             Some(rank) => format!("優先 {} · {price} · {key_status}", rank + 1),
             None if cfg.routing_enabled => format!("候補外 · {key_status}"),
@@ -4160,7 +4168,7 @@ fn deepseek_settings(root: &RootView, cx: &mut Context<RootView>, theme: Theme) 
             theme))
         .child(setting_row("接続先 URL", if backend.base_url.is_empty() { "未設定" } else { &backend.base_url },
             crate::root::command_button(cx, "deepseek.setBaseUrl", "編集", theme), theme))
-        .child(setting_row("単価", "入力と出力（USD / 100 万トークン）",
+        .child(setting_row("単価", &cfg.price_for(edit, None).map_or_else(|| "入力と出力（USD / 100 万トークン）".to_owned(), |price| format!("{}（USD / 100 万トークン）", format_deepseek_price(Some(price)))),
             crate::root::command_button(cx, "deepseek.setPrice", "設定", theme), theme))
         .child(setting_row("API キー", "", key_controls, theme))
         .child(setting_row("モデル", "", model_choices, theme))
@@ -4596,7 +4604,7 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear());
         let content = cx.debug_bounds("settings-scroll").unwrap();
-        for selector in ["deepseek-backend-deepseek", "deepseek-backend-deepinfra", "deepseek-backend-opencode-go", "deepseek-backend-commandcode", "deepseek-backend-custom"] {
+        for selector in ["deepseek-backend-deepseek", "deepseek-backend-deepinfra", "deepseek-backend-opencode-go", "deepseek-backend-commandcode", "deepseek-backend-fireworks-nexus", "deepseek-backend-custom"] {
             let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
             assert!(bounds.size.width > px(0.));
             assert!(bounds.left() >= content.left() && bounds.right() <= content.right(), "{selector} outside settings width: {bounds:?}");
@@ -4605,6 +4613,56 @@ mod tests {
         cx.simulate_click(button.center(), gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
         assert_eq!(view.read_with(cx, |root, _| root.settings.deepseek_edit_id().to_owned()), "commandcode");
+        let nexus = cx.debug_bounds("deepseek-backend-fireworks-nexus").unwrap();
+        cx.simulate_click(nexus.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            root.settings.scroll().scroll_to_bottom();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let ultra = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+        for selector in ["deepseek-model-deepseek-flash-latest", "deepseek-model-auto", "deepseek-model-accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"] {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+            assert!(bounds.size.width > px(0.), "{selector}");
+            assert!(bounds.left() >= content.left() && bounds.right() <= content.right(), "{selector} outside settings width: {bounds:?}");
+        }
+        let auto_btn = cx.debug_bounds("deepseek-model-auto").unwrap();
+        cx.simulate_click(auto_btn.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(deepseek_config::load(home.path()).unwrap().backends["fireworks-nexus"].default_model, "auto");
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+        const ENV_KEY: &str = "HISYOCODE_TEST_NEXUS_UI_KEY";
+        std::env::set_var(ENV_KEY, "fixture-nexus-env-key");
+        let _guard = EnvGuard(ENV_KEY);
+        let mut env_cfg = deepseek_config::load(home.path()).unwrap();
+        env_cfg.active_backend = "deepseek".into();
+        env_cfg.backends.get_mut("fireworks-nexus").unwrap().api_key.clear();
+        env_cfg.backends.get_mut("fireworks-nexus").unwrap().api_key_env = ENV_KEY.into();
+        deepseek_config::save(home.path(), &env_cfg).unwrap();
+        view.update(cx, |root, cx| {
+            root.dispatch("deepseek.default:deepseek-flash-latest").unwrap();
+            root.activate_command("deepseek.setPrice").unwrap();
+            root.palette.edit_query("1.5, 5.0".into());
+            root.dispatch("confirm").unwrap();
+            let cfg = &root.settings.deepseek_config;
+            assert_eq!(cfg.backends["fireworks-nexus"].model_prices[ultra], deepseek_config::ApiPrice { input: 1.2, output: 4.8, cached_input: None });
+            assert_eq!(cfg.backends["fireworks-nexus"].model_prices["deepseek-flash-latest"], deepseek_config::ApiPrice { input: 1.5, output: 5.0, cached_input: None });
+            assert_eq!(root.settings.deepseek_key_status.get("fireworks-nexus"), Some(&ApiKeyStatus::Environment(ENV_KEY.into())));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("deepseek.move:down:fireworks-nexus").is_some());
+        view.update(cx, |root, _| {
+            root.dispatch("deepseek.move:down:fireworks-nexus").unwrap();
+        });
+        let moved = deepseek_config::load(home.path()).unwrap();
+        assert_eq!(moved.priority, vec!["deepseek".to_owned(), "fireworks-nexus".to_owned()]);
     }
 
     #[gpui::test]

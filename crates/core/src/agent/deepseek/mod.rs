@@ -566,9 +566,10 @@ impl Worker {
         let mut routes = Vec::new();
         let mut config_error = "DeepSeek の API キーが設定されていません。設定の「DeepSeek ハーネス」または環境変数で設定してください".to_string();
         let mut legacy_route = None;
-        for id in cfg.ordered_backends() {
+        let nexus_enabled = cfg.backends.contains_key("fireworks-nexus") && cfg.routes_through_with_key("fireworks-nexus", cfg.backend_key_and_source("fireworks-nexus", &self.home, &self.location).is_some());
+        for id in cfg.ordered_backends_with_keys(Some(&model), |id| cfg.backend_key_and_source(id, &self.home, &self.location).is_some()) {
             let active = id == cfg.active_backend;
-            if !active && (!cfg.routing_enabled || self.base_url_override.is_some() || !cfg.routes_through(id)) {
+            if !active && (!cfg.routing_enabled || self.base_url_override.is_some()) {
                 continue;
             }
             let Some((key, _)) = cfg.backend_key_and_source(id, &self.home, &self.location) else { continue };
@@ -583,13 +584,20 @@ impl Worker {
                     continue;
                 }
             };
-            if let Some(route_model) = cfg.model_on(id, &model) {
-                routes.push((id, route_model, url, key));
+            if let Some(route_model) = cfg.model_on_with_nexus(id, &model, nexus_enabled) {
+                if active || cfg.routes_through_with_key(id, true) {
+                    routes.push((id, route_model, url, key));
+                }
             } else if active {
                 // 単一接続先では、一覧にないモデル ID を直接指定する既存の使い方も通す。
                 legacy_route = Some((id, model.as_str(), url, key));
             }
         }
+        let priority_rank = |id: &str| cfg.priority.iter().position(|candidate| candidate == id).unwrap_or(usize::MAX);
+        routes.sort_by(|a, b| priority_rank(a.0).cmp(&priority_rank(b.0)).then_with(|| {
+            let price = |id: &str, model: &str| cfg.price_for(id, Some(model)).and_then(deepseek_config::ApiPrice::effective).unwrap_or(f64::INFINITY);
+            price(a.0, a.1).total_cmp(&price(b.0, b.1))
+        }));
         if routes.is_empty() {
             routes.extend(legacy_route);
         }
@@ -1048,10 +1056,11 @@ mod tests {
         adapter: &DeepSeekAdapter,
         params: StartParams,
     ) -> (Box<dyn Live>, Receiver<AgentEvent>) {
+        let expected_model = params.model.clone().unwrap_or_else(|| "deepseek-chat".into());
         let (send, events) = mpsc::channel();
         let live = adapter.start(params, send).unwrap();
         assert!(
-            matches!(events.recv_timeout(TIMEOUT).unwrap(), AgentEvent::Started { model, .. } if model == "deepseek-chat")
+            matches!(events.recv_timeout(TIMEOUT).unwrap(), AgentEvent::Started { model, .. } if model == expected_model)
         );
         assert!(matches!(
             events.recv_timeout(TIMEOUT).unwrap(),
@@ -1157,7 +1166,7 @@ mod tests {
                 name: name.into(),
                 base_url: url,
                 api_key: TEST_KEY.into(),
-                price: Some(ApiPrice { input: price, output: price }),
+                price: Some(ApiPrice { input: price, output: price, cached_input: None }),
                 ..Default::default()
             });
         }
@@ -1197,6 +1206,117 @@ mod tests {
         for server in [first_http, second_http, last_http] {
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn fireworks_nexus_routes_by_model_price_falls_back_on_error_and_surfaces_plan_errors() {
+        use crate::deepseek_config::{ApiPrice, DeepSeekBackendConfig};
+        use std::collections::BTreeMap;
+        let home = tempfile::tempdir().unwrap();
+        let (nexus, nexus_rx, nexus_http) = server(vec![
+            Reply { status: "429 Too Many Requests", ..Reply::json(json!({"error":{"message":"slow down"}})) },
+            Reply::text("standard fallback"),
+            Reply { status: "403 Forbidden", ..Reply::json(json!({"error":{"message":"Direct model selection requires Enterprise plan"}})) },
+            Reply::text("auto response"),
+        ]);
+        let (middle, middle_rx, middle_http) = server(vec![
+            Reply::text("standard fallback"),
+            Reply { status: "429 Too Many Requests", ..Reply::json(json!({"error":{"message":"slow down"}})) },
+        ]);
+        let (_, mut params) = setup(home.path(), nexus.clone(), PermissionMode::Supervised);
+        let mut cfg = deepseek_config::load(home.path()).unwrap();
+        cfg.backends.get_mut("deepseek").unwrap().api_key.clear();
+        cfg.active_backend = "fireworks-nexus".into();
+        let ultra = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+        cfg.backends.insert("fireworks-nexus".into(), DeepSeekBackendConfig {
+            base_url: nexus, api_key: TEST_KEY.into(), api_key_env: "FIREWORKS_API_KEY".into(),
+            default_model: "deepseek-flash-latest".into(), models: vec!["deepseek-flash-latest".into(), "auto".into(), ultra.into()],
+            model_prices: BTreeMap::from([
+                ("deepseek-flash-latest".into(), ApiPrice { input: 0.30, output: 1.20, cached_input: Some(0.006) }),
+                (ultra.into(), ApiPrice { input: 1.20, output: 4.80, cached_input: None }),
+            ]), ..Default::default()
+        });
+        cfg.backends.insert("middle".into(), DeepSeekBackendConfig {
+            base_url: middle, api_key: TEST_KEY.into(), default_model: "deepseek-flash-latest".into(),
+            models: vec!["deepseek-flash-latest".into(), ultra.into()],
+            price: Some(ApiPrice { input: 0.80, output: 2.20, cached_input: None }), ..Default::default()
+        });
+        deepseek_config::save(home.path(), &cfg).unwrap();
+        let adapter = DeepSeekAdapter { home: home.path().to_owned(), base_url_override: None };
+        params.model = Some("deepseek-flash-latest".into());
+        let (live, events) = start(&adapter, params.clone());
+        live.send("standard").unwrap();
+        let events1 = turn_events(&events); assert_completed(&events1);
+        assert_eq!(nexus_rx.recv_timeout(TIMEOUT).unwrap()["model"], "deepseek-flash-latest");
+        assert_eq!(middle_rx.recv_timeout(TIMEOUT).unwrap()["model"], "deepseek-flash-latest");
+        assert!(replay(&events1).turns.last().unwrap().items.iter().any(|item| matches!(item, TurnItem::Notice { text } if text.contains("レート制限"))));
+
+        live.stop().unwrap();
+        params.model = Some(ultra.into());
+        let (live, events) = start(&adapter, params.clone());
+        live.send("ultra").unwrap();
+        let events2 = turn_events(&events); assert_completed(&events2);
+        assert_eq!(middle_rx.recv_timeout(TIMEOUT).unwrap()["model"], ultra);
+        assert_eq!(nexus_rx.recv_timeout(TIMEOUT).unwrap()["model"], ultra);
+
+        live.stop().unwrap();
+        params.model = Some("deepseek-v4.1-flash".into());
+        let (live, events) = start(&adapter, params.clone());
+        live.send("plan error").unwrap();
+        let events3 = turn_events(&events);
+        assert!(events3.iter().any(|event| matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Failed { message }, .. } if message.contains("Direct model selection requires Enterprise plan"))));
+        assert_eq!(nexus_rx.recv_timeout(TIMEOUT).unwrap()["model"], "deepseek-flash-latest");
+
+        live.stop().unwrap();
+        params.model = Some("auto".into());
+        let (live, events) = start(&adapter, params.clone());
+        live.send("auto").unwrap();
+        let events4 = turn_events(&events); assert_completed(&events4);
+        assert_eq!(nexus_rx.recv_timeout(TIMEOUT).unwrap()["model"], "auto");
+        live.stop().unwrap();
+        nexus_http.join().unwrap(); middle_http.join().unwrap();
+    }
+
+    #[test]
+    fn fireworks_nexus_env_only_non_default_lists_and_routes() {
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+        const ENV_KEY: &str = "HISYOCODE_TEST_NEXUS_HTTP_KEY";
+        std::env::set_var(ENV_KEY, TEST_KEY);
+        let _guard = EnvGuard(ENV_KEY);
+
+        let home = tempfile::tempdir().unwrap();
+        let (nexus, nexus_rx, nexus_http) = server(vec![Reply::text("env-routed")]);
+        let (_, mut params) = setup(home.path(), nexus.clone(), PermissionMode::Supervised);
+        let mut cfg = deepseek_config::load(home.path()).unwrap();
+        assert_eq!(cfg.active_backend, "deepseek");
+        let entry = cfg.backends.get_mut("fireworks-nexus").unwrap();
+        entry.base_url = nexus;
+        entry.api_key.clear();
+        entry.api_key_env = ENV_KEY.into();
+        deepseek_config::save(home.path(), &cfg).unwrap();
+
+        let loaded = deepseek_config::load(home.path()).unwrap();
+        assert!(loaded.backends["fireworks-nexus"].api_key.is_empty());
+        let models: Vec<_> = loaded.catalog_models_in(home.path(), &Location::Native)
+            .into_iter().map(|model| model.id).collect();
+        for expected in ["deepseek-flash-latest", "auto", "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"] {
+            assert!(models.iter().any(|id| id == expected), "{models:?}");
+        }
+
+        let adapter = DeepSeekAdapter { home: home.path().to_owned(), base_url_override: None };
+        params.model = Some("deepseek-flash-latest".into());
+        let (live, events) = start(&adapter, params);
+        live.send("hello from env").unwrap();
+        let events = turn_events(&events);
+        assert_completed(&events);
+        assert_eq!(nexus_rx.recv_timeout(TIMEOUT).unwrap()["model"], "deepseek-flash-latest");
+        live.stop().unwrap();
+        nexus_http.join().unwrap();
     }
 
     fn approval(events: &Receiver<AgentEvent>) -> ApprovalRequest {

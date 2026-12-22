@@ -10,11 +10,12 @@ use crate::agent::location::Location;
 use crate::model_catalog::Model;
 use crate::provider_paths::ProviderPaths;
 
-pub const BACKENDS: [(&str, &str); 5] = [
+pub const BACKENDS: [(&str, &str); 6] = [
     ("deepseek", "DeepSeek 公式"),
     ("deepinfra", "DeepInfra"),
     ("opencode-go", "OpenCode Go"),
     ("commandcode", "Command Code"),
+    ("fireworks-nexus", "Nexus (Fireworks)"),
     ("custom", "カスタム"),
 ];
 
@@ -23,6 +24,8 @@ pub const BACKENDS: [(&str, &str); 5] = [
 pub struct DeepSeekBackendConfig {
     pub name: String,
     pub price: Option<ApiPrice>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_prices: BTreeMap<String, ApiPrice>,
     pub base_url: String,
     pub api_key: String,
     pub api_key_env: String,
@@ -35,12 +38,25 @@ pub struct DeepSeekBackendConfig {
 pub struct ApiPrice {
     pub input: f64,
     pub output: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input: Option<f64>,
 }
 
 impl ApiPrice {
     pub fn effective(self) -> Option<f64> {
         let total = self.input + self.output;
-        (self.input >= 0.0 && self.output >= 0.0 && total.is_finite()).then_some(total)
+        (self.input >= 0.0 && self.output >= 0.0 && total.is_finite()
+            && self.cached_input.is_none_or(|cached| cached >= 0.0 && cached.is_finite())).then_some(total)
+    }
+}
+
+impl DeepSeekBackendConfig {
+    pub fn price_for(&self, model: Option<&str>) -> Option<ApiPrice> {
+        let target = model.unwrap_or(&self.default_model).trim();
+        if !target.is_empty() {
+            if let Some(price) = self.model_prices.get(target).copied() { return Some(price); }
+        }
+        self.price
     }
 }
 
@@ -129,6 +145,16 @@ impl Default for DeepSeekConfig {
                             "deepseek/deepseek-v4-flash-fast",
                         ],
                     ),
+                ),
+                (
+                    "fireworks-nexus".into(),
+                    DeepSeekBackendConfig {
+                        model_prices: BTreeMap::from([
+                            ("deepseek-flash-latest".into(), ApiPrice { input: 0.30, output: 1.20, cached_input: Some(0.006) }),
+                            ("accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast".into(), ApiPrice { input: 1.20, output: 4.80, cached_input: None }),
+                        ]),
+                        ..preset("https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", "deepseek-flash-latest", &["deepseek-flash-latest", "auto", "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"])
+                    },
                 ),
                 (
                     "custom".into(),
@@ -230,22 +256,49 @@ impl DeepSeekConfig {
     }
 
     pub fn ordered_backends(&self) -> Vec<&str> {
+        self.ordered_backends_with_keys(None, |id| !self.backends[id].api_key.trim().is_empty())
+    }
+
+    pub fn ordered_backends_for_model(&self, model: &str) -> Vec<&str> {
+        self.ordered_backends_with_keys(Some(model), |id| !self.backends[id].api_key.trim().is_empty())
+    }
+
+    pub fn ordered_backends_with_keys(&self, model: Option<&str>, has_key: impl Fn(&str) -> bool) -> Vec<&str> {
+        let nexus_enabled = self.backends.contains_key("fireworks-nexus") && self.routes_through_with_key("fireworks-nexus", has_key("fireworks-nexus"));
         let mut ids: Vec<_> = self.backends.keys().map(String::as_str).collect();
         ids.sort_by(|&a, &b| {
             let rank = |id: &str| self.priority.iter().position(|candidate| candidate == id).unwrap_or(usize::MAX);
-            let price = |id: &str| self.backends[id].price.and_then(ApiPrice::effective).unwrap_or(f64::INFINITY);
-            rank(a).cmp(&rank(b)).then_with(|| price(a).total_cmp(&price(b)))
+            let price = |id: &str| {
+                let target = model.map(|m| self.model_on_with_nexus(id, m, nexus_enabled).unwrap_or(m));
+                self.price_for(id, target).and_then(ApiPrice::effective).unwrap_or(f64::INFINITY)
+            };
+            rank(a).cmp(&rank(b)).then_with(|| (!self.routes_through_with_key(a, has_key(a))).cmp(&(!self.routes_through_with_key(b, has_key(b)))))
+                .then_with(|| price(a).total_cmp(&price(b)))
         });
         ids
     }
 
+    pub fn price_for(&self, id: &str, model: Option<&str>) -> Option<ApiPrice> {
+        self.backends.get(id)?.price_for(model)
+    }
+
     pub fn routes_through(&self, id: &str) -> bool {
-        let backend = &self.backends[id];
+        let has_key = self.backends.get(id).is_some_and(|backend| !backend.api_key.trim().is_empty());
+        self.routes_through_with_key(id, has_key)
+    }
+
+    pub fn routes_through_with_key(&self, id: &str, has_key: bool) -> bool {
+        let Some(backend) = self.backends.get(id) else { return false; };
         id == self.active_backend || !backend.name.is_empty()
             || backend.price.and_then(ApiPrice::effective).is_some()
+            || (has_key && backend.model_prices.values().any(|price| price.effective().is_some()))
     }
 
     pub fn model_on<'a>(&'a self, id: &str, model: &'a str) -> Option<&'a str> {
+        self.model_on_with_nexus(id, model, self.routes_through("fireworks-nexus"))
+    }
+
+    pub fn model_on_with_nexus<'a>(&'a self, id: &str, model: &'a str, nexus_enabled: bool) -> Option<&'a str> {
         let backend = &self.backends[id];
         if backend.models.is_empty() && backend.default_model.is_empty() {
             return Some(model);
@@ -258,14 +311,28 @@ impl DeepSeekConfig {
         }
         candidates().find(|&name| name == model).or_else(|| {
             candidates().find(|name| model_name(name).eq_ignore_ascii_case(model_name(model)))
+        }).or_else(|| {
+            let alias = if id == "fireworks-nexus" && model_name(model).eq_ignore_ascii_case("deepseek-v4.1-flash") { "deepseek-flash-latest" }
+                else if nexus_enabled && model_name(model).eq_ignore_ascii_case("deepseek-flash-latest") { "deepseek-v4.1-flash" }
+                else { return None };
+            candidates().find(|name| model_name(name).eq_ignore_ascii_case(alias))
         })
     }
 
     pub fn catalog_models(&self) -> Vec<Model> {
+        self.catalog_models_with_keys(|id| !self.backends[id].api_key.trim().is_empty())
+    }
+
+    pub fn catalog_models_in(&self, home: &Path, location: &Location) -> Vec<Model> {
+        self.catalog_models_with_keys(|id| self.backend_key_and_source(id, home, location).is_some())
+    }
+
+    pub fn catalog_models_with_keys(&self, has_key: impl Fn(&str) -> bool) -> Vec<Model> {
+        let order = self.ordered_backends_with_keys(None, &has_key);
         let mut seen = HashSet::new();
         std::iter::once(self.active_backend.as_str())
-            .chain(self.ordered_backends().into_iter().filter(|id| {
-                self.routing_enabled && *id != self.active_backend && self.routes_through(id)
+            .chain(order.into_iter().filter(|id| {
+                self.routing_enabled && *id != self.active_backend && self.routes_through_with_key(id, has_key(id))
             }))
             .filter_map(|id| self.backends.get(id))
             .flat_map(|backend| std::iter::once(backend.default_model.as_str())
@@ -356,7 +423,7 @@ mod tests {
     fn presets_and_chat_urls() {
         let home = tempfile::tempdir().unwrap();
         let cfg = load(home.path()).unwrap();
-        assert_eq!(cfg.backends.len(), 5);
+        assert_eq!(cfg.backends.len(), 6);
         for (id, url, env, model, count) in [
             (
                 "deepseek",
@@ -380,6 +447,7 @@ mod tests {
                 2,
             ),
             ("commandcode", "https://api.commandcode.ai/provider/v1", "CMD_API_KEY", "deepseek/deepseek-v4-pro", 5),
+            ("fireworks-nexus", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", "deepseek-flash-latest", 3),
             ("custom", "", "DEEPSEEK_CUSTOM_API_KEY", "", 0),
         ] {
             let entry = &cfg.backends[id];
@@ -404,6 +472,9 @@ mod tests {
             "/chat/completions"
         );
         assert_eq!(chat_completions_url(&cfg.backends["commandcode"].base_url).unwrap().as_str(), "https://api.commandcode.ai/provider/v1/chat/completions");
+        assert_eq!(chat_completions_url(&cfg.backends["fireworks-nexus"].base_url).unwrap().as_str(), "https://api.fireworks.ai/inference/v1/chat/completions");
+        assert_eq!(cfg.backends["fireworks-nexus"].model_prices["deepseek-flash-latest"], ApiPrice { input: 0.30, output: 1.20, cached_input: Some(0.006) });
+        assert_eq!(cfg.backends["fireworks-nexus"].model_prices["accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"], ApiPrice { input: 1.20, output: 4.80, cached_input: None });
         for base in [
             "",
             "host.test",
@@ -450,7 +521,7 @@ mod tests {
         )
         .unwrap();
         let merged = load(home.path()).unwrap();
-        assert_eq!(merged.backends.len(), 6);
+        assert_eq!(merged.backends.len(), 7);
         assert_eq!(merged.backends["opencode-go"], cfg.backends["opencode-go"]);
         assert_eq!(merged.backends["deepinfra"].api_key_env, "");
         assert_eq!(merged.backends["deepinfra"].models, ["one"]);
@@ -473,6 +544,84 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["extra-model", "model"]
         );
+    }
+
+    #[test]
+    fn fireworks_nexus_round_trip_and_price_order() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg = DeepSeekConfig::default();
+        let nexus = cfg.backends.get_mut("fireworks-nexus").unwrap();
+        nexus.api_key = "fireworks-test-secret".into();
+        assert!(cfg.routes_through("fireworks-nexus"));
+        save(home.path(), &cfg).unwrap();
+        let loaded = load(home.path()).unwrap();
+        assert_eq!(loaded.backends["fireworks-nexus"], cfg.backends["fireworks-nexus"]);
+        assert!(!format!("{loaded:?}").contains("fireworks-test-secret"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(home.path().join(".hisyocode/deepseek.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let mut mid = cfg.backends["custom"].clone();
+        mid.api_key = "configured".into();
+        mid.models = vec!["deepseek-flash-latest".into(), "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast".into()];
+        mid.price = Some(ApiPrice { input: 0.80, output: 2.20, cached_input: None });
+        cfg.backends.insert("middle".into(), mid);
+        let standard = cfg.price_for("fireworks-nexus", Some("deepseek-flash-latest")).unwrap();
+        let ultrafast_model = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+        let ultrafast = cfg.price_for("fireworks-nexus", Some(ultrafast_model)).unwrap();
+        assert!(standard.effective().unwrap() < 3.0 && 3.0 < ultrafast.effective().unwrap());
+        assert_eq!(cfg.model_on("fireworks-nexus", "auto"), Some("auto"));
+        assert_eq!(cfg.model_on("fireworks-nexus", "deepseek-flash-latest"), Some("deepseek-flash-latest"));
+        assert_eq!(cfg.model_on("fireworks-nexus", ultrafast_model), Some(ultrafast_model));
+        assert_eq!(cfg.model_on("fireworks-nexus", "deepseek-v4.1-flash"), Some("deepseek-flash-latest"));
+        assert_eq!(cfg.model_on("fireworks-nexus", "deepseek-flash-latest"), Some("deepseek-flash-latest"));
+        assert_eq!(cfg.model_on("fireworks-nexus", "deepseek-flash"), None);
+        assert_eq!(cfg.model_on("fireworks-nexus", "auto"), Some("auto"));
+        assert_eq!(cfg.model_on("deepinfra", "deepseek-flash-latest"), Some("deepseek-ai/DeepSeek-V4.1-Flash"));
+        assert_eq!(cfg.model_on("commandcode", "deepseek-flash-latest"), Some("deepseek/deepseek-v4.1-flash"));
+        assert_eq!(cfg.model_on("fireworks-nexus", "deepseek-ai/DeepSeek-V4.1-Flash"), Some("deepseek-flash-latest"));
+        assert_eq!(cfg.model_on("deepinfra", ultrafast_model), None);
+        assert!(cfg.ordered_backends().iter().position(|id| *id == "fireworks-nexus").unwrap() < cfg.ordered_backends().iter().position(|id| *id == "middle").unwrap());
+        assert!(cfg.ordered_backends_for_model(ultrafast_model).iter().position(|id| *id == "middle").unwrap() < cfg.ordered_backends_for_model(ultrafast_model).iter().position(|id| *id == "fireworks-nexus").unwrap());
+        let mut separate = cfg.clone();
+        separate.backends.get_mut("fireworks-nexus").unwrap().models = vec!["deepseek-flash-latest".into()];
+        separate.backends.insert("nexus-ultrafast".into(), DeepSeekBackendConfig {
+            api_key: "configured".into(), base_url: "http://localhost".into(),
+            default_model: ultrafast_model.into(), models: vec![ultrafast_model.into()],
+            price: Some(ultrafast), ..Default::default()
+        });
+        assert!(separate.ordered_backends().iter().position(|id| *id == "nexus-ultrafast").unwrap() > separate.ordered_backends().iter().position(|id| *id == "fireworks-nexus").unwrap());
+    }
+
+    #[test]
+    fn fireworks_nexus_env_auth_isolation_and_price_precedence() {
+        let mut cfg = DeepSeekConfig::default();
+        let ultra = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+        // Nexus 未設定の既存利用者では別名変換が発火しない。
+        assert_eq!(cfg.model_on("deepinfra", "deepseek-flash-latest"), None);
+        assert!(!cfg.routes_through_with_key("fireworks-nexus", false));
+        // 環境変数のみ認証の非既定 Nexus が候補・順位・モデル一覧へ入る。
+        assert!(cfg.routes_through_with_key("fireworks-nexus", true));
+        assert_eq!(cfg.ordered_backends_with_keys(None, |id| id == "fireworks-nexus")[0], "fireworks-nexus");
+        let models: Vec<_> = cfg.catalog_models_with_keys(|id| id == "fireworks-nexus")
+            .into_iter().map(|model| model.id).collect();
+        for expected in ["deepseek-flash-latest", "auto", ultra] {
+            assert!(models.iter().any(|id| id == expected), "{models:?}");
+        }
+        // 共通単価が設定されていても、モデル別単価が優先され Ultra-fast が $3.00 の後ろに並ぶ。
+        let nexus = cfg.backends.get_mut("fireworks-nexus").unwrap();
+        nexus.api_key = "configured".into();
+        nexus.price = Some(ApiPrice { input: 0.30, output: 1.20, cached_input: None });
+        let mut mid = cfg.backends["custom"].clone();
+        mid.api_key = "configured".into();
+        mid.models = vec!["deepseek-flash-latest".into(), ultra.into()];
+        mid.price = Some(ApiPrice { input: 0.80, output: 2.20, cached_input: None });
+        cfg.backends.insert("middle".into(), mid);
+        assert_eq!(cfg.price_for("fireworks-nexus", Some(ultra)), Some(ApiPrice { input: 1.20, output: 4.80, cached_input: None }));
+        let ultra_order = cfg.ordered_backends_for_model(ultra);
+        assert!(ultra_order.iter().position(|id| *id == "middle").unwrap() < ultra_order.iter().position(|id| *id == "fireworks-nexus").unwrap());
     }
 
     #[test]
