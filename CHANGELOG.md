@@ -1,5 +1,9 @@
 # 変更
 
+## 0.11.44 — 2026-12-22
+
+- DeepSeek ハーネスの接続先プリセットに「Nexus (Fireworks)」を追加しました。`deepseek-flash-latest`、`auto`、`accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast` を選べ、標準と Ultra-fast の検証済み単価で料金順ルーティングできます。
+
 ## 0.11.43 — 2026-12-21
 
 - MCP の接続状態を読み込むとき、Claude Code・Codex の応答を待てるようにしました。読み込めなかったときは一覧の上に理由を表示します。
