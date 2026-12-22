@@ -3142,7 +3142,15 @@ impl RootView {
         }
 
         let due: Vec<_> = self.queue.auto_resume.iter()
-            .filter(|(_, entry)| now_ms >= entry.resume_at_ms())
+            .filter(|(key, entry)| {
+                now_ms >= entry.resume_at_ms()
+                    // A successful later turn proves that the old limit reservation
+                    // no longer describes this thread. Retire it before dispatching
+                    // the queue, even when its recorded reset is still in the future.
+                    || self.list.index_of(key).and_then(|index| self.list.sessions[index].turns.last())
+                        .is_some_and(|turn| turn.status == TurnStatus::Completed
+                            && turn.completed_at.is_some_and(|at| at > entry.completed_at_ms))
+            })
             .map(|(key, entry)| (key.clone(), *entry))
             .collect();
         for (key, entry) in due {
@@ -3195,7 +3203,11 @@ impl RootView {
                     if resumed {
                         queue.resume(&persist_key);
                     }
-                    queue.auto_resume.remove(&persist_key);
+                    if queue.auto_resume.get(&persist_key)
+                        .is_some_and(|current| current.completed_at_ms == entry.completed_at_ms)
+                    {
+                        queue.auto_resume.remove(&persist_key);
+                    }
                     Ok(())
                 }, self.refresh.agent_job_wakeup()) {
                     hisyocode_core::dlog::err("queue.update", error);
@@ -3750,6 +3762,57 @@ mod queue_tests {
         assert!(root.queue.auto_resume.is_empty());
         assert!(!root.update_auto_resumes(60_501));
         assert_eq!(root.queue.list(empty).len(), 1);
+    }
+
+    #[gpui::test]
+    fn successful_turn_retires_stale_usage_limit_before_reset_and_delivers_queue(cx: &mut gpui::TestAppContext) {
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        let home = tempfile::tempdir().unwrap();
+        resume(&root);
+        root.list.sessions[0].turns[0].completed_at = Some(250);
+        root.started_at_ms = 220; // Reservation was persisted before this app started.
+        root.sidebar.now_ms = 300;
+        root.queue.auto_resume.insert(key.clone(), AutoResume {
+            completed_at_ms: 200, reset_at_ms: 500, cancelled: false, estimated: false,
+        });
+        root.queue.save(home.path()).unwrap();
+        root.start_state_writer(home.path().to_owned());
+        let enqueue_key = key.clone();
+        let item = root.update_queue(move |queue| queue.enqueue(enqueue_key.clone(), MESSAGE, 270)).unwrap();
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.flush_queue_background(cx);
+            assert!(!root.queue.auto_resume.contains_key(&key));
+            assert!(root.refresh.queue_item_sending(&item.id));
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+            assert!(!root.update_auto_resumes(60_500));
+            root.state_writer.take();
+        });
+        expect_prompt(&events);
+        let saved = QueueStore::load(home.path()).unwrap();
+        assert!(saved.auto_resume.is_empty());
+        assert!(saved.list(&key).is_empty());
+    }
+
+    #[test]
+    fn retiring_stale_usage_limit_preserves_manual_queue_hold() {
+        let mut session = usage_limited_session("held", 200);
+        let key = ThreadKey::of(&session);
+        let mut next = super::super::test_session("held", "new turn", TurnStatus::Completed).turns.remove(0);
+        next.index = 1;
+        next.completed_at = Some(250);
+        session.turns.push(next);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.queue.auto_resume.insert(key.clone(), AutoResume {
+            completed_at_ms: 200, reset_at_ms: 500, cancelled: false, estimated: false,
+        });
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 270).unwrap();
+        root.queue.hold(&key);
+        assert!(root.update_auto_resumes(300));
+        assert!(!root.queue.auto_resume.contains_key(&key));
+        assert!(root.queue.threads[&key].held);
+        assert_eq!(root.queue.list(&key), vec![item]);
     }
 
     #[gpui::test]
