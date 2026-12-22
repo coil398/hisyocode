@@ -567,15 +567,19 @@ pub(crate) fn transcript_path(codex: &Path, id: &str, started_at: Option<u64>) -
     })
 }
 
-pub(crate) fn native_model(
+pub(crate) fn native_transcript(
     home: &Path, location: &Location, id: &str, profile: Option<&str>, started_at: Option<u64>,
-) -> Option<String> {
+) -> Option<PathBuf> {
     let codex = match profile {
         Some(name) => crate::account_profiles::AccountHome::for_location(home, location).ok()?
             .resolve("codex", name).ok()?.host,
         None => crate::provider_paths::ProviderPaths::resolve(home, location).ok()?.codex().to_owned(),
     };
-    let file = std::fs::File::open(transcript_path(&codex, id, started_at)?).ok()?;
+    transcript_path(&codex, id, started_at)
+}
+
+pub(crate) fn native_model(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
     crate::events::find_from_log_end(file, |line| {
         if !line.windows(b"\"model\"".len()).any(|field| field == b"\"model\"") {
             return None;

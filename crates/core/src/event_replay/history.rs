@@ -75,6 +75,7 @@ pub struct History {
     title_input: crate::titles::Input,
     usage_stamps: Vec<Option<UsageStamp>>,
     body: BodyIndex,
+    codex_images: Mutex<crate::scan::CodexImages>,
     stubs: BTreeMap<usize, TurnStub>,
     resident: std::collections::BTreeSet<usize>,
     keep: Range<usize>,
@@ -103,6 +104,7 @@ impl History {
             title_input: Default::default(),
             usage_stamps: Vec::new(),
             body: BodyIndex::default(),
+            codex_images: Mutex::default(),
             stubs: BTreeMap::new(),
             resident: Default::default(),
             keep: 0..0,
@@ -408,6 +410,7 @@ impl History {
 
     pub fn deselect(&mut self) {
         self.selected = false;
+        self.codex_images = Mutex::default();
         self.search = None;
         self.keep = 0..0;
         self.retain = 0..0;
@@ -497,6 +500,7 @@ impl History {
             turn.item_times.clear();
             turn.tool_updates.clear();
             turn.event_ids.work_items.clear();
+            turn.event_ids.image_items.clear();
         }
     }
 
@@ -638,7 +642,7 @@ impl History {
         session.turns.clone_from(&self.replay.session.turns);
         finish_replay(&self.base, &self.id, supervisor, &mut session, self.replay.process_started_seq, self.legacy_prompt_end(), |pos| {
             !self.stubs.contains_key(&pos)
-        });
+        }, &mut self.codex_images.lock().unwrap_or_else(|e| e.into_inner()));
         (session, self.stubs.clone())
     }
 
@@ -670,6 +674,14 @@ impl History {
                 turns[pos].clone()
             };
             session.turns.push(turn);
+        }
+        if session.agent == AgentKind::Codex && session.turns.iter().any(|t| !t.event_ids.image_items.is_empty()) {
+            if let Some(path) = crate::agent::codex::native_transcript(
+                &self.base, session.location.as_ref().unwrap_or(&Location::Native), &session.id.0,
+                self.meta.as_ref().and_then(|m| m.account_profile.as_deref()), session.started_at,
+            ) {
+                restore_codex_images(&mut session, &path, &mut self.codex_images.lock().unwrap_or_else(|e| e.into_inner()));
+            }
         }
         let live = supervisor.map_or(Ok(None), |supervisor| {
             supervisor.history_state(&crate::agent::ThreadId(self.id.clone()))

@@ -5441,6 +5441,70 @@ struct CodexBuild {
     preview_calls: std::collections::HashSet<String>,
 }
 
+// The desktop event log contains ImageView IDs and paths. Read only the image
+// records from the matching Codex rollout, including results appended after a view.
+#[derive(Default)]
+pub(crate) struct CodexImages {
+    path: PathBuf,
+    offset: u64,
+    scan: Option<Box<CodexBuild>>,
+    views: HashMap<String, usize>,
+}
+
+impl CodexImages {
+    pub(crate) fn refresh(&mut self, path: &Path) -> std::io::Result<()> {
+        let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if self.path != path || len < self.offset {
+            *self = Self { path: path.to_owned(), ..Self::default() };
+        }
+        if len == self.offset {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let scan = self.scan.get_or_insert_default();
+        let mut reader = BufReader::with_capacity(128 * 1024, file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") {
+                return Ok(());
+            }
+            self.offset += n as u64;
+            let Ok(text) = std::str::from_utf8(&line) else { continue };
+            if !text.contains("custom_tool_call") && !text.contains("ImageView") && !text.contains("imageView") {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else { continue };
+            let payload = &record["payload"];
+            match (record["type"].as_str(), payload["type"].as_str()) {
+                (Some("response_item"), Some("custom_tool_call")) if payload["name"] == "exec" =>
+                    scan.note_item(payload, 0),
+                (Some("response_item"), Some("custom_tool_call_output")) if scan.exec_image_views.as_ref().is_some_and(|(_, slots)| !slots.is_empty()) =>
+                    scan.note_images(payload, 0),
+                (Some("event_msg"), Some("item_completed")) if matches!(payload["item"]["type"].as_str(), Some("ImageView" | "imageView")) =>
+                {
+                    let item = &payload["item"];
+                    let slot = scan.trace.extras.len();
+                    scan.note_images(item, 0);
+                    if let Some(id) = item["id"].as_str().filter(|_| scan.trace.extras.len() > slot) {
+                        self.views.insert(id.to_owned(), slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn embedded(&self, id: &str) -> Option<&crate::conversation_image::ImageSource> {
+        let slot = *self.views.get(id)?;
+        let TurnItem::OutputImages { images, .. } = &self.scan.as_ref()?.trace.extras.get(slot)?.1 else { return None };
+        let source = &images.first()?.source;
+        matches!(source, crate::conversation_image::ImageSource::Base64(_)).then_some(source)
+    }
+}
+
 struct PendingPatch {
     call_id: String,
     at: u64,

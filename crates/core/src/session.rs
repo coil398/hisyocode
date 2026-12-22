@@ -209,6 +209,8 @@ pub struct TurnEventIds {
     pub turn: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub work_items: BTreeMap<usize, (u64, usize)>,
+    #[serde(skip)]
+    pub(crate) image_items: BTreeMap<usize, String>,
 }
 
 impl TurnEventIds {
@@ -217,6 +219,8 @@ impl TurnEventIds {
     }
 
     pub(crate) fn shift_work_items(&mut self, count: usize) {
+        self.image_items = std::mem::take(&mut self.image_items).into_iter()
+            .map(|(index, id)| (index + count, id)).collect();
         self.work_items = std::mem::take(&mut self.work_items).into_iter()
             .map(|(index, id)| (index + count, id)).collect();
     }

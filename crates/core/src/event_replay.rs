@@ -462,7 +462,7 @@ fn replay_loaded(
     let legacy_end = session.turns.iter().position(has_user_message).unwrap_or(session.turns.len());
     let process_started_seq = events.iter().rfind(|event| matches!(event.event, AgentEvent::Started { .. }))
         .map(|event| event.seq);
-    finish_replay(base, thread_id, supervisor, &mut session, process_started_seq, legacy_end, |_| true);
+    finish_replay(base, thread_id, supervisor, &mut session, process_started_seq, legacy_end, |_| true, &mut Default::default());
     apply_native_title(base, thread_id, &mut session);
     apply_native_effort(base, thread_id, meta.as_ref(), &mut session);
     session
@@ -511,13 +511,14 @@ pub fn finish_summary(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
     session: &mut Session, process_started_seq: Option<u64>,
 ) {
-    finish_replay(base, thread_id, supervisor, session, process_started_seq, 0, |_| false);
+    finish_replay(base, thread_id, supervisor, session, process_started_seq, 0, |_| false, &mut Default::default());
     apply_native_title(base, thread_id, session);
 }
 
 fn finish_replay(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, session: &mut Session,
     process_started_seq: Option<u64>, legacy_end: usize, materialized: impl Fn(usize) -> bool,
+    images: &mut crate::scan::CodexImages,
 ) {
     if session.agent == AgentKind::Claude && session.id.0 != thread_id
         && (session.title.is_none() || (0..legacy_end).any(&materialized))
@@ -550,17 +551,39 @@ fn finish_replay(
     }
     if session.agent == AgentKind::Codex && session.id.0 != thread_id {
         let profile = load_meta(base, thread_id).and_then(|meta| meta.account_profile);
-        if let Some(model) = crate::agent::codex::native_model(
+        if let Some(path) = crate::agent::codex::native_transcript(
             base, session.location.as_ref().unwrap_or(&Location::Native), &session.id.0,
             profile.as_deref(), session.started_at,
         ) {
-            session.model.model = Some(model);
+            if let Some(model) = crate::agent::codex::native_model(&path) {
+                session.model.model = Some(model);
+            }
+            restore_codex_images(session, &path, images);
         }
     }
     let live = supervisor.map_or(Ok(None), |supervisor| {
         supervisor.history_state(&crate::agent::ThreadId(thread_id.into()))
     });
     finish_status(live, session, process_started_seq);
+}
+
+fn restore_codex_images(session: &mut Session, path: &Path, index: &mut crate::scan::CodexImages) {
+    if !session.turns.iter().any(|turn| !turn.event_ids.image_items.is_empty()) {
+        return;
+    }
+    if let Err(error) = index.refresh(path) {
+        crate::dlog::err("events.codex_images", &error.to_string());
+        return;
+    }
+    for turn in &mut session.turns {
+        for (&slot, id) in &turn.event_ids.image_items {
+            if let Some(TurnItem::OutputImages { images, .. }) = turn.items.get_mut(slot) {
+                if let Some(source) = index.embedded(id) {
+                    images[0].source = source.clone();
+                }
+            }
+        }
+    }
 }
 
 fn has_user_message(turn: &Turn) -> bool {
@@ -1892,6 +1915,11 @@ fn record_work_item_id(turn: &mut Turn, slot: usize, seq: u64, part: usize) {
 
 fn push_event_item(turn: &mut Turn, event: &ThreadEvent, item: TurnItem) {
     let slot = turn.items.len();
+    if let AgentEvent::OutputImages { item_id, images, tool: true, .. } = &event.event {
+        if images.len() == 1 && matches!(images[0].source, crate::conversation_image::ImageSource::Reference(_)) {
+            turn.event_ids.image_items.insert(slot, item_id.clone());
+        }
+    }
     turn.items.push(item);
     turn.record_item_time(slot, event.at_ms);
     record_work_item_id(turn, slot, event.seq, 0);
@@ -3969,6 +3997,62 @@ mod tests {
             at_ms: 1000 + seq,
             event,
         }
+    }
+
+    #[test]
+    fn codex_owned_images_follow_view_ids_across_windows_and_late_results() {
+        use crate::conversation_image::{ConversationImage, ImageSource};
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let id = "h-1";
+        let native = "01990000-0000-7000-8000-000000000001";
+        persist(base, &ev(1, AgentEvent::Started {
+            native_session_id: native.into(), model: "model".into(),
+        }), Some(&MetaHint { agent: "codex".into(), ..Default::default() })).unwrap();
+        let dir = base.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let mut log = fs::File::create(dir.join(format!("rollout-test-{native}.jsonl"))).unwrap();
+        let mut seq = 1;
+        let mut add = |event| {
+            seq += 1;
+            append_item(base, id, seq, event);
+        };
+        for i in 0..6 {
+            let turn_id = format!("t{i}");
+            add(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
+            if i == 0 || i == 5 {
+                add(AgentEvent::OutputImages {
+                    turn_id: turn_id.clone(), item_id: format!("view-{i}"), tool: true,
+                    images: vec![ConversationImage::reference("/missing/chart.png", "")],
+                });
+            }
+            add(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed });
+        }
+        let mut record = |i, data: &str| {
+            writeln!(log, r#"{{"type":"response_item","payload":{{"type":"custom_tool_call","name":"exec","call_id":"call-{i}"}}}}"#).unwrap();
+            writeln!(log, r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"ImageView","id":"view-{i}","path":"file:///missing/chart.png"}}}}}}"#).unwrap();
+            writeln!(log, r#"{{"type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"call-{i}","output":[{{"type":"input_image","image_url":"data:image/png;base64,{data}"}}]}}}}"#).unwrap();
+        };
+        record(0, "YWJj");
+        let mut history = History::new(base, id);
+        history.refresh().unwrap();
+        let sources = |session: Session| session.turns.into_iter().flat_map(|turn| turn.items)
+            .filter_map(|item| match item {
+                TurnItem::OutputImages { images, .. } => Some(images[0].source.clone()),
+                _ => None,
+            }).collect::<Vec<_>>();
+        let first = ImageSource::Base64("YWJj".into());
+        let last = ImageSource::Base64("ZGVm".into());
+        history.set_window(0..1).unwrap();
+        assert_eq!(sources(history.snapshot(None).0), [first.clone(), ImageSource::Reference("/missing/chart.png".into())]);
+        record(5, "ZGVm");
+        history.set_window(5..6).unwrap();
+        assert_eq!(sources(history.snapshot(None).0), [last.clone()]);
+        assert_eq!(sources(history.snapshot_page(None, None, 6).unwrap().0), [first.clone(), last.clone()]);
+        history.set_window(0..1).unwrap();
+        assert_eq!(sources(history.snapshot(None).0), [first.clone(), last.clone()]);
+        assert_eq!(sources(replay(base, id).unwrap()), [first, last]);
     }
 
     #[test]
