@@ -11223,6 +11223,16 @@ impl RootView {
 
     fn render_detail(&mut self, content_width: gpui::Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
         let _span = ui_diagnostics::span("render.transcript");
+        // The sidebar summary can contain an attachment without its message body.
+        if self.refresh.detail_busy && self.list.selected_detail().is_none()
+            && self.provider_switch_transcript().is_none()
+            && self.local_detail_session().is_some_and(|session| self.owned_history_target(session).is_some())
+        {
+            return div().id("detail").debug_selector(|| "detail".into())
+                .flex().size_full().items_center().justify_center()
+                .child(crate::ui::empty_message(Some("読み込み中…".into()), Theme::current()))
+                .into_any_element();
+        }
         let key = self.displayed_key();
         let hit = self.transcript_hit();
         if let Some(key) = &key {

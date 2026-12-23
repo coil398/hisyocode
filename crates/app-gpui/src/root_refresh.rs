@@ -1228,7 +1228,7 @@ impl RootView {
         }));
     }
 
-    fn local_detail_session(&self) -> Option<&Session> {
+    pub(super) fn local_detail_session(&self) -> Option<&Session> {
         if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin()
             || self.showing_external_thread()
         {
@@ -5417,6 +5417,9 @@ mod owned_watch_tests {
                 kind: ItemKind::UserMessage, text: id.into(), exit_code: None, outcome: None,
             })).unwrap();
         }
+        event_replay::append(home.path(), &owned_event(b_id, 3, AgentEvent::Attachment {
+            path: "input.png".into(),
+        })).unwrap();
         let mut root = RootView::new();
         root.load_phone_test_home(home.path().to_owned());
         let key = |id| ThreadKey::of(root.list.sessions.iter().find(|session| session.id.0 == id).unwrap());
@@ -5431,6 +5434,10 @@ mod owned_watch_tests {
             root.select_key(&b);
             root.refresh_detail(cx);
             assert!(root.refresh.detail_busy);
+            assert!(root.list.selected_session().unwrap().turns[0].items.iter()
+                .any(|item| matches!(item, TurnItem::Attachment { .. })));
+            let _ = root.render_detail(px(800.), cx);
+            assert!(root.presented_transcript.is_none(), "sidebar summary rendered as history");
             root.select_key(&a);
             root.refresh_detail(cx);
             assert!(root.list.selected_detail().is_none());
