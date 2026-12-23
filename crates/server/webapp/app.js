@@ -2426,7 +2426,7 @@ $("thread-list").addEventListener("scroll", event => {
 
 if (window.visualViewport) {
   const viewport = window.visualViewport;
-  const fitViewport = () => {
+  const fitViewport = event => {
     if (viewport.scale !== 1) return;
     const style = document.documentElement.style;
     document.body.toggleAttribute("data-keyboard", viewport.height > 0 && window.innerHeight - viewport.height > 100);
@@ -2437,6 +2437,8 @@ if (window.visualViewport) {
       style.removeProperty("--viewport-height");
       style.removeProperty("--viewport-top");
     }
+    // A queued scroll event can run before ResizeObserver and clear following.
+    if (event?.type === "resize" && state.detail && state.following) followTranscript();
   };
   viewport.addEventListener("resize", fitViewport);
   viewport.addEventListener("scroll", fitViewport);

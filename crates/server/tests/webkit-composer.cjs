@@ -181,6 +181,17 @@ async function main() {
     await turns.evaluate(node => { node.style.minHeight = "1900px"; });
     await page.locator("#latest").click();
     assert.ok(await gap() <= 1);
+    // A scroll from the jump can arrive after the viewport shrinks, before ResizeObserver.
+    await transcript.evaluate(node => {
+      Object.defineProperty(visualViewport, "height", { configurable: true, value: 420 });
+      visualViewport.dispatchEvent(new Event("resize"));
+      node.dispatchEvent(new Event("scroll"));
+    });
+    assert.ok(await gap() <= 1, "viewport resize lost the latest message");
+    await page.evaluate(() => {
+      delete visualViewport.height;
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
     await turns.evaluate(node => { node.style.minHeight = ""; });
     await paste(prompt, { images: 4, html: "<b>画像の説明</b>", text: "画像の説明" });
     assert.equal(await page.locator("#photos").evaluate(node => node.files.length), 4);
