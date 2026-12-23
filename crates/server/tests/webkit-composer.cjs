@@ -37,6 +37,7 @@ let canInterrupt = false;
 let canSendNow = false;
 let started = 0;
 const sends = [];
+let listReads = 0;
 const detail = id => ({
   thread: { ...(id === otherThread.threadId ? otherThread : thread), status: threadStatus },
   turns: [{ index: 0, items: [{ kind: "assistant", text: "応答" }] }],
@@ -77,7 +78,7 @@ const server = http.createServer((request, response) => {
     const { id, method, body: params } = JSON.parse(data);
     let body = {};
     switch (method) {
-      case "phone.list": body = sidebar; break;
+      case "phone.list": listReads++; body = sidebar; break;
       case "phone.detail": body = detail(params.threadId); break;
       case "phone.settings": body = settings; break;
       case "phone.notifications": body = { registered: false, filters: {} }; break;
@@ -117,6 +118,7 @@ async function main() {
     await page.getByText("会話", { exact: true }).first().waitFor();
     await page.getByText("会話", { exact: true }).first().click();
     await page.locator("#prompt").waitFor();
+    assert.equal(listReads, 1, "opening the initial list should only request it once");
     assert.equal(await page.evaluate(() => matchMedia("(hover: none) and (pointer: coarse)").matches), true);
 
     await page.getByRole("button", { name: "設定", exact: true }).click();

@@ -474,9 +474,8 @@ async function connect() {
       if (!await fetchSidebar(rpc)) return;
       state.connected = true;
       setOnline(true);
-      routeToLocation();
+      routeToLocation({ freshList: true });
       show("startup-progress", false);
-      restartRefresh();
       return;
     } catch (error) {
       if (error !== listLoading) throw error;
@@ -888,7 +887,9 @@ function layoutConversation() {
   updateListActions();
 }
 
-function routeToLocation() {
+const listRefreshMs = 1200;
+
+function routeToLocation({ freshList = false } = {}) {
   closeImage();
   if (!state.connected) return;
   const fromConversation = Boolean(state.target || state.project);
@@ -947,7 +948,14 @@ function routeToLocation() {
     (threadId && row.thread.threadId === threadId) || (key && row.thread.key === key));
   if (saved) applyDetail(saved, false);
   else if (state.target) $("turns").append(element("p", "読み込み中…", "muted"));
-  restartRefresh();
+  if (freshList && !state.target && !project) {
+    // connect already fetched the list. Keep queued edits immediate.
+    clearTimeout(state.timer);
+    if (!document.hidden) {
+      flushSidebarEdits();
+      state.timer = setTimeout(refresh, listRefreshMs);
+    }
+  } else restartRefresh();
   if (location.hash === "#share") share.open().catch(handleError);
 }
 
@@ -980,7 +988,7 @@ async function refresh() {
       await fetchSidebar(liveRead, () => revision === state.revision, state.project);
       if (revision !== state.revision) return;
       setOnline(true);
-      delay = 1200;
+      delay = listRefreshMs;
     }
     await flushSidebarEdits();
     if (!$("error").hidden && $("error").textContent === unreachable.message) errorMessage(null);
@@ -2456,10 +2464,7 @@ export async function start() {
   const code = new URLSearchParams(location.hash.slice(1)).get("k");
   try {
     if (code) await pair(code);
-    else if (restoreCache()) {
-      show("startup-progress", false);
-      restartRefresh();
-    }
+    else if (restoreCache()) show("startup-progress", false);
     else await connect();
   } catch (error) {
     showPair();
