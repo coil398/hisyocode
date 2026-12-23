@@ -291,7 +291,12 @@ fn resident_threads_use_the_local_sidebar_composer_and_history(cx: &mut TestAppC
     until("send resumes the same thread on the new server", || {
         cx.run_until_parked();
         view.update(cx, |root, cx| {
-            root.poll_agent_jobs();
+            // The restart notice can arrive before the last turn's completion.
+            // Drive the same refresh and queue delivery as the desktop tick.
+            root.live.refresh();
+            root.poll_owned_list(cx);
+            root.refresh_detail(cx);
+            root.flush_queue_background(cx);
             root.drive_local_jobs(cx);
         });
         has_user_message(&next.owner, &thread, "resumed prompt")
