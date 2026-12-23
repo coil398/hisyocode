@@ -132,7 +132,8 @@ impl Adapter for CodexAdapter {
 struct LiveState {
     native_id: Option<String>,
     current_turn: Option<String>,
-    starting_turns: VecDeque<Arc<()>>,
+    turn_model: Option<Arc<String>>,
+    starting_turns: VecDeque<Arc<String>>,
     pending: HashMap<String, PendingApproval>,
     decisions: HashMap<String, ApprovalDecision>,
     unknown: AtomicU64,
@@ -525,7 +526,7 @@ impl CodexLive {
             apply_turn_permission(&mut params, &mode);
         }
         // The RPC response and the turn notification are read on different threads.
-        let starting = Arc::new(());
+        let starting = Arc::new(model.clone());
         lock(&self.state).starting_turns.push_back(starting.clone());
         if let Err(error) = self.rpc.request_until_closed("turn/start", params) {
             lock(&self.state).starting_turns.retain(|turn| !Arc::ptr_eq(turn, &starting));
@@ -747,7 +748,7 @@ fn start_live(
 
     let state = Arc::new(Mutex::new(LiveState {
         native_id: Some(native_id.id),
-        current_turn: None,
+        current_turn: None, turn_model: None,
         starting_turns: VecDeque::new(),
         pending: HashMap::new(),
         decisions: HashMap::new(),
@@ -1044,7 +1045,19 @@ fn pump(
                         apply_state(&state, &event);
                         let _ = events.send(event);
                     }
-                    Mapped::Events(mapped) => {
+                    Mapped::Events(mut mapped) => {
+                        // Bind the usage snapshot to the request before replay can apply
+                        // a later thread/resume model. Resume also sends usage without a turn.
+                        if let Some(AgentEvent::Usage { usage }) = mapped.first() {
+                            let state = lock(&state);
+                            if let Some(model) = state.turn_model.as_deref().filter(|m| !m.is_empty()) {
+                                let record = crate::session::ReportedUsage {
+                                    request: None, model: model.clone(), usage: usage.clone(),
+                                    cost_usd: None, service_tier: None,
+                                };
+                                mapped.insert(1, AgentEvent::ReportedUsage { records: vec![record] });
+                            }
+                        }
                         for event in mapped {
                             let event = attach_decision(&state, event);
                             apply_state(&state, &event);
@@ -1132,11 +1145,12 @@ fn apply_state(state: &Arc<Mutex<LiveState>>, event: &AgentEvent) {
     let mut state = lock(state);
     match event {
         AgentEvent::TurnStarted { turn_id } => {
-            state.starting_turns.pop_front();
+            state.turn_model = state.starting_turns.pop_front();
             state.current_turn = Some(turn_id.clone());
         }
         AgentEvent::TurnCompleted { .. } => {
             state.current_turn = None;
+            state.turn_model = None;
         }
         AgentEvent::ApprovalResolved { approval_id, .. } => {
             state.pending.remove(approval_id);
@@ -2575,7 +2589,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let live = CodexLive {
             rpc: Arc::new(RpcClient::spawn(&spec, WireStyle::Lite).unwrap()),
             state: Arc::new(Mutex::new(LiveState {
-                native_id: Some("thread-1".into()), current_turn: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
+                native_id: Some("thread-1".into()), current_turn: None, turn_model: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
                 permission_mode: Some(PermissionMode::AutoReview), base_permission: PermissionMode::FullAccess,
                 plan_mode: false, file_changes: HashMap::new(),
@@ -3253,7 +3267,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let live = CodexLive {
             rpc,
             state: Arc::new(Mutex::new(LiveState {
-                native_id: Some("thread-1".into()), current_turn: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
+                native_id: Some("thread-1".into()), current_turn: None, turn_model: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
                 permission_mode: Some(PermissionMode::AutoReview), base_permission: PermissionMode::AutoReview,
                 plan_mode: false, file_changes: HashMap::new(),
@@ -3396,7 +3410,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         let live = CodexLive {
             rpc,
             state: Arc::new(Mutex::new(LiveState {
-                native_id: Some("thread-1".into()), current_turn: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
+                native_id: Some("thread-1".into()), current_turn: None, turn_model: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
                 permission_mode: None, base_permission: PermissionMode::Supervised, plan_mode: false, file_changes: HashMap::new(),
             })),
@@ -3419,13 +3433,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
     }
 
     #[cfg(unix)]
-    #[test]
-    fn mock_app_server_full_flow_and_approval_wire() {
-        let dir = std::env::temp_dir().join(format!("hisyocode-codex-mock-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let log = dir.join("approvals.jsonl");
-        let mut spec = launch_mock();
-        spec.env.push(("MOCK_LOG".into(), log.to_string_lossy().into()));
+    fn mock_live(spec: super::super::location::LaunchSpec) -> (CodexLive, Receiver<AgentEvent>) {
         let (tx, rx) = mpsc::channel();
         let rpc = Arc::new(RpcClient::spawn(&spec, WireStyle::Lite).unwrap());
         let incoming = rpc.take_incoming().unwrap();
@@ -3439,7 +3447,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
         });
         let state = Arc::new(Mutex::new(LiveState {
             native_id: Some(opened.id),
-            current_turn: None,
+            current_turn: None, turn_model: None,
             starting_turns: VecDeque::new(),
             pending: HashMap::new(),
             decisions: HashMap::new(),
@@ -3461,6 +3469,60 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
             location: Location::Native,
             events: tx,
         };
+        (live, rx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_switch_applies_to_next_codex_request_and_usage() {
+        use crate::agent::{ThreadEvent, ThreadId, TurnOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let mut spec = launch_mock();
+        spec.env.push(("MOCK_LOG".into(), log.to_string_lossy().into()));
+        spec.env.push(("MOCK_MODELS".into(), "1".into()));
+        let (live, rx) = mock_live(spec);
+        let mut events = Vec::new();
+        for model in [None, Some("astra"), None] {
+            live.send_prompt_with_options(&[PromptPart::Text("hello".into())], &TurnOptions {
+                model: model.map(str::to_owned), ..Default::default()
+            }).unwrap();
+            loop {
+                let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let done = matches!(event, AgentEvent::TurnCompleted { .. });
+                let seq = events.len() as u64 + 1;
+                events.push(ThreadEvent { thread_id: ThreadId("local".into()), seq, at_ms: seq, event });
+                if done { break; }
+            }
+        }
+        live.stop().unwrap();
+        let wire: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(wire[1]["params"]["model"], "astra");
+        // A resume can repeat the previous usage before the next turn starts.
+        let repeated = events.iter().rev().find(|e| matches!(e.event, AgentEvent::Usage { .. })).unwrap().event.clone();
+        for event in [AgentEvent::Started { native_session_id: "thread-1".into(), model: "other".into() }, repeated] {
+            let seq = events.len() as u64 + 1;
+            events.push(ThreadEvent { thread_id: ThreadId("local".into()), seq, at_ms: seq, event });
+        }
+        let (session, history) = crate::usage_history::from_events("local", None, &events, 0);
+        for usage in [history, crate::usage_history::ThreadUsage::from_session(&session)] {
+            let totals = usage.breakdown("codex", None, &Default::default(), None);
+            assert_eq!(totals.total.tokens.input, 60);
+            assert_eq!(totals.models[&Some("gpt-test".into())].tokens.input, 10);
+            assert_eq!(totals.models[&Some("astra".into())].tokens.input, 50);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_app_server_full_flow_and_approval_wire() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-codex-mock-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let log = dir.join("approvals.jsonl");
+        let mut spec = launch_mock();
+        spec.env.push(("MOCK_LOG".into(), log.to_string_lossy().into()));
+        let (live, rx) = mock_live(spec);
         live.send("hello").unwrap();
         let approval = recv_until(&rx, Duration::from_secs(5), |e| {
             matches!(e, AgentEvent::Approval { request } if request.id == "99")
