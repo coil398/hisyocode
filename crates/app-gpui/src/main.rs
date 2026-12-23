@@ -14,7 +14,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     restore_macos_cli_path();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = hisyocode_core::cli::dispatch(&args) {
+    if let Some(code) = hisyocode_core::cli::dispatch_gui(&args) {
         std::process::exit(code);
     }
     hisyocode_core::dlog::install_panic_hook();

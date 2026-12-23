@@ -55,6 +55,60 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     Some(run(args, &dir, &mut stdout.lock(), &mut stderr.lock()))
 }
 
+/// デスクトップでは明示された起動引数だけを GUI に渡す。未知の CLI は起動しない。
+pub fn dispatch_gui(args: &[String]) -> Option<i32> {
+    if let Some(code) = dispatch(args) {
+        return Some(code);
+    }
+    if gui_launch_args(args) {
+        return None;
+    }
+    attach_parent_console();
+    eprintln!("コマンドまたは引数を認識できませんでした。hisyocode help で使い方を確認できます。");
+    Some(1)
+}
+
+fn gui_launch_args(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    let (mut folder, mut url) = (false, false);
+    while let Some(arg) = args.next() {
+        // Finder などからの旧形式の macOS 起動引数。
+        #[cfg(target_os = "macos")]
+        if arg.starts_with("-psn_") {
+            continue;
+        }
+        let (value, is_url, explicit) = match arg {
+            "--url" => (args.next(), true, true),
+            "--open" => (args.next(), false, true),
+            _ if arg.starts_with("--url=") => (arg.strip_prefix("--url="), true, true),
+            _ if arg.starts_with("--open=") => (arg.strip_prefix("--open="), false, true),
+            _ if crate::deep_link::has_scheme(arg) => (Some(arg), true, false),
+            _ => (Some(arg), false, false),
+        };
+        let Some(value) = value.filter(|v| !v.is_empty() && !v.starts_with('-')) else {
+            return false;
+        };
+        if is_url {
+            if url {
+                return false;
+            }
+            url = true;
+        } else {
+            // 裸の単語をコマンドと区別する。実在する相対フォルダーや、明示した
+            // パス（絶対・相対）はこれまで通り扱う。
+            let path = Path::new(value);
+            let path_like = path.is_dir() || path.is_absolute()
+                || matches!(value, "." | "..")
+                || value.contains('/') || value.contains('\\');
+            if folder || crate::deep_link::has_scheme(value) || (!explicit && !path_like) {
+                return false;
+            }
+            folder = true;
+        }
+    }
+    true
+}
+
 /// `dir` の `mcp-endpoint.json` で接続先を決める。成功は 0、失敗・許可の要求・時間切れは 2 か 1。
 pub fn run(args: &[String], dir: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let Some(help) = help_text(args) {
@@ -418,6 +472,51 @@ mod tests {
         assert_eq!(dispatch(&strings(&["--open", "/tmp"])), None);
         assert_eq!(dispatch(&[]), None);
         assert_eq!(dispatch(&strings(&["/tmp/work"])), None);
+    }
+
+    #[test]
+    fn desktop_unknown_cli_does_not_open_another_gui() {
+        for args in [
+            vec!["list", "--limit", "20"],
+            vec!["not-a-real-cli-command-7f1d"],
+            vec!["--unknown"],
+            vec!["--open"],
+            vec!["--url"],
+            vec!["--open", "--limit"],
+            vec!["--open", "/tmp/work", "--unknown"],
+            vec!["/tmp/work", "list"],
+        ] {
+            assert_eq!(dispatch_gui(&strings(&args)), Some(1), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn desktop_launch_still_accepts_folders_and_links() {
+        let url = "HISYOCODE://thread/codex%2Fabc";
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let inline = format!("--url={url}");
+        for args in [
+            vec![],
+            vec!["."],
+            vec![folder],
+            vec!["relative/folder"],
+            vec!["--open", "folder"],
+            vec!["--open=/tmp/work"],
+            vec![url],
+            vec!["--url", url],
+            vec![inline.as_str()],
+            vec![url, "--open", folder],
+            vec![folder, url],
+            vec!["--url", "https://example.com"],
+        ] {
+            assert_eq!(dispatch_gui(&strings(&args)), None, "{args:?}");
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(dispatch_gui(&strings(&["-psn_0_123"])), None);
+        assert_eq!(dispatch_gui(&strings(&["--help"])), Some(0));
+        // 同じ dispatch を利用する接続サーバーの起動引数は従来通り。
+        assert_eq!(dispatch(&strings(&["--desktop-background"])), None);
     }
 
     #[test]

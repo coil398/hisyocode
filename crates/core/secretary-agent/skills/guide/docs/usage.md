@@ -138,7 +138,7 @@ Claude の自動圧縮は、入力欄の「…」→「Claude の自動圧縮」
 - `hisyocode say スレッドID 依頼`: 会話へ送って返答を待つ。`--json`、`--no-wait`、`--timeout 秒` が使える。
 - `hisyocode wait スレッドID`: 実行中の会話の終わりを待つ。`--json`、`--timeout 秒` が使える。
 
-終了コードは、返答が取れたら 0、失敗・許可の要求・時間切れなら 2、接続や引数の誤りなら 1。承認の操作はアプリか、秘書ホームの `hisyocode permit` で行う。接続先は `~/.hisyocode/mcp-endpoint.json`（接続サーバーの停止で消える）。
+終了コードは、返答が取れたら 0、失敗・許可の要求・時間切れなら 2、接続や引数の誤りなら 1。未対応のコマンドや引数ではアプリを開かず、エラーを表示して終了する。フォルダーを開くときは `hisyocode --open フォルダー` またはパスを指定する。承認の操作はアプリか、秘書ホームの `hisyocode permit` で行う。接続先は `~/.hisyocode/mcp-endpoint.json`（接続サーバーの停止で消える）。
 
 `hisyocode` が PATH に入るのは、Linux のパッケージ（AUR）、Scoop、Homebrew cask、`scripts/install-mac.sh`（`~/.local/bin` にリンク。`~/.local/bin` が PATH に入っているとき）で入れたとき。それ以外は `.app` の `Contents/MacOS/hisyocode` のように本体を直接呼ぶ。Windows の本体 `hisyocode.exe` は画面用で、cmd や PowerShell から直接呼ぶと待たずにプロンプトへ戻り、終了コードも取れない。Windows の端末では、同じ `run`・`say`・`wait` を受ける `hisyocode-server.exe`（Scoop の bin に入る）を使う。秘書の AI からは、秘書ホームの `~/.hisyocode/home/bin/hisyocode`（Python スクリプト）が先に呼ばれる。同じ `run`・`say`・`wait` に加えて、`hisyocode threads`（一覧）、`hisyocode read スレッドID`（読み取り）、`hisyocode stop スレッドID`（停止）がある。スクリプトを直接呼ぶときは `python3 ~/.hisyocode/home/bin/hisyocode run …`（Windows は `python`）。
 
