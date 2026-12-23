@@ -1,5 +1,6 @@
 //! 会話の右に並ぶサイドセッションの列。好きな AI で本物のスレッドを立てて話す。
 
+use hisyocode_core::agent::prompt::{side_input, CONTEXT_CLOSE, CONTEXT_OPEN, DIFF_CONTEXT_CLOSE, DIFF_CONTEXT_OPEN};
 use hisyocode_core::agent::{Availability, StartParams};
 use hisyocode_core::model_catalog::{Model, ModelState};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -16,10 +17,6 @@ pub(super) const SIDE_W: f32 = 360.;
 pub(super) const SIDE_MIN_W: f32 = SIDE_W * 0.8;
 /// 一度に添える会話の上限。新しい発言から数える。
 const WATCH_BUDGET: usize = 24 * 1024;
-const CONTEXT_OPEN: &str = "<hisyocode-session-context";
-const CONTEXT_CLOSE: &str = "</hisyocode-session-context>";
-const DIFF_CONTEXT_OPEN: &str = "<hisyocode-diff-context";
-const DIFF_CONTEXT_CLOSE: &str = "</hisyocode-diff-context>";
 const SIDE_DISCARDED: &str = "サイドセッションの履歴を残さず閉じました";
 
 /// 思考量の表示。共通の段階は日本語、プロバイダー固有の値はモデルの表示名。
@@ -102,32 +99,6 @@ impl SideSession {
         self.discarded.store(true, Ordering::SeqCst);
         self.discarded = Arc::default();
     }
-}
-
-/// 送信時に添えた文脈を吹き出しから外す。
-fn split_context(mut text: &str) -> (Option<&'static str>, &str) {
-    let mut session = false;
-    let mut diff = false;
-    loop {
-        let (close, seen) = if text.starts_with(CONTEXT_OPEN) {
-            (CONTEXT_CLOSE, &mut session)
-        } else if text.starts_with(DIFF_CONTEXT_OPEN) {
-            (DIFF_CONTEXT_CLOSE, &mut diff)
-        } else {
-            break;
-        };
-        let Some((index, _)) = text.match_indices(close)
-            .find(|(index, _)| text[..*index].ends_with('\n')) else { break };
-        *seen = true;
-        text = text[index + close.len()..].trim_start();
-    }
-    let label = match (session, diff) {
-        (true, true) => Some("会話と差分を参照"),
-        (true, false) => Some("会話を参照"),
-        (false, true) => Some("差分を参照"),
-        (false, false) => None,
-    };
-    (label, text)
 }
 
 fn diff_context_block(title: &str, text: &str) -> String {
@@ -1248,10 +1219,8 @@ impl RootView {
             for (item_index, item) in turn.items.iter().enumerate() {
                 match item {
                     TurnItem::UserMessage { text } => {
-                        let (label, text) = split_context(text);
-                        if let Some(label) = label {
-                            column = column.child(div().flex().justify_end().child(note(label.into())));
-                        }
+                        let text = side_input(text);
+                        if text.is_empty() { continue; }
                         column = column.child(user_bubble(text.to_owned())
                             .debug_selector(move || format!("side-user-bubble-{turn_index}-{item_index}")));
                     }
@@ -1617,7 +1586,7 @@ mod tests {
         assert!(prompt.contains("tracked.txt") && prompt.contains("+changed tracked content"), "{prompt}");
         assert!(prompt.contains("untracked.txt") && prompt.contains("+new untracked content"), "{prompt}");
         assert_eq!(prompt.matches(DIFF_CONTEXT_OPEN).count(), 1);
-        assert_eq!(split_context(&prompt), (Some("差分を参照"), "この差分は安全？"));
+        assert_eq!(side_input(&prompt), "この差分は安全？");
         assert!(root.side.shared_diff.is_some());
 
         let key = root.side.key().unwrap();
@@ -1732,7 +1701,7 @@ mod tests {
         let first = last_side_prompt(&mut root, "最初の質問");
         assert!(first.contains("<hisyocode-diff-context title=\"作業ツリーの差分\">") && first.contains("fn watched() {}"));
         assert!(first.contains("元の依頼"));
-        assert_eq!(split_context(&first), (Some("会話と差分を参照"), "最初の質問"));
+        assert_eq!(side_input(&first), "最初の質問");
 
         // FakeLive only accepts default turn options.
         let key = root.side.key().unwrap();
@@ -1752,7 +1721,7 @@ mod tests {
         let selected = last_side_prompt(&mut root, "選んだ差分への質問");
         assert!(selected.contains("selected.rs") && selected.contains("fn selected() {}"));
         assert_eq!(selected.matches(DIFF_CONTEXT_OPEN).count(), 1);
-        assert_eq!(split_context(&selected), (Some("差分を参照"), "選んだ差分への質問"));
+        assert_eq!(side_input(&selected), "選んだ差分への質問");
         assert!(root.side.pending_diff.is_none());
     }
 
@@ -1904,9 +1873,7 @@ mod tests {
         let first = last_side_prompt(&mut root, "これあってる？");
         assert!(first.contains("port を 8080"), "{first}");
         assert!(first.contains("設定の相談"), "{first}");
-        let (title, shown) = split_context(&first);
-        assert_eq!(title, Some("会話を参照"));
-        assert_eq!(shown, "これあってる？");
+        assert_eq!(side_input(&first), "これあってる？");
 
         assert!(root.side_watch_context().and_then(|read| read()).is_none(), "nothing new to attach");
 

@@ -5437,7 +5437,72 @@ struct CodexBuild {
     commands: HashMap<String, usize>,
     pending: Vec<PendingPatch>,
     image_calls: std::collections::HashSet<String>,
+    exec_image_views: Option<(String, Vec<usize>)>,
     preview_calls: std::collections::HashSet<String>,
+}
+
+// The desktop event log contains ImageView IDs and paths. Read only the image
+// records from the matching Codex rollout, including results appended after a view.
+#[derive(Default)]
+pub(crate) struct CodexImages {
+    path: PathBuf,
+    offset: u64,
+    scan: Option<Box<CodexBuild>>,
+    views: HashMap<String, usize>,
+}
+
+impl CodexImages {
+    pub(crate) fn refresh(&mut self, path: &Path) -> std::io::Result<()> {
+        let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if self.path != path || len < self.offset {
+            *self = Self { path: path.to_owned(), ..Self::default() };
+        }
+        if len == self.offset {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let scan = self.scan.get_or_insert_default();
+        let mut reader = BufReader::with_capacity(128 * 1024, file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") {
+                return Ok(());
+            }
+            self.offset += n as u64;
+            let Ok(text) = std::str::from_utf8(&line) else { continue };
+            if !text.contains("custom_tool_call") && !text.contains("ImageView") && !text.contains("imageView") {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else { continue };
+            let payload = &record["payload"];
+            match (record["type"].as_str(), payload["type"].as_str()) {
+                (Some("response_item"), Some("custom_tool_call")) if payload["name"] == "exec" =>
+                    scan.note_item(payload, 0),
+                (Some("response_item"), Some("custom_tool_call_output")) if scan.exec_image_views.as_ref().is_some_and(|(_, slots)| !slots.is_empty()) =>
+                    scan.note_images(payload, 0),
+                (Some("event_msg"), Some("item_completed")) if matches!(payload["item"]["type"].as_str(), Some("ImageView" | "imageView")) =>
+                {
+                    let item = &payload["item"];
+                    let slot = scan.trace.extras.len();
+                    scan.note_images(item, 0);
+                    if let Some(id) = item["id"].as_str().filter(|_| scan.trace.extras.len() > slot) {
+                        self.views.insert(id.to_owned(), slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn embedded(&self, id: &str) -> Option<&crate::conversation_image::ImageSource> {
+        let slot = *self.views.get(id)?;
+        let TurnItem::OutputImages { images, .. } = &self.scan.as_ref()?.trace.extras.get(slot)?.1 else { return None };
+        let source = &images.first()?.source;
+        matches!(source, crate::conversation_image::ImageSource::Base64(_)).then_some(source)
+    }
 }
 
 struct PendingPatch {
@@ -5543,6 +5608,9 @@ impl CodexBuild {
         let name = payload.get("name").and_then(|x| x.as_str()).unwrap_or("");
         let name = name.to_ascii_lowercase();
         match kind {
+            "custom_tool_call" if name == "exec" => {
+                self.exec_image_views = payload["call_id"].as_str().map(|id| (id.to_owned(), Vec::new()));
+            }
             "function_call" if name == "shell" || name == "exec_command" => self.note_shell(payload, at),
             "function_call" if name == "update_plan" => self.note_plan(payload, at),
             "function_call" | "custom_tool_call" if name == "apply_patch" => self.note_apply_patch(payload, at),
@@ -5572,12 +5640,40 @@ impl CodexBuild {
         if images.is_empty() && matches!(item["type"].as_str(), Some("function_call_output" | "custom_tool_call_output")) {
             images = crate::conversation_image::content_images(&item["output"]);
         }
-        if !images.is_empty() {
-            let call_id = item["call_id"].as_str().or(item["id"].as_str());
-            if call_id.is_none_or(|id| id.is_empty() || self.image_calls.insert(id.into())) {
-                self.trace.extras.push((at, TurnItem::OutputImages { images, tool: true }));
+        let kind = item["type"].as_str();
+        let views = if kind == Some("custom_tool_call_output") {
+            self.exec_image_views.take_if(|(id, _)| Some(id.as_str()) == item["call_id"].as_str())
+        } else {
+            None
+        };
+        if images.is_empty() {
+            return;
+        }
+        let call_id = item["call_id"].as_str().or(item["id"].as_str());
+        if call_id.is_some_and(|id| !id.is_empty() && !self.image_calls.insert(id.into())) {
+            return;
+        }
+        // Codex records paths as ImageView events, then returns the pixels in order
+        // in the enclosing exec result. Keep the original positions and filenames.
+        if let Some((_, slots)) = views {
+            if slots.len() == images.len() && images.iter().all(|image|
+                matches!(image.source, crate::conversation_image::ImageSource::Base64(_)))
+            {
+                for (slot, image) in slots.into_iter().zip(images) {
+                    if let TurnItem::OutputImages { images, .. } = &mut self.trace.extras[slot].1 {
+                        images[0].label = images[0].filename();
+                        images[0].source = image.source;
+                    }
+                }
+                return;
             }
         }
+        if matches!(kind, Some("ImageView" | "imageView")) {
+            if let Some((_, slots)) = &mut self.exec_image_views {
+                slots.push(self.trace.extras.len());
+            }
+        }
+        self.trace.extras.push((at, TurnItem::OutputImages { images, tool: true }));
     }
 
     fn note_tokens(&mut self, info: &Value, at: u64) {
@@ -6734,6 +6830,7 @@ fn parse_jsonl_mode(path: &Path, runtime: &str, modified: u128, now: u128, mode:
             return;
         }
         if !terminal_detail && line.len() > 120_000
+            && !(full && runtime == "codex" && line.contains("custom_tool_call_output") && line.contains("data:image/"))
             && !line.contains("user_message")
             && !line.contains("thread_goal")
             && !line.contains("\"role\":\"user\"")
@@ -9000,6 +9097,44 @@ mod tests {
         assert!(s.turns.iter().any(|t| t.role == "assistant" && t.text.contains("クリック")));
         assert!(!s.turns.iter().any(|t| t.text.contains("You are Grok")));
         assert_eq!(s.session_id, "abc-1");
+    }
+
+    #[test]
+    fn codex_detail_restores_large_exec_images_in_view_order_without_source_files() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let png = |width| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(width, 12).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            format!("data:image/png;base64,{}", STANDARD.encode(bytes.into_inner()))
+        };
+        let output = serde_json::json!({
+            "type": "custom_tool_call_output", "call_id": "call", "output": [
+                {"type": "input_text", "text": "x".repeat(120_000)},
+                {"type": "input_image", "image_url": png(30)},
+                {"type": "input_image", "image_url": png(40)}
+            ]
+        });
+        let lines = format!(r#"{{"timestamp":"2026-11-26T00:00:00Z","type":"session_meta","payload":{{"id":"images","cwd":"/missing"}}}}
+{{"timestamp":"2026-11-26T00:00:01Z","type":"event_msg","payload":{{"type":"task_started","turn_id":"turn"}}}}
+{{"timestamp":"2026-11-26T00:00:02Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"charts"}}]}}}}
+{{"timestamp":"2026-11-26T00:00:03Z","type":"response_item","payload":{{"type":"custom_tool_call","name":"exec","call_id":"call"}}}}
+{{"timestamp":"2026-11-26T00:00:04Z","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"ImageView","id":"exec-a","path":"file:///missing/a.png"}}}}}}
+{{"timestamp":"2026-11-26T00:00:05Z","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"ImageView","id":"exec-b","path":"file:///missing/b.png"}}}}}}
+{{"timestamp":"2026-11-26T00:00:06Z","type":"response_item","payload":{output}}}
+{{"timestamp":"2026-11-26T00:00:07Z","type":"event_msg","payload":{{"type":"task_complete","turn_id":"turn"}}}}
+"#);
+        let session = crate::session::from_agent(&agent_from("exec-images", &lines));
+        let context = crate::conversation_image::ImageContext::from(&session);
+        let images: Vec<_> = session.turns.iter().flat_map(|turn| &turn.items).flat_map(|item| match item {
+            TurnItem::OutputImages { images, tool: true } => images.as_slice(),
+            _ => &[],
+        }).collect();
+        assert_eq!(images.len(), 2);
+        for (image, (name, width)) in images.iter().zip([("a.png", 30), ("b.png", 40)]) {
+            assert_eq!(image.filename(), name);
+            let decoded = image.load(&context).unwrap().decode(2560, 2560).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (width, 12));
+        }
     }
 
     #[test]

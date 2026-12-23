@@ -16667,6 +16667,49 @@ mod tests {
     }
 
     #[gpui::test]
+    fn middle_thumbnail_opens_the_displayed_file_even_after_overwrite(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::conversation_image::ConversationImage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chart.png");
+        image::RgbImage::new(80, 40).save(&path).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("images", "画像", TurnStatus::Completed);
+            row.turns[0].items = vec![
+                TurnItem::OtherTool { name: "Read".into() },
+                TurnItem::OutputImages {
+                    images: vec![
+                        ConversationImage::reference("/missing/left.png", ""),
+                        ConversationImage::reference(path.to_str().unwrap(), ""),
+                        ConversationImage::reference("/missing/right.png", ""),
+                    ],
+                    tool: true,
+                },
+            ];
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("work-log").is_some());
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let last = cx.debug_bounds("transcript-image-thumbnail").unwrap();
+        image::RgbImage::new(40, 80).save(&path).unwrap();
+        let thumbnail = last.origin + gpui::point(-last.size.width / 2. - crate::theme::SP_2, px(20.));
+        cx.simulate_click(thumbnail, gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("transcript-image-lightbox").is_some());
+        assert!(view.read_with(cx, |root, _| root.lightbox.is_some()));
+
+        assert_eq!(view.read_with(cx, |root, _| root.lightbox.as_ref().unwrap().image_index()), 1);
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let full = cx.debug_bounds("transcript-full-image").unwrap();
+        assert!(full.size.width > full.size.height, "expected the original landscape chart");
+    }
+
+    #[gpui::test]
     fn conversation_image_lightbox_opens_steps_and_dismisses(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::conversation_image::ConversationImage;
 

@@ -12,7 +12,7 @@ use gpui::{
     Img, ObjectFit, Pixels, RenderImage, StyledImage, WeakEntity, Window,
 };
 use image::{AnimationDecoder, ImageDecoder};
-use hisyocode_core::conversation_image::{ConversationImage, Format, ImageContext, ImageSource};
+use hisyocode_core::conversation_image::{ConversationImage, Format, ImageContext, ImageSource, LoadedImage};
 use hisyocode_core::threads::ThreadKey;
 
 use crate::{
@@ -130,6 +130,21 @@ impl Request {
         }
     }
 
+    fn is_local_reference(&self) -> bool {
+        matches!(&self.image.source, ImageSource::Reference(path)
+            if !path.starts_with("http:") && !path.starts_with("https:"))
+    }
+
+    fn at_output(mut self, output: u64, index: usize) -> Self {
+        // A tool can overwrite a file and show the same path again in another row.
+        if self.is_local_reference() {
+            let mut key = DefaultHasher::new();
+            (self.source_key, output, index).hash(&mut key);
+            self.source_key = key.finish();
+        }
+        self
+    }
+
     fn embedded_source_bytes(&self) -> usize {
         match &self.image.source {
             ImageSource::Base64(data) => data.len(),
@@ -184,6 +199,7 @@ struct Entry {
     request: Request,
     state: State,
     visible_in: u64,
+    snapshot: Option<Arc<LoadedImage>>,
 }
 
 struct Dimensions {
@@ -212,6 +228,13 @@ struct Cache {
 impl Global for Cache {}
 
 impl Cache {
+    fn snapshot(&self, request: &Request) -> Option<Arc<LoadedImage>> {
+        self.entries.iter().rev().find(|entry| {
+            entry.snapshot.is_some() && entry.request.source_key == request.source_key
+                && same_source(&entry.request.image.source, &request.image.source)
+        })?.snapshot.clone()
+    }
+
     fn remember_dimensions(&mut self, source: u64, original: (u32, u32)) {
         self.dimensions.insert(
             source,
@@ -248,7 +271,8 @@ impl Cache {
             };
             let entry = self.entries.remove(index).unwrap();
             thumbnails -= 1;
-            self.bytes -= entry.state.bytes() + entry.request.embedded_source_bytes();
+            self.bytes -= entry.state.bytes() + entry.request.embedded_source_bytes()
+                + entry.snapshot.as_ref().map_or(0, |image| image.bytes.len());
             #[cfg(any(test, feature = "bench"))]
             {
                 self.bench.evictions += 1;
@@ -380,6 +404,7 @@ pub(crate) struct Gallery {
     images: Arc<[ConversationImage]>,
     context: Arc<ImageContext>,
     thread: ThreadKey,
+    output: u64,
 }
 
 impl Gallery {
@@ -387,11 +412,15 @@ impl Gallery {
         images: &[ConversationImage],
         context: Arc<ImageContext>,
         thread: ThreadKey,
+        id: &str,
     ) -> Self {
+        let mut output = DefaultHasher::new();
+        (&thread, id).hash(&mut output);
         Self {
             images: images.into(),
             context,
             thread,
+            output: output.finish(),
         }
     }
 
@@ -400,7 +429,7 @@ impl Gallery {
             self.images[index].clone(),
             self.context.clone(),
             DecodeSize::Full,
-        )
+        ).at_output(self.output, index)
     }
 
     pub(crate) fn thumbnails(&self, root: WeakEntity<RootView>, theme: Theme, id: &str) -> Div {
@@ -435,6 +464,7 @@ impl Gallery {
                                 })
                                 .child(Thumbnail {
                                     image,
+                                    output: (self.output, index),
                                     context: self.context.clone(),
                                     root: root.clone(),
                                     theme,
@@ -448,6 +478,7 @@ impl Gallery {
 }
 
 struct Thumbnail {
+    output: (u64, usize),
     image: ConversationImage,
     context: Arc<ImageContext>,
     root: WeakEntity<RootView>,
@@ -500,6 +531,7 @@ fn embedded_png_dimensions(source: &ImageSource) -> Option<(u32, u32)> {
 impl gpui::RenderOnce for Thumbnail {
     fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
         let Self {
+            output,
             image,
             context,
             root,
@@ -510,7 +542,7 @@ impl gpui::RenderOnce for Thumbnail {
             image,
             context,
             thumbnail_size(multiple, window.scale_factor()),
-        );
+        ).at_output(output.0, output.1);
         let original = cx
             .try_global::<Cache>()
             .and_then(|cache| cache.dimensions.get(&request.source_key))
@@ -645,9 +677,14 @@ fn cached(request: &Request, cx: &gpui::App) -> Option<State> {
         .map(|entry| entry.state.clone())
 }
 
-fn decode_image(request: &Request) -> Option<(Arc<RenderImage>, Option<(u32, u32)>)> {
+fn decode_image(request: &Request, snapshot: Option<Arc<LoadedImage>>)
+    -> Option<(Arc<RenderImage>, Option<(u32, u32)>, Option<Arc<LoadedImage>>)>
+{
     let _timer = hisyocode_core::dlog::slow("transcript.image.decode");
-    let loaded = request.image.load(&request.context)?;
+    let loaded = match snapshot {
+        Some(image) => image,
+        None => Arc::new(request.image.load(&request.context)?),
+    };
     let original = (request.size != DecodeSize::Full)
         .then(|| loaded.dimensions())
         .flatten();
@@ -666,7 +703,8 @@ fn decode_image(request: &Request) -> Option<(Arc<RenderImage>, Option<(u32, u32
             pixel.swap(0, 2);
         }
     }
-    Some((Arc::new(RenderImage::new(frames)), original))
+    let snapshot = request.is_local_reference().then_some(loaded);
+    Some((Arc::new(RenderImage::new(frames)), original, snapshot))
 }
 
 fn decode_gif(
@@ -813,7 +851,9 @@ fn request_image(
     if thumbnail {
         cache.bytes += request.embedded_source_bytes();
     }
+    let snapshot = cache.snapshot(&request);
     cache.entries.push_back(Entry {
+        snapshot: None,
         request: request.clone(),
         state: State::Pending,
         visible_in,
@@ -822,17 +862,18 @@ fn request_image(
         let handle = window.window_handle();
         let job = cx.background_executor().spawn({
             let request = request.clone();
-            async move { decode_image(&request) }
+            async move { decode_image(&request, snapshot) }
         });
         cx.spawn(async move |cx| {
             let decoded = job.await;
             let _ = handle.update(cx, |_, window, cx| {
-                let (state, original) = match decoded {
-                    Some((image, original)) => (
+                let (state, original, snapshot) = match decoded {
+                    Some((image, original, snapshot)) => (
                         State::Ready(image, cx.background_executor().now()),
                         original,
+                        snapshot,
                     ),
-                    None => (State::Failed, None),
+                    None => (State::Failed, None, None),
                 };
                 let cache = cx.global_mut::<Cache>();
                 if thumbnail {
@@ -856,8 +897,9 @@ fn request_image(
                     .find(|entry| entry.request == request)
                 {
                     if thumbnail {
-                        cache.bytes += state.bytes();
+                        cache.bytes += state.bytes() + snapshot.as_ref().map_or(0, |image| image.bytes.len());
                     }
+                    entry.snapshot = snapshot;
                     entry.state = state;
                 }
                 let _ = root.update(cx, |_, cx| cx.notify());
@@ -1145,12 +1187,15 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let executor = cx.background_executor().clone();
+        let snapshot = cx.global::<Cache>().snapshot(&request);
         let load = executor.spawn(async move {
-            let image = request.image.load(&request.context)?;
-            Some((image, request.image.filename()))
+            let image = snapshot.or_else(|| request.image.load(&request.context).map(Arc::new))?;
+            let use_path = !matches!(action, ImageAction::Open) || !request.is_local_reference()
+                || request.image.load(&request.context).is_some_and(|file| file.bytes == image.bytes);
+            Some((image, request.image.filename(), use_path))
         });
         cx.spawn_in(window, async move |root, cx| {
-            let Some((image, label)) = load.await else {
+            let Some((image, label, use_path)) = load.await else {
                 return;
             };
             match action {
@@ -1158,7 +1203,7 @@ impl RootView {
                     executor
                         .spawn(async move {
                             let path = image
-                                .path
+                                .path.clone().filter(|_| use_path)
                                 .filter(|path| {
                                     path.extension().and_then(|ext| ext.to_str()).is_some_and(
                                         |ext| {
@@ -1189,7 +1234,7 @@ impl RootView {
                     if let Ok(prompt) = prompt {
                         if let Ok(Ok(Some(path))) = prompt.await {
                             if executor
-                                .spawn(async move { std::fs::write(path, image.bytes) })
+                                .spawn(async move { std::fs::write(path, &image.bytes) })
                                 .await
                                 .is_err()
                             {
@@ -1346,6 +1391,7 @@ mod tests {
                             .top(px((index / 4) as f32 * 360.))
                             .w(px(510.))
                             .child(Thumbnail {
+                                output: (0, index),
                                 image: image.clone(),
                                 context: self.context.clone(),
                                 root: self.root.clone(),
@@ -1384,7 +1430,7 @@ mod tests {
             images[0].clone(),
             context.clone(),
             thumbnail_size(false, 2.),
-        );
+        ).at_output(0, 0);
         let (gallery, cx) = cx.add_window_view(|_, _| TestGallery {
             images: images.clone(),
             context,
@@ -1465,7 +1511,7 @@ mod tests {
             failed,
             context.clone(),
             thumbnail_size(false, 2.),
-        );
+        ).at_output(0, 0);
         let root = cx.new(|_| RootView::new());
         let (gallery, cx) = cx.add_window_view(|_, _| TestGallery {
             images,
@@ -1523,7 +1569,7 @@ mod tests {
             images[0].clone(),
             context.clone(),
             thumbnail_size(false, 2.),
-        );
+        ).at_output(0, 0);
         let (_gallery, cx) = cx.add_window_view(|_, _| TestGallery {
             images,
             context,
@@ -1608,7 +1654,7 @@ mod tests {
                     limits.limits() == ((max_width * scale) as u32, (max_height * scale) as u32)
                 );
                 let request = Request::new(large.clone(), context.clone(), limits);
-                let (decoded, original) = decode_image(&request).unwrap();
+                let (decoded, original, _) = decode_image(&request, None).unwrap();
                 assert_eq!(original, Some((1600, 1600)));
                 let decoded_size = decoded.size(0);
                 assert_eq!(
@@ -1621,7 +1667,7 @@ mod tests {
                 assert!(request != other_scale);
                 assert_eq!(request.source_key, other_scale.source_key);
                 let small = Request::new(small.clone(), context.clone(), limits);
-                let (decoded, original) = decode_image(&small).unwrap();
+                let (decoded, original, _) = decode_image(&small, None).unwrap();
                 assert_eq!(decoded.size(0).map(u32::from), size(90, 80));
                 let bounds =
                     gpui::bounds(point(px(0.), px(0.)), size(px(max_width), px(max_height)));
@@ -1664,7 +1710,7 @@ mod tests {
             DecodeSize::Thumbnail(510, 360),
         );
 
-        let (image, original) = decode_image(&request).unwrap();
+        let (image, original, _) = decode_image(&request, None).unwrap();
         assert_eq!(original, Some((1000, 503)));
         assert_eq!(image.frame_count(), 2);
         assert_eq!(image.size(0).map(u32::from), size(510, 257));
@@ -1695,6 +1741,33 @@ mod tests {
             animation_frame(&image, started_at, started_at + Duration::from_millis(60)),
             0
         );
+    }
+
+    #[gpui::test]
+    fn later_output_reads_the_rewritten_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ImageContext {
+            cwd: Some(dir.path().to_owned()),
+            location: Default::default(),
+        });
+        let image = ConversationImage::reference("chart.png", "");
+        let root = cx.new(|_| RootView::new());
+        let cx = cx.add_empty_window();
+        for (output, dimensions) in [("first", (80, 40)), ("second", (40, 80))] {
+            write_png(dir.path(), "chart.png", dimensions.0, dimensions.1);
+            let gallery = Gallery::new(std::slice::from_ref(&image), context.clone(), ThreadKey("thread".into()), output);
+            let mut request = gallery.full_request(0);
+            request.size = thumbnail_size(false, 1.);
+            cx.update(|window, cx| {
+                request_image(request.clone(), root.downgrade(), window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let cache = cx.global::<Cache>();
+                assert_eq!(cache.dimensions[&request.source_key].original, dimensions);
+                assert_eq!(cache.snapshot(&request).unwrap().dimensions(), Some(dimensions));
+            });
+        }
     }
 
     #[gpui::test]

@@ -135,8 +135,8 @@ pub(crate) fn observed_send(event: &super::ThreadEvent, send_id: &str, prompt: &
     if let Some(observed) = item_id.strip_prefix(super::SEND_ITEM_PREFIX) {
         return observed == send_id;
     }
-    let prompt = super::bound(prompt, super::ITEM_TEXT_MAX_BYTES);
-    crate::agent_projects::strip_prompt(text) == prompt
+    let prompt = super::bound(super::prompt::side_input(prompt), super::ITEM_TEXT_MAX_BYTES);
+    super::prompt::side_input(crate::agent_projects::strip_prompt(text)) == prompt
 }
 
 /// 同じプロバイダー・フォルダ・場所・アカウントで最後に動いたスレッドの承認方法。

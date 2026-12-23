@@ -1402,10 +1402,11 @@ fn emit_user_prompt(events: &Sender<AgentEvent>, turn_id: &str, blocks: &[Value]
         .filter_map(|block| block.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>().join("\n");
     if !text.is_empty() {
+        let text = crate::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&text));
         let _ = events.send(AgentEvent::Item {
             turn_id: turn_id.to_owned(), item_id, phase: ItemPhase::Completed,
             kind: ItemKind::UserMessage,
-            text: bound(&crate::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&text)), ITEM_TEXT_MAX_BYTES),
+            text: bound(super::prompt::side_input(&text), ITEM_TEXT_MAX_BYTES),
             exit_code: None, outcome: None,
         });
     }

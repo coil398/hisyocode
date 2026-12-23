@@ -67,6 +67,7 @@ if os.environ.get("MOCK_GOAL_ONLY"):
     sys.stdin.read()
     sys.exit(0)
 
+tokens = 10
 pending = None
 while True:
     msg = read()
@@ -95,6 +96,17 @@ while True:
             },
         })
     elif method == "turn/start":
+        if os.environ.get("MOCK_MODELS"):
+            record(msg)
+            turn = {"id": str(msg["id"]), "status": "completed"}
+            send({"method": "turn/started", "params": {"turn": {"id": turn["id"]}}})
+            send({"method": "thread/tokenUsage/updated", "params": {
+                "turnId": turn["id"], "tokenUsage": {"last": {"inputTokens": tokens}},
+            }})
+            send({"method": "turn/completed", "params": {"turn": turn}})
+            send({"id": msg["id"], "result": {"turn": turn}})
+            tokens += 10
+            continue
         pending = msg
         break
     else:

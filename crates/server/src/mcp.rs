@@ -68,12 +68,12 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thread_list",
-        description: "ワークスペース、状態、件数を指定して所有スレッドを一覧する。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned と archived を返す。",
+        description: "ワークスペース、状態、件数を指定して所有スレッドを一覧する。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）を返す。effort が null なら指定なし。",
         scope: Scope::Read,
     },
     Tool {
         name: "thread_read",
-        description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。pinned と archived も返す。",
+        description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）も返す。",
         scope: Scope::Read,
     },
     Tool {
@@ -1488,6 +1488,33 @@ fn live_thread(supervisor: &Supervisor, id: &ThreadId) -> Option<ThreadInfo> {
         .find(|info| info.thread_id == *id)
 }
 
+struct ThreadSettings {
+    model: Option<String>,
+    effort: Option<String>,
+    account: Option<String>,
+    account_name: Option<String>,
+}
+
+fn thread_settings(
+    supervisor: &Supervisor, home: &Path, meta: &ThreadMeta, saved: Option<&hisyocode_core::threads::ThreadMeta>,
+) -> ThreadSettings {
+    use hisyocode_core::account_profiles::{self, AccountHome};
+    let location = meta.location.clone().unwrap_or_default();
+    let account_name = account_profiles::supported(&meta.agent).then(|| {
+        let labels = AccountHome::for_location(home, &location)
+            .map(|accounts| accounts.labels(&meta.agent)).unwrap_or_default();
+        account_profiles::display_name(&labels, meta.account_profile.as_deref())
+    });
+    ThreadSettings {
+        model: event_replay::current_model(home, meta),
+        effort: saved.and_then(|saved| saved.effort.clone()).or_else(|| {
+            supervisor.start_meta(&ThreadId(meta.thread_id.clone())).and_then(|(_, params, _)| params.effort)
+        }),
+        account: meta.account_profile.clone(),
+        account_name,
+    }
+}
+
 fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, String> {
     let override_workspace =
         args.workspace_folder
@@ -1536,8 +1563,11 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
             {
                 let title = event_replay::presented_title(home, &meta.thread_id, &mut key, saved)
                     .or(meta.title.clone());
+                let settings = thread_settings(supervisor, home, &meta, saved);
                 rows.push(json!({
                     "thread_id":meta.thread_id,"provider":meta.agent,"title":title,"folder":meta.cwd,
+                    "model":settings.model,"effort":settings.effort,
+                    "account":settings.account,"account_name":settings.account_name,
                     "location":meta.location,"workspace":workspace,"state":state,"status":status,
                     "last_error":last_error,"pinned":pinned,"archived":archived
                 }));
@@ -1592,8 +1622,17 @@ fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, Strin
         .as_ref()
         .map_or(SessionStatus::Exited { code: None }, display_status);
     let last_error = last_error(supervisor, home, &id.0, info.as_ref());
+    let settings = info.as_ref().and_then(|info| live_meta(supervisor, info))
+        .or_else(|| event_replay::load_meta(home, &id.0))
+        .map(|meta| thread_settings(supervisor, home, &meta, saved));
+    if let Some(model) = settings.as_ref().and_then(|settings| settings.model.clone()) {
+        session.model.model = Some(model);
+    }
     Ok(json!({
         "thread_id":id,"title":title,"folder":session.cwd,"model":session.model,
+        "effort":settings.as_ref().and_then(|settings| settings.effort.as_ref()),
+        "account":settings.as_ref().and_then(|settings| settings.account.as_ref()),
+        "account_name":settings.as_ref().and_then(|settings| settings.account_name.as_ref()),
         "pinned":pinned,"archived":archived,
         "status":status,"state":state_with_error(status, last_error.is_some()),"last_error":last_error,"pending_approvals":pending,
         "turns":&session.turns[offset..end],"offset":offset,"total":total,"next_offset":(end < total).then_some(end)
@@ -3159,6 +3198,37 @@ mod archive_tests {
         let inclusive = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({"include_archived":true}), || true, None).unwrap();
         assert_eq!(inclusive["threads"][0]["thread_id"], id);
         assert_eq!(inclusive["threads"][0]["archived"], true);
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn list_and_read_report_model_effort_and_account() {
+        let (home, supervisor) = fixture();
+        let id = launch_thread(&supervisor, home.path());
+        supervisor.shutdown();
+        let accounts = hisyocode_core::account_profiles::AccountHome::for_location(home.path(), &Location::Native).unwrap();
+        accounts.create("codex", "work").unwrap();
+        accounts.set_label("codex", Some("work"), "仕事用").unwrap();
+        hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {
+            store.threads.entry(ThreadKey(format!("codex/{id}"))).or_default().effort = Some("high".into());
+            ((), true)
+        }).unwrap();
+        let (_, supervisor) = fixture();
+        for (account, name) in [(None, "既定のアカウント"), (Some("work"), "仕事用")] {
+            let mut meta = event_replay::load_meta(home.path(), &id).unwrap();
+            meta.model = Some("gpt-6.3-astra".into());
+            meta.account_profile = account.map(str::to_owned);
+            event_replay::save_meta(home.path(), &meta).unwrap();
+            let listed = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({}), || true, None).unwrap();
+            let read = call(&supervisor, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+            assert_eq!(listed["threads"][0]["model"], "gpt-6.3-astra");
+            assert_eq!(read["model"]["model"], "gpt-6.3-astra");
+            for row in [&listed["threads"][0], &read] {
+                assert_eq!(row["effort"], "high");
+                assert_eq!(row["account"], json!(account));
+                assert_eq!(row["account_name"], name);
+            }
+        }
         supervisor.shutdown();
     }
 

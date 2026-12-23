@@ -222,6 +222,7 @@ impl SubmittedTurn {
         for path in &self.images {
             let _ = events.send(AgentEvent::Attachment { path: path.clone() });
         }
+        let text = crate::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&self.text));
         let _ = events.send(AgentEvent::Item {
             turn_id: turn_id.to_owned(),
             item_id: self.send_id.as_ref().map_or_else(
@@ -230,7 +231,7 @@ impl SubmittedTurn {
             ),
             phase: ItemPhase::Completed,
             kind: ItemKind::UserMessage,
-            text: bound(&crate::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&self.text)), ITEM_TEXT_MAX_BYTES),
+            text: bound(super::prompt::side_input(&text), ITEM_TEXT_MAX_BYTES),
             exit_code: None,
             outcome: None,
         });

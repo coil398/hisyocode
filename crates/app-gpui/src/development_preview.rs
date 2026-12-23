@@ -719,6 +719,8 @@ impl RootView {
                 div()
                     .id("development-preview")
                     .debug_selector(|| "development-preview".into())
+                    // ネイティブの WebView が右パネルの幅変更用の端を覆わないようにする。
+                    .ml(theme::SP_1)
                     .flex_1()
                     .min_h_0()
                     .relative()
@@ -1199,6 +1201,32 @@ mod tests {
         assert!(root.append_preview_annotation().is_err());
         assert_eq!(root.composer.draft, "切替先の下書き");
         assert!(root.right_panel.preview.page.is_none());
+    }
+
+    #[gpui::test]
+    fn browser_page_leaves_the_panel_resize_handle_draggable(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session("preview-resize", "preview", TurnStatus::Completed)]);
+            root.list.select(0);
+            open_preview(&mut root);
+            root
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(880.)));
+        draw(cx);
+        let handle = cx.debug_bounds("right-panel-resize").unwrap();
+        let page = view.read_with(cx, |root, _| root.plugins.webview.borrow().last_bounds(protocol::ID).unwrap());
+        assert!(page.x >= f64::from(f32::from(handle.right())), "{page:?} overlaps {handle:?}");
+        let start = gpui::point(handle.center().x, gpui::px((page.y + page.height / 2.) as f32));
+        let end = gpui::point(start.x + gpui::px(40.), start.y);
+        cx.simulate_event(gpui::MouseDownEvent { position: start, click_count: 1, ..Default::default() });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: end, pressed_button: Some(gpui::MouseButton::Left), ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent { position: end, click_count: 1, ..Default::default() });
+        draw(cx);
+        let moved = view.read_with(cx, |root, _| root.plugins.webview.borrow().last_bounds(protocol::ID).unwrap());
+        assert_eq!(moved.x, page.x + 40.);
+        assert_eq!(moved.width, page.width - 40.);
     }
 
     #[gpui::test]
