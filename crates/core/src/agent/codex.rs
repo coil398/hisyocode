@@ -1525,8 +1525,10 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
             outcome,
         };
         Mapped::Events(vec![event, output])
+    } else if typ == "contextCompaction" && phase == ItemPhase::Started {
+        Mapped::Events(vec![event, AgentEvent::Compacting { active: true }])
     } else if typ == "contextCompaction" && phase == ItemPhase::Completed {
-        Mapped::Events(vec![event, AgentEvent::ContextCompacted { context: None }])
+        Mapped::Events(vec![event, AgentEvent::Compacting { active: false }, AgentEvent::ContextCompacted { context: None }])
     } else {
         Mapped::Event(event)
     };

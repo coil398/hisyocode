@@ -2000,6 +2000,10 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
                 let _ = events.send(AgentEvent::Status {
                     status: RunStatus::Running,
                 });
+            } else if status == "compacting" {
+                let _ = events.send(AgentEvent::Compacting { active: true });
+            } else if value["compact_result"].is_string() {
+                let _ = events.send(AgentEvent::Compacting { active: false });
             }
         }
         "hook_started" | "hook_progress" | "hook_response" => {
@@ -3904,6 +3908,22 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         assert_eq!(contexts[1], (120_000, contexts[0].1, Some(367_000)));
         assert_eq!(contexts[2], (120_000, contexts[0].1, Some(0)));
         assert_eq!(lock(&state).context.reported_threshold, Some(None));
+    }
+
+    #[test]
+    fn compaction_status_reports_start_and_end() {
+        let (events, _) = replay(r#"
+{"type":"system","subtype":"status","status":"compacting"}
+{"type":"system","subtype":"status","status":null,"permissionMode":"default"}
+{"type":"system","subtype":"status","status":null,"compact_result":"success"}
+{"type":"system","subtype":"status","status":"compacting"}
+{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"Not enough messages to compact."}
+"#);
+        let active: Vec<_> = events.iter().filter_map(|event| match event {
+            AgentEvent::Compacting { active } => Some(*active),
+            _ => None,
+        }).collect();
+        assert_eq!(active, [true, false, true, false]);
     }
 
     #[test]

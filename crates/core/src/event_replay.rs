@@ -309,6 +309,7 @@ pub fn next_turn_number(base: &Path, thread_id: &str) -> Result<u32, String> {
         AutoCompacted,
         QuestionsAnswered,
         CacheCompactionStarted,
+        Compacting,
         ApprovalReview,
         Exited,
     }
@@ -401,6 +402,7 @@ pub fn next_turn_number(base: &Path, thread_id: &str) -> Result<u32, String> {
             | FastTurnKind::Usage
             | FastTurnKind::ContextWindow
             | FastTurnKind::ContextCompacted
+            | FastTurnKind::Compacting
             | FastTurnKind::RateLimits
             | FastTurnKind::Warning
             | FastTurnKind::Error
@@ -1621,6 +1623,10 @@ impl ReplayState {
                     *context_updated_at = Some(ev.at_ms);
                     *context = compacted.clone();
                 }
+            }
+            // 送信前の圧縮は、そのターンが終わるまでを圧縮中とする。
+            AgentEvent::Compacting { active } if !*cache_compacting => {
+                *compacting_since = active.then_some(ev.at_ms);
             }
             AgentEvent::AutoCompactionStarted { .. } | AgentEvent::AutoCompacted { .. } | AgentEvent::QuestionsAnswered { .. } | AgentEvent::CacheCompactionStarted => {
                 let kind = if matches!(ev.event, AgentEvent::CacheCompactionStarted) {
@@ -3631,6 +3637,26 @@ mod tests {
         let mut stopped = session_from_events("h-1", None, &events[..4]);
         finish_status(Ok(None), &mut stopped, None);
         assert_eq!(stopped.compacting_since, None);
+    }
+
+    #[test]
+    fn native_compaction_runs_until_it_ends_or_its_turn_is_interrupted() {
+        let since = |events: Vec<AgentEvent>| {
+            let events: Vec<_> = events.into_iter().enumerate().map(|(index, event)| ev(index as u64 + 1, event)).collect();
+            (session_from_events("h-1", None, &events).compacting_since, events[1].at_ms)
+        };
+        let start = || vec![AgentEvent::TurnStarted { turn_id: "turn".into() }, AgentEvent::Compacting { active: true }];
+        let then = |event| start().into_iter().chain([event]).collect::<Vec<_>>();
+
+        let (running, started) = since(start());
+        assert_eq!(running, Some(started));
+        assert_eq!(since(then(AgentEvent::Status { status: crate::agent::RunStatus::Running })).0, Some(started));
+        assert_eq!(since(then(AgentEvent::Compacting { active: false })).0, None);
+        assert_eq!(since(then(AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Interrupted })).0, None);
+
+        let before_send = [AgentEvent::CacheCompactionStarted, AgentEvent::Compacting { active: true }, AgentEvent::Compacting { active: false }];
+        let events: Vec<_> = before_send.into_iter().enumerate().map(|(index, event)| ev(index as u64 + 1, event)).collect();
+        assert_eq!(session_from_events("h-1", None, &events).compacting_since, Some(events[0].at_ms));
     }
 
     #[test]

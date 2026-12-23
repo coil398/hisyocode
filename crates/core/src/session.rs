@@ -143,7 +143,7 @@ pub struct Session {
     pub context: Option<ContextWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_updated_at: Option<Timestamp>,
-    /// 送信前の圧縮を始めた時刻。圧縮中だけ入る。
+    /// 圧縮を始めた時刻。圧縮中だけ入る。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacting_since: Option<Timestamp>,
     pub started_at: Option<Timestamp>,

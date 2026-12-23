@@ -580,6 +580,8 @@ pub enum AgentEvent {
     /// 利用者が質問に答えた。質問文と答えの組。
     QuestionsAnswered { answers: Vec<QuestionAnswer> },
     CacheCompactionStarted,
+    /// エージェント自身の圧縮の開始と終了。
+    Compacting { active: bool },
     RateLimits {
         snapshot: RateLimitSnapshot,
     },
