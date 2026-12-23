@@ -88,7 +88,8 @@ pub(super) struct RefreshState {
     usage_loaded: Option<(ThreadKey, u64)>,
     usage_has_rates: bool,
     replay_usage: Option<(ThreadKey, u64, Arc<ThreadUsage>)>,
-    history: Option<WindowedHistory>,
+    history: Option<Arc<WindowedHistory>>,
+    recent_details: Vec<Arc<WindowedHistory>>,
     window: Range<usize>,
     /// The window currently shown; the next load keeps it resident so a reversed scroll finds it loaded.
     retain: Range<usize>,
@@ -427,7 +428,7 @@ struct WindowedHistory {
     stubs: BTreeMap<usize, TurnStub>,
     shell_calls: Arc<[hisyocode_core::subagents::external::Call]>,
     plan: session_list::TranscriptPlan,
-    source: std::sync::Weak<Session>,
+    source: Arc<Session>,
     progress: Option<TurnProgress>,
     find_query: String,
     archived_hits: Arc<[hisyocode_core::search::SessionHit]>,
@@ -1003,7 +1004,7 @@ impl RootView {
 
     pub(super) fn owned_transcript_plan(&self, session: &Session) -> Option<&session_list::TranscriptPlan> {
         let history = self.refresh.history.as_ref()?;
-        std::ptr::eq(session, history.source.as_ptr()).then_some(&history.plan)
+        std::ptr::eq(session, Arc::as_ptr(&history.source)).then_some(&history.plan)
     }
 
     pub(crate) fn archived_find_hits(&mut self) -> Arc<[hisyocode_core::search::SessionHit]> {
@@ -1254,6 +1255,19 @@ impl RootView {
             return;
         }
         let revision = self.refresh.detail_source_revision;
+        // Show the last window even while another thread's read is in flight.
+        if self.list.selected_detail().is_none() {
+            if let Some(history) = self.refresh.recent_details.iter().find(|entry| entry.key == key).cloned() {
+                self.list.set_detail(history.source.clone());
+                self.refresh.history = Some(history);
+                self.refresh.window = 0..0;
+                self.refresh.retain = 0..0;
+                self.refresh.window_follows_tail = false;
+                self.refresh.detail = None;
+                self.refresh_find();
+            }
+        }
+        let session = self.list.selected_session().unwrap();
         let detail_loaded = self.refresh.detail.as_ref() == Some(&(key.clone(), revision));
         let detail_failed = self.refresh.detail_failed.as_ref() == Some(&(key.clone(), revision));
         if !self.refresh.detail_busy {
@@ -1346,12 +1360,11 @@ impl RootView {
                 let progress = session.turns.last().filter(|turn| turn.status.is_active()).map(TurnProgress::from_turn);
                 let plan = session_list::TranscriptPlan::prepare(&session, Some(&stubs));
                 let session = Arc::new(session);
-                let source = Arc::downgrade(&session);
                 let history = WindowedHistory {
-                    key: background_key, stubs, plan, source, progress, find_query,
+                    key: background_key, stubs, plan, source: session, progress, find_query,
                     shell_calls: shell_calls.into(), archived_hits: archived_hits.into(),
                 };
-                Some((session, history, usage))
+                Some((history, usage))
             }).await;
             let _ = this.update(cx, |root, cx| {
                 let _span = ui_diagnostics::span("owned.detail.apply");
@@ -1363,14 +1376,19 @@ impl RootView {
                     if root.refresh.replay_usage.as_ref().is_some_and(|(loaded, rev, _)| loaded != &key || *rev != revision) {
                         root.refresh.replay_usage = None;
                     }
-                    if let Some((session, history, usage)) = loaded {
+                    if let Some((history, usage)) = loaded {
                         root.refresh.detail = Some((key.clone(), revision));
                         root.refresh.detail_failed = None;
                         if let Some(usage) = usage {
                             root.refresh.replay_usage = Some((key, revision, Arc::new(usage)));
                         }
                         root.refresh.window = window_after;
-                        root.list.set_detail(session);
+                        let history = Arc::new(history);
+                        root.list.set_detail(history.source.clone());
+                        let recent = &mut root.refresh.recent_details;
+                        recent.retain(|entry| entry.key != history.key);
+                        recent.insert(0, history.clone());
+                        recent.truncate(3);
                         root.markdown_cache.borrow_mut()
                             .retain_turns(|turn| !history.stubs.contains_key(&(turn as usize)));
                         root.refresh.history = Some(history);
@@ -5440,7 +5458,10 @@ mod owned_watch_tests {
             assert!(root.presented_transcript.is_none(), "sidebar summary rendered as history");
             root.select_key(&a);
             root.refresh_detail(cx);
-            assert!(root.list.selected_detail().is_none());
+            assert!(root.refresh.detail_busy);
+            let detail = root.list.selected_detail().unwrap();
+            assert_eq!(detail.turns[0].items, [TurnItem::UserMessage { text: a_id.into() }]);
+            assert!(root.owned_transcript_plan(detail).is_some());
         });
         cx.run_until_parked();
         view.read_with(cx, |root, _| {
@@ -5450,6 +5471,20 @@ mod owned_watch_tests {
             let cache = root.refresh.owned_watcher.as_ref().unwrap().histories.lock().unwrap();
             assert_eq!(cache.selected.as_deref(), Some(a_id));
         });
+        view.update(cx, |root, cx| {
+            root.select_key(&b);
+            root.refresh_detail(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert_eq!(root.list.selected_detail().unwrap().id.0, b_id);
+            root.select_key(&a);
+            root.refresh_detail(cx);
+            assert!(root.refresh.detail_busy);
+            assert_eq!(root.list.selected_detail().unwrap().turns[0].items,
+                [TurnItem::UserMessage { text: a_id.into() }]);
+        });
+        cx.run_until_parked();
     }
 
     #[gpui::test]
