@@ -395,6 +395,25 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
   .message-actions:not([open]) button { display: none; }
   .message-actions[open] button { display: block; }
 }
+@media (max-width: 899px) {
+  .list-title { padding-block: var(--sp-2); }
+  .project { margin-block-start: var(--sp-1); }
+  .thread { padding-block: var(--sp-1); }
+  .transcript { padding-block: var(--sp-2); }
+  .turn { gap: var(--sp-2); margin-bottom: var(--sp-3); }
+  .assistant > * + *, .assistant > :is(ul, ol):not(:first-child) { margin-top: var(--sp-2); }
+  .message.user { padding: var(--sp-2) var(--sp-3); }
+}
+@media (max-width: 899px) and (pointer: coarse) {
+  .message.user { max-width: calc(100% - var(--touch-target)); min-height: var(--touch-target); }
+  .user > .message-actions:not([open]) { margin: 0; }
+  .user > .message-actions summary { position: absolute; inset-inline-end: 100%; bottom: 0; }
+  .assistant:has(> .message-actions:not([open])) + .turn-diff {
+    margin-top: calc(-1 * (var(--touch-target) + var(--sp-2)));
+    max-width: calc(100% - var(--touch-target));
+    position: relative;
+  }
+}
 .message:is(.muted, .status-error) { font-size: var(--text-xs); }
 .work { width: 100%; min-width: 0; }
 .work > summary, .work-step, .diff-file > summary {

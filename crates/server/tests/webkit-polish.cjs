@@ -190,6 +190,7 @@ async function run() {
           break;
         }
         case "phone.settings": result = settings; break;
+        case "phone.notifications": result = { registered: false, filters: {} }; break;
         case "phone.options": result = [{
           id: "codex", images: true, permissions: ["Supervised", "AutoEdits"],
           permissionLabels: { Supervised: "毎回確認", AutoEdits: "編集は自動" },
@@ -312,6 +313,21 @@ async function run() {
       await top();
       await shot("work-closed");
       if (after) {
+        const bubble = transcript.locator(".message.user");
+        const menu = bubble.locator(".message-actions summary");
+        const box = await bubble.boundingBox();
+        const target = await menu.boundingBox();
+        console.log(colorScheme, { bubbleHeight: box.height, menuWidth: target.width, menuHeight: target.height });
+        assert.ok(target.x >= 0 && target.x + target.width <= box.x + 1);
+        assert.ok(target.width >= 44 && target.height >= 44);
+        await menu.click();
+        turns[0].items.push(item("assistant", "追加の返信"));
+        await transcript.getByText("追加の返信").waitFor();
+        assert.ok(await bubble.locator(".message-actions").evaluate(node => node.open));
+        await menu.click();
+        turns[0].items.pop();
+        await transcript.getByText("追加の返信").waitFor({ state: "detached" });
+        await top();
         await page.emulateMedia({ reducedMotion: "no-preference" });
         const activity = page.locator("#activity-label");
         await activity.scrollIntoViewIfNeeded();

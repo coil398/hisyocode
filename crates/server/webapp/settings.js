@@ -344,10 +344,9 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
     reading = current;
     try {
       if (!busy && !content.querySelector("form[data-dirty]")) {
-        const [updated, notifications] = await Promise.all([
-          rpc("phone.settings", { project: selected || null }),
-          rpc("phone.notifications"),
-        ]);
+        // The PC has one waiting slot shared with the live conversation.
+        const updated = await rpc("phone.settings", { project: selected || null });
+        const notifications = await rpc("phone.notifications");
         if (current !== session || edit !== edits || busy || content.querySelector("form[data-dirty]")) return;
         if (selected !== project) {
           return;

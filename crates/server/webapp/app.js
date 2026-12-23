@@ -882,6 +882,12 @@ function openThread(hash) {
   routeToLocation();
 }
 
+function layoutConversation() {
+  show("thread-list", !state.target && !state.project || wide.matches);
+  show("conversation", !state.project && (Boolean(state.target) || wide.matches));
+  updateListActions();
+}
+
 function routeToLocation() {
   closeImage();
   if (!state.connected) return;
@@ -917,8 +923,7 @@ function routeToLocation() {
   }
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   $("thread-list").classList.toggle("returning", fromConversation && !state.target && !project && !wide.matches);
-  show("thread-list", !state.target && !project || wide.matches);
-  show("conversation", !project && (Boolean(state.target) || wide.matches));
+  layoutConversation();
   show("project-board", Boolean(project));
   show("back", Boolean(state.target || project));
   show("logo", !state.target && !project);
@@ -932,7 +937,6 @@ function routeToLocation() {
   show("older", false);
   show("open-settings", true);
   syncSettings();
-  updateListActions();
   markCurrent();
   const projectTitle = project && state.sidebar.sections.find(section => agentProjectId(section) === project)?.name;
   heading(project ? [projectTitle, "状況"].filter(Boolean).join(" · ") :
@@ -942,6 +946,7 @@ function routeToLocation() {
   const saved = state.target && cache.details.find(row =>
     (threadId && row.thread.threadId === threadId) || (key && row.thread.key === key));
   if (saved) applyDetail(saved, false);
+  else if (state.target) $("turns").append(element("p", "読み込み中…", "muted"));
   restartRefresh();
   if (location.hash === "#share") share.open().catch(handleError);
 }
@@ -966,7 +971,7 @@ async function refresh() {
       if (revision !== state.revision) return;
       setOnline(true);
       applyDetail(detail);
-      if (isActive(detail.thread.status)) delay = 650;
+      delay = isActive(detail.thread.status) ? 350 : 1200;
       if (wide.matches) {
         await fetchSidebar(liveRead, () => revision === state.revision);
         if (revision !== state.revision) return;
@@ -975,6 +980,7 @@ async function refresh() {
       await fetchSidebar(liveRead, () => revision === state.revision, state.project);
       if (revision !== state.revision) return;
       setOnline(true);
+      delay = 1200;
     }
     await flushSidebarEdits();
     if (!$("error").hidden && $("error").textContent === unreachable.message) errorMessage(null);
@@ -1001,6 +1007,7 @@ function renderValue(id, value, render) {
 
 function applyDetail(detail, fresh = true) {
   const previous = state.detail;
+  const changed = !previous || JSON.stringify(previous) !== JSON.stringify(detail);
   const first = detail.turns[0]?.index;
   if (previous && detail.totalTurns < previous.totalTurns) state.earlier = [];
   else if (previous && first != null) {
@@ -1031,7 +1038,7 @@ function applyDetail(detail, fresh = true) {
       new Option(detail.permissionLabels?.[mode] || mode, mode, false, mode === detail.permissionMode)));
   });
   updateComposer();
-  drawTurns();
+  if (changed) drawTurns();
   drawActivity(detail);
   drawProgress(detail);
   updateElapsed();
@@ -1040,7 +1047,7 @@ function applyDetail(detail, fresh = true) {
   renderValue("queue", [detail.queue, detail.canSendNow, detail.canSendDuringTurn, detail.canInterrupt, detail.thread.status], drawQueue);
   followTranscript();
   if (!fresh) return;
-  if (JSON.stringify(previous) !== JSON.stringify(detail)) cacheDetail(detail);
+  if (changed) cacheDetail(detail);
   const observed = JSON.stringify(detail.observed);
   if (state.marked !== observed) {
     state.marked = observed;
@@ -1177,6 +1184,8 @@ function focusPromptEnd(prompt) {
   getSelection().collapse(prompt, prompt.childNodes.length);
 }
 
+const messageSources = new WeakMap();
+
 function drawTurns() {
   const turns = [...state.earlier, ...state.detail.turns];
   show("older", turns.length < state.detail.totalTurns && turns.length > 0);
@@ -1189,25 +1198,35 @@ function drawTurns() {
     const running = turn === turns.at(-1) && state.detail.thread.status === "running";
     const finalMessage = turn === turns.at(-1) && state.detail.thread.status === "interrupted"
       ? turn.items.findLastIndex(item => (item.kind === "assistant" || item.kind === "user") && item.text) : -1;
-    const serialized = JSON.stringify([turn.items, turn.work_logs, turn.work_log_times, turn.elapsed, running, turn.activity, canDiff, finalMessage]);
+    const serialized = JSON.stringify([turn.items, turn.work_logs, turn.work_log_times, running, running && turn.activity?.text, canDiff, finalMessage]);
     const prior = old.get(index);
     if (prior?.dataset.content === serialized) {
       result.push(prior);
       continue;
     }
-    const block = element("div", null, "turn");
+    const block = prior || element("div", null, "turn");
     block.dataset.index = index;
     block.dataset.content = serialized;
     block.toggleAttribute("data-enter", !prior && turn === turns.at(-1) && old.size > 0);
     const opened = new Set(Array.from(prior?.querySelectorAll("details[data-work][open]") || [],
       entry => entry.dataset.work));
+    // Leave unchanged messages connected so selections and open menus survive a live update.
+    let cursor = block.firstElementChild;
+    const place = node => {
+      if (node === cursor) cursor = cursor.nextElementSibling;
+      else if (cursor) {
+        const old = cursor;
+        cursor = old.nextElementSibling;
+        old.replaceWith(node);
+      } else block.append(node);
+    };
     let group;
     let workDetails;
     let groupStart = 0;
     let toolImages = [];
     const finishWork = () => {
       const images = gallery(toolImages);
-      if (images) block.append(images);
+      if (images) place(images);
       toolImages = [];
       group = null;
     };
@@ -1221,23 +1240,26 @@ function drawTurns() {
         groupStart = itemIndex + 1;
       }
       if (!item.text && !item.detail && !item.tool && !item.images?.length) continue;
-      if (item.kind === "user") {
-        const message = element("div", null, "message user");
-        message.append(element("p", item.text));
+      if (item.kind === "user" || item.kind === "assistant") {
+        const source = JSON.stringify([item.kind, item.text, item.images, itemIndex === finalMessage]);
+        if (messageSources.get(cursor) === source) {
+          place(cursor);
+          continue;
+        }
+        const user = item.kind === "user";
+        const message = user ? element("div", null, "message user") :
+          markdownMessage(item.text, icon, path => workspace.openFile(path));
+        if (user) message.append(element("p", item.text));
+        else installMarkdownImages(message, item.images);
+        messageSources.set(message, source);
         if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
         message.append(messageActions(item.text));
-        block.append(message);
-      } else if (item.kind === "assistant") {
-        const message = markdownMessage(item.text, icon, path => workspace.openFile(path));
-        installMarkdownImages(message, item.images);
-        if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
-        message.append(messageActions(item.text));
-        block.append(message);
+        place(message);
       } else if (item.kind === "images") {
         const images = gallery(item.images || []);
-        if (images) block.append(images);
+        if (images) place(images);
       } else if (item.kind === "notice" || item.kind === "error") {
-        block.append(element("p", item.text, item.kind === "error" ? "message status-error" : "message muted"));
+        place(element("p", item.text, item.kind === "error" ? "message status-error" : "message muted"));
       } else {
         if (!group) {
           group = element("details", null, "work");
@@ -1259,7 +1281,7 @@ function drawTurns() {
           clip.append(workDetails);
           group.append(header, clip);
           group.open = opened.has(group.dataset.work);
-          block.append(group);
+          place(group);
         }
         const step = {
           command: ["terminal", "コマンドを実行"], thought: ["ellipsis", "思考"],
@@ -1306,9 +1328,13 @@ function drawTurns() {
     if (canDiff && turn.items.some(item => ["user", "file", "command"].includes(item.kind))) {
       const diff = button(null, () => showDiff(turn.index), "quiet turn-diff");
       diff.append(icon("file-diff"), "このターンの差分");
-      block.append(diff);
+      place(diff);
     }
-    if (prior) prior.replaceWith(block);
+    while (cursor) {
+      const next = cursor.nextElementSibling;
+      cursor.remove();
+      cursor = next;
+    }
     result.push(block);
   }
   if (result.length !== body.children.length || result.some((node, i) => node !== body.children[i])) {
@@ -2172,7 +2198,7 @@ $("list").addEventListener("animationend", event => {
   event.target.removeAttribute("data-moved");
   event.target.style.removeProperty("--row-shift");
 });
-$("prompt").addEventListener("input", () => { followTranscript(); updateComposer(); });
+$("prompt").addEventListener("input", updateComposer);
 $("transcript").addEventListener("scroll", () => {
   const scroll = $("transcript");
   state.following = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
@@ -2373,7 +2399,9 @@ const locationChanged = () => {
   if ($("startup-progress").hidden && state.route !== location.hash) routeToLocation();
   else syncSettings();
 };
-wide.addEventListener("change", () => { if (state.connected) routeToLocation(); });
+wide.addEventListener("change", () => {
+  if (state.connected) layoutConversation();
+});
 window.addEventListener("hashchange", locationChanged);
 window.addEventListener("popstate", locationChanged);
 document.addEventListener("visibilitychange", restartRefresh);
@@ -2401,7 +2429,6 @@ if (window.visualViewport) {
       style.removeProperty("--viewport-height");
       style.removeProperty("--viewport-top");
     }
-    followTranscript();
   };
   viewport.addEventListener("resize", fitViewport);
   viewport.addEventListener("scroll", fitViewport);
@@ -2410,6 +2437,12 @@ if (window.visualViewport) {
 
 export async function start() {
   observeGalleries($("turns"));
+  // The keyboard, composer and late images can move the bottom between replies.
+  const followResize = new ResizeObserver(() => {
+    if (state.detail && state.following) followTranscript();
+  });
+  followResize.observe($("transcript"));
+  followResize.observe($("turns"));
   observeMotion(document.body, true);
   new MutationObserver(records => {
     for (const record of records) {

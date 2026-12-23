@@ -41,7 +41,7 @@ const detail = id => ({
   thread: { ...(id === otherThread.threadId ? otherThread : thread), status: threadStatus },
   turns: [{ index: 0, items: [{ kind: "assistant", text: "応答" }] }],
   approvals: [], totalTurns: 1, queue: [], canSend, canInterrupt,
-  canSendNow, supportsImages, model: "GPT Default",
+  canSendNow, preferSteer: true, supportsImages, model: "GPT Default",
 });
 
 const server = http.createServer((request, response) => {
@@ -80,6 +80,7 @@ const server = http.createServer((request, response) => {
       case "phone.list": body = sidebar; break;
       case "phone.detail": body = detail(params.threadId); break;
       case "phone.settings": body = settings; break;
+      case "phone.notifications": body = { registered: false, filters: {} }; break;
       case "phone.options": body = agents; break;
       case "agent.models": body = models; break;
       case "phone.start": started++; body = { threadId: `new-${started}` }; break;
@@ -159,6 +160,26 @@ async function main() {
     assert.equal(await page.locator("#photos").evaluate(node => node.files.length), 1);
     assert.equal(await prompt.textContent(), "");
     assert.equal(await prompt.locator("img").count(), 0);
+    const transcript = page.locator("#transcript");
+    const gap = () => transcript.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+    const turns = page.locator("#turns");
+    await turns.evaluate(node => { node.style.minHeight = "1600px"; });
+    await page.waitForFunction(() => {
+      const node = document.getElementById("transcript");
+      return node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
+    });
+    await transcript.evaluate(node => { node.scrollTop = 120; });
+    await page.locator("#latest").waitFor();
+    for (const width of [932, 390]) {
+      await page.setViewportSize({ width, height: width > 900 ? 430 : 844 });
+      await page.locator("#thread-list").waitFor({ state: width > 900 ? "visible" : "hidden" });
+      assert.equal(await page.locator("#photos").evaluate(node => node.files.length), 1);
+      assert.equal(await transcript.evaluate(node => node.scrollTop), 120);
+    }
+    await turns.evaluate(node => { node.style.minHeight = "1900px"; });
+    await page.locator("#latest").click();
+    assert.ok(await gap() <= 1);
+    await turns.evaluate(node => { node.style.minHeight = ""; });
     await paste(prompt, { images: 4, html: "<b>画像の説明</b>", text: "画像の説明" });
     assert.equal(await page.locator("#photos").evaluate(node => node.files.length), 4);
     assert.equal(await prompt.innerHTML(), "画像の説明");
