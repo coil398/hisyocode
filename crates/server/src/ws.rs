@@ -427,11 +427,6 @@ where
         lock(&self.shared.pair).pairing.redeem(code, (self.shared.clock)())
     }
 
-    /// relay の初回ペア用。`/pair` と同じコード表を使用済みにする。
-    pub fn claim_relay_code(&self, code: &PairingCode) -> Result<(), RedeemError> {
-        self.relay_claimer().claim(code)
-    }
-
     pub(crate) fn phone_tick(&self) -> (Vec<crate::phone_push::Notice>, crate::phone_push::ActivityStates) {
         let Ok(_request) = self.shared.desktop_request(&self.stop) else {
             return Default::default();

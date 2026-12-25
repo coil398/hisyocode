@@ -259,11 +259,13 @@ impl<I> Pairing<I> {
         }
     }
 
-    pub fn ticket_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn ticket_count(&self) -> usize {
         self.tickets.len()
     }
 
-    pub fn ticket_expiry(&self, ticket: &Ticket) -> Option<SystemTime> {
+    #[cfg(test)]
+    pub(crate) fn ticket_expiry(&self, ticket: &Ticket) -> Option<SystemTime> {
         match self.tickets.get(ticket) {
             Some(TicketPhase::Open { expires_at, .. }) => Some(*expires_at),
             _ => None,

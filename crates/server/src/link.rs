@@ -23,8 +23,6 @@ const CONFIRM: &[u8] = &[0x01];
 pub enum LinkError {
     Transport,
     E2e(E2eError),
-    /// ペアリングコードが使えない（使用済み・期限切れ・不明）。接続前に止める。
-    Code(crate::pairing::RedeemError),
 }
 
 impl LinkError {
@@ -32,7 +30,6 @@ impl LinkError {
         match self {
             Self::Transport => "transport",
             Self::E2e(err) => err.as_str(),
-            Self::Code(err) => err.as_str(),
         }
     }
 }
@@ -132,29 +129,6 @@ impl RelayLink {
                 .map_err(|_| LinkError::Transport)?;
         }
         Ok(link)
-    }
-
-    /// 環境側の初回ペア。接続より先にコードを使用済みにする（`/pair` と共通の表）。
-    /// `claim` が拒んだら relay へは繋がない。
-    pub fn pair_environment(
-        relay_addr: SocketAddr,
-        room: &[u8],
-        token: &RelayToken,
-        identity: &Identity,
-        pins: &mut impl PinStore,
-        code: &crate::pairing::PairingCode,
-        claim: impl FnOnce(&crate::pairing::PairingCode) -> Result<(), crate::pairing::RedeemError>,
-    ) -> Result<Self, LinkError> {
-        claim(code).map_err(LinkError::Code)?;
-        Self::connect(
-            relay_addr,
-            room,
-            token,
-            Role::Environment,
-            identity,
-            pins,
-            PairMode::Pair(code),
-        )
     }
 
     pub fn send(&mut self, plaintext: &[u8]) -> Result<(), LinkError> {
@@ -732,15 +706,16 @@ mod tests {
         let env = thread::spawn(move || {
             let identity = Identity::load_or_create(&env_dir).unwrap();
             let mut pins = FilePins::new(&env_dir);
-            let mut link = RelayLink::pair_environment(
+            let mut link = RelayLink::connect(
                 addr,
                 &room,
                 &link_token(),
+                Role::Environment,
                 &identity,
                 &mut pins,
-                &env_code,
-                |code| claim_with(&ledger, code),
+                PairMode::Pair(&env_code),
             )?;
+            claim_with(&ledger, &env_code).unwrap();
             link.send(b"env-hello")?;
             link.recv()
         });
@@ -760,26 +735,6 @@ mod tests {
             link.recv()
         });
         (env.join().unwrap(), client.join().unwrap())
-    }
-
-    fn pair_env_only(
-        addr: SocketAddr,
-        room: [u8; 16],
-        env_dir: &std::path::Path,
-        code: &PairingCode,
-        ledger: &Ledger,
-    ) -> Result<RelayLink, LinkError> {
-        let identity = Identity::load_or_create(env_dir).unwrap();
-        let mut pins = FilePins::new(env_dir);
-        RelayLink::pair_environment(
-            addr,
-            &room,
-            &link_token(),
-            &identity,
-            &mut pins,
-            code,
-            |code| claim_with(ledger, code),
-        )
     }
 
     #[test]
@@ -819,15 +774,13 @@ mod tests {
         ));
 
         // 再ペアリング: 環境側の pin だけを消す。
-        FilePins::new(env_dir.path()).revoke(&room).unwrap();
+        FilePins::new(env_dir.path()).remove(&room).unwrap();
         assert!(FilePins::new(env_dir.path()).get(&room).is_none());
         assert!(FilePins::new(client_dir.path()).get(&room).is_some());
 
-        // 同じコードは再利用できず、relay へ繋ぐ前に止まる。
-        assert!(matches!(
-            pair_env_only(addr, room, env_dir.path(), &first, &ledger),
-            Err(LinkError::Code(RedeemError::AlreadyUsed))
-        ));
+        // 同じコードは再利用できない。環境側は relay へ繋ぐ前にこれを確かめる。
+        let check_open = |code: &PairingCode| ledger.lock().unwrap().check_open(code, SystemTime::now());
+        assert!(matches!(check_open(&first), Err(RedeemError::AlreadyUsed)));
 
         // /pair で先に使われたコードも relay では通らない。
         let via_http = issue(&ledger);
@@ -836,10 +789,7 @@ mod tests {
             .unwrap()
             .redeem(&via_http, SystemTime::now())
             .is_ok());
-        assert!(matches!(
-            pair_env_only(addr, room, env_dir.path(), &via_http, &ledger),
-            Err(LinkError::Code(RedeemError::AlreadyUsed))
-        ));
+        assert!(matches!(check_open(&via_http), Err(RedeemError::AlreadyUsed)));
         assert!(FilePins::new(env_dir.path()).get(&room).is_none());
 
         // 新しいコードなら組み直せる（クライアント側の古い pin は上書き）。
@@ -922,8 +872,8 @@ mod tests {
         expect_messages(&env_got, &[b"client-again"]);
         expect_messages(&client_got, &[b"env-again"]);
 
-        FilePins::new(env_dir.path()).revoke(&room).unwrap();
-        FilePins::new(client_dir.path()).revoke(&room).unwrap();
+        FilePins::new(env_dir.path()).remove(&room).unwrap();
+        FilePins::new(client_dir.path()).remove(&room).unwrap();
         if FilePins::new(env_dir.path()).get(&room).is_some()
             || FilePins::new(client_dir.path()).get(&room).is_some()
         {

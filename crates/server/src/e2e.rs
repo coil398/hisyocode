@@ -457,11 +457,6 @@ impl FilePins {
             Err(err) => Err(err),
         }
     }
-
-    /// Revoke trust for `room` by deleting its pin.
-    pub fn revoke(&mut self, room: &[u8]) -> std::io::Result<()> {
-        self.remove(room)
-    }
 }
 
 impl PinStore for FilePins {
@@ -1417,9 +1412,9 @@ mod tests {
             panic!("mismatch");
         }
         reloaded.remove(room).unwrap();
-        pins.revoke(room).unwrap();
+        pins.remove(room).unwrap();
         pins.put(room, first).unwrap();
-        pins.revoke(room).unwrap();
+        pins.remove(room).unwrap();
         if FilePins::new(dir.path()).get(room).is_some() {
             panic!("mismatch");
         }

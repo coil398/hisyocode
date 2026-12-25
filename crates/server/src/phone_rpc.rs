@@ -3814,12 +3814,12 @@ mod tests {
         base.save(home.path()).unwrap();
         let mut changed = base.clone();
         changed.0.entry(second.clone()).or_default().observed = Some((710, 2));
-        ThreadReads::mark_from_phone(home.path(), old.clone(), Some((704, 9))).unwrap();
+        ThreadReads::mark_from_remote(home.path(), old.clone(), Some((704, 9)), false).unwrap();
         changed.save_changes(home.path(), &base).unwrap();
         let saved = ThreadReads::load(home.path());
         assert!(!saved.0[&old].unread());
         assert!(saved.0[&second].unread());
-        ThreadReads::mark_from_phone(home.path(), second.clone(), Some((704, 9))).unwrap();
+        ThreadReads::mark_from_remote(home.path(), second.clone(), Some((704, 9)), false).unwrap();
         assert!(ThreadReads::load(home.path()).0[&second].unread());
     }
 

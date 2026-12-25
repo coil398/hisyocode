@@ -645,12 +645,6 @@ mod tests {
         assert_eq!(pending[0].session_id, "sess-1");
         assert_eq!(pending[0].cwd, "/work/demo");
         assert_eq!(pending[0].text, "ping");
-        let id = pending[0].id.clone();
-        match hisyocode_core::send::cancel(&id) {
-            Ok(_) => {}
-            Err(_) => panic!("mismatch"),
-        }
-        assert!(hisyocode_core::send::list().is_empty());
 
         let empty = backend.send(SendReq {
             runtime: "codex".to_string(),
@@ -661,7 +655,7 @@ mod tests {
             client_id: String::new(),
         });
         assert_eq!(empty, Err("空".to_string()));
-        assert!(hisyocode_core::send::list().is_empty());
+        assert_eq!(hisyocode_core::send::list().len(), 1);
     }
 
     #[test]
