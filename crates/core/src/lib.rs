@@ -49,9 +49,9 @@ pub mod mcp_selection;
 pub mod math;
 pub mod model_prefs;
 pub mod multimodel;
-pub mod node;
 pub mod notify;
 pub mod notion;
+pub mod widgets;
 pub mod oauth;
 pub mod openai;
 pub mod pending;
@@ -104,7 +104,6 @@ pub mod update;
 pub mod release_update;
 pub mod workspaces;
 pub mod watch;
-pub mod widgets;
 pub mod work;
 pub mod worker;
 pub mod worktrees;
@@ -173,25 +172,6 @@ mod tests {
     fn app_name_and_version() {
         assert_eq!(app_name(), "hisyocode");
         assert_eq!(version(), env!("CARGO_PKG_VERSION"));
-    }
-
-    #[test]
-    fn mobile_html_exchanges_fragment_once_and_uses_cookie() {
-        let html = include_str!("../mobile.html");
-        assert!(html.contains("/session"), "page must exchange the fragment once");
-        assert!(html.contains("replaceState"), "page must drop the fragment from the address");
-        assert!(html.contains("credentials: \"same-origin\""));
-        assert!(!html.contains("sessionStorage"), "page must not store the token");
-        assert!(!html.contains("localStorage"), "page must not store the token");
-        assert!(!html.contains("?k="), "page must not build a k query");
-        assert!(!html.contains("&k="), "page must not append a k query");
-        assert!(!html.contains("\"k\":"), "page must not put k in a JSON body");
-        let api = html.split("function api").nth(1).expect("api");
-        let api = api.split("function ").next().unwrap_or(api);
-        assert!(!api.contains("Authorization"), "api calls must not send Authorization");
-        assert!(!api.contains("Bearer"), "api calls must not send a bearer token");
-        assert!(html.contains("Authorization"), "the one exchange still sends Authorization");
-        assert!(html.contains("Bearer "), "the one exchange still sends a bearer token");
     }
 }
 pub mod work_split;

@@ -308,7 +308,7 @@ pub(crate) fn take_token(s: &str, prefixes: &[&str]) -> Option<String> {
 
 pub fn pkce() -> (String, String) {
     let mut raw = [0u8; 32];
-    if crate::bridge::read_entropy(&mut raw).is_none() {
+    if crate::sys::read_entropy(&mut raw).is_err() {
         let a = uuid::Uuid::new_v4();
         let b = uuid::Uuid::new_v4();
         raw[..16].copy_from_slice(a.as_bytes());
@@ -322,7 +322,7 @@ pub fn pkce() -> (String, String) {
 
 pub fn random_state() -> String {
     let mut raw = [0u8; 24];
-    if crate::bridge::read_entropy(&mut raw).is_none() {
+    if crate::sys::read_entropy(&mut raw).is_err() {
         let a = uuid::Uuid::new_v4();
         let b = uuid::Uuid::new_v4();
         raw[..16].copy_from_slice(a.as_bytes());
