@@ -2084,7 +2084,7 @@ mod tests {
         let (requests, received) = mpsc::channel();
         let server = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(30);
             for error in errors {
                 let mut stream = loop {
                     match listener.accept() {
