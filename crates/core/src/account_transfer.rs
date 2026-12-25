@@ -212,6 +212,9 @@ fn plan_copy_with_conflict(source: &Path, target: &Path, plan: &mut Vec<(PathBuf
     match fs::symlink_metadata(target) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => plan.push((source.to_owned(), target.to_owned())),
         Err(err) => return Err(unreadable(err)),
+        // A copy keeps the time of its source, so an untouched pair needs no reading.
+        Ok(existing) if existing.is_file() && existing.len() == metadata.len()
+            && existing.modified().is_ok_and(|time| metadata.modified().is_ok_and(|other| time == other)) => {}
         Ok(existing) if existing.is_file() && same_start(source, target).map_err(unreadable)? => {
             // A longer copy holds everything in the shorter one.
             if existing.len() < metadata.len() {
@@ -250,7 +253,15 @@ fn copy_file(source: &Path, target: &Path) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     let name = target.file_name().ok_or_else(|| io::Error::other("no name"))?.to_string_lossy();
     let temp = parent.join(format!(".{name}.hisyocode-{}.tmp", std::process::id()));
-    let result = fs::copy(source, &temp).and_then(|_| fs::rename(&temp, target));
+    let result = fs::metadata(source).and_then(|metadata| {
+        let modified = metadata.modified()?;
+        fs::copy(source, &temp)?;
+        // Without the time (a read-only file), the next switch only compares the contents again.
+        if let Ok(file) = fs::File::options().write(true).open(&temp) {
+            let _ = file.set_modified(modified);
+        }
+        fs::rename(&temp, target)
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -302,6 +313,16 @@ mod tests {
         copy_conversation(home, &conversation, None, Some("work")).unwrap();
         assert_eq!(fs::read_to_string(home.join(".claude/file-history").join(ID).join("starter.json")).unwrap(), "default starter");
         assert_eq!(fs::read_to_string(account.join("file-history").join(ID).join("starter.json")).unwrap(), "work starter");
+
+        // Same length and time means the same record: the second switch reads nothing.
+        let agent = copied.join(ID).join("subagents/agent-1.jsonl");
+        let time = fs::metadata(project.join(ID).join("subagents/agent-1.jsonl")).unwrap().modified().unwrap();
+        assert_eq!(fs::metadata(&agent).unwrap().modified().unwrap(), time);
+        write(&agent, "SUB\n");
+        assert!(copy_conversation(home, &conversation, None, Some("work")).is_err());
+        fs::File::options().write(true).open(&agent).unwrap().set_modified(time).unwrap();
+        copy_conversation(home, &conversation, None, Some("work")).unwrap();
+        write(&agent, "sub\n");
 
         // Coming back replaces the older, shorter copy with the continued conversation.
         write(&copied.join(format!("{ID}.jsonl")), "one\ntwo\n");

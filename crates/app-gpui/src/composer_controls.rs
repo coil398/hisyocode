@@ -162,6 +162,7 @@ pub(super) struct Picker {
     account_labels: BTreeMap<String, BTreeMap<String, String>>,
     account_job: Option<gpui::Task<()>>,
     thread_account: Option<ThreadAccount>,
+    account_switches: std::collections::HashMap<ThreadId, AccountSwitch>,
     tab: Option<ProviderId>,
     favorites: bool,
     location_open: bool,
@@ -194,6 +195,12 @@ pub(super) struct Picker {
 struct AccountTarget {
     location: Location,
     session: Option<String>,
+}
+
+/// A running account change. The last account picked meanwhile runs after it.
+struct AccountSwitch {
+    target: Option<String>,
+    next: Option<Option<String>>,
 }
 
 /// The saved account of the selected thread, read off the UI thread.
@@ -1574,9 +1581,19 @@ impl RootView {
         }));
     }
 
+    /// The account the selected thread is changing to.
+    pub(super) fn switching_account(&self) -> Option<Option<&str>> {
+        let switch = self.picker.account_switches.get(&self.picker.thread_account.as_ref()?.thread)?;
+        Some(switch.next.as_ref().unwrap_or(&switch.target).as_deref())
+    }
+
     /// Carry the conversation into another account. The next send resumes it there.
     pub(super) fn switch_thread_account(&mut self, name: Option<String>) -> Result<(), String> {
         let account = self.picker.thread_account.clone().ok_or("このスレッドはアカウントを替えられません")?;
+        if let Some(switch) = self.picker.account_switches.get_mut(&account.thread) {
+            switch.next = (switch.target != name).then_some(name);
+            return Ok(());
+        }
         if account.current == name {
             if account.provider.as_str() == "claude" {
                 hisyocode_core::account_profiles::remember_claude(
@@ -1585,37 +1602,50 @@ impl RootView {
             }
             return Ok(());
         }
+        self.start_account_switch(account, name, self.selected_key())
+    }
+
+    fn start_account_switch(
+        &mut self, account: ThreadAccount, name: Option<String>, key: Option<ThreadKey>,
+    ) -> Result<(), String> {
         let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let client = self.live.client();
-        let target = name.clone();
         let label = self.account_label(account.provider.as_str(), name.as_deref());
-        let key = self.selected_key();
+        self.picker.account_switches.insert(account.thread.clone(), AccountSwitch { target: name.clone(), next: None });
+        let (work, target) = (account.clone(), name.clone());
         self.serial_command("thread.account", move || {
             let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
             let conversation = hisyocode_core::account_transfer::Conversation {
-                provider: account.provider.as_str(), location: &account.location,
-                cwd: &account.cwd, native_id: &account.native_id,
+                provider: work.provider.as_str(), location: &work.location,
+                cwd: &work.cwd, native_id: &work.native_id,
             };
-            supervisor.switch_account(&base, &account.thread, conversation, account.current.as_deref(), target.clone()).map_err(|error| error.to_string())?;
-            let remembered = if account.provider.as_str() == "claude" {
+            supervisor.switch_account(&base, &work.thread, conversation, work.current.as_deref(), target.clone()).map_err(|error| error.to_string())?;
+            Ok(if work.provider.as_str() == "claude" {
                 hisyocode_core::account_profiles::remember_claude(
-                    &hisyocode_core::sys::home_dir(), &account.location, target.as_deref(),
+                    &hisyocode_core::sys::home_dir(), &work.location, target.as_deref(),
                 )
             } else {
                 Ok(())
-            };
-            Ok((account.thread, remembered))
+            })
         }, move |root, result| {
-            let (thread, remembered) = result?;
-            root.live.update_thread_account(&thread, name.clone());
-            if let Some(key) = key {
-                root.thread_accounts.insert(key, name.clone());
-            }
-            if let Some(account) = root.picker.thread_account.as_mut().filter(|account| account.thread == thread) {
+            let next = root.picker.account_switches.remove(&account.thread).and_then(|switch| switch.next);
+            let mut account = account;
+            let outcome = result.and_then(|remembered| {
                 account.current = name.clone();
+                root.live.update_thread_account(&account.thread, name.clone());
+                if let Some(key) = &key {
+                    root.thread_accounts.insert(key.clone(), name.clone());
+                }
+                if let Some(shown) = root.picker.thread_account.as_mut().filter(|shown| shown.thread == account.thread) {
+                    shown.current = name;
+                }
+                remembered
+            });
+            if let Some(next) = next.filter(|next| *next != account.current) {
+                return root.start_account_switch(account, next, key);
             }
-            remembered?;
-            root.fill.note(format!("「{label}」で続ける"));
+            outcome?;
+            root.fill.note(format!("「{label}」に切り替えました"));
             Ok(())
         })
     }
@@ -3804,6 +3834,41 @@ mod tests {
                 assert_eq!(hisyocode_core::event_replay::load_meta(&home, "h-profile-claude").unwrap().account_profile.as_deref(), Some("work"));
             }
         }
+    }
+
+    #[test]
+    fn repeated_account_picks_run_only_the_last_one_after_the_current_switch() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.desktop_services = true;
+        root.picker.thread_account = Some(ThreadAccount {
+            thread: ThreadId("h-missing".into()), provider: ProviderId("codex".into()), location: Location::Native,
+            cwd: "/work".into(), native_id: "native".into(), current: None,
+        });
+        let pick = |root: &mut RootView, name: Option<&str>| root.switch_thread_account(name.map(str::to_owned)).unwrap();
+        let finish = |root: &mut RootView| {
+            let (name, run) = root.manual_jobs.pop_front().unwrap();
+            assert_eq!(name, "thread.account");
+            let apply = run().ok().unwrap();
+            apply(root)
+        };
+        pick(&mut root, None);
+        assert!(root.manual_jobs.is_empty() && root.switching_account().is_none());
+
+        for name in ["work", "work", "spare", "sub", "sub"] { pick(&mut root, Some(name)); }
+        assert_eq!(root.manual_jobs.len(), 1);
+        assert_eq!(root.switching_account(), Some(Some("sub")));
+        // 途中の失敗は出さず、最後に選んだ方へ進む。
+        finish(&mut root).unwrap();
+        assert_eq!(root.manual_jobs.len(), 1);
+        assert_eq!(root.switching_account(), Some(Some("sub")));
+
+        // 元のアカウントに戻したら、続きは無い。
+        pick(&mut root, None);
+        assert_eq!(root.switching_account(), Some(None));
+        let _ = finish(&mut root);
+        assert!(root.manual_jobs.is_empty() && root.switching_account().is_none());
+        assert_eq!(root.picker.thread_account.as_ref().unwrap().current, None);
     }
 
     #[test]

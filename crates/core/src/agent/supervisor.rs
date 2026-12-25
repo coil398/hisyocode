@@ -1189,7 +1189,8 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Stop the idle process and wait for persistence before copying the conversation.
+    /// Stop the idle process, then copy the conversation. The CLI has finished writing its record
+    /// once it exits, so a slow history save does not hold up the switch: the next start joins it.
     pub fn switch_account(
         &self, base: &Path, thread_id: &ThreadId, conversation: Conversation<'_>,
         current: Option<&str>, profile: Option<String>,
@@ -1207,17 +1208,15 @@ impl Supervisor {
                 .find(|session| &session.thread_id == thread_id).and_then(|session| session.pump.take());
             if let Some(pump) = pump {
                 let _drain = crate::dlog::slow("account.switch.drain");
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(1);
                 while !pump.is_finished() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                if !pump.is_finished() {
-                    if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
-                        session.pump = Some(pump);
-                    }
-                    return Err(AgentError::Rejected { message: "前のプロセスを止められません".into() });
+                if pump.is_finished() {
+                    let _ = pump.join();
+                } else if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
+                    session.pump = Some(pump);
                 }
-                let _ = pump.join();
             }
         }
         account_transfer::copy_conversation(
@@ -1225,11 +1224,18 @@ impl Supervisor {
         ).map_err(|message| AgentError::Io { message })?;
         let mut meta = event_replay::load_meta(base, &thread_id.0)
             .ok_or_else(|| AgentError::Io { message: "会話の履歴を読めません".into() })?;
-        meta.account_profile.clone_from(&profile);
-        event_replay::save_meta(base, &meta).map_err(|message| AgentError::Io { message })?;
-        if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
-            session.params.account_profile = profile;
-        }
+        let previous = std::mem::replace(&mut meta.account_profile, profile.clone());
+        let remember = |profile: &Option<String>| {
+            if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
+                session.params.account_profile.clone_from(profile);
+            }
+        };
+        // Events still being saved copy the account from the session, so change it before the record.
+        remember(&profile);
+        event_replay::save_meta(base, &meta).map_err(|message| {
+            remember(&previous);
+            AgentError::Io { message }
+        })?;
         Ok(())
     }
 
@@ -2899,6 +2905,30 @@ mod tests {
         assert_eq!(event_replay::load_meta(home.path(), &id.0).unwrap().account_profile.as_deref(), Some("work"));
         assert_eq!(sup.start_meta(&id).unwrap().1.account_profile.as_deref(), Some("work"));
         assert_eq!(sup.list()[0].account_profile.as_deref(), Some("work"));
+        sup.shutdown();
+    }
+
+    #[test]
+    fn a_slow_history_save_does_not_hold_up_an_account_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let (_, sup) = boot(FakeScript::new("native-account"));
+        let id = sup.start(&provider(), params()).unwrap();
+        let meta = event_replay::live_meta(&sup, &sup.list()[0]).unwrap();
+        event_replay::save_meta(home.path(), &meta).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        sup.subscribe(Arc::new(move |event| {
+            if matches!(event.event, AgentEvent::Exited { .. }) { let _ = held.lock().unwrap().recv(); }
+        }));
+        let started = Instant::now();
+        sup.switch_account(home.path(), &id, Conversation {
+            provider: "fake", location: &Location::Native, cwd: Path::new("."), native_id: "native-account",
+        }, Some("work"), Some("work".into())).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(event_replay::load_meta(home.path(), &id.0).unwrap().account_profile.as_deref(), Some("work"));
+        // The next start still joins the save.
+        assert!(find(&sup.lock().sessions, &id).unwrap().pump.is_some());
+        release.send(()).unwrap();
         sup.shutdown();
     }
 

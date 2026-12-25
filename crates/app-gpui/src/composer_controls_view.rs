@@ -847,11 +847,17 @@ impl RootView {
                                     } else {
                                         self.picker.thread_account.as_ref().and_then(|account| account.current.as_deref())
                                     };
+                                    let switching = self.switching_account().filter(|_| !fresh);
+                                    let selected = switching.unwrap_or(selected);
                                     if names.is_empty() && selected.is_none() { return pane; }
                                     pane.child(div().px_2().pt_1().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[2])).child("アカウント"))
                                     .children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
                                         let is_selected = name.as_deref() == selected;
-                                        let label = self.account_label(provider.as_str(), name.as_deref());
+                                        let label = if is_selected && switching.is_some() {
+                                            self.label("切り替え中…").to_owned()
+                                        } else {
+                                            self.account_label(provider.as_str(), name.as_deref())
+                                        };
                                         let usage = self.account_usage_tooltip(provider.as_str(), name.as_deref());
                                         let provider = provider.clone();
                                         let selector = format!("{}-profile-{index}", provider.as_str());
