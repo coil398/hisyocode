@@ -1734,7 +1734,8 @@ pub fn working_changes(cwd: &Path) -> Vec<WorkingChange> {
 }
 
 pub fn checked_working_changes(cwd: &Path) -> Result<Vec<WorkingChange>, String> {
-    git(cwd, &["status", "--porcelain", "-uall"]).map(|text| parse_porcelain(&text))
+    let args = ["status", "--porcelain", "-z", "-uall"];
+    git_output(&args, git_command(cwd, &args, None)?.output()).map(|output| parse_porcelain_z(&output))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1821,6 +1822,21 @@ pub fn parse_porcelain(text: &str) -> Vec<WorkingChange> {
             continue;
         }
         out.push(WorkingChange { path, status });
+    }
+    out
+}
+
+/// `git status --porcelain -z` の結果。変更名の後の項目は元の名前なので飛ばす。
+pub(crate) fn parse_porcelain_z(bytes: &[u8]) -> Vec<WorkingChange> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut entries = text.split('\0');
+    let mut out = Vec::new();
+    while let Some(entry) = entries.next() {
+        let Some((status, path)) = entry.split_at_checked(2) else { continue };
+        if status.contains(['R', 'C']) {
+            entries.next();
+        }
+        out.push(WorkingChange { path: path.trim_start().to_owned(), status: status.trim().to_owned() });
     }
     out
 }
@@ -3298,6 +3314,8 @@ exit 1
         assert_eq!(parse_ahead_behind("3\t1"), Some((3, 1)));
         assert_eq!(parse_ahead_behind("bad"), None);
         assert!(parse_porcelain("").is_empty());
+        assert_eq!(parse_porcelain_z(b" M src/lib.rs\0?? new.txt\0R  new-name.txt\0old.txt\0"), changes);
+        assert!(parse_porcelain_z(b"").is_empty());
     }
 
     #[test]

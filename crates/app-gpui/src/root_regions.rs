@@ -428,6 +428,33 @@ impl RootView {
     }
 }
 
+/// ウィンドウ全体と、右パネルだけの描き直しの依頼を数える。
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct NotifyCount {
+    window: Rc<std::cell::Cell<usize>>,
+    right_panel: Rc<std::cell::Cell<usize>>,
+}
+
+#[cfg(test)]
+impl NotifyCount {
+    pub(crate) fn watch(view: &Entity<RootView>, cx: &mut gpui::VisualTestContext) -> Self {
+        let count = Self::default();
+        let (window, right_panel) = (count.window.clone(), count.right_panel.clone());
+        cx.update(|_, cx| {
+            cx.observe(view, move |_, _| window.set(window.get() + 1)).detach();
+            let region = view.read(cx).window_regions.as_ref().expect("window regions").right_panel.clone();
+            cx.observe(&region, move |_, _| right_panel.set(right_panel.get() + 1)).detach();
+        });
+        count
+    }
+
+    /// (ウィンドウ全体, 右パネル) の回数を返し、0 に戻す。
+    pub(crate) fn take(&self) -> (usize, usize) {
+        (self.window.take(), self.right_panel.take())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

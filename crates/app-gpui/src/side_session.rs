@@ -1573,7 +1573,7 @@ mod tests {
         root.fill.prefs.side.watch_diff = true;
         root.desktop_services = true;
         assert!(!root.side.open && root.panel_tab() != Some(PanelTab::Diff));
-        assert!(root.project_git.files.is_none());
+        assert!(root.project_git.files.unread());
 
         root.composer.set_draft("/btw この差分は安全？");
         root.dispatch("composer.send").unwrap();
@@ -1602,7 +1602,7 @@ mod tests {
             .unwrap().unwrap().diff.unwrap().unwrap();
         assert!(diff.files.iter().any(|file| file.untracked && file.hunks.is_empty()));
         root.project_git.project = Some(root.project_target().unwrap());
-        root.project_git.files = Some(Ok(diff.files));
+        root.project_git.files.data = Some(diff.files);
         std::fs::write(cwd.join("untracked.txt"), "updated untracked content\n").unwrap();
         root.composer.set_draft("/btw 追加の変更は安全？");
         root.dispatch("composer.send").unwrap();
@@ -1684,13 +1684,13 @@ mod tests {
         root.list = SessionList::new(vec![row]);
         root.list.select(0);
         root.project_git.project = Some(root.project_target().unwrap());
-        root.project_git.files = Some(Ok(vec![FileDiff {
+        root.project_git.files.data = Some(vec![FileDiff {
             path: "watched.rs".into(), deleted: false, untracked: false, added: 1, removed: 0,
             hunks: vec![Hunk { header: "@@ -1 +1,2 @@".into(), lines: vec![
                 Line { old: None, new: Some(2), mark: '+', text: "fn watched() {}".into() },
             ] }],
             summary: vec![],
-        }]));
+        }]);
         root.open_side_session();
         root.fill.prefs.side.watch = false;
         root.fill.prefs.side.watch_diff = false;

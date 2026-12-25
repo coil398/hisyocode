@@ -17,6 +17,7 @@ pub mod fill;
 mod screen_reader;
 pub mod find;
 pub mod keys;
+mod latest;
 pub mod live;
 pub mod remote;
 pub mod palette;

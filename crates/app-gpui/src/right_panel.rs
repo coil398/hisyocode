@@ -1461,7 +1461,7 @@ impl RootView {
             self.list.selected_snapshot()
         };
         let location = session.as_ref().map(|session| self.live.session_location(session));
-        let git = self.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
+        let git = self.project_git.files.data.as_ref()
             .zip(self.project_git.branches.as_ref())
             .and_then(|(files, branches)| {
                 let project = self.terminal_project().ok()?;
@@ -1523,7 +1523,7 @@ impl RootView {
             }
             list = list.child(item);
         }
-        if section.is_none() && !self.terminal_remote() && self.project_git.files.is_none()
+        if section.is_none() && !self.terminal_remote() && self.project_git.files.unread()
             && self.project_git.branches.is_some() && self.project_git.reading
         {
             list = list.child(panel_message("確認中…", theme));

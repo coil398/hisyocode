@@ -19,7 +19,8 @@ use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::watch::ProjectWatcher;
 
-use super::{Focus, RootView, Theme, text_input::{InputField, input_field}, file_preview::Syntax, git_flow_view::{Author, GitFlow}, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
+use crate::latest::Latest;
+use super::{Focus, GitStatusView, RootView, Theme, text_input::{InputField, input_field}, file_preview::Syntax, git_flow_view::{Author, GitFlow}, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
 
 pub(super) const DISCARD_CONFIRM: &str = "diff.discard";
 
@@ -217,7 +218,7 @@ impl DiffMode {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct DiffChoice {
     label: String,
     scope: Option<DiffScope>,
@@ -404,7 +405,9 @@ pub(super) struct ProjectGit {
     pub(super) switching: bool,
     pub(super) picker: bool,
     pub(super) files_revision: u64,
-    pub(super) files: Option<Result<Vec<FileDiff>, String>>,
+    pub(super) files: Latest<Vec<FileDiff>>,
+    /// 差分の画面を離れている間は true。前の差分は残し、開いたらすぐ読み直す。
+    away: bool,
     watcher: Option<ProjectWatcher>,
     display: HashMap<(PathBuf, bool), FileDisplay>,
     patches: HashMap<PathBuf, UntrackedPatch>,
@@ -418,7 +421,7 @@ pub(super) struct ProjectGit {
     scoped_diff_generation: u64,
     scoped_pending: bool,
     scoped_reading: bool,
-    scoped_files: Option<Result<Vec<FileDiff>, String>>,
+    scoped_files: Latest<Vec<FileDiff>>,
     scoped_display: HashMap<(PathBuf, bool), FileDisplay>,
     scoped_summary: Option<String>,
     choices: Option<Vec<DiffChoice>>,
@@ -517,7 +520,7 @@ impl ProjectGit {
         matches!(self.mode, DiffMode::Working | DiffMode::Unstaged)
     }
 
-    fn visible_files(&self) -> &Option<Result<Vec<FileDiff>, String>> {
+    fn visible_files(&self) -> &Latest<Vec<FileDiff>> {
         if self.working() { &self.files } else { &self.scoped_files }
     }
 
@@ -542,7 +545,7 @@ impl ProjectGit {
         self.scoped_diff_generation += 1;
         self.scoped_pending = !self.working();
         self.scoped_reading = false;
-        self.scoped_files = None;
+        self.scoped_files = Latest::default();
         self.scoped_display.clear();
         self.scoped_summary = None;
         self.search.hits.clear();
@@ -550,7 +553,7 @@ impl ProjectGit {
         self.search.jump_pending = false;
         self.search.reveal.set(false);
         self.change_cursor = None;
-        self.list.0.reset(self.visible_files().as_ref().and_then(|files| files.as_ref().ok()).map_or(0, Vec::len));
+        self.list.0.reset(self.visible_files().data.as_ref().map_or(0, Vec::len));
     }
 
     fn accept_scoped_diff(
@@ -560,18 +563,25 @@ impl ProjectGit {
             return false;
         }
         self.scoped_reading = false;
-        let old = self.scoped_files.as_ref().and_then(|files| files.as_ref().ok());
-        let new = result.files.as_ref().ok();
-        self.list.update_files(old, new);
+        let files = match result.files {
+            Ok(files) => files,
+            Err(error) => {
+                if self.choices.is_none() {
+                    self.choices = Some(result.choices);
+                    self.selected_choice = result.selected;
+                }
+                return self.scoped_files.accept(Err(error));
+            }
+        };
+        self.list.update_files(self.scoped_files.data.as_ref(), &files);
         let choice = result.selected.and_then(|index| result.choices.get(index));
         if self.review.scope.is_some() && self.review.scope != scoped_selection(mode, choice) {
             self.review.clear_results();
         }
-        self.choices = Some(result.choices);
-        self.selected_choice = result.selected;
-        self.scoped_summary = result.summary;
-        self.scoped_files = Some(result.files);
-        true
+        let shown = (Some(result.choices), result.selected, result.summary);
+        let changed = (&self.choices, &self.selected_choice, &self.scoped_summary) != (&shown.0, &shown.1, &shown.2);
+        (self.choices, self.selected_choice, self.scoped_summary) = shown;
+        self.scoped_files.accept(Ok(files)) || changed
     }
 
     fn open(&self, file: &FileDiff, file_count: usize) -> bool {
@@ -591,7 +601,8 @@ impl ProjectGit {
         self.search = DiffSearch::default();
         self.revision += 1;
         self.files_revision += 1;
-        self.files = None;
+        self.files = Latest::default();
+        self.away = false;
         self.staged_count = None;
         self.watcher = None;
         self.display.clear();
@@ -600,36 +611,33 @@ impl ProjectGit {
         self.reset_scope();
     }
 
-    fn set_files(&mut self, files: Result<Vec<FileDiff>, String>, reload: &mut Vec<PathBuf>) {
-        let old = self.files.as_ref().and_then(|files| files.as_ref().ok());
-        let new = files.as_ref().ok();
-        if let Some(files) = new {
-            let untracked: HashSet<_> = files.iter().filter(|file| file.untracked).map(|file| &file.path).collect();
-            self.patches.retain(|path, _| untracked.contains(path));
-            self.display.retain(|(path, was_untracked), _| !was_untracked || untracked.contains(path));
-            reload.retain(|path| untracked.contains(path));
-        }
+    fn set_files(&mut self, files: Vec<FileDiff>, reload: &mut Vec<PathBuf>) -> bool {
+        let untracked: HashSet<_> = files.iter().filter(|file| file.untracked).map(|file| &file.path).collect();
+        self.patches.retain(|path, _| untracked.contains(path));
+        self.display.retain(|(path, was_untracked), _| !was_untracked || untracked.contains(path));
+        reload.retain(|path| untracked.contains(path));
         if self.working() {
-            self.list.update_files(old, new);
+            self.list.update_files(self.files.data.as_ref(), &files);
         }
-        self.files_revision += 1;
-        self.files = Some(files);
+        let changed = self.files.accept(Ok(files));
+        self.files_revision += u64::from(changed);
+        changed
     }
 }
 
 impl DiffList {
-    fn update_files(&self, old: Option<&Vec<FileDiff>>, new: Option<&Vec<FileDiff>>) {
+    fn update_files(&self, old: Option<&Vec<FileDiff>>, new: &[FileDiff]) {
         let same_file = |a: &FileDiff, b: &FileDiff| a.path == b.path && a.untracked == b.untracked;
-        let same_rows = old.zip(new).is_some_and(|(old, new)| {
+        let same_rows = old.is_some_and(|old| {
             old.len() == new.len() && old.iter().zip(new).all(|(a, b)| same_file(a, b))
         });
         if !same_rows {
             let mut top = self.0.logical_scroll_top();
             if let Some(new_index) = old.and_then(|old| old.get(top.item_ix))
-                .and_then(|file| new?.iter().position(|candidate| same_file(file, candidate))) {
+                .and_then(|file| new.iter().position(|candidate| same_file(file, candidate))) {
                 top.item_ix = new_index;
             }
-            let len = new.map_or(0, Vec::len);
+            let len = new.len();
             self.0.reset(len);
             if len > 0 {
                 top.item_ix = top.item_ix.min(len - 1);
@@ -849,7 +857,7 @@ impl RootView {
         state.review.reveal.set(false);
         if item.file.is_empty() { return Ok(()); }
         let state = &self.project_git;
-        let files = state.visible_files().as_ref().and_then(|result| result.as_ref().ok());
+        let files = state.visible_files().data.as_ref();
         let matched = files.and_then(|files| review_file_index(&item, files).map(|index| (index, &files[index])));
         let path = matched.map_or_else(|| PathBuf::from(&item.file), |(_, file)| file.path.clone());
         if let Some((file_index, file)) = matched.filter(|_| item.line.is_some()) {
@@ -984,7 +992,7 @@ impl RootView {
         if !self.diff_action_available() || !self.diff_edits(hunk.is_some()).contains(&edit) {
             return;
         }
-        let Some(file) = self.project_git.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+        let Some(file) = self.project_git.visible_files().data.as_ref()
             .and_then(|files| files.get(index)).filter(|file| file.path == path) else { return; };
         let target = if let Some(index) = hunk {
             if !project_git::can_apply_hunk(file, index) { return; }
@@ -1160,7 +1168,7 @@ impl RootView {
     fn working_diff_files(&self) -> Option<&[FileDiff]> {
         let project = self.project_git.project.as_ref()?;
         if self.project_target().ok().as_ref() != Some(project) { return None; }
-        self.project_git.files.as_ref()?.as_ref().ok().map(Vec::as_slice)
+        self.project_git.files.data.as_deref().filter(|_| !self.project_git.away)
     }
 
     pub(super) fn working_diff_count(&self) -> Option<usize> {
@@ -1179,7 +1187,7 @@ impl RootView {
     fn ask_about_diff(&mut self, only: Option<(&Path, bool)>) -> Result<(), String> {
         const LIMIT: usize = 12 * 1024;
         let state = &self.project_git;
-        let files = state.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+        let files = state.visible_files().data.as_ref()
             .filter(|files| !files.is_empty()).ok_or("差分を渡せませんでした")?;
         let mut selected = files.iter().filter(|file| {
             only.is_none_or(|(path, untracked)| file.path == path && file.untracked == untracked)
@@ -1276,8 +1284,9 @@ impl RootView {
         if state.reading || state.switching {
             return;
         }
-        if !diff_open && state.files.is_some() {
-            state.clear_diff();
+        if !diff_open && !state.away && !state.files.unread() {
+            state.away = true;
+            state.watcher = None;
         }
         // パネルを閉じていても、エージェントの実行中とその直後、初めて開いた作業フォルダでは差分を読んで行の持ち主を記録する。
         let tracking = !diff_open && state.branches.as_ref().is_some_and(|branches| {
@@ -1286,8 +1295,8 @@ impl RootView {
         let with_diff = diff_open || tracking;
         let interval = if diff_open || state.picker { Duration::from_secs(3) } else { Duration::from_secs(10) };
         let timed = state.last_read.is_none_or(|last| last.elapsed() >= interval);
-        let wanted = diff_open && state.files.is_none()
-            && (state.last_read.is_none() || state.branches.is_some());
+        let wanted = diff_open && (state.away || state.files.unread()
+            && (state.last_read.is_none() || state.branches.is_some()));
         if !timed && !wanted && !state.dirty {
             return;
         }
@@ -1304,22 +1313,26 @@ impl RootView {
                 state.flow.set_agent_prev(root, busy);
             }
         }
-        let cached = state.patches.iter().map(|(path, patch)| PatchRequest {
+        let cached = state.patches.iter().filter(|_| diff_open).map(|(path, patch)| PatchRequest {
             path: path.clone(),
             version: patch.version.clone(),
             open: state.display.get(&(path.clone(), true)).is_some_and(|display| display.open),
         }).collect::<Vec<_>>();
         let mut watcher = state.watcher.take();
         cx.spawn(async move |view, cx| {
-            let (branches, files, updated, watcher, flow, tracked, staged_count) = cx.background_executor().spawn(async move {
+            let (refreshed, updated, watcher, flow, tracked, staged_count, status) = cx.background_executor().spawn(async move {
                 let started = Instant::now();
                 let mut updated = Vec::new();
                 let refresh = match &project {
                     ProjectTarget::Local(project) => project_git::refresh(project, with_diff, &cached),
                     ProjectTarget::Remote { directory, agent, .. } => agent.project_git(directory, with_diff, &cached),
                 };
-                let (branches, files) = match refresh {
-                    Ok(Some(refresh)) => {
+                let mut changes = None;
+                let refreshed = refresh.inspect_err(|error| {
+                    hisyocode_core::dlog::err(if with_diff { "project_git.diff" } else { "project_git.branches" }, error);
+                }).map(|refresh| match refresh {
+                    Some(refresh) => {
+                        changes = refresh.changes;
                         let files = refresh.diff.map(|diff| diff.map(|diff| {
                             if watcher.is_none() && !diff.watch.is_empty() {
                                 watcher = ProjectWatcher::new().map_err(|error| {
@@ -1341,14 +1354,10 @@ impl RootView {
                         }).inspect_err(|err| hisyocode_core::dlog::err("project_git.diff", err)));
                         (Some(refresh.branches), files)
                     }
-                    Ok(None) => (None, None),
-                    Err(error) => {
-                        hisyocode_core::dlog::err(if with_diff { "project_git.diff" } else { "project_git.branches" }, &error);
-                        (None, with_diff.then_some(Err(error)))
-                    }
-                };
+                    None => (None, None),
+                });
                 let (flow, staged_count) = match &project {
-                    ProjectTarget::Local(project) if diff_open && branches.is_some() => std::thread::scope(|scope| {
+                    ProjectTarget::Local(project) if diff_open && matches!(refreshed, Ok((Some(_), _))) => std::thread::scope(|scope| {
                         let staged = scope.spawn(|| project_git::staged_file_count(project)
                             .inspect_err(|error| hisyocode_core::dlog::err("project_git.staged_count", error)).ok());
                         let flow = git_flow::state(project)
@@ -1357,10 +1366,23 @@ impl RootView {
                     }),
                     _ => (None, None),
                 };
+                // 同じ git status の結果を、会話の下の Git の表示にも使う。
+                let status = match (&project, &refreshed, changes) {
+                    (ProjectTarget::Local(project), Ok((Some(branches), _)), Some(changes)) => Some((project.cwd.clone(), GitStatusView {
+                        branch: branches.current.clone().filter(|_| branches.has_head),
+                        worktree: Some(branches.root.clone()),
+                        changes,
+                        ahead_behind: match &flow {
+                            Some(flow) => flow.upstream.as_ref().map(|_| (flow.behind.into(), flow.ahead.into())),
+                            None => checkpoint::ahead_behind(&project.cwd),
+                        },
+                    })),
+                    _ => None,
+                };
                 // 閉じているパネルでは新規ファイルの本文を開くまで読まないので、記録のために読む。
                 let mut tracked = Vec::new();
                 if !diff_open {
-                    if let (Some(Ok(files)), Some(root)) = (&files, &repo_root) {
+                    if let (Ok((_, Some(Ok(files)))), Some(root)) = (&refreshed, &repo_root) {
                         for file in files.iter().filter(|file| file.untracked).take(TRACKED_UNTRACKED_LIMIT) {
                             let patch = match &project {
                                 ProjectTarget::Local(project) => ProjectDirectory::new(root, project.location.clone())
@@ -1373,103 +1395,139 @@ impl RootView {
                         }
                     }
                 }
-                (branches, files, updated, watcher, flow, tracked, staged_count)
+                (refreshed, updated, watcher, flow, tracked, staged_count, status)
             }).await;
             let _ = view.update(cx, |root, cx| {
+                let opened = diff_open;
                 let watch_diff = root.side_watches_diff();
                 let diff_open = root.project_diff_visible() || watch_diff;
-                let author = branches.as_ref().map_or(Author::Hand, |branches| {
-                    root.project_git.flow.author(&branches.root, by_agent || root.repo_busy(&branches.root))
-                });
-                let state = &mut root.project_git;
-                if state.revision != revision {
+                if root.project_git.revision != revision {
                     return;
                 }
+                let status_changed = status.is_some_and(|(cwd, status)| root.accept_git_status(cwd, status));
+                let state = &mut root.project_git;
                 state.reading = false;
-                state.last_read = Some(Instant::now());
-                let branches_changed = state.branches != branches;
-                if state.branches.is_some() && state.branches.as_ref().map(|b| &b.root) != branches.as_ref().map(|b| &b.root)
-                    || (branches.is_none() && files.is_none() && state.files.is_some())
-                {
-                    state.clear_diff();
-                }
-                if branches_changed {
-                    state.flow.reload_history();
-                    state.content_revision += 1;
-                }
-                state.branches = branches;
-                state.flow.set_root(state.branches.as_ref().map(|branches| branches.root.clone()));
-                if with_diff && matches!(files, Some(Ok(_))) {
-                    if let Some(branches) = &state.branches {
-                        let root = branches.root.clone();
-                        state.flow.mark_baselined(&root);
-                        state.flow.settle_away(&root);
+                let mut changed = state.last_read.replace(Instant::now()).is_none();
+                let mut branches_changed = false;
+                match refreshed {
+                    Ok((branches, files)) => {
+                        branches_changed = state.branches != branches;
+                        if state.branches.is_some() && state.branches.as_ref().map(|b| &b.root) != branches.as_ref().map(|b| &b.root)
+                            || (branches.is_none() && files.is_none() && !state.files.unread())
+                        {
+                            state.clear_diff();
+                        }
+                        if branches_changed {
+                            state.flow.reload_history();
+                            state.content_revision += 1;
+                        }
+                        state.branches = branches;
+                        state.flow.set_root(state.branches.as_ref().map(|branches| branches.root.clone()));
+                        changed |= root.accept_working_diff(files, updated, tracked, by_agent, cx);
+                        let state = &mut root.project_git;
+                        if diff_open {
+                            if flow.is_some() && state.flow.state != flow {
+                                state.flow.state = flow;
+                                changed = true;
+                            }
+                            if staged_count.is_some() && state.staged_count != staged_count {
+                                state.staged_count = staged_count;
+                                changed = true;
+                            }
+                        }
                     }
+                    Err(error) if with_diff && diff_open => changed |= state.files.accept(Err(error)),
+                    Err(_) => {}
                 }
+                let state = &mut root.project_git;
+                if with_diff {
+                    state.watcher = watcher;
+                }
+                if diff_open && opened {
+                    state.away = false;
+                }
+                changed |= state.review.queued;
                 if diff_open {
-                    let initial = state.files.is_none();
-                    state.flow.state = flow;
-                    state.staged_count = staged_count;
-                    let mut reload = Vec::new();
-                    if let Some(files) = files {
-                        for (request, update) in updated {
-                            let path = request.path;
-                            if state.patches.get(&path).is_none_or(|patch| patch.version != request.version) {
-                                continue;
-                            }
-                            match update {
-                                PatchUpdate::Loaded(patch) => {
-                                    if let Ok(file) = &patch.result {
-                                        state.flow.record(&path, file, author);
-                                    }
-                                    state.patches.insert(path, patch);
-                                }
-                                PatchUpdate::Invalidated => {
-                                    state.patches.remove(&path);
-                                    if state.display.get(&(path.clone(), true)).is_some_and(|display| display.open) {
-                                        reload.push(path);
-                                    }
-                                }
-                                PatchUpdate::Unchanged => {}
-                            }
-                        }
-                        state.set_files(files, &mut reload);
-                        if let Some(Ok(files)) = &state.files {
-                            if watch_diff {
-                                for file in files.iter().filter(|file| file.untracked).take(TRACKED_UNTRACKED_LIMIT) {
-                                    if !state.patches.contains_key(&file.path) && !reload.contains(&file.path) {
-                                        reload.push(file.path.clone());
-                                    }
-                                }
-                            }
-                            for file in files.iter().filter(|file| !file.untracked) {
-                                state.flow.record(&file.path, file, author);
-                            }
-                        }
-                    }
-                    state.watcher = watcher;
-                    if root.project_git.working() {
-                        root.refresh_diff_search();
-                        if initial { root.jump_to_first_diff_hit(); }
-                    }
-                    for path in reload {
-                        root.load_untracked_patch(path, cx);
-                    }
-                } else if with_diff {
-                    if let Some(Ok(files)) = &files {
-                        for file in files.iter().filter(|file| !file.untracked).chain(&tracked) {
-                            state.flow.record(&file.path, file, author);
-                        }
-                    }
-                    state.watcher = watcher;
+                    root.sync_scoped_diff(cx);
                 }
-                if branches_changed || watch_diff {
+                if branches_changed || status_changed || (watch_diff && changed) {
                     cx.notify();
-                } else if diff_open {
+                } else if diff_open && changed {
                     root.notify_right_panel(cx);
                 }
             });
         }).detach();
+    }
+
+    /// 読めた差分を入れ、表示が変わるときだけ true を返す。
+    fn accept_working_diff(
+        &mut self, files: Option<Result<Vec<FileDiff>, String>>, updated: Vec<(PatchRequest, PatchUpdate)>,
+        tracked: Vec<FileDiff>, by_agent: bool, cx: &mut Context<Self>,
+    ) -> bool {
+        let watch_diff = self.side_watches_diff();
+        let diff_open = self.project_diff_visible() || watch_diff;
+        let author = self.project_git.branches.as_ref().map_or(Author::Hand, |branches| {
+            self.project_git.flow.author(&branches.root, by_agent || self.repo_busy(&branches.root))
+        });
+        let state = &mut self.project_git;
+        let files = match files {
+            Some(Ok(files)) => files,
+            Some(Err(error)) if diff_open => return state.files.accept(Err(error)),
+            _ => return false,
+        };
+        if let Some(branches) = &state.branches {
+            let root = branches.root.clone();
+            state.flow.mark_baselined(&root);
+            state.flow.settle_away(&root);
+        }
+        for file in files.iter().filter(|file| !file.untracked).chain(&tracked) {
+            state.flow.record(&file.path, file, author);
+        }
+        if !diff_open {
+            return false;
+        }
+        let initial = state.files.unread();
+        let mut changed = false;
+        let mut reload = Vec::new();
+        for (request, update) in updated {
+            let path = request.path;
+            if state.patches.get(&path).is_none_or(|patch| patch.version != request.version) {
+                continue;
+            }
+            match update {
+                PatchUpdate::Loaded(patch) => {
+                    if let Ok(file) = &patch.result {
+                        state.flow.record(&path, file, author);
+                    }
+                    state.patches.insert(path, patch);
+                    changed = true;
+                }
+                PatchUpdate::Invalidated => {
+                    state.patches.remove(&path);
+                    if state.display.get(&(path.clone(), true)).is_some_and(|display| display.open) {
+                        reload.push(path);
+                    }
+                    changed = true;
+                }
+                PatchUpdate::Unchanged => {}
+            }
+        }
+        if watch_diff {
+            for file in files.iter().filter(|file| file.untracked).take(TRACKED_UNTRACKED_LIMIT) {
+                if !state.patches.contains_key(&file.path) && !reload.contains(&file.path) {
+                    reload.push(file.path.clone());
+                }
+            }
+        }
+        changed |= state.set_files(files, &mut reload);
+        if changed && state.working() {
+            self.refresh_diff_search();
+            if initial { self.jump_to_first_diff_hit(); }
+        }
+        for path in reload {
+            self.load_untracked_patch(path, cx);
+        }
+        changed
     }
 
     fn load_diff_search_patches(&mut self, cx: &mut Context<Self>) {
@@ -1477,7 +1535,7 @@ impl RootView {
         if !self.diff_search_open() || !state.working() || state.search.query.trim().is_empty() {
             return;
         }
-        let Some(Ok(files)) = &state.files else { return; };
+        let Some(files) = &state.files.data else { return; };
         let paths: Vec<_> = files.iter().filter(|file| file.untracked).take(SEARCH_UNTRACKED_LIMIT)
             .filter(|file| !state.patches.contains_key(&file.path) && !state.loading.contains(&file.path))
             .map(|file| file.path.clone()).collect();
@@ -1531,14 +1589,9 @@ impl RootView {
         }).detach();
     }
 
-    pub(super) fn poll_project_git(&mut self) -> bool {
+    pub(super) fn poll_project_git(&mut self) {
         let state = &mut self.project_git;
-        if state.watcher.as_ref().is_some_and(ProjectWatcher::take_changes) {
-            state.dirty = true;
-            true
-        } else {
-            false
-        }
+        state.dirty |= state.watcher.as_ref().is_some_and(ProjectWatcher::take_changes);
     }
 
     fn sync_fresh_primary_branches(&mut self, cx: &mut Context<Self>) {
@@ -1865,11 +1918,13 @@ impl RootView {
                 {
                     return;
                 }
-                let initial = root.project_git.scoped_files.is_none();
+                let initial = root.project_git.scoped_files.unread();
                 if root.project_git.accept_scoped_diff(&project, mode, generation, result) {
                     root.refresh_diff_search();
                     if initial { root.jump_to_first_diff_hit(); }
-                    cx.notify();
+                    root.notify_right_panel(cx);
+                } else if root.project_git.review.queued {
+                    root.notify_right_panel(cx);
                 }
             });
         }).detach();
@@ -1892,7 +1947,7 @@ impl RootView {
                 DiffMode::Branch => "比較するブランチがありません",
                 _ => "コミットがありません",
             });
-        let label = if state.scoped_files.is_none() && choices.is_empty() { "読み込み中…" } else { label };
+        let label = if state.scoped_files.unread() && choices.is_empty() { "読み込み中…" } else { label };
         let theme = Theme::current();
         Some(div().px(theme::SP_3).pb(theme::SP_2).child(div().relative().child(
             ui::button_shell("diff-choice", ButtonVariant::Ghost, state.choice_open, !choices.is_empty(), theme)
@@ -1968,7 +2023,7 @@ impl RootView {
         }
         let query = &state.search.query;
         let ignore = self.fill.prefs.diff_ignore_whitespace;
-        let hits: Vec<_> = state.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+        let hits: Vec<_> = state.visible_files().data.as_ref()
             .into_iter().flatten().enumerate().flat_map(|(file_index, file)| {
                 let Some(Ok(patch)) = state.patch(file) else { return Vec::new(); };
                 let filtered = ignore.then(|| project_git::ignore_whitespace(patch));
@@ -2022,7 +2077,7 @@ impl RootView {
     fn diff_row_position(&self, file_index: usize, hunk_index: usize, line_index: usize)
         -> Option<((PathBuf, bool), usize, gpui::Pixels)> {
         let state = &self.project_git;
-        let file = state.visible_files().as_ref()?.as_ref().ok()?.get(file_index)?;
+        let file = state.visible_files().data.as_ref()?.get(file_index)?;
         let patch = state.patch(file)?.ok()?;
         let filtered = self.fill.prefs.diff_ignore_whitespace.then(|| project_git::ignore_whitespace(patch));
         let patch = filtered.as_ref().unwrap_or(patch);
@@ -2085,7 +2140,16 @@ impl RootView {
 
     pub(super) fn render_diff_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
-        let body = match self.project_git.visible_files() {
+        let files = self.project_git.visible_files();
+        let unavailable = files.error.as_ref().and_then(|_| self.folder_unavailable());
+        let error = files.error.as_ref().filter(|_| unavailable.is_none()).map(|error| {
+            div().p(theme::SP_3).flex_shrink_0().child(ui::error_banner_shell(theme)
+                .id("diff-error").debug_selector(|| "diff-error".into()).tooltip(theme::tooltip(error.clone()))
+                .child("差分を読み込めませんでした"))
+        });
+        let body = match &files.data {
+            _ if unavailable.is_some() => crate::ui::empty_message(unavailable.map(Into::into), theme).into_any_element(),
+            None if error.is_some() => div().into_any_element(),
             None => {
                 let label = if self.project_git.project.is_none() {
                     self.folder_unavailable().map(Into::into)
@@ -2098,15 +2162,9 @@ impl RootView {
                 };
                 crate::ui::empty_message(label, theme).into_any_element()
             }
-            Some(Err(error)) => match self.folder_unavailable() {
-                Some(reason) => crate::ui::empty_message(Some(reason.into()), theme).into_any_element(),
-                None => div().p(theme::SP_3).child(ui::error_banner_shell(theme)
-                    .id("diff-error").tooltip(theme::tooltip(error.clone()))
-                    .child("差分を読み込めませんでした")).into_any_element(),
-            },
-            Some(Ok(files)) if files.is_empty() => crate::ui::empty_message(None, theme).into_any_element(),
-            Some(Ok(_)) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
-                let file = root.project_git.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+            Some(files) if files.is_empty() => crate::ui::empty_message(None, theme).into_any_element(),
+            Some(_) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
+                let file = root.project_git.visible_files().data.as_ref()
                     .and_then(|files| files.get(index).map(|file| (file, files.len())));
                 file.map_or_else(|| div().into_any_element(), |(file, count)| root.render_file_diff(index, file, count, cx))
             })).flex_1().min_h_0().into_any_element(),
@@ -2185,7 +2243,7 @@ impl RootView {
                     }))))
                 .when(!history, |row| row.child(ui::compact_button(
                     "diff-ask-side", "横で質問", ButtonVariant::Ghost, false,
-                    matches!(state.visible_files(), Some(Ok(files)) if !files.is_empty()), theme)
+                    state.visible_files().data.as_ref().is_some_and(|files| !files.is_empty()), theme)
                     .debug_selector(|| "diff-ask-side".into())
                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.last_error = root.ask_about_diff(None).err();
@@ -2201,6 +2259,7 @@ impl RootView {
             .when(!history && self.review_available() && state.review.open, |panel| panel.child(self.render_diff_review(cx)))
             .when(self.diff_search_open(), |panel| panel.child(self.render_diff_search(cx)))
             .when(state.can_comment() && !self.cached_diff_comments().is_empty(), |panel| panel.child(self.render_diff_comments(cx)))
+            .children(error.filter(|_| !history))
             .child(if history { self.render_history(cx) } else { body })
             .into_any_element()
     }
@@ -2597,7 +2656,7 @@ impl RootView {
         let can_comment = comment_project.is_some();
         let review = &self.project_git.review;
         let review_items = if commit.is_none() && self.panel_tab() == Some(PanelTab::Diff) {
-            self.project_git.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+            self.project_git.visible_files().data.as_ref()
                 .map_or_else(Vec::new, |files| review.findings.iter()
                     .filter(|item| review_file_index(item, files) == Some(index)).collect())
         } else { Vec::new() };
@@ -2761,7 +2820,7 @@ impl RootView {
             return;
         }
         let state = &self.project_git;
-        let Some(Ok(files)) = state.visible_files() else { return };
+        let Some(files) = &state.visible_files().data else { return };
         let rem = theme::text_rem_size(self.fill.prefs.text_size);
         let (line, hunk, file_head) = (
             theme::DIFF_LINE_H.to_pixels(rem), theme::DIFF_HUNK_H.to_pixels(rem), theme::DIFF_FILE_H.to_pixels(rem),
@@ -2822,7 +2881,7 @@ impl RootView {
         let relative = self.diff_comment_path(&project, path);
         self.comment_at_line(project, relative, line, side, shift, |root, start, end| {
             let state = &root.project_git;
-            let files = state.visible_files().as_ref()?.as_ref().ok()?;
+            let files = state.visible_files().data.as_ref()?;
             let patch = files.iter().rev().filter(|file| file.path == path)
                 .find_map(|file| state.patch(file).and_then(Result::ok))?;
             let excerpt = patch.hunks.iter().flat_map(|hunk| &hunk.lines)
@@ -2956,7 +3015,7 @@ mod tests {
             view.update(cx, |root, cx| {
                 if open {
                     root.show_panel_tab(PanelTab::Diff);
-                    root.project_git.files = Some(Ok(Vec::new()));
+                    root.project_git.files.data = Some(Vec::new());
                 }
                 let state = &mut root.project_git;
                 let branch = &state.branches.as_ref().unwrap().root;
@@ -3073,7 +3132,7 @@ mod tests {
         cx.run_until_parked();
         view.update(cx, |root, _| {
             let state = &root.project_git;
-            let files = state.files.as_ref().unwrap().as_ref().unwrap();
+            let files = state.files.data.as_ref().unwrap();
             assert!(!state.open(&files[0], files.len()));
             assert!(state.patch(&files[0]).is_none());
         });
@@ -3295,7 +3354,7 @@ mod tests {
             assert_eq!(root.terminal_project().unwrap().cwd, cwd);
             assert!(root.project_git.project == root.project_target().ok());
             assert_eq!(root.project_git.branches.as_ref().unwrap().current.as_deref(), Some(branch));
-            let files = root.project_git.files.as_ref().unwrap().as_ref().unwrap();
+            let files = root.project_git.files.data.as_ref().unwrap();
             assert_eq!(files.iter().map(|file| file.path.as_path()).collect::<Vec<_>>(), [Path::new(file)]);
             assert_eq!(root.project_git.commit.owner.as_ref().unwrap().project.cwd, cwd);
         };
@@ -3510,7 +3569,7 @@ mod tests {
             cx.run_until_parked();
             view.read_with(cx, |root, _| {
                 assert_eq!(root.project_git.mode, mode);
-                let files = root.project_git.visible_files().as_ref().unwrap().as_ref().unwrap();
+                let files = root.project_git.visible_files().data.as_ref().unwrap();
                 assert_eq!(files.iter().map(|file| file.path.to_str().unwrap()).collect::<Vec<_>>(), expected);
                 if mode == DiffMode::Turn {
                     assert!(root.project_git.scoped_summary.as_ref().unwrap().contains("recorded.txt +2 -1"));
@@ -3526,7 +3585,7 @@ mod tests {
                 });
                 cx.run_until_parked();
                 view.read_with(cx, |root, _| {
-                    let files = root.project_git.scoped_files.as_ref().unwrap().as_ref().unwrap();
+                    let files = root.project_git.scoped_files.data.as_ref().unwrap();
                     assert_eq!(files.iter().map(|file| file.path.to_str().unwrap()).collect::<Vec<_>>(),
                         ["staged.txt", "tracked.txt", "untracked.txt"]);
                 });
@@ -3545,8 +3604,159 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |root, _| {
-            assert_eq!(root.project_git.scoped_files.as_ref().unwrap().as_ref().unwrap().len(), 2);
+            assert_eq!(root.project_git.scoped_files.data.as_ref().unwrap().len(), 2);
         });
+    }
+
+    #[gpui::test]
+    fn a_failed_read_keeps_the_diff_and_the_way_it_is_shown(cx: &mut gpui::TestAppContext) {
+        let (_dir, cwd) = git_fixture();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(cwd.join(name), "before\n".repeat(60)).unwrap();
+        }
+        fixture_git(&cwd, &["add", "--", "a.txt", "b.txt", "c.txt"]);
+        fixture_git(&cwd, &["commit", "-qm", "initial"]);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(cwd.join(name), "after\n".repeat(60)).unwrap();
+        }
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![fixture_session(&cwd, "failed-read")]);
+            root.list.select(0);
+            root.select_diff_mode(DiffMode::Unstaged).unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        let read = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |root, cx| {
+                root.project_git.last_read = Some(Instant::now() - Duration::from_secs(4));
+                root.sync_project_git(cx);
+                root.sync_scoped_diff(cx);
+            });
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        };
+        read(cx);
+        read(cx);
+        view.update(cx, |root, _| {
+            root.toggle_diff_search();
+            root.set_diff_search_query("after".into());
+            root.project_git.list.0.scroll_to(gpui::ListOffset { item_ix: 1, offset_in_item: px(5.) });
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let check = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            let state = &root.project_git;
+            assert_eq!(state.mode, DiffMode::Unstaged);
+            assert_eq!(state.search.query, "after");
+            assert_eq!(state.search.hits.len(), 180);
+            assert_eq!(state.branches.as_ref().map(|branches| branches.changed), Some(3));
+            assert_eq!(root.working_diff_count(), Some(3));
+            assert!(state.flow.state.is_some());
+            assert_eq!(state.staged_count, Some(0));
+            assert_eq!(state.list.0.logical_scroll_top().item_ix, 1);
+        });
+        check(cx);
+        assert!(cx.debug_bounds("diff-error").is_none());
+
+        let index = std::fs::read(cwd.join(".git/index")).unwrap();
+        std::fs::write(cwd.join(".git/index"), "broken").unwrap();
+        read(cx);
+        check(cx);
+        assert!(cx.debug_bounds("diff-error").is_some());
+        std::fs::write(cwd.join(".git/index"), index).unwrap();
+        read(cx);
+        check(cx);
+        view.read_with(cx, |root, _| assert!(root.project_git.scoped_files.error.is_none()));
+
+        // タブを離れて戻っても、読み直しを待たずに前の差分を出す。
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(PanelTab::Files);
+            root.sync_project_git(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            root.show_panel_tab(PanelTab::Diff);
+            let state = &root.project_git;
+            assert_eq!(state.mode, DiffMode::Unstaged);
+            assert_eq!(state.search.query, "after");
+            assert_eq!(state.list.0.item_count(), 3);
+        });
+        read(cx);
+        check(cx);
+    }
+
+    #[gpui::test]
+    fn reading_an_unchanged_repository_does_not_redraw_or_repeat_the_status(cx: &mut gpui::TestAppContext) {
+        let (_dir, cwd) = git_fixture();
+        std::fs::write(cwd.join("a.txt"), "before\n").unwrap();
+        fixture_git(&cwd, &["add", "--", "a.txt"]);
+        fixture_git(&cwd, &["commit", "-qm", "initial"]);
+        std::fs::write(cwd.join("a.txt"), "after\n").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![fixture_session(&cwd, "unchanged")]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Diff);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        let read = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |root, cx| {
+                root.project_git.last_read = Some(Instant::now() - Duration::from_secs(4));
+                root.sync_project_git(cx);
+            });
+            cx.run_until_parked();
+        };
+        read(cx);
+        view.update(cx, |root, cx| {
+            // 差分と同じ git status の結果を使い、もう一度実行しない。
+            root.refresh_git_background(cx);
+            assert!(!root.refresh.git_busy);
+            let status = root.git_status.as_ref().unwrap();
+            assert_eq!(status.branch.as_deref(), Some("main"));
+            assert_eq!(status.changes.iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        });
+        read(cx);
+        let count = super::super::root_regions::NotifyCount::watch(&view, cx);
+        read(cx);
+        assert_eq!(count.take(), (0, 0));
+        std::fs::write(cwd.join("a.txt"), "after again\n").unwrap();
+        read(cx);
+        assert_eq!(count.take(), (0, 1));
+        view.read_with(cx, |root, _| assert_eq!(root.working_diff_count(), Some(1)));
+        read(cx);
+        assert_eq!(count.take(), (0, 0));
+    }
+
+    #[gpui::test]
+    fn the_staged_diff_follows_the_index_while_the_working_diff_is_unchanged(cx: &mut gpui::TestAppContext) {
+        let (_dir, cwd) = git_fixture();
+        let write = |text: &str, stage: bool| {
+            std::fs::write(cwd.join("a.txt"), text).unwrap();
+            if stage { fixture_git(&cwd, &["add", "--", "a.txt"]); }
+        };
+        write("before\n", true);
+        fixture_git(&cwd, &["commit", "-qm", "initial"]);
+        write("first\n", true);
+        write("working\n", false);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![fixture_session(&cwd, "staged")]);
+            root.list.select(0);
+            root.select_diff_mode(DiffMode::Staged).unwrap();
+            root
+        });
+        let staged = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |root, cx| {
+                root.project_git.last_read = Some(Instant::now() - Duration::from_secs(4));
+                root.sync_project_git(cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |root, _| root.project_git.scoped_files.data.as_ref().unwrap()[0].hunks[0].lines
+                .iter().find(|line| line.mark == '+').unwrap().text.clone())
+        };
+        staged(cx);
+        assert_eq!(staged(cx), "first");
+        write("second\n", true);
+        write("working\n", false);
+        assert_eq!(staged(cx), "second");
     }
 
     #[gpui::test]
@@ -3660,7 +3870,7 @@ mod tests {
         cx.run_until_parked();
         view.update(cx, |root, cx| {
             let state = &root.project_git;
-            let files = state.files.as_ref().unwrap().as_ref().unwrap();
+            let files = state.files.data.as_ref().unwrap();
             assert_eq!(files.len(), 2);
             assert!(files[1].untracked);
             assert!(!state.open(&files[1], files.len()) && state.patch(&files[1]).is_none());
@@ -3759,8 +3969,8 @@ mod tests {
             root.list.select(0);
             root.show_panel_tab(PanelTab::Diff);
             root.project_git.project = root.project_target().ok();
-            root.project_git.last_read = Some(Instant::now());
-            root.project_git.set_files(Ok(vec![FileDiff {
+            root.project_git.reading = true; // 用意した差分を読み直さない。
+            root.project_git.set_files(vec![FileDiff {
                 path: path.clone(), deleted: false, untracked: false, added: 3, removed: 3,
                 summary: Vec::new(),
                 hunks: vec![project_git::Hunk {
@@ -3771,7 +3981,7 @@ mod tests {
                         old: None, new: Some(n), mark: '+', text: format!("new {n}"),
                     })).collect(),
                 }],
-            }]), &mut Vec::new());
+            }], &mut Vec::new());
             root
         });
         cx.simulate_resize(gpui::size(px(1440.), px(900.)));
@@ -3869,12 +4079,12 @@ mod tests {
         };
         let mut state = ProjectGit::default();
         let mut reload = Vec::new();
-        state.set_files(Ok(vec![file()]), &mut reload);
+        state.set_files(vec![file()], &mut reload);
         state.display.insert((path.clone(), true), FileDisplay { open: true, page: 1 });
-        state.set_files(Ok(vec![file()]), &mut reload);
+        state.set_files(vec![file()], &mut reload);
         assert!(state.open(&file(), 1));
-        state.set_files(Ok(Vec::new()), &mut reload);
-        state.set_files(Ok(vec![file()]), &mut reload);
+        state.set_files(Vec::new(), &mut reload);
+        state.set_files(vec![file()], &mut reload);
         assert!(!state.open(&file(), 1));
     }
 

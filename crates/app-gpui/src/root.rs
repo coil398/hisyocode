@@ -15370,8 +15370,9 @@ fn start_terminal_tick(root: &mut RootView, window: &mut Window, monitor: std::s
                     cx.notify();
                 }
                 root.request_terminal_frames();
-                if root.poll_project_files() | root.poll_project_git() {
-                    cx.notify();
+                root.poll_project_git();
+                if root.poll_project_files() {
+                    root.notify_right_panel(cx);
                 }
                 let terminal_visible = !root.settings.open && !root.usage_page.open && root.project_terminal_open();
                 if root.unread.focused && terminal_visible {

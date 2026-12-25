@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use crate::agent::location::{self, CommandSpec, HostOs, LaunchSpec, Location};
+use crate::checkpoint::{parse_porcelain_z, WorkingChange};
 use crate::project_files::{filesystem_root, git_path, parse_porcelain, GitStatus};
 use crate::terminal::ProjectDirectory;
 
@@ -190,7 +191,7 @@ pub fn branches(project: &ProjectDirectory) -> Result<Option<Branches>, String> 
     if uses_wsl_process(project) {
         return Ok(wsl_refresh(project, false, &[])?.map(|refresh| refresh.branches));
     }
-    Ok(native_branches(project)?.map(|(branches, _, _)| branches))
+    Ok(native_branches(project)?.map(|(branches, _, _, _)| branches))
 }
 
 pub fn branch_upstream(project: &ProjectDirectory, branch: &str) -> Result<Option<String>, String> {
@@ -211,7 +212,7 @@ pub(crate) fn uses_wsl_process(project: &ProjectDirectory) -> bool {
 
 type Status = HashMap<PathBuf, GitStatus>;
 
-fn native_branches(project: &ProjectDirectory) -> Result<Option<(Branches, Status, PathBuf)>, String> {
+fn native_branches(project: &ProjectDirectory) -> Result<Option<(Branches, Status, PathBuf, Vec<WorkingChange>)>, String> {
     let info = output(project, &["rev-parse", "--show-toplevel", "--absolute-git-dir", "--verify", "--quiet", "HEAD"])?;
     let has_head = info.status.success();
     let info = match stdout(info, true) {
@@ -231,8 +232,9 @@ fn native_branches(project: &ProjectDirectory) -> Result<Option<(Branches, Statu
     let repo = ProjectDirectory::new(&root, project.location.clone())?;
     let current = git(&repo, &["branch", "--show-current"])?;
     let local = git(&repo, &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"])?;
-    let status = parse_porcelain(&git(&repo, &["status", "--porcelain", "-z", "-uall", "--ignore-submodules=none"])?, b"");
-    Ok(Some((branch_info(root, &current, &local, status.len(), has_head), status, git_dir)))
+    let output = git(&repo, &["status", "--porcelain", "-z", "-uall", "--ignore-submodules=none"])?;
+    let status = parse_porcelain(&output, b"");
+    Ok(Some((branch_info(root, &current, &local, status.len(), has_head), status, git_dir, parse_porcelain_z(&output))))
 }
 
 fn branch_info(root: PathBuf, current: &[u8], local: &[u8], changed: usize, has_head: bool) -> Branches {
@@ -1064,6 +1066,9 @@ pub struct WorkingDiff {
 pub struct Refresh {
     pub branches: Branches,
     pub diff: Option<Result<WorkingDiff, String>>,
+    /// 同じ `git status` の一覧。この PC で直接読んだときだけ入る。
+    #[serde(skip)]
+    pub changes: Option<Vec<WorkingChange>>,
 }
 
 const PATCH_OPTIONS: [&str; 4] = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-indent-heuristic"];
@@ -1092,9 +1097,9 @@ pub fn refresh(project: &ProjectDirectory, with_diff: bool, patches: &[PatchRequ
     if uses_wsl_process(project) {
         return wsl_refresh(project, with_diff, patches);
     }
-    let Some((branches, status, git_dir)) = native_branches(project)? else { return Ok(None) };
+    let Some((branches, status, git_dir, changes)) = native_branches(project)? else { return Ok(None) };
     let diff = with_diff.then(|| native_diff(project, &branches, status, git_dir, patches));
-    Ok(Some(Refresh { branches, diff }))
+    Ok(Some(Refresh { branches, diff, changes: Some(changes) }))
 }
 
 fn native_diff(
@@ -1586,7 +1591,7 @@ fn parse_refresh(mut data: &[u8], with_diff: bool, patches: &[PatchRequest]) -> 
         }).collect::<Result<_, String>>()?;
         Ok(WorkingDiff { files: diff_files(tracked, status), watch: HashSet::new(), patches })
     });
-    Ok(Some(Refresh { branches, diff }))
+    Ok(Some(Refresh { branches, diff, changes: None }))
 }
 
 #[cfg(test)]

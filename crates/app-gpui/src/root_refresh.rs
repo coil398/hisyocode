@@ -123,7 +123,7 @@ pub(super) struct RefreshState {
     pub(super) live_select: Option<ThreadId>,
     schedule_loading: bool,
     schedule_running: Vec<ScheduleJob>,
-    git_busy: bool,
+    pub(super) git_busy: bool,
     pub(super) queue_sending: BTreeMap<ThreadKey, PendingQueueSend>,
     queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
     pub(super) agent_job_wakeup: Option<AgentJobWakeup>,
@@ -2202,20 +2202,8 @@ impl RootView {
                 .await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.git_busy = false;
-                if root
-                    .list
-                    .selected_session()
-                    .and_then(|session| session.cwd.as_ref())
-                    == Some(&cwd)
-                {
-                    let changed = root.git_status_cwd.as_ref() != Some(&cwd)
-                        || root.git_status.as_ref() != Some(&status);
-                    root.git_status_cwd = Some(cwd);
-                    root.git_status = Some(status);
-                    root.git_status_at = root.sidebar.now_ms;
-                    if changed {
-                        cx.notify();
-                    }
+                if root.accept_git_status(cwd, status) {
+                    cx.notify();
                 }
             });
         })
@@ -2233,6 +2221,18 @@ pub(super) fn git_status(cwd: &Path) -> GitStatusView {
     }
 }
 
+
+    /// 選んでいる会話の作業フォルダの状態を入れ、変わったときだけ true を返す。
+    pub(super) fn accept_git_status(&mut self, cwd: PathBuf, status: GitStatusView) -> bool {
+        if self.list.selected_session().and_then(|session| session.cwd.as_ref()) != Some(&cwd) {
+            return false;
+        }
+        let changed = self.git_status_cwd.as_ref() != Some(&cwd) || self.git_status.as_ref() != Some(&status);
+        self.git_status_cwd = Some(cwd);
+        self.git_status = Some(status);
+        self.git_status_at = self.sidebar.now_ms;
+        changed
+    }
 impl RefreshState {
     pub(super) fn update_project(&mut self, meta: project_meta::ProjectMeta) {
         let projects = &mut self.frame.projects.projects;
