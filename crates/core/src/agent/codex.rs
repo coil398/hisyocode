@@ -2211,6 +2211,10 @@ fn version_of(path: &std::path::Path) -> Result<String, String> {
 }
 
 fn version_of_args(path: &std::path::Path, prefix: &[String]) -> Result<String, String> {
+    crate::provider_probe::cached_version(path, prefix, || run_version(path, prefix))
+}
+
+fn run_version(path: &std::path::Path, prefix: &[String]) -> Result<String, String> {
     let output = crate::sys::cmd(path)
         .args(prefix)
         .arg("--version")

@@ -273,6 +273,8 @@ impl SupervisorCall {
         use SupervisorCall::*;
         Duration::from_secs(match self {
             StartDelegated { .. } => 240,
+            // A probe starts every provider's CLI once.
+            Snapshot { probe_providers: true } => 60,
             // Allow the Claude (10s) and Codex (15s) status requests to finish.
             McpStatus { .. } => 20,
             Start { .. }

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -252,10 +252,29 @@ impl Resident {
 }
 
 pub(super) fn start(backend: Weak<Backend>) -> std::io::Result<()> {
+    let (reload_catalog, catalog_reloads) = mpsc::channel();
+    let catalog = backend.clone();
+    // Probes start external commands. Events and execution state must not wait for them.
+    std::thread::Builder::new()
+        .name("supervisor-catalog".into())
+        .spawn(move || loop {
+            let loaded = {
+                let Some(backend) = catalog.upgrade() else {
+                    break;
+                };
+                let Backend::Resident(resident) = backend.as_ref() else {
+                    unreachable!()
+                };
+                resident.refresh(true)
+            };
+            let wait = if loaded { CATALOG_INTERVAL } else { SNAPSHOT_INTERVAL };
+            if catalog_reloads.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                break;
+            }
+        })?;
     std::thread::Builder::new()
         .name("supervisor-resident".into())
         .spawn(move || {
-            let mut last_catalog = None::<Instant>;
             let mut last_snapshot = None::<Instant>;
             loop {
                 {
@@ -272,7 +291,7 @@ pub(super) fn start(backend: Weak<Backend>) -> std::io::Result<()> {
                     let state_changed = window.as_ref().is_some_and(|window| {
                         use crate::agent::AgentEvent;
                         if window.restarted {
-                            last_catalog = None;
+                            let _ = reload_catalog.send(());
                         }
                         window.restarted || window.truncated || window.events.iter().any(|record| {
                             matches!(&record.event.event,
@@ -283,10 +302,7 @@ pub(super) fn start(backend: Weak<Backend>) -> std::io::Result<()> {
                         })
                     });
                     if state_changed || last_snapshot.is_none_or(|last| last.elapsed() >= SNAPSHOT_INTERVAL) {
-                        let probe = last_catalog.is_none_or(|last| last.elapsed() >= CATALOG_INTERVAL);
-                        if resident.refresh(probe) && probe {
-                            last_catalog = Some(Instant::now());
-                        }
+                        resident.refresh(false);
                         last_snapshot = Some(Instant::now());
                     }
                     if let Some(window) = window {
@@ -297,4 +313,59 @@ pub(super) fn start(backend: Weak<Backend>) -> std::io::Result<()> {
             }
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Supervisor;
+    use super::*;
+    use crate::agent::fake::{FakeAdapter, FakeScript};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Condvar;
+
+    #[test]
+    fn a_slow_provider_probe_does_not_hold_back_events_or_state() {
+        let local = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("native")))]);
+        let probe = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started, probe_started) = mpsc::channel();
+        let (events, snapshots) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let until = |label: &str, ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{label}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let resident = Supervisor::resident({
+            let (probe, events, snapshots) = (Arc::clone(&probe), Arc::clone(&events), Arc::clone(&snapshots));
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            move |call, timeout| {
+                match &call {
+                    SupervisorCall::Snapshot { probe_providers: true } => {
+                        let _ = started.send(timeout);
+                        let released = probe.0.lock().unwrap();
+                        drop(probe.1.wait_while(released, |released| !*released).unwrap());
+                        if !failed.swap(true, Ordering::Relaxed) {
+                            return Err(AgentError::SupervisorOutcomeUnknown { message: "timed out".into() });
+                        }
+                    }
+                    SupervisorCall::Snapshot { probe_providers: false } => { snapshots.fetch_add(1, Ordering::Relaxed); }
+                    SupervisorCall::Events { .. } => { events.fetch_add(1, Ordering::Relaxed); }
+                    _ => {}
+                }
+                Ok(call.apply(&local).unwrap())
+            }
+        }).unwrap();
+
+        let timeout = probe_started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (events_before, snapshots_before) = (events.load(Ordering::Relaxed), snapshots.load(Ordering::Relaxed));
+        until("events stopped during the provider probe", &|| events.load(Ordering::Relaxed) >= events_before + 3);
+        until("state stopped during the provider probe", &|| snapshots.load(Ordering::Relaxed) >= snapshots_before + 2);
+        assert!(resident.providers().is_empty());
+
+        *probe.0.lock().unwrap() = true;
+        probe.1.notify_all();
+        until("the probe was not retried after a failure", &|| !resident.providers().is_empty());
+        assert!(timeout > SupervisorCall::Snapshot { probe_providers: false }.timeout());
+    }
 }

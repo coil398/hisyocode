@@ -169,7 +169,7 @@ impl Adapter for AcpAdapter {
     fn probe(&self) -> Availability {
         let program = self.native_program();
         match provider_login::program_path(&program) {
-            Some(_) => match version_of(&program) {
+            Some(path) => match version_of(&program, &path) {
                 Ok(version) => Availability::Ready { version },
                 Err(reason) => Availability::Broken { reason },
             },
@@ -2406,9 +2406,14 @@ fn native_command(program: String, args: Vec<String>) -> Result<(String, Vec<Str
     Ok((program, args))
 }
 
-fn version_of(program: &str) -> Result<String, String> {
+fn version_of(program: &str, path: &Path) -> Result<String, String> {
     let (program, args) = native_command(program.into(), vec!["--version".into()]).map_err(|err| err.to_string())?;
-    let out = crate::sys::cmd(&program).args(args).output().map_err(|err| err.to_string())?;
+    let path = if Path::new(&program).is_absolute() { Path::new(&program) } else { path };
+    crate::provider_probe::cached_version(path, &args, || run_version(&program, &args))
+}
+
+fn run_version(program: &str, args: &[String]) -> Result<String, String> {
+    let out = crate::sys::cmd(program).args(args).output().map_err(|err| err.to_string())?;
     if !out.status.success() {
         return Err(format!("{program} --version exited {}", out.status));
     }

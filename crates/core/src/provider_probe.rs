@@ -1,7 +1,9 @@
 //! プロバイダー実行ファイルの場所と版を調べる。所有インストーラーではない。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Probe {
@@ -35,7 +37,7 @@ pub fn probe_all() -> Vec<Probe> {
 
 pub fn probe(id: &str, program: &str) -> Probe {
     if let Some(path) = resolve(program) {
-        let version = version_of(&path);
+        let version = cached_version(&path, &[], || version_of(&path).ok_or_else(String::new)).ok();
         return Probe {
             id: id.to_string(),
             program: program.to_string(),
@@ -109,6 +111,32 @@ fn resolve(program: &str) -> Option<PathBuf> {
     }
 }
 
+type FileStamp = (PathBuf, Option<SystemTime>, u64);
+
+/// Run a version command only when the installed program changed since its last answer.
+/// `prefix` can name the script that the program runs.
+pub(crate) fn cached_version(
+    program: &Path, prefix: &[String], run: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    type Known = HashMap<(PathBuf, Vec<String>), (Vec<FileStamp>, String)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+
+    let files: Vec<FileStamp> = std::iter::once(program).chain(prefix.iter().map(Path::new))
+        .filter_map(|path| {
+            let target = path.canonicalize().ok()?;
+            let meta = target.metadata().ok()?;
+            Some((target, meta.modified().ok(), meta.len()))
+        }).collect();
+    let key = (program.to_owned(), prefix.to_vec());
+    let known = || KNOWN.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, version)) = known().get(&key).filter(|(before, _)| *before == files) {
+        return Ok(version.clone());
+    }
+    let version = run()?;
+    known().insert(key, (files, version.clone()));
+    Ok(version)
+}
+
 fn read_pipe(pipe: Option<impl std::io::Read>) -> String {
     let mut text = String::new();
     if let Some(mut pipe) = pipe {
@@ -165,6 +193,28 @@ fn version_of(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_version_command_runs_again_only_after_the_program_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (program, runs) = (dir.path().join("tool"), dir.path().join("runs"));
+        let install = |version: &str| {
+            std::fs::write(&program, format!("#!/bin/sh\necho run >> '{}'\necho '{version}'\n", runs.display())).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let probe = || probe("tool", program.to_str().unwrap()).version;
+        let count = || std::fs::read_to_string(&runs).unwrap().lines().count();
+        install("tool 1.0");
+        assert_eq!(probe().as_deref(), Some("tool 1.0"));
+        assert_eq!(probe().as_deref(), Some("tool 1.0"));
+        assert_eq!(count(), 1);
+        install("tool 1.0.1");
+        assert_eq!(probe().as_deref(), Some("tool 1.0.1"));
+        assert_eq!(count(), 2);
+    }
 
     #[test]
     fn missing_program_is_not_owned() {
