@@ -1,4 +1,4 @@
-//! Notion authentication and API access shared by the desktop plugin and widgets.
+//! Notion authentication and API access for the desktop plugin.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -8,11 +8,10 @@ use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{json, Value};
 
-use crate::{dlog, oauth, widgets};
+use crate::{dlog, notion_config, oauth, sys};
 
 const API_ORIGIN: &str = "https://api.notion.com";
 const API_VERSION: &str = "2026-03-11";
-const WIDGET_API_VERSION: &str = "2022-06-28";
 const TIMEOUT: Duration = Duration::from_secs(12);
 static CREDENTIALS: Mutex<()> = Mutex::new(());
 
@@ -39,7 +38,7 @@ impl std::fmt::Display for Error {
 
 pub fn token() -> String {
     let _guard = CREDENTIALS.lock().unwrap();
-    widgets::load_cfg().notion.trim().to_owned()
+    notion_config::load(&sys::home_dir()).notion.trim().to_owned()
 }
 
 fn save_token(access: &str, refresh: &str) -> Result<(), String> {
@@ -48,12 +47,10 @@ fn save_token(access: &str, refresh: &str) -> Result<(), String> {
 }
 
 fn write_token(access: &str, refresh: &str) -> Result<(), String> {
-    let mut cfg = widgets::load_cfg();
+    let mut cfg = notion_config::load(&sys::home_dir());
     cfg.notion = access.into();
     cfg.notion_refresh = refresh.into();
-    widgets::save_cfg(&cfg)?;
-    widgets::bust();
-    Ok(())
+    notion_config::save(&sys::home_dir(), &cfg)
 }
 
 pub fn clear_token() -> Result<(), String> {
@@ -84,7 +81,7 @@ pub fn login() -> Result<String, String> {
     }
     let (id, secret) = oauth::notion_client();
     if id.is_empty() || secret.is_empty() {
-        let token = oauth::find_token("notion");
+        let token = oauth::find_notion_token();
         if token.is_empty() {
             return Err("NEED_NOTION_OAUTH".into());
         }
@@ -153,7 +150,7 @@ fn parse_token_exchange(status: StatusCode, raw: &str) -> Result<(String, String
 
 fn refresh_token(client: &Client, expired: &str) -> Result<String, Error> {
     let _guard = CREDENTIALS.lock().unwrap();
-    let cfg = widgets::load_cfg();
+    let cfg = notion_config::load(&sys::home_dir());
     let current = cfg.notion.trim();
     if current.is_empty() {
         return Err(Error::Reconnect);
@@ -172,24 +169,6 @@ fn refresh_token(client: &Client, expired: &str) -> Result<String, Error> {
     }
     write_token(&access, &refresh).map_err(Error::Request)?;
     Ok(access)
-}
-
-pub fn request(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
-    let client = http_client(TIMEOUT).map_err(|error| error.to_string())?;
-    authenticated(&client, WIDGET_API_VERSION, method, path, body)
-        .map_err(|error| error.to_string())
-}
-
-pub(crate) fn request_with_token(
-    token: &str,
-    method: &str,
-    path: &str,
-    body: Option<&Value>,
-    timeout: Duration,
-) -> Result<Value, String> {
-    let client = http_client(timeout).map_err(|error| error.to_string())?;
-    bearer_request(&client, WIDGET_API_VERSION, token, method, path, body)
-        .map_err(|error| error.to_string())
 }
 
 fn authenticated(
@@ -538,11 +517,10 @@ pub fn complete_task(task_id: &str, property: &TaskProperty) -> Result<(), Error
         &path,
         Some(&property.completion()),
     )?;
-    widgets::bust();
     Ok(())
 }
 
-pub(crate) fn title(page: &Value) -> String {
+fn title(page: &Value) -> String {
     if let Some(properties) = page["properties"].as_object() {
         for property in properties
             .values()

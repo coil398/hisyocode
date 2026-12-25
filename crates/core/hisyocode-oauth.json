@@ -1,8 +1,4 @@
 {
-  "googleClientId": "",
-  "googleClientSecret": "",
   "notionClientId": "",
-  "notionClientSecret": "",
-  "slackClientId": "",
-  "slackClientSecret": ""
+  "notionClientSecret": ""
 }

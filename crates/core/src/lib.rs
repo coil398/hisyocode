@@ -51,7 +51,7 @@ pub mod model_prefs;
 pub mod multimodel;
 pub mod notify;
 pub mod notion;
-pub mod widgets;
+mod notion_config;
 pub mod oauth;
 pub mod openai;
 pub mod pending;
