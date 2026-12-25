@@ -172,6 +172,80 @@ fn conversation_image_lightbox_opens_steps_and_dismisses(cx: &mut gpui::TestAppC
 }
 
 #[gpui::test]
+fn images_open_a_menu_on_right_click(cx: &mut gpui::TestAppContext) {
+    use base64::Engine as _;
+    use hisyocode_core::session::conversation_image::{ConversationImage, ImageSource};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chart.png");
+    image::RgbImage::new(80, 40).save(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let embedded = ConversationImage {
+        label: "図".into(),
+        source: ImageSource::Base64(base64::engine::general_purpose::STANDARD.encode(&bytes).into()),
+    };
+    for (item, selector, has_file) in [
+        (TurnItem::OutputImages { images: vec![ConversationImage::reference(path.to_str().unwrap(), "")], tool: false },
+            "transcript-image-thumbnail", true),
+        (TurnItem::OutputImages { images: vec![embedded], tool: false }, "transcript-image-thumbnail", false),
+        (TurnItem::Attachment { path: path.clone() }, "transcript-attachment-thumb", true),
+    ] {
+        let mut row = session("images", "画像", TurnStatus::Completed);
+        row.turns[0].items = vec![TurnItem::UserMessage { text: "画像".into() }, item];
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                cx.run_until_parked();
+                cx.update(crate::ui_diagnostics::draw_for_bounds);
+            }
+        };
+        let right_click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let at = cx.debug_bounds(selector).unwrap().origin + gpui::point(px(12.), px(12.));
+            cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+            cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+            draw(cx);
+        };
+        let choose = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let at = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(at, gpui::Modifiers::default());
+            draw(cx);
+            assert!(cx.debug_bounds("text-context-menu").is_none(), "{selector} left the menu open");
+        };
+        draw(cx);
+        right_click(cx, selector);
+        assert!(cx.debug_bounds("image-menu-save").is_some(), "{selector}");
+        assert_eq!(cx.debug_bounds("image-menu-reveal").is_some(), has_file, "{selector}");
+        choose(cx, "image-menu-copy");
+        cx.update(|_, cx| {
+            let item = cx.read_from_clipboard().unwrap();
+            let Some(gpui::ClipboardEntry::Image(image)) = item.entries().first() else { panic!("{selector}: {item:?}") };
+            assert_eq!(image.bytes, bytes, "{selector}");
+        });
+        if has_file {
+            right_click(cx, selector);
+            choose(cx, "image-menu-copy-path");
+            cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(path.display().to_string())));
+        }
+        if selector == "transcript-image-thumbnail" {
+            let at = cx.debug_bounds(selector).unwrap().origin + gpui::point(px(12.), px(12.));
+            cx.simulate_click(at, gpui::Modifiers::default());
+            draw(cx);
+            draw(cx);
+            right_click(cx, "transcript-full-image");
+            assert!(cx.debug_bounds("image-menu-copy").is_some());
+            cx.simulate_keystrokes("escape");
+            draw(cx);
+            assert!(cx.debug_bounds("text-context-menu").is_none());
+            assert!(view.read_with(cx, |root, _| root.lightbox.is_some()), "Escape closes the menu before the viewer");
+        }
+    }
+}
+
+#[gpui::test]
 fn transcript_latest_blocks_overlapping_image_click_but_allows_scroll(cx: &mut gpui::TestAppContext) {
     use hisyocode_core::session::conversation_image::ConversationImage;
 

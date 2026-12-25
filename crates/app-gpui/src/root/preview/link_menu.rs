@@ -1,4 +1,4 @@
-//! テキストとリンクの右クリックメニュー。
+//! テキスト・リンク・画像の右クリックメニュー。
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -11,7 +11,7 @@ use hisyocode_core::agent::location::Location;
 
 use super::text_input::EditMenuAction;
 use super::{InputField, RootView, Theme};
-use crate::theme::single_line;
+use crate::{theme::single_line, transcript::image::{ImageAction, ImageTarget}};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LinkKind {
@@ -140,6 +140,7 @@ pub(in crate::root) enum MenuTarget {
         code: Option<Arc<str>>,
     },
     Link(LinkItem),
+    Image(ImageTarget),
 }
 
 pub(in crate::root) struct ContextMenu {
@@ -182,6 +183,14 @@ impl RootView {
     pub(in crate::root) fn open_context_menu(&mut self, target: MenuTarget, position: Point<Pixels>) {
         self.sidebar_context = None;
         self.context_menu = Some(ContextMenu { target, position });
+    }
+
+    pub(crate) fn open_image_menu(&mut self, image: ImageTarget, position: Point<Pixels>) {
+        self.open_context_menu(MenuTarget::Image(image), position);
+    }
+
+    pub(crate) fn close_context_menu(&mut self) -> bool {
+        self.context_menu.take().is_some()
     }
 
     pub(crate) fn insert_link_to_composer(
@@ -310,6 +319,20 @@ impl RootView {
                 link.as_ref()
             }
             MenuTarget::Link(link) => Some(link),
+            MenuTarget::Image(image) => {
+                for (id, label, action, file) in [
+                    ("image-menu-copy", "画像をコピー", ImageAction::Copy, false),
+                    ("image-menu-save", "名前を付けて保存", ImageAction::Save, false),
+                    ("image-menu-open", "ファイルを開く", ImageAction::Open, false),
+                    ("image-menu-reveal", "ファイルの場所を開く", ImageAction::Reveal, true),
+                    ("image-menu-copy-path", "パスをコピー", ImageAction::CopyPath, true),
+                ] {
+                    if !file || image.has_file() {
+                        add(id, label.into(), true, MenuAction::Image(image.clone(), action));
+                    }
+                }
+                None
+            }
         };
         if let Some(link) = link {
             let (html, line) = match &link.kind {
@@ -401,6 +424,7 @@ enum MenuAction {
     OpenLink(LinkItem, Option<usize>),
     CopyLink(String, String),
     InsertLink(String),
+    Image(ImageTarget, ImageAction),
 }
 
 impl MenuAction {
@@ -432,6 +456,7 @@ impl MenuAction {
                 root.fill.note(note);
             }
             Self::InsertLink(text) => root.insert_link_to_composer(text, window, cx),
+            Self::Image(image, action) => root.image_action(*action, image.clone(), window, cx),
         }
     }
 }
@@ -450,6 +475,12 @@ fn menu_action_row(
         | MenuAction::CopyLink(..) | MenuAction::Edit(_, EditMenuAction::Copy) => Some(Icon::Copy),
         MenuAction::CiteSelection | MenuAction::InsertLink(_) => Some(Icon::MessageSquare),
         MenuAction::OpenLink(link, _) => Some(if link.is_web() { Icon::ExternalLink } else { Icon::File }),
+        MenuAction::Image(_, action) => Some(match action {
+            ImageAction::Copy | ImageAction::CopyPath => Icon::Copy,
+            ImageAction::Save => Icon::Download,
+            ImageAction::Open => Icon::File,
+            ImageAction::Reveal => Icon::Folder,
+        }),
         _ => None,
     };
     crate::ui::menu_row(id, glyph, label, false, enabled, theme)

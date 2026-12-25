@@ -611,7 +611,9 @@ impl Composer {
                             format!("{} · {}", label("ファイルのパスを参照として送信"), path.display())
                         };
                         let open_path = path.clone();
+                        let root = cx.weak_entity();
                         div().when(image && !animated, |chip| chip.image_cache(crate::ui::file_image_cache(&path)))
+                            .when(image, |chip| crate::transcript::image::ImageTarget::file(&path).attach(chip, root))
                             .id(("composer-attachment", index)).flex().items_center().gap_1()
                             .h(px(36.)).max_w(px(200.)).px_1().rounded(crate::theme::R_SM)
                             .bg(rgb(theme.bg[2])).text_size(crate::theme::TEXT_MICRO)

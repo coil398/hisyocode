@@ -182,6 +182,15 @@ impl ConversationImage {
             if matches!(reference.split_once(':'), Some(("http" | "https", _))))
     }
 
+    /// The image file on this PC. Embedded and web images have none.
+    pub fn file(&self, context: &ImageContext) -> Option<PathBuf> {
+        match &self.source {
+            ImageSource::Stored(path) => Some(PathBuf::from(path.as_ref())).filter(|path| path.is_file()),
+            ImageSource::Reference(reference) if !self.is_remote() => Some(open_local(reference, context)?.1),
+            _ => None,
+        }
+    }
+
     /// Read the image header without decoding pixels or downloading anything.
     pub fn dimensions(&self, context: &ImageContext) -> Option<(u32, u32)> {
         let file = match &self.source {

@@ -810,6 +810,8 @@ impl RootView {
                 };
                 let mut cache = ui::file_image_cache(&file.path);
                 let resource = file.path.clone().into();
+                let target = crate::transcript::image::ImageTarget::file(&file.path);
+                let root = cx.weak_entity();
                 let button = ui::icon_button(
                     "file-preview-image-close", ui::Icon::X, "閉じる",
                     ui::ButtonVariant::Secondary, false, true, theme,
@@ -831,7 +833,7 @@ impl RootView {
                             let mut picture = div().relative().w(bounds.size.width).h(bounds.size.height)
                                 .when_some(image, |picture, image| {
                                     let image_id = image.id.0;
-                                    picture.occlude()
+                                    target.attach(picture, root).occlude()
                                         .debug_selector(|| "file-preview-image".into())
                                         .child(crate::transcript::image::preview_image(
                                             img(image).size_full(), ("file-preview-image", image_id), window, cx,

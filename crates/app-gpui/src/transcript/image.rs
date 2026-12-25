@@ -9,7 +9,7 @@ use std::{
 use gpui::{
     canvas, div, img, point, prelude::*, px, rgb, size, AnyElement, Bounds, ClickEvent, SharedString,
     App, ClipboardItem, Context, Corners, Div, ElementId, Global, ImageCacheProvider,
-    Img, ObjectFit, Pixels, RenderImage, StyledImage, WeakEntity, Window,
+    Img, MouseButton, MouseDownEvent, ObjectFit, Pixels, RenderImage, StyledImage, WeakEntity, Window,
 };
 use image::{AnimationDecoder, ImageDecoder};
 use hisyocode_core::session::conversation_image::{ConversationImage, Format, ImageContext, ImageSource, LoadedImage};
@@ -114,6 +114,35 @@ pub(crate) fn attachment_thumbnail(
             None => {}
         },
     )
+}
+
+/// The image a right-click menu acts on.
+#[derive(Clone)]
+pub(crate) struct ImageTarget(Request);
+
+impl ImageTarget {
+    pub(crate) fn file(path: &Path) -> Self {
+        let image = ConversationImage {
+            label: path.file_name().unwrap_or_default().to_string_lossy().into(),
+            source: ImageSource::Stored(path.to_string_lossy().into()),
+        };
+        let context = Arc::new(ImageContext { cwd: None, location: Default::default() });
+        Self(Request::new(image, context, DecodeSize::Full))
+    }
+
+    pub(crate) fn has_file(&self) -> bool {
+        matches!(self.0.image.source, ImageSource::Stored(_)) || self.0.is_local_reference()
+    }
+
+    pub(crate) fn attach<E: InteractiveElement>(self, element: E, root: WeakEntity<RootView>) -> E {
+        element.on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _, cx| {
+            let _ = root.update(cx, |root, cx| {
+                root.open_image_menu(self.clone(), event.position);
+                cx.notify();
+            });
+            cx.stop_propagation();
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -542,7 +571,7 @@ impl Gallery {
                             let open = root.clone();
                             let gallery = gallery.clone();
                             let label = image.label.clone();
-                            div()
+                            let thumbnail = div()
                                 .id(gpui::SharedString::from(format!("{id}-image-{index}")))
                                 .debug_selector(|| "transcript-image-thumbnail".into())
                                 .flex_1()
@@ -561,7 +590,8 @@ impl Gallery {
                                     root: root.clone(),
                                     theme,
                                     multiple: columns > 1,
-                                })
+                                });
+                            ImageTarget(self.full_request(index)).attach(thumbnail, root.clone())
                         }),
                     )
                 }),
@@ -1105,7 +1135,9 @@ impl RootView {
         if self.lightbox.is_none() {
             return false;
         }
+        let menu = self.close_context_menu();
         match key {
+            "escape" if menu => cx.notify(),
             "escape" => self.close_image(window, cx),
             "left" => self.step_image(-1, window, cx),
             "right" => self.step_image(1, window, cx),
@@ -1146,7 +1178,7 @@ impl RootView {
                     img(image).w(width).h(height).object_fit(ObjectFit::Contain),
                     ("transcript-image-lightbox-image", image_id), window, cx,
                 );
-                div()
+                let content = div()
                     .id("image-content")
                     .debug_selector(|| "transcript-full-image".into())
                     .occlude()
@@ -1160,8 +1192,8 @@ impl RootView {
                         ready_at,
                         theme::MOTION_POP,
                         theme::MOTION_SHIFT,
-                    ))
-                    .into_any_element()
+                    ));
+                ImageTarget(request.clone()).attach(content, cx.weak_entity()).into_any_element()
             }
             Some(State::Failed) => div()
                 .text_color(rgb(theme.fg[1]))
@@ -1200,7 +1232,7 @@ impl RootView {
                 ui::compact_button(id, label, ButtonVariant::Secondary, false, can_act, theme)
                     .when(can_act, |button| {
                         button.on_click(cx.listener(move |root, _, window, cx| {
-                            root.image_action(action, request.clone(), window, cx);
+                            root.image_action(action, ImageTarget(request.clone()), window, cx);
                         }))
                     }),
             );
@@ -1296,15 +1328,40 @@ impl RootView {
         )
     }
 
-    fn image_action(
+    pub(crate) fn image_action(
         &mut self,
         action: ImageAction,
-        request: Request,
+        ImageTarget(request): ImageTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let executor = cx.background_executor().clone();
-        let snapshot = cx.global::<Cache>().snapshot(&request);
+        if matches!(action, ImageAction::Reveal | ImageAction::CopyPath) {
+            let file = executor.spawn(async move {
+                let path = request.image.file(&request.context).ok_or("ファイルがありません")?;
+                if matches!(action, ImageAction::Reveal) {
+                    hisyocode_core::sys::reveal(&path)?;
+                }
+                Ok::<_, String>(path)
+            });
+            cx.spawn(async move |root, cx| {
+                let file = file.await;
+                let _ = root.update(cx, |root, cx| {
+                    match file {
+                        Ok(path) if matches!(action, ImageAction::CopyPath) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+                            root.fill.note("パスをコピーしました");
+                        }
+                        Ok(_) => {}
+                        Err(error) => root.last_error = Some(error),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let snapshot = cx.try_global::<Cache>().and_then(|cache| cache.snapshot(&request));
         let load = executor.spawn(async move {
             let image = snapshot.or_else(|| request.image.load(&request.context).map(Arc::new))?;
             let use_path = !matches!(action, ImageAction::Open) || !request.is_local_reference()
@@ -1313,6 +1370,10 @@ impl RootView {
         });
         cx.spawn_in(window, async move |root, cx| {
             let Some((image, label, use_path)) = load.await else {
+                let _ = root.update(cx, |root, cx| {
+                    root.last_error = Some("画像を読み込めません".into());
+                    cx.notify();
+                });
                 return;
             };
             match action {
@@ -1366,21 +1427,28 @@ impl RootView {
                 ImageAction::Copy => {
                     let clipboard = executor
                         .spawn(async move {
-                            let decoded = image.decode(2560, 2560)?;
-                            let mut png = std::io::Cursor::new(Vec::new());
-                            decoded.write_to(&mut png, image::ImageFormat::Png).ok()?;
-                            Some(gpui::Image::from_bytes(
-                                gpui::ImageFormat::Png,
-                                png.into_inner(),
-                            ))
+                            let png = if image.format == Format::Png {
+                                image.bytes.clone()
+                            } else {
+                                let mut png = std::io::Cursor::new(Vec::new());
+                                image.decode(u32::MAX, u32::MAX)?
+                                    .write_to(&mut png, image::ImageFormat::Png).ok()?;
+                                png.into_inner()
+                            };
+                            Some(gpui::Image::from_bytes(gpui::ImageFormat::Png, png))
                         })
                         .await;
-                    if let Some(image) = clipboard {
-                        let _ = cx.update(|_, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_image(&image))
-                        });
-                    }
+                    let _ = root.update(cx, |root, cx| {
+                        if let Some(image) = clipboard {
+                            cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                            root.fill.note("画像をコピーしました");
+                        } else {
+                            root.last_error = Some("画像をコピーできません".into());
+                        }
+                        cx.notify();
+                    });
                 }
+                ImageAction::Reveal | ImageAction::CopyPath => unreachable!("handled before the image is read"),
             }
         })
         .detach();
@@ -1401,10 +1469,12 @@ fn release_full(request: &Request, window: &mut Window, cx: &mut gpui::App) {
 }
 
 #[derive(Clone, Copy)]
-enum ImageAction {
+pub(crate) enum ImageAction {
     Open,
     Save,
     Copy,
+    Reveal,
+    CopyPath,
 }
 
 fn save_temporary(bytes: &[u8], format: Format) -> Option<PathBuf> {

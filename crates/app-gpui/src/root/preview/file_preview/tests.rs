@@ -603,6 +603,12 @@ fn image_preview_closes_from_the_margin_and_image_close_button(cx: &mut gpui::Te
     let close = cx.debug_bounds("file-preview-image-close").unwrap();
     assert!(image.contains(&close.center()));
     assert!(close.center().x > image.center().x && close.center().y < image.center().y);
+    cx.simulate_mouse_down(image.center(), MouseButton::Right, gpui::Modifiers::default());
+    cx.simulate_mouse_up(image.center(), MouseButton::Right, gpui::Modifiers::default());
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    click_preview(cx, "image-menu-copy-path");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(path.display().to_string())));
     cx.simulate_click(image.center(), gpui::Modifiers::default());
     assert_eq!(open_tabs(cx), 1);
 

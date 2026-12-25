@@ -433,8 +433,12 @@ impl RootView {
             let id = if row.git { "git-artifact" } else { "thread-artifact" };
             let mut item = artifact_row((id, row.index), row.label.clone(), row.detail.clone(), row.glyph, row.path.is_some(), theme)
                 .when_some(row.thumb.clone(), |row, path| {
-                    row.child(div().image_cache(crate::ui::file_image_cache(&path)).w_full().h(theme::SP_12 * 2.)
-                        .child(img(path).size_full().object_fit(gpui::ObjectFit::Contain)))
+                    let image = crate::transcript::image::ImageTarget::file(&path);
+                    row.child(image.attach(
+                        div().image_cache(crate::ui::file_image_cache(&path)).w_full().h(theme::SP_12 * 2.)
+                            .child(img(path).size_full().object_fit(gpui::ObjectFit::Contain)),
+                        cx.weak_entity(),
+                    ))
                 });
             if let Some(path) = row.path.clone() {
                 let git = row.git;
