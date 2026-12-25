@@ -26,23 +26,23 @@ mod status;
 mod work_log;
 
 use render::{
-    TimelineSegment, UsageLimitMessageKind, adjacent_attachments, attachment_paths, code_block,
-    disclosure, is_tool_image, is_work, mark_hit, timeline_segments, tool_images, tool_output,
-    usage_limit_message, work_images_id, wrapped_line,
+    adjacent_attachments, attachment_paths, disclosure, is_tool_image, is_work, mark_hit,
+    timeline_segments, tool_images, tool_output, work_images_id, wrapped_line, TimelineSegment,
 };
+#[cfg(test)]
+use render::{usage_limit_message, UsageLimitMessageKind};
 pub use render::{item_text, shows_in_detail};
 pub(crate) use render::{
     AttachmentContext, PreparedAttachment, append_text_attachments, display_math, is_short_message,
     markdown_visible_text, prose_line, render_rows, stacked_text, text_highlights,
     user_message_attachments,
 };
-pub(super) use render::{
-    file_change_text, interrupted_message_index, joined_assistant_text, usage_limit_completed_at,
-};
+pub(super) use render::{file_change_text, joined_assistant_text, usage_limit_completed_at};
+#[cfg(test)]
+pub(super) use render::interrupted_message_index;
 use rows::{TranscriptPart, turn_parts};
 pub(crate) use rows::{TranscriptAppearance, TranscriptPlan, TranscriptRow, transcript_rows};
 pub(super) use rows::{first_assistant_message, windowed_rows};
-use status::pending_counts;
 pub use status::{
     AttentionReason, RowStatus, agent_label, approval_lines, context_text, display_title,
     last_turn_status, model_text, pending_count, repo_label, row_status, usage_text,
@@ -53,13 +53,13 @@ pub(crate) use status::{
 };
 pub(super) use status::sidebar_attention;
 use work_log::{
-    RECENT_WORK_ENTRIES, ToolPresentation, WorkLogPresentation, WorkPresentation,
-    command_status_in_turn, reasoning_block, reasoning_block_heading, work_item_keys,
-    work_log_header,
+    reasoning_block, work_item_keys, work_log_header, RECENT_WORK_ENTRIES, ToolPresentation,
+    WorkLogPresentation, WorkPresentation,
 };
+#[cfg(test)]
+use work_log::{command_status_in_turn, reasoning_block_heading};
 pub(crate) use work_log::{
-    WorkLogExpansion, WorkLogKey, WorkLogs, active_turn_start, session_activity,
-    sidebar_completed_at, sleeping_since,
+    active_turn_start, session_activity, sidebar_completed_at, sleeping_since, WorkLogKey, WorkLogs,
 };
 pub(super) use work_log::{tool_status_in_turn, unobserved_work_logs};
 

@@ -78,13 +78,15 @@ mod stream;
 mod usage;
 
 use approval::{
-    answers_response, approval_detail, ask_user_questions, claude_preapproved_hisyocode_tool,
-    control_cancel_id, control_response, handle_control_request, question_answers, summarize_input,
+    answers_response, control_cancel_id, control_response, handle_control_request, question_answers,
 };
-use launch::{
-    find_in_path, last_effort, launch_spec, permission_wire, restore_permission, run_version,
-    start_live, user_message, user_prompt, version_of, version_of_args,
-};
+#[cfg(test)]
+use approval::{approval_detail, ask_user_questions, claude_preapproved_hisyocode_tool, summarize_input};
+use launch::{find_in_path, permission_wire, restore_permission, user_message, user_prompt, version_of};
+#[cfg(test)]
+use launch::{last_effort, launch_spec, start_live};
+#[cfg(windows)]
+use launch::version_of_args;
 pub use launch::{cli_args, encode_project_dir, permission_flag, transcript_path};
 pub(crate) use launch::{
     NativeTurn, PROFILE_ENV_REMOVE, native_claude_command, native_effort, native_transcript,
@@ -92,16 +94,20 @@ pub(crate) use launch::{
 };
 pub(super) use launch::{rewind_claude, start_claude};
 use stream::{
-    Mapped, emit_hook_contexts, emit_mapped, finish_queued_turns, handle_assistant,
-    handle_command_lifecycle, handle_line, handle_result, handle_stream, handle_system, hook_event,
-    interrupt_request, is_interrupted, map_user_tool_result, next_control_id, pump, result_message,
-    track_session, turn_id_of, write_background_tasks, write_json,
+    finish_queued_turns, handle_system, interrupt_request, next_control_id, pump, result_message,
+    track_session, write_background_tasks, write_json, Mapped,
+};
+#[cfg(test)]
+use stream::{
+    emit_hook_contexts, emit_mapped, handle_assistant, handle_command_lifecycle, handle_line,
+    handle_result, handle_stream, map_user_tool_result,
 };
 use usage::{
-    CONTEXT_REQUEST_PREFIX, account_plan_name, claude_message_context, claude_reported_context_max,
-    handle_account_response, handle_context_response, handle_usage_response, map_rate_limits, num,
-    request_usage, usage_snapshot, with_model_scoped,
+    claude_message_context, claude_reported_context_max, handle_account_response, handle_context_response,
+    handle_usage_response, map_rate_limits, request_usage, with_model_scoped, CONTEXT_REQUEST_PREFIX,
 };
+#[cfg(test)]
+use usage::{account_plan_name, usage_snapshot};
 pub(crate) use usage::claude_token_usage;
 pub(super) use usage::probe_rate_limits;
 

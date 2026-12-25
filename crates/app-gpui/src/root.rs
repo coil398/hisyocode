@@ -63,11 +63,11 @@ mod transcript;
 
 use automation::{automation_ui, schedule_ui};
 use composer::{
-    composer_controls, composer_mention, image_annotate, limit_fallback, pending_prompt, queue_view,
-    thread_drafts, voice, voice_conversation_ui,
+    composer_controls, composer_mention, image_annotate, limit_fallback, pending_prompt, thread_drafts,
+    voice, voice_conversation_ui,
 };
 pub(crate) use composer::provider_switch_ui;
-use git::{git_flow_view, github_panel, github_projects, github_review, project_git, tracker_panel};
+use git::{git_flow_view, github_panel, project_git};
 use panel::{plan_panel, right_panel};
 use plugins::{hermes, plugins_ui};
 pub(crate) use plugins::plugin_host;
@@ -105,37 +105,38 @@ use approval::{action_summary, approval_action_button, approval_command_label};
 use approval::questions::collect_input_answer;
 use buttons::{
     button, command_button_with_tooltip, disclosure_icon, dispatch_icon_button, progress_count,
-    split_button_shortcut, toolbar_button_tooltip,
+    split_button_shortcut,
 };
+#[cfg(test)]
+use buttons::toolbar_button_tooltip;
 pub(crate) use buttons::{command_button, toolbar_button};
 use composer::queue::{GoalAction, force_queued_prompt, queue_thread_busy};
 pub use composer::render::usage_limited;
-use composer::send::{
-    AcceptedPrompt, DUPLICATE_QUEUE_WINDOW, JUST_DO_PROMPT, LocalSendTarget, QueueDelivery,
-    QueuedLocalSend,
-};
+use composer::send::{AcceptedPrompt, DUPLICATE_QUEUE_WINDOW, LocalSendTarget, QueueDelivery, QueuedLocalSend};
+#[cfg(test)]
+use composer::send::JUST_DO_PROMPT;
 pub(crate) use composer::send::QueueSendAction;
 use confirm::confirm_ignores_enter;
 use diff_prompt::{ComposerSend, DiffPromptBatch};
 use git::repo_ops::{display_path, display_path_with_style, is_linux_path};
-pub(crate) use git::repo_ops::repo_lines;
 use input_keys::keystroke_label;
 use settings::storage::format_storage_bytes;
 use sidebar::tree::{SidebarContext, SidebarFold, SidebarThreadRow, project_label_path};
-use startup::{
-    observe_main_window_close, open_window, start_refresh_tick, start_terminal_tick,
-    start_terminal_wakeup,
-};
+#[cfg(test)]
+use startup::{observe_main_window_close, start_refresh_tick, start_terminal_tick, start_terminal_wakeup};
 pub use startup::{open, open_urls};
-use thread_ops::fork_rollback::{ForkDialog, RollbackDialog, RollbackFilePreview};
+use thread_ops::fork_rollback::{ForkDialog, RollbackDialog};
+#[cfg(test)]
+use thread_ops::fork_rollback::RollbackFilePreview;
 use thread_ops::goal_compact::{log_queue_send, thread_scoped_command};
 use thread_ops::navigation::MessageJump;
 use thread_ops::worktree_ops::{WorktreeArchiveWait, WorktreeCheck};
 use transcript::detail::DetailFollow;
 use transcript::thread_info::{
-    THREAD_INFO_PILL_WIDTH, THREAD_INFO_WIDTH, ThreadHeaderData, context_gauge_hover,
-    thread_rate_limit_warning,
+    context_gauge_hover, thread_rate_limit_warning, THREAD_INFO_WIDTH, ThreadHeaderData,
 };
+#[cfg(test)]
+use transcript::thread_info::THREAD_INFO_PILL_WIDTH;
 pub use window_title::{window_title, window_title_with_status};
 
 struct DiffCommentBatch {

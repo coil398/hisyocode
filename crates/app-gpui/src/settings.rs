@@ -47,19 +47,21 @@ mod widgets;
 use element::{storage_row, worktree_cleanup_row};
 pub(crate) use element::element;
 use row::render_row;
+use server::{select_address, Server, ServerTransition};
+#[cfg(test)]
 use server::{
-    LISTEN_WAIT, NetworkAction, STARTUP_ADDRESS_WAIT, ServeProcess, Server, ServerTransition,
-    StartedServer, network_selection, port_in_use_message, select_address, serve_forwards_to,
-    serve_port_in_use, server_host, wait_for_listen_ips,
+    network_selection, port_in_use_message, serve_forwards_to, serve_port_in_use, server_host,
+    wait_for_listen_ips, LISTEN_WAIT, NetworkAction, STARTUP_ADDRESS_WAIT, ServeProcess, StartedServer,
 };
 pub use server::{default_pairing_file, find_server_bin};
 pub(crate) use server::{DEFAULT_PORT, poll_listen_ips};
 use widgets::{
     cache_compact_stepper, chip, collapsible_group, commands, connection_error, deepseek_settings,
-    lan_ip_row, localize_duration, model_visibility_groups, phone_device_description,
-    phone_device_rows, phone_notification_labels, phone_notification_registration_label,
-    phone_pairing_row, setting_value, value_button,
+    lan_ip_row, localize_duration, model_visibility_groups, phone_device_rows, phone_pairing_row,
+    setting_value, value_button,
 };
+#[cfg(test)]
+use widgets::{phone_device_description, phone_notification_labels, phone_notification_registration_label};
 pub(crate) use widgets::{
     control_button, divided_rows, hint, section_label, setting_row, settings_menu, toggle,
 };

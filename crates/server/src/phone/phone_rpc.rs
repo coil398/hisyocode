@@ -33,15 +33,18 @@ mod project;
 mod thread;
 mod view;
 
-use diff::{diff, diff_file, turn_diff};
+use diff::{diff, turn_diff};
+#[cfg(test)]
+use diff::diff_file;
 use project::{GeneratedTitles, phone_options, remember_permission};
 pub(crate) use project::{project_board, project_task};
 use thread::{DeliveryError, SendNow, approve, deliver, matches_target, prepare_send_now};
 use view::{
-    Approval, Detail, DiffFile, Item, OUTPUT_BYTES, PAGE_BYTES, PART_ITEMS, Project, TurnDiffFile,
     approvals, before_part, busy, current_status, decode, find, hidden, ok, owned, page_turns,
-    phone_limits, progress, provider, queue_row, summary, turn,
+    phone_limits, progress, provider, queue_row, summary, turn, Detail, DiffFile, Project, TurnDiffFile,
 };
+#[cfg(test)]
+use view::{OUTPUT_BYTES, PAGE_BYTES, PART_ITEMS};
 pub(crate) use view::{ArchiveInspection, tag_body};
 
 pub(crate) fn run_slow(project: &ProjectDirectory, method: &str, body: Value) -> Result<Value, String> {

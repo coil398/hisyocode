@@ -29,11 +29,12 @@ mod tools;
 
 use project::{call_project_memory, call_project_task};
 use threads::{
-    Launch, LaunchPermission, Read, SendPrompt, Thread, Wait, WorkSplitDraft, caller_permission,
-    check_send_permission, display_status, launch, list, live_thread, lookup_caller, permitted,
-    read, resolve_launch, send_to_thread, set_thread_permission, state_with_error,
-    visible_thread_permission, wait, with_sender,
+    caller_permission, display_status, launch, list, live_thread, lookup_caller, read, resolve_launch,
+    send_to_thread, set_thread_permission, state_with_error, visible_thread_permission, wait, Launch,
+    LaunchPermission, Read, SendPrompt, Thread, WorkSplitDraft,
 };
+#[cfg(test)]
+use threads::{check_send_permission, with_sender, Wait};
 use tools::{TOOLS, app_tool, call_app, coordinator_tool, may_coordinate, schema};
 
 pub mod mcp_auth;

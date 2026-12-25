@@ -54,7 +54,9 @@ mod artifacts;
 mod rows;
 
 use agy_view::{AgySource, AgySubagents};
-use artifacts::{ArtifactRow, Artifacts};
+use artifacts::Artifacts;
+#[cfg(test)]
+use artifacts::ArtifactRow;
 use rows::{
     agy_subagent_detail, elapsed_time, expandable_panel_row, panel_heading, panel_message,
     panel_row_text, prompt_heading, prompt_row, provider_status, subagent_row,

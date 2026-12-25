@@ -31,9 +31,8 @@ mod target;
 mod view;
 
 use grid::{
-    CellMetrics, GridPaintStats, PaintCache, TextStyle, cached_cell_size, grid_dimensions,
-    max_height, mouse_button, mouse_cell, paint_grid, terminal_font, terminal_key,
-    terminal_path_text, terminal_tab_title,
+    cached_cell_size, grid_dimensions, max_height, mouse_button, mouse_cell, paint_grid, terminal_font,
+    terminal_key, terminal_path_text, terminal_tab_title, CellMetrics, PaintCache,
 };
 pub(in crate::root) use grid::is_terminal_only;
 pub(crate) use target::CheckpointFolders;

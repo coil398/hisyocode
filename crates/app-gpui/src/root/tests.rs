@@ -21,7 +21,7 @@ mod slash;
 mod transcript;
 mod work_log;
 
-use approval::{QuestionAdapter, QuestionLive, start_waiting_child};
+use approval::start_waiting_child;
 pub(super) use archive::worktree_archive_repo;
 use message_jump::transcript_rows_height;
 use slash::{root_with_slash_commands, slash_command};

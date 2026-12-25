@@ -48,19 +48,25 @@ mod transport;
 
 pub use agent::RemoteAgent;
 pub(super) use agent::RemoteStartError;
-use panel::{RemoteHistoryDiff, RemoteHistoryWorker, event_window};
-pub(crate) use panel::{
-    RemotePanel, RemotePoll, RemotePollResult, RemoteSnapshot, RemoteState, sidebar_threads,
-};
-pub(super) use panel::{RemotePortQuery, RemoteThread, SidebarChange};
-use ssh_desktop::{
-    DESKTOP_REPLACING, DesktopUpdate, SSH_OPEN_ERROR, SshTunnel, desktop_update, ssh_command,
-};
+use panel::event_window;
+#[cfg(test)]
+use panel::{RemoteHistoryDiff, RemoteHistoryWorker};
+pub(crate) use panel::{sidebar_threads, RemotePanel};
+#[cfg(test)]
+pub(crate) use panel::{RemotePollResult, RemoteSnapshot, RemoteState};
+pub(super) use panel::{RemoteThread, SidebarChange};
+use ssh_desktop::SshTunnel;
+#[cfg(test)]
+use ssh_desktop::{desktop_update, ssh_command, DESKTOP_REPLACING, DesktopUpdate};
+#[cfg(windows)]
+use ssh_desktop::SSH_OPEN_ERROR;
 pub(super) use ssh_desktop::DesktopBackground;
 use transport::{
-    HttpResponseError, IMAGE_IO_TIMEOUT, MAX_REMOTE_IMAGE, MAX_RPC_RESPONSE, RPC_RESPONSE_TOO_LARGE,
-    ReadWrite, connect, connect_resolved, origin_parts, read_response,
+    connect, read_response, HttpResponseError, IMAGE_IO_TIMEOUT, MAX_REMOTE_IMAGE, MAX_RPC_RESPONSE,
+    ReadWrite,
 };
+#[cfg(test)]
+use transport::{connect_resolved, origin_parts, RPC_RESPONSE_TOO_LARGE};
 #[cfg(test)]
 pub(crate) use transport::LINK_FIXTURES;
 pub(super) use transport::{IO_TIMEOUT, link_port, route_origin};

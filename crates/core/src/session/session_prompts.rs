@@ -22,10 +22,7 @@ mod context;
 mod files;
 mod transcript;
 
-use context::{
-    ANSI, ContextTally, estimate_tokens, reported_context, structured_context, text_tokens,
-    value_tokens,
-};
+use context::{estimate_tokens, reported_context, structured_context, text_tokens, value_tokens, ContextTally};
 use files::{
     ClaudeMemory, CodexSettings, credential_path, directory_chain, instruction, readable_file,
     rule_files, source_path, transcript_path,

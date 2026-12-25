@@ -20,10 +20,9 @@ pub use patch::{
     DiffScope, DiffSearchHit, FileDiff, Hunk, Line, ignore_whitespace, search_diff_files,
     split_rows,
 };
-use refresh::{
-    PATCH_OPTIONS, batch_command, batch_output, frame_output, parse_refresh, parse_untracked,
-    read_frame, read_line, read_patch, read_patch_data, run_batch, wsl_refresh,
-};
+use refresh::{wsl_refresh, PATCH_OPTIONS};
+#[cfg(test)]
+use refresh::parse_untracked;
 pub use refresh::{
     PatchRequest, PatchUpdate, Refresh, UntrackedPatch, WorkingDiff, refresh, untracked_patch,
 };

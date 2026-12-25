@@ -15,13 +15,14 @@ mod owned_watch;
 mod send_jobs;
 mod state_writer;
 
-use background::{PrDelivery, ScheduleJob, TitleJob, deliver_pr_events};
+use background::{ScheduleJob, TitleJob};
+#[cfg(test)]
+use background::deliver_pr_events;
 pub(super) use background::{WatchedPull, git_status};
 use owned_history::WindowedHistory;
-use owned_watch::{
-    HistoryStamp, OWNED_HISTORY_CACHE, OwnedHistories, OwnedReplay, OwnedResults, OwnedUpdate,
-    OwnedWatcher, PendingOwnedReplay, owned_load_logged, release_replay,
-};
+use owned_watch::{release_replay, OWNED_HISTORY_CACHE, OwnedHistories, OwnedUpdate, OwnedWatcher};
+#[cfg(test)]
+use owned_watch::{owned_load_logged, HistoryStamp, OwnedReplay, OwnedResults, PendingOwnedReplay};
 pub(super) use send_jobs::{PendingQueueSend, ThreadJob};
 #[cfg(test)]
 pub(super) use send_jobs::wait_agent_jobs;

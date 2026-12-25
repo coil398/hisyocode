@@ -29,16 +29,16 @@ use crate::theme::{self, Theme};
 mod chart;
 mod limits;
 
-use chart::{
-    Row, breakdown, card, cell, chart, choice, cost_note, exact, nice_tick, track_hover, trend,
-};
+use chart::{breakdown, card, choice, trend};
+#[cfg(test)]
+use chart::{cost_note, nice_tick};
 pub(in crate::root) use chart::amount;
 use limits::{
-    AccountNames, LIMIT_BACKGROUND_INTERVAL, LIMIT_ERROR_DURATION, LIMIT_TURN_INTERVAL,
-    LIMIT_VISIBLE_INTERVAL, LimitProbe, drop_removed_account_limits, limit_refresh_due,
-    limit_reset_passed, remote_limit_probes, same_limit_location, start_stale_limit_probes,
-    sync_limit_probes,
+    drop_removed_account_limits, remote_limit_probes, same_limit_location, start_stale_limit_probes,
+    sync_limit_probes, AccountNames, LIMIT_BACKGROUND_INTERVAL, LIMIT_VISIBLE_INTERVAL, LimitProbe,
 };
+#[cfg(test)]
+use limits::{limit_refresh_due, limit_reset_passed, LIMIT_ERROR_DURATION, LIMIT_TURN_INTERVAL};
 pub(crate) use limits::ThreadLimit;
 
 #[derive(Default)]

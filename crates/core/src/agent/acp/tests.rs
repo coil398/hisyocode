@@ -10,7 +10,7 @@ use std::time::Duration;
 mod live;
 
 #[cfg(unix)]
-use live::{agy_profile, mock_live, opencode_db};
+use live::agy_profile;
 
 #[test]
 fn permission_rule_and_antigravity_project_requests_are_recognized() {

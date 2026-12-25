@@ -45,7 +45,7 @@ pub use resume::{
     truncate_before, turn_ids, visible_turn_ids,
 };
 pub(crate) use resume::fork_history;
-use state::{ReplayState, new_turn};
+use state::ReplayState;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {

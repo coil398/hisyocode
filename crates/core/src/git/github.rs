@@ -22,14 +22,19 @@ mod board;
 mod edit;
 mod fix_logs;
 
-use board::{parse_board, parse_projects, read_projects};
+use board::read_projects;
+#[cfg(test)]
+use board::{parse_board, parse_projects};
 pub use board::{ProjectBoard, ProjectItem, ProjectSummary, StatusOption, move_project_item};
+#[cfg(test)]
 use edit::{issue_edit_args, pull_edit_args};
 pub use edit::{
     IssueEdit, PullEdit, WorktreeSource, WorktreeStart, edit_issue, edit_pull, main_checkout,
     resolve_start, split_changes, switch_pull, worktree_branch_start, worktree_start,
 };
-use fix_logs::{fix_log_tail, log_lines, log_tail};
+use fix_logs::{log_lines, log_tail};
+#[cfg(test)]
+use fix_logs::fix_log_tail;
 pub use fix_logs::{
     SelectedCheckFix, SelectedReviewFix, actions_job_id, actions_run_id, failed_check_log,
     failed_job_log, format_ci_and_review_fix_prompt, format_failed_job_prompt,

@@ -22,9 +22,9 @@ mod launch;
 mod mention;
 mod reply_watch;
 
-use reply_watch::{
-    ReplyWatch, WatchCancellation, same_folder, show_delegate_success, start_cross_pc, watch_reply,
-};
+use reply_watch::{same_folder, show_delegate_success, start_cross_pc, watch_reply, WatchCancellation};
+#[cfg(test)]
+use reply_watch::ReplyWatch;
 pub(in crate::root) use reply_watch::{DelegationWatch, child_key};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

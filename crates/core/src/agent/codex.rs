@@ -56,15 +56,22 @@ mod session;
 mod stream;
 
 use approval::{
-    approval_request, decision_payload, is_approval_method, parse_user_input_questions,
-    preapproved_hisyocode_tool, question_answers, render_id, user_input_response,
+    approval_request, decision_payload, is_approval_method, preapproved_hisyocode_tool, question_answers,
+    render_id, user_input_response,
 };
+#[cfg(test)]
+use approval::parse_user_input_questions;
 use session::{
-    app_server_launch, apply_plan_turn, apply_turn_permission, find_in_path, handshake_thread,
-    initialize_params, parse_thread_open, parse_version, permission_policy, run_version, start_live,
-    thread_open_params, thread_revert_params, turn_interrupt_params, turn_start_params_from_parts,
-    turn_steer_params, version_of, version_of_args, wrap_plan_input,
+    apply_plan_turn, apply_turn_permission, find_in_path, start_live, thread_revert_params,
+    turn_interrupt_params, turn_start_params_from_parts, turn_steer_params, version_of, wrap_plan_input,
 };
+#[cfg(test)]
+use session::{
+    app_server_launch, handshake_thread, initialize_params, parse_thread_open, parse_version,
+    permission_policy, thread_open_params,
+};
+#[cfg(windows)]
+use session::version_of_args;
 #[cfg(test)]
 use session::turn_start_params;
 pub(crate) use session::{
@@ -72,10 +79,9 @@ pub(crate) use session::{
     transcript_path,
 };
 pub(super) use session::probe_rate_limits;
-use stream::{
-    Mapped, goal_updated, guardian_protocol_action, map_item, map_notification, num, pump,
-    rate_limits_from_value, should_process_notification, token_usage_from, turn_id_of,
-};
+use stream::{goal_updated, pump, rate_limits_from_value};
+#[cfg(test)]
+use stream::{guardian_protocol_action, map_item, map_notification, should_process_notification, Mapped};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const THREAD_TIMEOUT: Duration = Duration::from_secs(15);

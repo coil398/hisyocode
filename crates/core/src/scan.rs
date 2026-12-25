@@ -29,20 +29,23 @@ mod walk;
 
 use claude::{ClaudeBuild, claude_error, claude_subagent_parent, error_field_text};
 pub(crate) use claude::claude_subagent_meta;
-use claude_status::{ClaudeSessions, ClaudeStatus, apply_claude_status, claude_status_dir};
+use claude_status::{apply_claude_status, claude_status_dir};
+#[cfg(test)]
+use claude_status::{ClaudeSessions, ClaudeStatus};
 pub(crate) use claude_status::{ClaudeStatuses, claude_proc_root, claude_status_roots};
-use codex::{
-    COMMAND_OUTPUT_MAX, CodexBuild, codex_config_model, harvest_codex_tokens, parse_toml_model,
-};
+use codex::{codex_config_model, harvest_codex_tokens, COMMAND_OUTPUT_MAX, CodexBuild};
+#[cfg(test)]
+use codex::parse_toml_model;
 pub(crate) use codex::CodexImages;
 use cursor::{cursor_desktop_detail, scan_cursor_desktop, scan_cursor_store};
 pub(crate) use cursor::is_cursor_desktop;
-use db::{
-    ScanDbCache, ScanDbSnapshot, ScanDbStamp, clean_stale_scan_snapshots, copy_scan_db,
-    is_unc_scan_db, sql_i64, sql_str, sql_time,
-};
-pub(crate) use db::{ScanDb, open_scan_db, wal_path};
-use devin::{DevinRow, devin_build_agents, devin_detail, pid_alive, scan_devin, scan_devin_db};
+use db::{sql_i64, sql_str, sql_time};
+#[cfg(test)]
+use db::{clean_stale_scan_snapshots, copy_scan_db, is_unc_scan_db, ScanDbCache, ScanDbSnapshot, ScanDbStamp};
+pub(crate) use db::{open_scan_db, wal_path};
+use devin::{devin_detail, pid_alive, scan_devin};
+#[cfg(test)]
+use devin::{devin_build_agents, scan_devin_db, DevinRow};
 #[cfg(windows)]
 pub(crate) use devin::wsl_linux_path;
 use grok::{GrokBuild, apply_grok_sidecars, grok_session_id};
@@ -51,14 +54,18 @@ use jsonl::{
     read_prefix_and_tail,
 };
 use link::{
-    ParentEvidence, dedupe, file_stamp, link_continuations, link_continuations_inner, link_parents,
-    looks_like_sub_kind, spawned_sub, status_rank,
+    dedupe, file_stamp, link_continuations, link_parents, looks_like_sub_kind, spawned_sub, status_rank,
+    ParentEvidence,
 };
+#[cfg(test)]
+use link::link_continuations_inner;
 pub(crate) use link::{is_spawned_sub, scan_session_id};
 use opencode::{
-    opencode_detail, opencode_message_records, opencode_terminal_legacy_detail,
-    opencode_terminal_v2_detail, opencode_usage_from, scan_opencode_db, scan_opencode_storage,
+    opencode_detail, opencode_terminal_legacy_detail, opencode_terminal_v2_detail, scan_opencode_db,
+    scan_opencode_storage,
 };
+#[cfg(test)]
+use opencode::{opencode_message_records, opencode_usage_from};
 pub use opencode::{
     OpenCodeTurnUsage, complete_opencode_usage, opencode_turn_usage, opencode_usage_baseline,
     read_opencode_usage,
@@ -74,15 +81,17 @@ use text::{
 pub use text::{decode_message_entities, injected_user_turn};
 pub(crate) use text::{datetime_ms, now_ms, parse_time};
 use tools::{
-    Tok, arg_value, call_id_of, command_context, command_text, effort_raw, error_text, exit_code_of,
-    i32_value, json_model, json_num, line_count, patch_items, plan_steps, pull_tokens, sniff_model,
-    task_error_message, token_usage_from, trunc_output, usage_of,
+    arg_value, call_id_of, command_context, command_text, effort_raw, error_text, exit_code_of, i32_value,
+    json_model, json_num, line_count, patch_items, plan_steps, pull_tokens, sniff_model,
+    task_error_message, token_usage_from, trunc_output, Tok,
 };
 pub(crate) use tools::{classify_error, parse_effort, usable_model};
 use walk::{
-    FileKind, db_candidate, prune_idle, scan_database_candidates, scan_json_dir, scan_jsonl,
-    scan_sqlite_walk, take_cached_or_parse, walk_files,
+    db_candidate, prune_idle, scan_database_candidates, scan_json_dir, scan_jsonl, scan_sqlite_walk,
+    take_cached_or_parse, FileKind,
 };
+#[cfg(test)]
+use walk::walk_files;
 #[cfg(windows)]
 use walk::wsl_homes;
 pub(crate) use walk::{skip_dir, visit_session_dir};

@@ -16,10 +16,9 @@ mod status;
 mod tree;
 mod turn;
 
-use restore::{
-    ARCHIVE_EXISTS, common_git_dir, git_filesystem_path, normalize_git_path, path_key,
-    session_repo_root,
-};
+use restore::{git_filesystem_path, normalize_git_path, session_repo_root};
+#[cfg(test)]
+use restore::ARCHIVE_EXISTS;
 pub use restore::{
     WorktreeArchiveSnapshot, checkpoint_turns_for_repos, delete_worktree_archive,
     is_linked_worktree, preview_restore_repos, restore_previewed_repos, save_safety,
@@ -40,10 +39,9 @@ use tree::{
 use tree::turn_worktree_tree;
 pub use tree::strip_verbatim;
 pub(crate) use tree::{commit_tree_id, index_tree, worktree_tree};
-use turn::{
-    phone_turn_ref, record_checkpoint_repos, save_turn_ref, save_turn_ref_for_turn,
-    save_turn_ref_in_shell,
-};
+use turn::{phone_turn_ref, record_checkpoint_repos, save_turn_ref, save_turn_ref_for_turn};
+#[cfg(test)]
+use turn::save_turn_ref_in_shell;
 pub use turn::{
     TurnDiffRange, diff_from_commit_to_working, discard_turn_checkpoints_in, load_turn_baselines,
     save_turn_end, turn_diff_label, turn_diff_ranges_for, turn_patch,

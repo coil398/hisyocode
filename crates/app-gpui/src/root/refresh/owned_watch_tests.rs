@@ -9,4 +9,3 @@ use std::time::Duration;
 mod owned_history;
 mod owned_watch;
 
-use owned_history::select_thread;

@@ -9,10 +9,10 @@ use crate::scan::{
 
 mod from_agent;
 
+#[cfg(test)]
 use from_agent::{
-    agent_kind, approvals, claude_edit_tool, grok_file_tool, grok_plan_tool, nonempty,
-    opencode_file_name, opencode_plan_name, opencode_shell_name, session_id, stamp, tool_name,
-    usage_of,
+    claude_edit_tool, grok_file_tool, grok_plan_tool, opencode_file_name, opencode_plan_name,
+    opencode_shell_name,
 };
 pub use from_agent::from_agent;
 

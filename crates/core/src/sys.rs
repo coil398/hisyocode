@@ -12,6 +12,7 @@ mod net;
 mod speech;
 
 #[cfg(unix)]
+#[cfg(test)]
 use banner::run_banner_command;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use banner::banner;

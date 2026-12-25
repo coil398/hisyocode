@@ -26,10 +26,13 @@ mod phone;
 mod plain_http;
 mod tunnel;
 
+#[cfg(test)]
 use pair_fails::PAIR_FAIL_WINDOW;
-pub(crate) use pair_fails::{PAIR_FAIL_LIMIT, PairFails};
-use phone::{PairAction, claim_phone, phone_device, phone_list, phone_response, phone_slow};
-use plain_http::{authorize, finish_pair, handle_plain_http, supervisor_rpc};
+pub(crate) use pair_fails::PairFails;
+#[cfg(test)]
+pub(crate) use pair_fails::PAIR_FAIL_LIMIT;
+use phone::{claim_phone, phone_device, phone_response, PairAction};
+use plain_http::{authorize, finish_pair, handle_plain_http};
 use tunnel::{ReplayStream, handle_dev_port, handle_terminal};
 
 const TICKET_TTL: Duration = Duration::from_secs(30);

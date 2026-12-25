@@ -31,10 +31,9 @@ use attachments::AttachmentResult;
 pub(in crate::root) use attachments::{AttachmentJobs, AttachmentTarget};
 pub(crate) use options::parse_reasoning_effort;
 pub(in crate::root) use options::supports_ultracode;
-use picker::{
-    PickerFocus, PickerRow, ProviderTab, ThreadAccount, adjacent_provider, jump_row, model_matches,
-    provider_disabled, ranked_models,
-};
+use picker::{jump_row, model_matches, provider_disabled, PickerFocus, PickerRow, ProviderTab};
+#[cfg(test)]
+use picker::{adjacent_provider, ranked_models, ThreadAccount};
 pub(in crate::root) use picker::{ModelRow, Picker, ranked_catalog_models};
 
 pub(in crate::root) fn live_model_options(provider: &str) -> bool {

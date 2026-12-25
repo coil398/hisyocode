@@ -7,7 +7,6 @@ mod claude;
 mod grok;
 mod opencode;
 
-use claude::claude_text;
 
 const T0: u64 = 1_700_000_000_000;
 

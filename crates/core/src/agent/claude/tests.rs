@@ -3,7 +3,7 @@ use super::*;
 mod live;
 
 #[cfg(unix)]
-use live::{launch_mock, one_prompt_claude, recv_until};
+use live::{one_prompt_claude, recv_until};
 
 #[test]
 fn claude_preapproved_hisyocode_tool_names_are_exact() {

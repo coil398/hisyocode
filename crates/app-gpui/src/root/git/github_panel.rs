@@ -36,10 +36,9 @@ mod view;
 
 use fix::{FixSelection, SelectedJob, check_key, job_log_range, review_key};
 pub(in crate::root) use fix::FixSend;
-use markdown::{
-    comment_heading, comments_with_avatars, html_to_markdown, line_highlights, markdown_body,
-    render_activity,
-};
+use markdown::{comment_heading, comments_with_avatars, markdown_body, render_activity};
+#[cfg(test)]
+use markdown::{html_to_markdown, line_highlights};
 #[cfg(test)]
 use markdown::visible_markdown;
 pub(in crate::root) use markdown::comments;

@@ -43,10 +43,13 @@ mod query;
 mod start;
 
 use control::{ProjectDelivery, project_result, save_delivery};
+#[cfg(test)]
 use limits::parse_agy_limit;
 pub use limits::probe_limit_at;
-use pump::{accept, apply, deliver, deliver_at, pump};
-use start::{prepare_project, prepare_replacement_project};
+use pump::{deliver, deliver_at, pump};
+use start::prepare_replacement_project;
+#[cfg(test)]
+use start::prepare_project;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriptionId(u64);

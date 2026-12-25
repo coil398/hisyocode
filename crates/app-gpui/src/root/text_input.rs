@@ -30,10 +30,12 @@ use ime::{ComposerImeState, IME_DISPATCH, ImeDispatch, ImeDispatchGuard, ime_tex
 #[cfg(windows)]
 use ime::windows_ime;
 use selection::{
+    byte_range, next_char, paragraph_at, previous_char, replace_range, utf16_range, word_left, word_right,
     Caret, Composition, PaintedInput, ReadonlySelection, Selection, SelectionDrag, SelectionUnit,
-    TextRows, byte_offset, byte_range, next_char, paragraph_at, previous_char, replace_range,
-    utf16_range, word_left, word_right,
+    TextRows,
 };
+#[cfg(test)]
+use selection::byte_offset;
 pub(crate) use selection::{SelectableSpan, SelectableText, TextRegion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

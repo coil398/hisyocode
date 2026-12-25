@@ -45,24 +45,25 @@ mod permission;
 mod session;
 mod stream;
 
-use agy::{
-    AgyStopHookWatcher, agy_exit_reason, agy_log_reason, agy_stop_hook_file_len,
-    agy_transcript_path, extract_agy_stop_hook_reason, sync_agy_stop_hook,
-};
+use agy::{agy_exit_reason, agy_stop_hook_file_len, sync_agy_stop_hook, AgyStopHookWatcher};
+#[cfg(test)]
+use agy::{agy_log_reason, agy_transcript_path, extract_agy_stop_hook_reason};
+use permission::{auto_approve, handle_permission, has_allow_always, permission_result};
+#[cfg(test)]
 use permission::{
-    approval_from_permission, auto_approve, handle_permission, has_allow_always,
-    is_mcp_tool_request, is_preapproved_hisyocode_tool_call, permission_result, session_allow_key,
+    approval_from_permission, is_mcp_tool_request, is_preapproved_hisyocode_tool_call, session_allow_key,
 };
 #[cfg(test)]
 use permission::approval_from_tool;
 use session::{
-    acp_blocks, apply_permission_mode, apply_session_options, can_close, handshake,
-    hisyocode_mcp_server, initialize, opened_session_id, planning_blocks, session_open_params,
+    acp_blocks, apply_permission_mode, apply_session_options, can_close, handshake, initialize,
+    opened_session_id, planning_blocks, session_open_params,
 };
-use stream::{
-    acp_exit_message, emit_user_prompt, finish_turn, handle_update, location_paths, pump,
-    read_opencode_usage,
-};
+#[cfg(test)]
+use session::hisyocode_mcp_server;
+use stream::{emit_user_prompt, finish_turn, location_paths, pump};
+#[cfg(test)]
+use stream::{acp_exit_message, handle_update};
 #[cfg(test)]
 use stream::USAGE_READ_GATE;
 
