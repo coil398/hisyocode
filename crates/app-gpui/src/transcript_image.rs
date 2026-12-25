@@ -25,6 +25,7 @@ const THUMBNAIL_BYTES: usize = 24 * 1024 * 1024;
 const THUMBNAIL_ENTRIES: usize = 96;
 const DIMENSION_ENTRIES: usize = 4096;
 const DECODE_JOBS: usize = 2;
+const UNREADABLE_HEIGHT: Pixels = px(32.);
 const LIGHTBOX_VIEWPORT_RATIO: f32 = 0.9;
 const ANIMATION_FULL_BYTES: usize = 96 * 1024 * 1024;
 
@@ -203,7 +204,8 @@ struct Entry {
 }
 
 struct Dimensions {
-    original: (u32, u32),
+    /// `None` when the file is missing or cannot be shown.
+    original: Option<(u32, u32)>,
     last_seen: u64,
 }
 
@@ -235,7 +237,7 @@ impl Cache {
         })?.snapshot.clone()
     }
 
-    fn remember_dimensions(&mut self, source: u64, original: (u32, u32)) {
+    fn remember_dimensions(&mut self, source: u64, original: Option<(u32, u32)>) {
         self.dimensions.insert(
             source,
             Dimensions {
@@ -286,6 +288,48 @@ impl Cache {
             );
             if let State::Ready(image, _) = entry.state {
                 let _ = window.drop_image(image);
+            }
+        }
+    }
+}
+
+/// Image sizes read from file headers while a history window loads in the background.
+pub(crate) struct ImageSizes {
+    sizes: HashMap<u64, Option<(u32, u32)>>,
+    known: HashMap<u64, Option<(u32, u32)>>,
+    thread: ThreadKey,
+    context: Arc<ImageContext>,
+}
+
+impl ImageSizes {
+    pub(crate) fn new(session: &hisyocode_core::session::Session, previous: Option<&Self>) -> Self {
+        Self {
+            sizes: HashMap::new(),
+            known: previous.map_or_else(HashMap::new, |previous| previous.sizes.clone()),
+            thread: ThreadKey::of(session),
+            context: Arc::new(session.into()),
+        }
+    }
+
+    /// `id` is the group ID the images are drawn with.
+    pub(crate) fn measure(&mut self, id: &str, images: &[ConversationImage]) {
+        let gallery = Gallery::new(images, self.context.clone(), self.thread.clone(), id);
+        for (index, image) in images.iter().enumerate() {
+            let source = gallery.full_request(index).source_key;
+            let size = self.known.get(&source).copied().flatten().or_else(|| image.dimensions(&self.context));
+            // A web image that is not downloaded yet keeps its nominal height.
+            if size.is_some() || !image.is_remote() {
+                self.sizes.insert(source, size);
+            }
+        }
+    }
+
+    pub(crate) fn remember(&self, cx: &mut App) {
+        let cache = cx.default_global::<Cache>();
+        for (&source, &size) in &self.sizes {
+            // Decoding reads the file later, so its size wins.
+            if cache.dimensions.get(&source).is_none_or(|known| known.original.is_none()) {
+                cache.remember_dimensions(source, size);
             }
         }
     }
@@ -543,17 +587,17 @@ impl gpui::RenderOnce for Thumbnail {
             context,
             thumbnail_size(multiple, window.scale_factor()),
         ).at_output(output.0, output.1);
-        let original = cx
+        let known = cx
             .try_global::<Cache>()
             .and_then(|cache| cache.dimensions.get(&request.source_key))
-            .map(|dimensions| dimensions.original)
-            .or_else(|| embedded_png_dimensions(&request.image.source));
-        let height = thumbnail_height(original, multiple);
+            .map(|dimensions| dimensions.original);
+        let original = known.unwrap_or_else(|| embedded_png_dimensions(&request.image.source));
+        let height = if known == Some(None) { UNREADABLE_HEIGHT } else { thumbnail_height(original, multiple) };
         if matches!(cached(&request, cx), Some(State::Failed)) {
             let visible_request = request.clone();
             return div()
                 .w_full()
-                .h(if original.is_some() { height } else { px(32.) })
+                .h(if original.is_some() { height } else { UNREADABLE_HEIGHT })
                 .rounded(theme::R_CARD)
                 .border_1()
                 .border_color(rgb(theme.line))
@@ -888,7 +932,7 @@ fn request_image(
                         ready: matches!(state, State::Ready(..)),
                     },
                 );
-                if let Some(original) = original {
+                if original.is_some() {
                     cache.remember_dimensions(request.source_key, original);
                 }
                 if let Some(entry) = cache
@@ -1312,6 +1356,18 @@ fn save_temporary(bytes: &[u8], format: Format) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+pub(crate) fn attachment_ready(path: &Path, cx: &App) -> bool {
+    cx.try_global::<Cache>().is_some_and(|cache| cache.entries.iter().any(|entry|
+        matches!(&entry.request.image.source, ImageSource::Stored(stored) if Path::new(stored.as_ref()) == path)
+            && matches!(entry.state, State::Ready(..))))
+}
+
+#[cfg(test)]
+pub(crate) fn test_decodes(cx: &App) -> u64 {
+    cx.try_global::<Cache>().map_or(0, |cache| cache.bench.decodes)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{AppContext, Render, TestAppContext};
@@ -1474,7 +1530,7 @@ mod tests {
             let remaining = cache.entries.iter().map(|entry| &entry.request.image);
             assert!(remaining.eq(&images[2..]));
             assert_eq!(
-                thumbnail_height(Some(cache.dimensions[&request.source_key].original), false),
+                thumbnail_height(cache.dimensions[&request.source_key].original, false),
                 height
             );
         });
@@ -1764,7 +1820,7 @@ mod tests {
             cx.run_until_parked();
             cx.update(|_, cx| {
                 let cache = cx.global::<Cache>();
-                assert_eq!(cache.dimensions[&request.source_key].original, dimensions);
+                assert_eq!(cache.dimensions[&request.source_key].original, Some(dimensions));
                 assert_eq!(cache.snapshot(&request).unwrap().dimensions(), Some(dimensions));
             });
         }

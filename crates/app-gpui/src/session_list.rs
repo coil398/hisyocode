@@ -16,6 +16,9 @@ use hisyocode_core::session::{
     Turn, TurnItem, TurnStatus,
 };
 use crate::root::live_duration::{self, LiveDurations};
+use crate::transcript_cache::PreparedRows;
+use crate::transcript_image::ImageSizes;
+use hisyocode_core::conversation_image::ConversationImage;
 
 pub fn load_sessions() -> Vec<Session> {
     load_list().sessions
@@ -380,6 +383,60 @@ impl TranscriptPlan {
         plan
     }
 
+    /// Parse the messages of these rows and resolve their attachments, reusing unchanged ones.
+    pub(super) fn prepare_rows(&self, session: &Session, previous: Option<&PreparedRows>) -> PreparedRows {
+        let mut rows = PreparedRows::default();
+        let context = AttachmentContext::of(session, true);
+        for part in &self.parts {
+            match part {
+                TranscriptPart::Row(TranscriptRow::JoinedAssistant { turn, first, last }) => {
+                    let turn = &session.turns[*turn];
+                    rows.message(previous, (turn.index, *first), &joined_assistant_text(turn, *first, *last), false);
+                }
+                TranscriptPart::Row(TranscriptRow::Item(turn, item)) => {
+                    let turn = &session.turns[*turn];
+                    let key = (turn.index, *item);
+                    match &turn.items[*item] {
+                        TurnItem::AssistantMessage { text } => { rows.message(previous, key, text, false); }
+                        TurnItem::UserMessage { text } => {
+                            let text = rows.message(previous, key, text, session.agent == AgentKind::Claude);
+                            rows.attachments(previous, key, context.clone(), adjacent_attachments(turn, *item), Some(text));
+                        }
+                        _ => {}
+                    }
+                }
+                TranscriptPart::Row(TranscriptRow::Attachments { turn, range }) => {
+                    let turn = &session.turns[*turn];
+                    rows.attachments(previous, (turn.index, range.start), context.clone(), attachment_paths(turn, range.clone()), None);
+                }
+                _ => {}
+            }
+        }
+        rows
+    }
+
+    /// Read the size of every image in these rows, so each one reserves its final height.
+    pub(super) fn measure_images(&self, session: &Session, rows: &PreparedRows, previous: Option<&ImageSizes>) -> ImageSizes {
+        let mut sizes = ImageSizes::new(session, previous);
+        for part in &self.parts {
+            match part {
+                TranscriptPart::Row(TranscriptRow::Item(turn, item)) => {
+                    let turn = &session.turns[*turn];
+                    if let TurnItem::OutputImages { images, .. } = &turn.items[*item] {
+                        sizes.measure(&format!("output-{}-{item}", turn.index), images);
+                    }
+                }
+                TranscriptPart::Work { key, turn, range, .. } =>
+                    sizes.measure(&work_images_id(*key), &tool_images(&session.turns[*turn], range.clone())),
+                _ => {}
+            }
+        }
+        for (key, message) in rows.messages() {
+            crate::transcript_view::image_groups(&message.document.blocks, key, &mut 0, &mut |id, images| sizes.measure(id, images));
+        }
+        sizes
+    }
+
     pub(super) fn default_rows(&self, session: &Session, mode: TranscriptDetail, hit: Option<(u32, usize)>, logs: Option<&WorkLogs>) -> Option<Arc<Vec<TranscriptRow>>> {
         (hit.is_none() && logs.is_none_or(|logs| {
             logs.choices.is_empty() && logs.auto_open.is_subset(&self.active_work_logs)
@@ -587,13 +644,7 @@ pub(crate) fn render_rows(
             }
             TranscriptRow::Attachments { turn, range } => {
                 let turn_obj = &session.turns[*turn];
-                let paths: Vec<PathBuf> = turn_obj.items[range.clone()]
-                    .iter()
-                    .filter_map(|item| match item {
-                        TurnItem::Attachment { path } => Some(path.clone()),
-                        _ => None,
-                    })
-                    .collect();
+                let paths = attachment_paths(turn_obj, range.clone());
                 let attachments = markdown_cache.borrow_mut().attachments(
                     (turn_obj.index, range.start), AttachmentContext::of(session, local), paths, false,
                 );
@@ -621,11 +672,7 @@ pub(crate) fn render_rows(
                 div().child(work_log_header(*key, presentation, mode == TranscriptDetail::Thinking, *open, theme, live_durations, cx))
             }
             TranscriptRow::WorkImages { key, turn, range } => {
-                let images = session.turns[*turn].items[range.clone()].iter().flat_map(|item| match item {
-                    TurnItem::OutputImages { images, tool: true } => images.as_slice(),
-                    _ => &[],
-                }).cloned().collect::<Vec<_>>();
-                markdown.images(&images, &format!("work-{}", key.element_id()))
+                markdown.images(&tool_images(&session.turns[*turn], range.clone()), &work_images_id(*key))
             }
             TranscriptRow::WorkMore { key, hidden, .. } => {
                 let key = *key;
@@ -1040,6 +1087,17 @@ fn is_tool_image(item: &TurnItem) -> bool {
     matches!(item, TurnItem::OutputImages { tool: true, .. })
 }
 
+fn tool_images(turn: &Turn, range: Range<usize>) -> Vec<ConversationImage> {
+    turn.items[range].iter().flat_map(|item| match item {
+        TurnItem::OutputImages { images, tool: true } => images.as_slice(),
+        _ => &[],
+    }).cloned().collect()
+}
+
+fn work_images_id(key: WorkLogKey) -> String {
+    format!("work-{}", key.element_id())
+}
+
 fn is_work(item: &TurnItem) -> bool {
     tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. }) || is_tool_image(item)
 }
@@ -1165,6 +1223,13 @@ pub(crate) fn user_message_attachments(turn: &Turn, item_index: usize) -> Vec<Pa
         append_text_attachments(&mut out, text);
     }
     out
+}
+
+fn attachment_paths(turn: &Turn, range: Range<usize>) -> Vec<PathBuf> {
+    turn.items[range].iter().filter_map(|item| match item {
+        TurnItem::Attachment { path } => Some(path.clone()),
+        _ => None,
+    }).collect()
 }
 
 fn adjacent_attachments(turn: &Turn, item_index: usize) -> Vec<PathBuf> {

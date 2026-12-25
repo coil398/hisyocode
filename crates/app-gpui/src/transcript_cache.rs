@@ -40,20 +40,85 @@ impl Key {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum Input {
     Message { source: Arc<str>, claude_user: bool },
     Attachments { context: AttachmentContext, paths: Vec<PathBuf>, text: Option<Arc<str>> },
 }
 
+impl Input {
+    fn prepare(&self) -> Prepared {
+        match self {
+            Self::Message { source, claude_user } => Prepared::Message(prepare_message(source.clone(), *claude_user)),
+            Self::Attachments { context, paths, text } => {
+                let mut paths = paths.clone();
+                if let Some(text) = text {
+                    crate::session_list::append_text_attachments(&mut paths, text);
+                }
+                Prepared::Attachments(context.prepare(&paths))
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 enum Prepared {
     Message(Arc<Message>),
     Attachments(Arc<[PreparedAttachment]>),
+}
+
+impl Prepared {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Message(a), Self::Message(b)) => Arc::ptr_eq(a, b),
+            (Self::Attachments(a), Self::Attachments(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 struct Entry {
     requested: Arc<Input>,
     ready: Option<(u64, Prepared)>,
     used: u64,
+    /// Rows of the loaded history window stay ready while it is resident.
+    loaded: bool,
+}
+
+/// Content prepared in the background for every row of a history window.
+#[derive(Default)]
+pub(crate) struct PreparedRows(HashMap<Key, (Arc<Input>, Prepared)>);
+
+impl PreparedRows {
+    fn insert(&mut self, previous: Option<&Self>, key: Key, input: Input) -> Arc<Input> {
+        let (input, prepared) = previous.and_then(|rows| rows.0.get(&key))
+            .filter(|(old, _)| **old == input).cloned()
+            .unwrap_or_else(|| {
+                let prepared = input.prepare();
+                (Arc::new(input), prepared)
+            });
+        self.0.insert(key, (input.clone(), prepared));
+        input
+    }
+
+    pub(crate) fn message(&mut self, previous: Option<&Self>, key: MessageKey, text: &str, claude_user: bool) -> Arc<str> {
+        let input = self.insert(previous, Key::Message(key), Input::Message { source: text.into(), claude_user });
+        let Input::Message { source, .. } = input.as_ref() else { unreachable!("message input") };
+        source.clone()
+    }
+
+    pub(crate) fn messages(&self) -> impl Iterator<Item = (MessageKey, &Message)> {
+        self.0.iter().filter_map(|(key, (_, prepared))| match (key, prepared) {
+            (Key::Message(key), Prepared::Message(message)) => Some((*key, message.as_ref())),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn attachments(
+        &mut self, previous: Option<&Self>, key: MessageKey, context: AttachmentContext, paths: Vec<PathBuf>, text: Option<Arc<str>>,
+    ) {
+        self.insert(previous, Key::Attachments(key), Input::Attachments { context, paths, text });
+    }
 }
 
 #[derive(Default)]
@@ -108,12 +173,35 @@ impl MarkdownCache {
         }
     }
 
+    /// Show a history window whose rows are already prepared.
+    pub(crate) fn load(&mut self, thread: &ThreadKey, rows: &PreparedRows) {
+        self.begin(thread.clone());
+        for entry in self.entries.values_mut() {
+            entry.loaded = false;
+        }
+        let models = Arc::make_mut(&mut self.models);
+        for (&key, (input, prepared)) in &rows.0 {
+            self.queued.remove(&key);
+            let entry = self.entries.entry(key).or_insert_with(||
+                Entry { requested: input.clone(), ready: None, used: 0, loaded: true });
+            entry.loaded = true;
+            entry.requested = input.clone();
+            if entry.ready.as_ref().is_none_or(|(_, ready)| !ready.same(prepared)) {
+                self.version += 1;
+                entry.ready = Some((self.version, prepared.clone()));
+                if let (Key::Message(key), Prepared::Message(model)) = (key, prepared) {
+                    models.insert(key, model.clone());
+                }
+            }
+        }
+    }
+
     pub(crate) fn trim(&mut self, limit: usize) -> usize {
-        let excess = self.entries.len().saturating_sub(limit);
+        let excess = self.entries.values().filter(|entry| !entry.loaded).count().saturating_sub(limit);
         if excess == 0 {
             return 0;
         }
-        let mut oldest: Vec<_> = self.entries.iter().map(|(&key, entry)| (entry.used, key)).collect();
+        let mut oldest: Vec<_> = self.entries.iter().filter(|(_, entry)| !entry.loaded).map(|(&key, entry)| (entry.used, key)).collect();
         oldest.sort_unstable_by_key(|&(used, _)| used);
         let models = Arc::make_mut(&mut self.models);
         for (_, key) in oldest.into_iter().take(excess) {
@@ -186,7 +274,7 @@ impl MarkdownCache {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let requested = Arc::new(make());
                 self.queued.insert(key, requested.clone());
-                entry.insert(Entry { requested, ready: None, used: self.use_seq })
+                entry.insert(Entry { requested, ready: None, used: self.use_seq, loaded: false })
             }
         };
         entry.used = self.use_seq;
@@ -222,11 +310,7 @@ impl MarkdownCache {
         let prepared = self.request(Key::Attachments(key),
             |input| matches!(input, Input::Attachments { context: old_context, paths: old_paths, text: old_text }
                 if *old_context == context && *old_paths == paths
-                    && match (old_text, &text) {
-                        (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-                        (None, None) => true,
-                        _ => false,
-                    }),
+                    && *old_text == text),
             || Input::Attachments { context: context.clone(), paths: paths.clone(), text: text.clone() },
         );
         match prepared {
@@ -259,17 +343,7 @@ impl MarkdownCache {
         let job = cx.background_executor().spawn(async move {
             let _span = hisyocode_core::dlog::slow("transcript.prepare");
             batch.into_iter().map(|(key, requested)| {
-                let prepared = match requested.as_ref() {
-                    Input::Message { source, claude_user } =>
-                        Prepared::Message(prepare_message(source.clone(), *claude_user)),
-                    Input::Attachments { context, paths, text } => {
-                        let mut paths = paths.clone();
-                        if let Some(text) = text {
-                            crate::session_list::append_text_attachments(&mut paths, text);
-                        }
-                        Prepared::Attachments(context.prepare(&paths))
-                    }
-                };
+                let prepared = requested.prepare();
                 (key, requested, prepared)
             }).collect::<Vec<_>>()
         });

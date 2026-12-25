@@ -8,6 +8,7 @@ use gpui::{
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use hisyocode_core::agent::location::{unc_linux, Location};
+use hisyocode_core::conversation_image::ConversationImage;
 use hisyocode_core::session::Session;
 use pulldown_cmark::Alignment;
 
@@ -18,6 +19,26 @@ use crate::{
     transcript_link::Target,
     transcript_markdown::{Block, Document, Item, Line},
 };
+
+fn image_group((turn, item): (u32, usize), block: usize) -> String {
+    format!("markdown-{turn}-{item}-{block}")
+}
+
+/// Visit a message's images under the group IDs that `MarkdownView` draws them with.
+pub(crate) fn image_groups(
+    blocks: &[Block], message: (u32, usize), next: &mut usize, visit: &mut impl FnMut(&str, &[ConversationImage]),
+) {
+    for block in blocks {
+        let id = *next;
+        *next += 1;
+        match block {
+            Block::Quote(blocks) => image_groups(blocks, message, next, visit),
+            Block::List(items) => items.iter().for_each(|item| image_groups(&item.blocks, message, next, visit)),
+            Block::Images(images) => visit(&image_group(message, id), images),
+            _ => {}
+        }
+    }
+}
 
 pub(crate) struct MarkdownView<'a> {
     theme: Theme,
@@ -161,7 +182,7 @@ impl<'a> MarkdownView<'a> {
             )
     }
 
-    pub(crate) fn images(&self, images: &[hisyocode_core::conversation_image::ConversationImage], id: &str) -> Div {
+    pub(crate) fn images(&self, images: &[ConversationImage], id: &str) -> Div {
         if self.local {
             crate::transcript_image::Gallery::new(images, self.image_context.clone(), self.thread.clone(), id)
                 .thumbnails(self.entity.clone(), self.theme, id)
@@ -228,7 +249,7 @@ impl<'a> MarkdownView<'a> {
             } => self.table(id, align, rows, widths, numeric, selection),
             Block::Images(images) => {
                 let group = match selection.region() {
-                    TextRegion::Message(_, turn, item) => format!("markdown-{turn}-{item}-{id}"),
+                    TextRegion::Message(_, turn, item) => image_group((*turn, *item), id),
                     _ => format!("markdown-{id}"),
                 };
                 self.images(images, &group)

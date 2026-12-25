@@ -11291,10 +11291,14 @@ impl RootView {
                 Some((previous_key, previous_rows)) if previous_key == key => {
                     if !Arc::ptr_eq(previous_rows, &rows) && previous_rows != &rows {
                         let prefix = previous_rows.iter().zip(rows.iter()).take_while(|(a, b)| a == b).count();
-                        let existing: BTreeSet<_> = previous_rows[prefix..].iter()
+                        // Loading a placeholder's turn shows old messages, not new ones.
+                        let loaded: BTreeSet<_> = previous_rows[prefix..].iter()
+                            .filter(|row| matches!(row, session_list::TranscriptRow::History(_)))
+                            .map(session_list::TranscriptRow::turn_pos).collect();
+                        let mut existing: BTreeSet<_> = previous_rows[prefix..].iter()
                             .filter_map(session_list::TranscriptRow::appearance_key).collect();
                         for item in rows[prefix..].iter().filter_map(session_list::TranscriptRow::appearance_key) {
-                            if !existing.contains(&item) {
+                            if !existing.contains(&item) && !loaded.contains(&item.0) {
                                 self.transcript_entrances.insert(item, now);
                             }
                         }

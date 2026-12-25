@@ -430,6 +430,9 @@ struct WindowedHistory {
     stubs: BTreeMap<usize, TurnStub>,
     shell_calls: Arc<[hisyocode_core::subagents::external::Call]>,
     plan: session_list::TranscriptPlan,
+    /// Parsed before the window is shown, so no row is drawn without its text.
+    rows: crate::transcript_cache::PreparedRows,
+    images: crate::transcript_image::ImageSizes,
     source: Arc<Session>,
     progress: Option<TurnProgress>,
     find_query: String,
@@ -1281,6 +1284,7 @@ impl RootView {
             if let Some(history) = self.refresh.recent_details.iter().find(|entry| entry.key == key).cloned() {
                 self.list.set_detail(history.source.clone());
                 self.refresh.history = Some(history);
+                self.show_prepared_rows(cx);
                 self.refresh.window = 0..0;
                 self.refresh.retain = 0..0;
                 self.refresh.window_follows_tail = false;
@@ -1330,6 +1334,7 @@ impl RootView {
         let supervisor = self.live.supervisor_handle();
         let find_query = if self.find.open { self.find.query.trim().to_owned() } else { String::new() };
         let background_key = key.clone();
+        let shown = self.refresh.history.clone().filter(|history| history.key == key);
         cx.spawn(async move |this, cx| {
             let loaded = cx.background_executor().spawn(async move {
                 let mut detail = {
@@ -1386,9 +1391,11 @@ impl RootView {
                 let (session, _) = session_list::finish_owned_thread(&home, &thread, session);
                 let progress = session.turns.last().filter(|turn| turn.status.is_active()).map(TurnProgress::from_turn);
                 let plan = session_list::TranscriptPlan::prepare(&session, Some(&stubs));
+                let rows = plan.prepare_rows(&session, shown.as_ref().map(|shown| &shown.rows));
+                let images = plan.measure_images(&session, &rows, shown.as_ref().map(|shown| &shown.images));
                 let session = Arc::new(session);
                 let history = WindowedHistory {
-                    key: background_key, stubs, plan, source: session, progress, find_query,
+                    key: background_key, stubs, plan, rows, images, source: session, progress, find_query,
                     shell_calls: shell_calls.into(), archived_hits: archived_hits.into(),
                 };
                 Some((history, usage, hooks))
@@ -1417,9 +1424,10 @@ impl RootView {
                         recent.retain(|entry| entry.key != history.key);
                         recent.insert(0, history.clone());
                         recent.truncate(3);
-                        root.markdown_cache.borrow_mut()
+                        root.markdown_cache.get_mut()
                             .retain_turns(|turn| !history.stubs.contains_key(&(turn as usize)));
                         root.refresh.history = Some(history);
+                        root.show_prepared_rows(cx);
                         root.refresh_find();
                     } else {
                         root.refresh.detail = None;
@@ -1433,6 +1441,14 @@ impl RootView {
                 cx.notify();
             });
         }).detach();
+    }
+
+    /// Hand the loaded window's text and image sizes to the caches that rows draw from.
+    fn show_prepared_rows(&mut self, cx: &mut Context<Self>) {
+        // A provider switch renumbers the turns it joins.
+        let Some(history) = self.refresh.history.as_ref().filter(|_| self.provider_switch_transcript().is_none()) else { return };
+        self.markdown_cache.borrow_mut().load(&history.key, &history.rows);
+        history.images.remember(cx);
     }
 
     fn refresh_detail_usage(&mut self, cx: &mut Context<Self>) {
@@ -6984,6 +7000,181 @@ mod owned_watch_tests {
         settle(cx);
         let after = visible(cx);
         assert!(!after.iter().any(|row| matches!(row, TranscriptRow::History(_))), "{after:?}");
+    }
+
+    /// An event log that grows during the test, and the window that shows it.
+    struct GrowingThread {
+        home: tempfile::TempDir,
+        id: ThreadId,
+        seq: u64,
+    }
+
+    impl GrowingThread {
+        fn new(id: &str) -> Self {
+            Self { home: tempfile::tempdir().unwrap(), id: ThreadId(id.into()), seq: 0 }
+        }
+
+        fn push(&mut self, event: AgentEvent) {
+            self.seq += 1;
+            event_replay::append(self.home.path(), &ThreadEvent {
+                thread_id: self.id.clone(), seq: self.seq, at_ms: self.seq, event,
+            }).unwrap();
+        }
+
+        fn start(&mut self, turn: usize, prompt: String) {
+            self.push(AgentEvent::TurnStarted { turn_id: format!("turn-{turn}") });
+            self.message(turn, "prompt", ItemKind::UserMessage, prompt);
+        }
+
+        fn message(&mut self, turn: usize, item: &str, kind: ItemKind, text: String) {
+            self.push(AgentEvent::Item {
+                turn_id: format!("turn-{turn}"), item_id: item.into(), phase: ItemPhase::Completed,
+                kind, text, exit_code: None, outcome: None,
+            });
+        }
+
+        fn complete(&mut self, turn: usize) {
+            self.push(AgentEvent::TurnCompleted {
+                turn_id: format!("turn-{turn}"), outcome: hisyocode_core::agent::TurnOutcome::Completed,
+            });
+        }
+
+        fn open(&self) -> RootView {
+            let watcher = OwnedWatcher::start(self.home.path().to_owned(), None).unwrap();
+            let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
+            let mut root = RootView::with_sessions(list.sessions);
+            root.desktop_services = true;
+            root.refresh.revision = 1;
+            root.refresh.home = Some(self.home.path().to_owned());
+            root.refresh.owned_watcher = Some(watcher);
+            root.fill.prefs.transcript_detail = TranscriptDetail::Replies;
+            root
+        }
+    }
+
+    /// Opening the window runs background work; select the thread afterwards to see its first frames.
+    fn select_thread(view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext, height: f32) {
+        cx.simulate_resize(gpui::size(px(960.), px(height)));
+        view.update(cx, |root, cx| {
+            root.list.select(0);
+            cx.notify();
+        });
+    }
+
+    fn draw_frame(cx: &mut gpui::VisualTestContext) {
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+    }
+
+    /// Run background work one task at a time, drawing after each one.
+    fn each_frame(cx: &mut gpui::VisualTestContext, mut check: impl FnMut(&mut gpui::VisualTestContext)) {
+        let clock = cx.executor();
+        draw_frame(cx);
+        check(cx);
+        while clock.tick() {
+            draw_frame(cx);
+            check(cx);
+        }
+    }
+
+    fn wait_for_watcher(view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let before = view.read_with(cx, |root, _| root.refresh.detail_source_revision);
+        while view.read_with(cx, |root, _| root.refresh.detail_source_revision) == before {
+            assert!(Instant::now() < deadline, "the watcher did not report the appended events");
+            std::thread::sleep(Duration::from_millis(5));
+            view.update(cx, |root, cx| root.poll_owned_list(cx));
+        }
+    }
+
+    fn visible_rows(view: &gpui::Entity<RootView>, cx: &gpui::VisualTestContext)
+        -> Vec<(session_list::TranscriptRow, gpui::Bounds<gpui::Pixels>)>
+    {
+        view.read_with(cx, |root, _| {
+            let list = &root.detail_list;
+            let viewport = list.viewport_bounds();
+            root.detail_rows.iter().enumerate().filter_map(|(ix, row)| {
+                let bounds = list.bounds_for_item(ix + 1)?;
+                (bounds.top() < viewport.bottom() && bounds.bottom() > viewport.top()).then(|| (row.clone(), bounds))
+            }).collect()
+        })
+    }
+
+    #[gpui::test]
+    fn loaded_history_is_drawn_with_its_text_and_final_height(cx: &mut gpui::TestAppContext) {
+        use session_list::TranscriptRow;
+
+        let mut log = GrowingThread::new("h-prepared-history");
+        for turn in 0..40 {
+            log.start(turn, format!("{turn} 番目の質問です。\n二行に分けて、短い素の文とは別に扱わせます。"));
+            log.message(turn, "reply", ItemKind::AgentMessage,
+                format!("**{turn} 番目の返答**です。\n\n- 箇条書き\n- もう一つ\n\n折り返しの高さも確かめる長めの段落です。"));
+            log.complete(turn);
+        }
+        let root = log.open();
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        select_thread(&view, cx, 720.);
+        let mut heights = BTreeMap::new();
+        let mut shown = 0;
+        let mut check = |cx: &mut gpui::VisualTestContext| {
+            let rows = visible_rows(&view, cx);
+            view.read_with(cx, |root, _| {
+                assert!(root.transcript_entrances.is_empty(), "loaded history faded in like new messages");
+                let cache = root.markdown_cache.borrow();
+                for (row, bounds) in &rows {
+                    let &TranscriptRow::Item(turn, item) = row else { continue };
+                    shown += 1;
+                    let index = root.transcript_session().unwrap().turns[turn].index;
+                    assert!(cache.row_versions(&key, (index, item)).0.is_some(), "{row:?} was drawn without its text");
+                    let height = *heights.entry((turn, item)).or_insert(bounds.size.height);
+                    assert_eq!(height, bounds.size.height, "{row:?} changed height after it was drawn");
+                }
+            });
+        };
+        // Opening the thread, reading up into evicted turns, and coming back.
+        each_frame(cx, &mut check);
+        let position = cx.debug_bounds("detail").unwrap().center();
+        for delta in [500., 900., 1500., -1200., -4000.] {
+            cx.update(|window, cx| window.dispatch_scroll_wheel(gpui::ScrollWheelEvent {
+                position, delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))), ..Default::default()
+            }, cx));
+            each_frame(cx, &mut check);
+        }
+        assert!(shown > 100, "only {shown} rows were checked");
+    }
+
+    #[gpui::test]
+    fn stored_images_reserve_their_height_before_decoding(cx: &mut gpui::TestAppContext) {
+        use base64::Engine as _;
+        use hisyocode_core::conversation_image::{ConversationImage, ImageSource};
+
+        let mut log = GrowingThread::new("h-image-height");
+        let encoded = |width, height| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(width, height).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        };
+        image::RgbImage::new(1020, 700).save(log.home.path().join("wide.png")).unwrap();
+        log.start(0, "画像を出して".into());
+        log.push(AgentEvent::OutputImages {
+            turn_id: "turn-0".into(), item_id: "image".into(), tool: false,
+            images: vec![ConversationImage { label: "図".into(), source: ImageSource::Base64(encoded(1020, 200).into()) }],
+        });
+        log.message(0, "reply", ItemKind::AgentMessage,
+            format!("本文の画像です。\n\n![図]({})\n\n![消えた図](/missing/image.png)", log.home.path().join("wide.png").display()));
+        log.complete(0);
+        let root = log.open();
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        select_thread(&view, cx, 1400.);
+        let mut tops = None;
+        each_frame(cx, |cx| {
+            let Some(bounds) = cx.debug_bounds("assistant-message") else { return };
+            let image = cx.debug_bounds("transcript-image-thumbnail").unwrap();
+            assert_eq!(*tops.get_or_insert((bounds, image)), (bounds, image), "decoding an image moved the transcript");
+        });
+        assert!(tops.is_some());
+        assert!(cx.update(|_, cx| crate::transcript_image::test_decodes(cx)) >= 2);
+        drop(view);
     }
 
     #[gpui::test]
