@@ -1,0 +1,105 @@
+@media (prefers-reduced-motion: no-preference) {
+  :is(button, a.icon-button, .thread, .row, summary, .pick):not(:active) { transition: box-shadow var(--motion-fast) var(--easing), background-color var(--motion-fast) var(--easing), color var(--motion-fast) var(--easing); }
+  .round-button::before, .round-button .icon, .pill::before, .settings-switch input::after { transition: background-color var(--motion-fast) var(--easing), color var(--motion-fast) var(--easing); }
+  .chevron, .settings-switch input::before, .phone-limits summary .icon { transition: transform var(--motion-fast) var(--easing), rotate var(--motion-fast) var(--easing), background-color var(--motion-fast) var(--easing); }
+  .state, .state-dot { transition: color var(--motion-deliberate) var(--easing), background-color var(--motion-deliberate) var(--easing); }
+  .tab-underline { transition: translate var(--motion-base) var(--easing), width var(--motion-base) var(--easing); }
+  .thread[data-moved] { animation: row-moved var(--motion-deliberate) var(--easing); }
+  @keyframes row-moved { from { translate: 0 var(--row-shift); } }
+
+  /* Opening moves the next page over the list. Going back reverses it. */
+  @media (max-width: 899px) {
+    main > :is(#thread-list, #project-board, #conversation) {
+      transition: translate var(--motion-base) var(--easing), display var(--motion-base);
+      transition-behavior: allow-discrete;
+    }
+    main > #thread-list[hidden] { translate: -25% 0; }
+    main > :is(#project-board, #conversation) { z-index: var(--z-float); }
+    main > :is(#project-board, #conversation)[hidden] { translate: 100% 0; pointer-events: none; }
+    @starting-style {
+      body[data-navigated] main > #thread-list:not([hidden]) { translate: -25% 0; }
+      body[data-navigated] main > :is(#project-board, #conversation):not([hidden]) { translate: 100% 0; }
+    }
+  }
+
+  dialog:not(.image-dialog) {
+    opacity: 0;
+    scale: .98;
+    transition: display var(--motion-fast), overlay var(--motion-fast),
+      opacity var(--motion-fast) var(--easing-exit), translate var(--motion-fast) var(--easing-exit), scale var(--motion-fast) var(--easing-exit);
+    transition-behavior: allow-discrete;
+  }
+  dialog.sheet:not([data-dragging]) { translate: 0 100%; }
+  dialog#settings { translate: 100% 0; }
+  dialog:is(.sheet, #settings) { opacity: 1; scale: 1; }
+  dialog[open]:not(.image-dialog) { opacity: 1; scale: 1; transition-duration: var(--motion-base); transition-timing-function: var(--easing); }
+  dialog.sheet[open]:not([data-dragging]), dialog#settings[open] { translate: 0 0; }
+  dialog.sheet[data-dragging] { transition: none; }
+  dialog:not(.image-dialog)::backdrop {
+    opacity: 0;
+    transition: display var(--motion-fast), overlay var(--motion-fast), opacity var(--motion-fast) var(--easing-exit);
+    transition-behavior: allow-discrete;
+  }
+  dialog[open]:not(.image-dialog)::backdrop { opacity: 1; transition-duration: var(--motion-base); }
+  @starting-style {
+    dialog.confirm[open] { opacity: 0; scale: .98; }
+    dialog.sheet[open]:not([data-dragging]) { translate: 0 100%; }
+    dialog#settings[open] { translate: 100% 0; }
+    dialog[open]:not(.image-dialog)::backdrop { opacity: 0; }
+  }
+
+  .thread-group-shell, .thread-entry[data-enter], .approval-slot {
+    transition: grid-template-rows var(--motion-base) var(--easing), opacity var(--motion-base) var(--easing), display var(--motion-fast);
+    transition-behavior: allow-discrete;
+  }
+  :is(.thread-group-shell, .thread-entry, .approval-slot) > :is(.disclosure-content, .thread-entry-content) { overflow: clip; }
+  :is(.thread-group-shell, .approval-slot)[hidden] { grid-template-rows: 0fr; opacity: 0; transition-duration: var(--motion-fast); transition-timing-function: var(--easing-exit); }
+  @starting-style {
+    :is(.thread-group-shell:not([hidden]), .thread-entry[data-enter], .approval-slot:not([hidden])) { grid-template-rows: 0fr; opacity: 0; }
+  }
+  :is(.work, .work-entry, .diff-file)::details-content {
+    display: grid;
+    grid-template: 0fr / minmax(0, 1fr);
+    content-visibility: hidden;
+    opacity: 0;
+    overflow: clip;
+    transition: grid-template-rows var(--motion-fast) var(--easing-exit), opacity var(--motion-fast) var(--easing-exit), content-visibility var(--motion-fast);
+    transition-behavior: allow-discrete;
+  }
+  :is(.work, .work-entry, .diff-file)[open]::details-content { grid-template-rows: 1fr; content-visibility: visible; opacity: 1; transition-duration: var(--motion-base); transition-timing-function: var(--easing); }
+
+  .connection { transition: height var(--motion-pop) var(--easing), opacity var(--motion-pop) var(--easing), display var(--motion-pop); transition-behavior: allow-discrete; }
+  .connection[hidden] { height: 0; opacity: 0; }
+  #latest, .error { transition: opacity var(--motion-pop) var(--easing), translate var(--motion-pop) var(--easing), display var(--motion-pop); transition-behavior: allow-discrete; }
+  :is(#latest, .error)[hidden] { opacity: 0; translate: 0 var(--motion-shift); }
+  @starting-style {
+    .connection:not([hidden]) { height: 0; opacity: 0; }
+    :is(#latest, .error):not([hidden]) { opacity: 0; translate: 0 var(--motion-shift); }
+  }
+  .settings-page[data-enter] { animation: fade-in var(--motion-fast) var(--easing); }
+  .turn[data-enter] { animation: content-in var(--motion-base) var(--easing); }
+  .message[data-open] > .message-actions, .image-stage[data-state=ready] .image-full { animation: fade-in var(--motion-pop) var(--easing); }
+  @keyframes fade-in { from { opacity: 0; } }
+  @keyframes content-in { from { opacity: 0; translate: 0 var(--motion-shift); } }
+
+  /* Endless motion runs only for what is on screen, and stops under an open dialog. */
+  html:not([data-background]) :is(body:not(:has(dialog[open])), dialog[open])
+    .shimmer[data-in-view]:not(.work:not([open]) .work-content *) {
+    color: transparent;
+    background: linear-gradient(105deg, var(--fg-secondary) 34%, var(--fg-primary) 50%, var(--fg-secondary) 66%) 100% 0 / 240% 100%;
+    background-clip: text;
+    animation: text-shimmer var(--motion-shimmer) var(--easing) infinite;
+  }
+  html:not([data-background]) :is(.startup-progress .spinner, dialog[open] .spinner[data-in-view]) { animation: spin var(--motion-pulse) linear infinite; }
+  html:not([data-background]) body:not(:has(dialog[open])) :is(.state[data-status=running][data-in-view] .state-dot,
+    .thread-trailing.elapsed[data-in-view]::before, .activity[data-in-view] .activity-mark::before) {
+    animation: pulse var(--motion-pulse) var(--easing) infinite alternate;
+  }
+  @keyframes text-shimmer { to { background-position: -140% 0; } }
+  @keyframes spin { to { rotate: 1turn; } }
+  @keyframes pulse { from { opacity: .4; } }
+}
+@media (forced-colors: active) {
+  .shimmer { background: none !important; color: CanvasText !important; animation: none !important; }
+  .spinner { forced-color-adjust: none; border-color: Canvas; border-top-color: CanvasText; }
+}

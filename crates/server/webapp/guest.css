@@ -10,15 +10,39 @@ body.guest {
   max-width: var(--chat-w);
   margin-inline: auto;
   padding: var(--sp-5);
+  overflow: visible;
+}
+.guest :is(#connection, li) {
+  color: var(--fg-secondary);
+}
+.guest #connection {
+  margin-block: var(--sp-1) var(--sp-5);
+}
+.guest #sent {
+  margin-block-start: var(--sp-6);
+}
+.guest ul {
+  margin: var(--sp-2) 0 0;
+  padding-inline-start: var(--sp-5);
 }
 .guest .transcript {
   display: grid;
   padding: 0;
   gap: var(--sp-3);
   overflow: visible;
+  box-shadow: none;
 }
 .guest .message {
   overflow-wrap: anywhere;
+}
+.guest .message.user {
+  display: block;
+  width: fit-content;
+  max-width: 88%;
+  margin: 0 0 0 auto;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-xl) var(--r-xl) var(--r-sm) var(--r-xl);
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-canvas));
 }
 .guest form:not([hidden]) {
   display: grid;

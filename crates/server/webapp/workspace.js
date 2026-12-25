@@ -1,11 +1,12 @@
 import { copyText } from "./markdown.js";
+import { scrollX, syncScroll } from "./scroll.js";
 
 const keys = [
   ["Tab", "\t"], ["Esc", "\x1b"], ["Ctrl+C", "\x03"], ["Ctrl+D", "\x04"],
   ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["←", "\x1b[D"], ["→", "\x1b[C"],
 ];
 
-export function installWorkspace({ rpc, element, button, icon, state, handleError, startFromPull, insertReview }) {
+export function installWorkspace({ rpc, element, button, chevron, icon, iconButton, state, handleError, errorMessage, startFromPull, insertReview }) {
   const $ = id => document.getElementById(id);
   const dialog = $("workspace");
   const body = $("workspace-body");
@@ -34,12 +35,15 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
   function fail(error) {
     if (!dialog.open) return;
     if (error?.message === "接続が解除されました") handleError(error);
-    $("workspace-error").textContent = error?.message || String(error);
-    $("workspace-error").hidden = false;
+    errorMessage(error instanceof Error ? error : new Error(String(error)), "workspace-error");
   }
 
   function clearFailure() {
-    $("workspace-error").hidden = true;
+    errorMessage(null, "workspace-error");
+  }
+
+  function loading() {
+    return element("p", "読み込み中", "loading muted shimmer");
   }
 
   function drawTabs() {
@@ -57,9 +61,8 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     drawTabs();
     clearFailure();
     $("workspace-title").textContent = modes.find(([id]) => id === next)[1];
-    $("workspace-actions").replaceChildren();
-    $("workspace-review-controls").replaceChildren();
-    body.replaceChildren(element("p", "読み込み中", "muted"));
+    for (const id of ["workspace-back", "workspace-actions", "workspace-review-controls"]) $(id).replaceChildren();
+    body.replaceChildren(loading());
     try {
       if (next === "files") await (opened ? showFile(opened) : listFiles(directory));
       else if (next === "terminal") await openTerminal();
@@ -75,6 +78,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     directory = result.path === "." ? "" : result.path;
     opened = null;
     $("workspace-title").textContent = directory ? directory.split("/").at(-1) : "ファイル";
+    $("workspace-back").replaceChildren();
     $("workspace-actions").replaceChildren();
     const rows = [];
     if (directory) {
@@ -85,7 +89,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
       rows.push(entryRow(entry.name, entry.directory, () => (entry.directory
         ? listFiles(entry.path) : showFile(entry.path)).catch(fail)));
     }
-    const list = element("div", null, "workspace-list");
+    const list = element("div", null, "rows");
     list.append(...rows);
     body.replaceChildren(list);
     clearFailure();
@@ -102,7 +106,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
   }
 
   function entryRow(name, folder, action) {
-    const row = button(null, action, "workspace-row");
+    const row = button(null, action, "row");
     row.append(icon(folder ? "folder" : "file"), element("span", name));
     if (folder) row.append(icon("chevron-right"));
     return row;
@@ -113,11 +117,11 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     if (mode !== "files" || !dialog.open) return;
     opened = path;
     $("workspace-title").textContent = file.name;
-    const back = button("戻る", () => {
+    $("workspace-back").replaceChildren(iconButton("arrow-left", "戻る", () => {
       opened = null;
       listFiles(directory).catch(fail);
-    });
-    const actions = [back];
+    }));
+    $("workspace-actions").replaceChildren();
     if (file.kind === "image") {
       const bytes = Uint8Array.from(atob(file.data), char => char.charCodeAt(0));
       const image = element("img", null, "workspace-image");
@@ -126,30 +130,27 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
       image.addEventListener("load", () => URL.revokeObjectURL(image.src), { once: true });
       body.replaceChildren(image);
     } else {
-      const pre = element("pre", file.text, "workspace-text");
-      pre.tabIndex = 0;
-      body.replaceChildren(pre);
-      actions.push(copyButton(() => file.text));
+      const pre = element("pre", null, "workspace-text");
+      pre.append(element("code", file.text));
+      body.replaceChildren(scrollX(pre, file.name));
+      $("workspace-actions").append(copyButton(() => file.text));
     }
-    $("workspace-actions").replaceChildren(...actions);
     clearFailure();
   }
 
   function copyButton(text) {
-    const control = button("コピー", async () => {
-      try {
-        control.textContent = await copyText(text()) ? "コピーしました" : "コピーできませんでした";
-      } catch {
-        control.textContent = "コピーできませんでした";
-      }
+    const control = iconButton("copy", "コピー", async () => {
+      let copied = false;
+      try { copied = await copyText(text()); } catch { /* Reported below. */ }
+      if (!copied) return fail(new Error("コピーできませんでした"));
+      control.replaceChildren(icon("check"), element("span", "コピーしました", "sr-only"));
+      setTimeout(() => control.replaceChildren(icon("copy")), 1500);
     });
     return control;
   }
 
   async function openTerminal(restart = false) {
     const output = element("pre", null, "terminal-output");
-    output.tabIndex = 0;
-    output.setAttribute("aria-label", "ターミナルの出力");
     const input = element("input", null, "terminal-input");
     input.setAttribute("aria-label", "コマンド");
     input.autocapitalize = "off";
@@ -157,7 +158,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     input.spellcheck = false;
     const send = (data, now = true) => poll(now ? { input: data } : {});
     const line = element("form", null, "terminal-line");
-    line.append(input, button("送信", () => line.requestSubmit(), "primary"));
+    line.append(input, iconButton("arrow-up", "送信", () => line.requestSubmit(), "round-button"));
     line.addEventListener("submit", event => {
       event.preventDefault();
       const text = input.value;
@@ -178,9 +179,9 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     }
     $("workspace-actions").replaceChildren(
       copyButton(() => window.getSelection()?.toString() || output.textContent),
-      button("開き直す", () => { stopTerminal(); openTerminal(true).catch(fail); }),
+      iconButton("refresh-cw", "開き直す", () => { stopTerminal(); openTerminal(true).catch(fail); }),
     );
-    body.replaceChildren(output, line, bar);
+    body.replaceChildren(scrollX(output, "ターミナルの出力"), line, bar);
     terminal = { output, version: null, timer: 0, busy: false, restart };
     const current = terminal;
     const cell = element("span", "M", "terminal-cell");
@@ -209,6 +210,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
         if (result.text != null) {
           const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 32;
           output.textContent = result.text;
+          syncScroll(output);
           if (follow) output.scrollTop = output.scrollHeight;
         }
         current.version = result.version;
@@ -229,12 +231,12 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
   function fileReview(file, query) {
     const details = element("details", null, "diff-file");
     const heading = element("summary");
-    const counts = element("span", null, "muted");
+    const counts = element("span", null, "diff-counts");
     if (file.added != null && file.removed != null) {
       counts.append(element("span", "+" + file.added, "added"), " ", element("span", "−" + file.removed, "removed"));
     }
     if (file.untracked) counts.append("新規");
-    heading.append(icon("chevron-right"), pathSpan(file.path), counts);
+    heading.append(icon("file-diff"), pathSpan(file.path), counts, chevron());
     details.append(heading);
     const content = element("div", null, "review-file");
     details.append(content);
@@ -244,20 +246,18 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
       dialog.close();
       insertReview(route, `${query.repository} / ${file.path}${location}${excerpt}\n\n`);
     };
-    let loading = false;
+    let reading = false;
     let loaded = false;
     details.addEventListener("toggle", async () => {
-      if (!details.open || loading || loaded) return;
-      loading = true;
-      content.textContent = "読み込み中";
+      if (!details.open || reading || loaded) return;
+      reading = true;
+      content.replaceChildren(loading());
       try {
-        const patch = await rpc("phone.gitFile", { ...query, fileId: file.id });
+        const result = await rpc("phone.gitFile", { ...query, fileId: file.id });
         if (!details.isConnected) return;
-        const rows = element("div", null, "review-patch");
-        rows.tabIndex = 0;
-        rows.setAttribute("aria-label", "変更前・変更後の行番号と差分");
-        for (const message of patch.summary) rows.append(element("div", message, "review-hunk"));
-        for (const hunk of patch.hunks) {
+        const rows = element("div", null, "review-lines");
+        for (const message of result.summary) rows.append(element("div", message, "review-hunk"));
+        for (const hunk of result.hunks) {
           rows.append(element("div", hunk.header, "review-hunk"));
           for (const line of hunk.lines) {
             const change = line.mark === "+" ? "added" : line.mark === "-" ? "removed" : "";
@@ -267,9 +267,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
             if (change) row.classList.add(change);
             row.append(element("span", line.old ?? ""), element("span", line.new ?? ""));
             if (state.detail?.canSend) {
-              const control = button("引用", () => quote(line), "quiet");
-              control.setAttribute("aria-label", `変更前 ${line.old ?? "なし"}、変更後 ${line.new ?? "なし"} の行を引用`);
-              row.append(control);
+              row.append(iconButton("quote", `変更前 ${line.old ?? "なし"}、変更後 ${line.new ?? "なし"} の行を引用`, () => quote(line)));
             } else {
               row.append(element("span"));
             }
@@ -278,7 +276,9 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
           }
         }
         if (!rows.childElementCount) rows.append(element("p", "表示できる行差分がありません", "muted"));
-        content.replaceChildren(rows);
+        const patch = element("div", null, "review-patch");
+        patch.append(rows);
+        content.replaceChildren(scrollX(patch, "変更前・変更後の行番号と差分"));
         if (state.detail?.canSend) content.prepend(button("ファイルを引用", () => quote(), "quiet"));
         loaded = true;
       } catch (error) {
@@ -287,7 +287,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
           content.textContent = error.message;
         }
       } finally {
-        loading = false;
+        reading = false;
       }
     });
     return details;
@@ -298,7 +298,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     const base = place;
     const current = () => request === reviewRequest && mode === "git" && dialog.open && base === place;
     const requestedScope = scope;
-    body.replaceChildren(element("p", "読み込み中", "muted"));
+    body.replaceChildren(loading());
     clearFailure();
     let status;
     try {
@@ -330,12 +330,14 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
       select.setAttribute("aria-label", label);
       select.append(...options.map(([value, text]) => new Option(text, value, false, value === selected)));
       select.addEventListener("change", () => { selectValue(select.value); update(); });
-      controls.append(select);
+      const control = element("span", null, "select-control");
+      control.append(select, icon("chevron-down"));
+      controls.append(control);
     }
-    controls.append(button("更新", update));
+    $("workspace-actions").replaceChildren(iconButton("refresh-cw", "更新", update));
     const sections = [];
     if (status.branch) sections.push(element("h3", status.branch));
-    const files = element("div", null, "workspace-list");
+    const files = element("div", null, "diff-list");
     for (const file of status.files) files.append(fileReview(file, query));
     if (!status.files.length) files.append(element("p", "変更はありません", "muted"));
     sections.push(files);
@@ -345,7 +347,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
       message.rows = 2;
       message.placeholder = "コミットメッセージ";
       message.setAttribute("aria-label", "コミットメッセージ");
-      const actions = element("div", null, "settings-confirm-actions");
+      const actions = element("div", null, "form-actions");
       let committing = false;
       const commit = push => async event => {
         event?.preventDefault?.();
@@ -377,7 +379,8 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
       if (!pullSection.isConnected) return;
       if (pulls.current) {
         const pr = pulls.current;
-        const link = element("a", `#${pr.number} ${pr.title}`, "workspace-row");
+        const link = element("a", null, "row");
+        link.append(element("span", `#${pr.number} ${pr.title}`));
         if (/^https?:\/\//i.test(pr.url)) {
           link.href = pr.url;
           link.target = "_blank";
@@ -393,12 +396,12 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
         }
       }
       if (pulls.prs.length) {
-        const list = element("div", null, "workspace-list");
+        const list = element("div", null, "rows");
         for (const pr of pulls.prs) {
           const row = button(null, () => {
             dialog.close();
             startFromPull(base, query.repository, pr);
-          }, "workspace-row");
+          }, "row");
           row.append(element("span", `#${pr.number} ${pr.title}`), icon("chevron-right"));
           list.append(row);
         }
@@ -442,7 +445,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     drawTabs();
     dialog.showModal();
     $("workspace-title").textContent = path.split("/").at(-1);
-    body.replaceChildren(element("p", "読み込み中", "muted"));
+    body.replaceChildren(loading());
     showFile(path).catch(error => {
       opened = null;
       fail(error);
@@ -455,6 +458,5 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     reviewRequest += 1;
     $("workspace-review-controls").replaceChildren();
   });
-  $("open-workspace").addEventListener("click", () => open());
   return { open, openFile };
 }

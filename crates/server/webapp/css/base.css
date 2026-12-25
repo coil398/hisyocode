@@ -1,0 +1,200 @@
+:root {
+  color-scheme: light dark;
+  font-family: var(--body);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  --text-scale: 1;
+  --nav-height: 48px;
+  --list-width: var(--settings-w);
+  --gutter: var(--sp-4);
+  --dock-inset: max(var(--sp-2), env(safe-area-inset-bottom));
+  --nav-surface: var(--bg-canvas);
+  /* A filled area marks where to type or tap. Its text and icon carry the 3:1 contrast. */
+  --field: var(--bg-elevated);
+  --press: color-mix(in srgb, var(--fg-primary) 10%, transparent);
+  --scrim: light-dark(color-mix(in srgb, var(--fg-primary) 32%, transparent), color-mix(in srgb, var(--log) 64%, transparent));
+  --icon-meta: 14px;
+  --icon-button: 18px;
+  --icon-mark: 20px;
+  --phone-input-text: 16px;
+  --pill: 999px;
+}
+:root[data-theme=dark] { color-scheme: dark; }
+:root[data-theme=light] { color-scheme: light; }
+:root[data-text-size=small] { --text-scale: .9; }
+:root[data-text-size=large] { --text-scale: 1.2; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
+html { overflow: hidden; background: var(--bg-canvas); -webkit-text-size-adjust: 100%; }
+body {
+  position: fixed;
+  inset: var(--viewport-top, 0px) 0 auto;
+  margin: 0;
+  height: 100vh;
+  height: var(--viewport-height, 100dvh);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  display: flex;
+  flex-direction: column;
+  background: var(--nav-surface);
+  color: var(--fg-primary);
+}
+body:has(#thread-list:not([hidden])) { --nav-surface: var(--bg-rail); }
+body[data-keyboard] { --dock-inset: var(--sp-2); }
+h1, h2, h3, h4, h5, h6, p { margin: 0; }
+h1, h2 { font-size: var(--text-lg); font-weight: 600; }
+a { color: var(--fg-primary); }
+pre, code { font: var(--text-xs)/1.6 var(--mono); }
+pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+summary { list-style: none; cursor: pointer; }
+summary::-webkit-details-marker { display: none; }
+
+button, input, textarea, select { font: inherit; color: inherit; }
+button, a, summary, label { touch-action: manipulation; }
+button, a.icon-button {
+  min-height: var(--touch-target);
+  min-width: var(--touch-target);
+  padding: 0 var(--sp-4);
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--field);
+  font-weight: 500;
+  cursor: pointer;
+}
+button:disabled { color: var(--fg-muted); cursor: default; }
+button.primary { color: var(--on-accent); background: var(--accent); }
+button.primary:disabled { color: var(--fg-muted); background: var(--field); }
+button.quiet, .icon-button, a.icon-button { background: none; color: var(--fg-secondary); }
+button.quiet { padding-inline: var(--sp-2-5); }
+.icon-button, a.icon-button { display: inline-grid; place-items: center; flex: none; padding: 0; }
+.icon { display: block; width: var(--icon-button); height: var(--icon-button); flex: none; }
+.icon-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+.chevron.icon, .row > .icon:last-child:not(:first-child) { width: var(--icon-meta); height: var(--icon-meta); }
+
+/* A round button shows a 32px disc inside the full tap area. */
+.round-button { position: relative; }
+.round-button::before {
+  content: "";
+  position: absolute;
+  inset: calc(50% - var(--control-h) / 2);
+  border-radius: var(--pill);
+  background: var(--accent);
+}
+.round-button .icon { position: relative; color: var(--on-accent); }
+.round-button:disabled::before { background: var(--field); }
+.round-button:disabled .icon { color: var(--fg-muted); }
+
+input, textarea, select {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--touch-target);
+  padding: var(--sp-2) var(--sp-3);
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--field);
+  font-size: max(var(--phone-input-text), var(--text-base));
+}
+input[type=search] { appearance: none; }
+::placeholder { color: var(--fg-muted); opacity: 1; }
+:is(input, textarea, select):focus { outline: 1px solid var(--ring); outline-offset: -1px; }
+:focus-visible { outline: 1px solid var(--ring); outline-offset: -1px; }
+:root:not([data-keyboard-nav]) :is(button, a, summary, .scroll-x-view):focus-visible,
+:is(#title, #settings-title):focus { outline: none; }
+
+/* The pressed layer sits over any surface, so every control answers a touch the same way. */
+@media (hover: hover) {
+  :is(button:not(:disabled), a.icon-button, .thread, summary, .pick):hover { box-shadow: inset 0 0 0 100vmax color-mix(in srgb, var(--fg-primary) 5%, transparent); }
+}
+:is(button:not(:disabled), a.icon-button, .thread, a.row, summary, .pick):active { box-shadow: inset 0 0 0 100vmax var(--press); }
+.round-button:is(:hover, :active):not(:disabled) { box-shadow: none; }
+.round-button:active:not(:disabled)::before { background: color-mix(in srgb, var(--bg-canvas) 20%, var(--accent)); }
+
+.muted { color: var(--fg-secondary); }
+.shimmer { color: var(--fg-secondary); }
+.status-error, .deny { color: var(--danger); }
+.added { color: var(--success); }
+.removed { color: var(--danger); }
+.sr-only, .clipboard-buffer { position: fixed; width: 1px; height: 1px; min-height: 0; padding: 0; inset: 0 auto auto 0; opacity: 0; pointer-events: none; }
+.loading { padding: var(--sp-3); }
+
+.topbar {
+  position: relative;
+  z-index: var(--z-popover);
+  display: flex;
+  align-items: center;
+  flex: none;
+  min-height: var(--nav-height);
+  padding-inline: var(--sp-1);
+  background: var(--nav-surface);
+}
+.heading { flex: 1; min-width: 0; padding-inline-start: var(--sp-3); }
+#back:not([hidden]) ~ .heading { padding-inline-start: 0; }
+.heading h1, #context { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.heading h1 { font-size: var(--text-base); line-height: 1.35; }
+.heading-meta { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; color: var(--fg-secondary); font-size: var(--text-xs); }
+.heading-meta .state { font-size: inherit; }
+.logo { margin-inline: var(--sp-3) 0; border-radius: var(--r-md); }
+
+main { position: relative; flex: 1; min-height: 0; overflow: clip; }
+main > :is(#pair, #thread-list, #project-board, #conversation) { position: absolute; inset: 0; }
+
+.startup-progress {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  color: var(--fg-secondary);
+  pointer-events: none;
+}
+.spinner {
+  width: var(--icon-button);
+  height: var(--icon-button);
+  flex: none;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--fg-primary);
+  border-radius: var(--pill);
+}
+
+/* The connection strip takes its own line, so it never covers the page. */
+.connection {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  flex: none;
+  height: calc(var(--sp-6) * var(--text-scale));
+  overflow: clip;
+  background: var(--nav-surface);
+  color: var(--fg-secondary);
+  font-size: var(--text-xs);
+  --state-dot: var(--info);
+}
+.connection[data-kind=lost] { --state-dot: var(--warn); color: var(--fg-primary); }
+.connection[data-kind=restored] { --state-dot: var(--success); }
+body:has(#startup-progress:not([hidden])) #connection { display: none; }
+
+.error {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+  width: min(calc(100% - var(--gutter) * 2), var(--list-width));
+  min-height: var(--touch-target);
+  margin: var(--sp-1) auto var(--sp-2);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--danger) 14%, var(--card));
+  overflow-wrap: anywhere;
+}
+.error > .icon { color: var(--danger); }
+.error > span { flex: 1; min-width: 0; }
+.dialog-body .error { width: 100%; margin: 0 0 var(--sp-2); }
+
+#pair { display: grid; align-items: start; overflow-y: auto; padding: var(--sp-12) var(--gutter) var(--sp-6); }
+#error:not([hidden]) + main #pair { padding-block-start: var(--sp-4); }
+#pair-form { width: min(100%, var(--sheet-w)); margin-inline: auto; padding: var(--sp-5); border-radius: var(--r-xl); background: var(--card); }
+#pair-form h2 { font-size: var(--text-title); margin-block-end: var(--sp-2); }
+#pair-form label { color: var(--fg-secondary); }
+#pair-form button { margin-block-start: var(--sp-2); }

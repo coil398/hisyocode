@@ -4,6 +4,8 @@ function node(tag, text) {
   return result;
 }
 
+import { scrollX } from "./scroll.js";
+
 const filePath = /^[\w@.\-/\\]*[\w@.\-]\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|#L\d+)?$/;
 
 const codePath = text => filePath.test(text) && /[/\\]|:\d+$|#L\d+$/.test(text);
@@ -17,7 +19,7 @@ function fileLink(label, target, openFile) {
 }
 
 function inline(parent, text, openFile) {
-  const pattern = /!\[\]\(\/phone\/image\/([0-9a-f]{64})\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\[([^\]\n]+)\]\(((?![a-z][a-z0-9+.-]*:)[^\s)]+)\)/g;
+  const pattern = /!\[\]\(\/phone\/image\/([0-9a-f]{64})\)|\x60([^\x60\n]+)\x60|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\[([^\]\n]+)\]\(((?![a-z][a-z0-9+.-]*:)[^\s)]+)\)/g;
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
     parent.append(text.slice(offset, match.index));
@@ -88,6 +90,11 @@ function codeBlock(text, language, icon) {
   copy.addEventListener("click", async () => {
     const report = success => {
       copyLabel.textContent = status.textContent = success ? "コピーしました" : "コピーできませんでした";
+      copy.firstElementChild.replaceWith(icon(success ? "check" : "circle-alert"));
+      setTimeout(() => {
+        copyLabel.textContent = "コピー";
+        copy.firstElementChild.replaceWith(icon("copy"));
+      }, 1500);
     };
     try {
       report(await copyText(text));
@@ -97,19 +104,53 @@ function codeBlock(text, language, icon) {
   });
   bar.append(node("span", language), copy, status);
   const pre = node("pre");
-  pre.tabIndex = 0;
   pre.append(node("code", text));
-  block.append(bar, pre);
+  block.append(bar, scrollX(pre, language ? `${language} のコード` : "コード"));
   return block;
 }
 
-const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const fence = /^ {0,3}(\x60{3,}|~{3,})(.*)$/;
 const heading = /^ {0,3}(#{1,6})\s+(.+)/;
 const listItem = /^( *)([-+*]|\d+[.)])\s+(.*)$/;
 const ordered = marker => /^\d/.test(marker);
 const cells = line => line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/)
   .map(cell => cell.trim().replaceAll("\\|", "|"));
 const tableRule = line => line?.includes("|") && cells(line).every(cell => /^:?-{3,}:?$/.test(cell));
+const cellAlign = rule => rule.endsWith(":") ? (rule.startsWith(":") ? "center" : "end") : "";
+const numeric = /^[-+−]?[$¥€]?\d[\d,.]*\s*[%kMGTB]?$/;
+
+function readTable(lines, start, openFile) {
+  const headers = cells(lines[start]);
+  const aligns = cells(lines[start + 1]).map(cellAlign);
+  const data = [];
+  let i = start + 2;
+  while (lines[i]?.trim() && lines[i].includes("|")) data.push(cells(lines[i++]));
+  // Columns of numbers line up on the right unless the author chose otherwise.
+  headers.forEach((_, col) => {
+    if (!aligns[col] && data.length && data.every(row => numeric.test(row[col] || ""))) aligns[col] = "end";
+  });
+  const table = node("table");
+  const fill = (cell, text, col) => {
+    if (aligns[col]) cell.dataset.align = aligns[col];
+    inline(cell, text, openFile);
+    return cell;
+  };
+  const head = table.createTHead().insertRow();
+  headers.forEach((label, col) => {
+    const th = fill(node("th"), label, col);
+    th.scope = "col";
+    head.append(th);
+  });
+  const rows = table.createTBody();
+  for (const values of data) {
+    const row = rows.insertRow();
+    headers.forEach((_, col) => fill(row.insertCell(), values[col] || "", col));
+  }
+  const view = node("div");
+  view.className = "table-scroll";
+  view.append(table);
+  return [scrollX(view, headers.join("、")), i];
+}
 
 function readList(lines, start, openFile) {
   const [, indent, marker] = lines[start].match(listItem);
@@ -165,29 +206,9 @@ export function markdownMessage(text, icon, openFile) {
       body.append(label);
       i += 1;
     } else if (isTable(i)) {
-      const headers = cells(line);
-      const wrapper = node("div");
-      wrapper.className = "table-scroll";
-      wrapper.tabIndex = 0;
-      wrapper.setAttribute("role", "region");
-      wrapper.setAttribute("aria-label", headers.join("、"));
-      const table = node("table");
-      const head = table.createTHead().insertRow();
-      for (const label of headers) {
-        const th = node("th");
-        th.scope = "col";
-        inline(th, label, openFile);
-        head.append(th);
-      }
-      const rows = table.createTBody();
-      i += 2;
-      while (lines[i]?.trim() && lines[i].includes("|")) {
-        const row = rows.insertRow();
-        const data = cells(lines[i++]);
-        headers.forEach((_, col) => inline(row.insertCell(), data[col] || ""));
-      }
-      wrapper.append(table);
-      body.append(wrapper);
+      const [table, end] = readTable(lines, i, openFile);
+      body.append(table);
+      i = end;
     } else if (listItem.test(line)) {
       const [list, end] = readList(lines, i, openFile);
       body.append(list);

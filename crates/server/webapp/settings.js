@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 
-export function installSettings({ rpc, element, button, icon, error, canPush, loadPush, togglePush, disconnect, activeProject }) {
+export function installSettings({ rpc, element, button, icon, setText, error, connected, canPush, loadPush, togglePush, disconnect, activeProject }) {
   const dialog = $("settings");
   const content = $("settings-content");
   const query = $("settings-search");
@@ -135,8 +135,20 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
     }
   }
 
-  function rowElement(row) {
+  // A row keeps its controls when only its value changed, so a switch finishes its animation.
+  function rowElement(row, drawn) {
+    const { value, ...fixed } = row;
+    const reusable = ["toggle", "value"].includes(row.kind);
+    const source = JSON.stringify(reusable ? fixed : row);
+    const existing = reusable && drawn.get(row.id);
+    if (existing && existing.dataset.source === source) {
+      const input = document.getElementById("setting-" + row.id);
+      if (row.kind === "toggle") input.checked = value;
+      if (row.kind === "value") setText(input, value);
+      return existing;
+    }
     const box = element("div", null, "settings-row");
+    box.dataset.source = source;
     box.dataset.setting = row.id;
     const id = "setting-" + row.id;
     const title = element("label", row.name);
@@ -172,12 +184,12 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       input = element("input");
       input.type = "checkbox";
       input.setAttribute("role", "switch");
-      input.checked = row.value;
+      input.checked = value;
       input.addEventListener("change", () => save(row, input.checked));
     } else if (row.kind === "action") {
       input = button(row.action || "戻す", () => save(row, null));
     } else if (row.kind === "value") {
-      input = element("output", row.value);
+      input = element("output", value);
     } else {
       const form = element("form");
       input = element(row.kind === "textarea" ? "textarea" : "input");
@@ -189,7 +201,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
         input.max = 100;
         input.required = true;
       }
-      const submit = element("button", "保存");
+      const submit = element("button", "保存", "primary");
       submit.type = "submit";
       submit.disabled = true;
       input.addEventListener("input", () => {
@@ -213,8 +225,9 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
         hit.append(input);
         box.append(hit);
       } else if (row.kind === "select") {
-        const control = element("span", null, "select-control");
-        control.append(input, icon("chevron-down"));
+        // The row label names the select. A label here would add the chosen value to that name.
+        const control = element("span", null, "pick");
+        control.append(element("span", input.selectedOptions[0]?.text, "pick-value"), icon("chevron-down"), input);
         box.append(control);
       } else box.append(input);
     }
@@ -273,6 +286,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
     const search = query.value.trim().toLowerCase();
     const category = categories.find(row => row.id === page);
     const matchProject = page === "project" || page === "general";
+    const drawn = new Map(Array.from(content.querySelectorAll(".settings-row"), row => [row.dataset.setting, row]));
     const labels = JSON.stringify(categories.map(({ id, name }) => [id, name]));
     const data = JSON.stringify([labels, category, search,
       search && categories, page, matchProject && [project, snapshot?.projects]]);
@@ -293,11 +307,11 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
     }
     positionUnderline();
     if (search) {
-      const results = element("div", null, "settings-results");
+      const results = element("div", null, "settings-results rows");
       for (const category of categories) for (const group of category.groups) for (const row of group.rows) {
         if (![row.name, row.description, group.name, category.name].some(text => text?.toLowerCase().includes(search))) continue;
-        const result = button(null, () => selectPage(category.id, row.id), "quiet");
-        result.append(element("span", row.name), element("span", category.name, "settings-description"), icon("chevron-right"));
+        const result = button(null, () => selectPage(category.id, row.id), "row");
+        result.append(element("span", row.name), element("span", category.name, "row-value"), icon("chevron-right"));
         results.append(result);
       }
       content.replaceChildren(results);
@@ -308,7 +322,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
         const loading = element("p", null, "settings-loading");
         const spinner = element("span", null, "spinner");
         spinner.setAttribute("aria-hidden", "true");
-        loading.append(spinner, element("span", "設定を読み込み中", "shimmer"));
+        loading.append(spinner, element("span", "設定を読み込み中"));
         loading.setAttribute("role", "status");
         view.append(loading);
       }
@@ -317,10 +331,11 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       }
       if (category) {
         for (const group of category.groups) {
+          if (!group.rows.length) continue;
           const section = element("section", null, "settings-group");
           if (group.name) section.append(element("h3", group.name));
-          const rows = element("div", null, "settings-rows");
-          rows.append(...group.rows.map(rowElement));
+          const rows = element("div", null, "settings-rows rows");
+          rows.append(...group.rows.map(row => rowElement(row, drawn)));
           section.append(rows);
           view.append(section);
         }
@@ -370,7 +385,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
   }
 
   function sync() {
-    if (history.state?.settings && $("open-settings").hidden === false) {
+    if (history.state?.settings && connected()) {
       if (dialog.open) return;
       session += 1;
       const current = session;

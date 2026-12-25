@@ -1,0 +1,66 @@
+.composer-dock { flex: none; padding: var(--sp-1) var(--sp-3) var(--dock-inset); }
+.composer {
+  display: grid;
+  grid-template: "photo prompt prompt model send" auto / auto auto minmax(0, 1fr) auto auto;
+  align-items: end;
+  border-radius: 24px;
+  background: var(--field);
+}
+.composer:focus-within { box-shadow: inset 0 0 0 1px var(--line-strong); }
+.composer:is([data-open], .has-draft), #model-composer {
+  grid-template: "prompt prompt prompt prompt prompt" auto "photo permission . model send" auto / auto auto minmax(0, 1fr) auto auto;
+  border-radius: var(--r-xl);
+}
+.photo-button { grid-area: photo; }
+.prompt-editor {
+  grid-area: prompt;
+  position: relative;
+  min-height: var(--touch-target);
+  max-height: calc(var(--viewport-height, 100dvh) * .4);
+  overflow-y: auto;
+  padding: var(--sp-2-5) var(--sp-half);
+  font-size: max(var(--phone-input-text), var(--text-base));
+  line-height: 24px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.photo-button[hidden] ~ .prompt-editor, .composer:is([data-open], .has-draft) .prompt-editor, #initial-prompt { padding: var(--sp-3) var(--sp-4) var(--sp-1); }
+.composer:not([data-open], .has-draft) > .photo-button[hidden] ~ #prompt { padding-block: var(--sp-2-5); }
+#initial-prompt { min-height: calc(3 * 24px + var(--sp-4)); }
+.prompt-editor:focus { outline: none; }
+.prompt-editor[data-empty]::before {
+  content: attr(aria-placeholder);
+  content: attr(aria-placeholder) / "";
+  position: absolute;
+  color: var(--fg-muted);
+  pointer-events: none;
+}
+.composer-pick {
+  grid-area: permission;
+  gap: var(--sp-1);
+  min-width: 0;
+  min-height: var(--touch-target);
+  padding-inline: var(--sp-2);
+  border-radius: var(--r-md);
+  color: var(--fg-secondary);
+  font-size: var(--text-xs);
+}
+.composer-pick > .icon:first-child { width: 16px; height: 16px; }
+.composer:not([data-open], .has-draft) > .composer-pick { display: none; }
+.model-control { grid-area: model; display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-1-5); min-width: var(--touch-target); max-width: 44vw; font-size: var(--text-xs); }
+.model-control.quiet { padding-inline: var(--sp-2); font-weight: 400; }
+.model-control span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-control .icon { width: 16px; height: 16px; }
+.model-control .icon:last-child { width: var(--sp-3); height: var(--sp-3); }
+.composer:not([data-open], .has-draft) .model-control > :not(:first-child) { display: none; }
+.photo-count { position: absolute; font-size: var(--text-micro); font-weight: 600; }
+.photo-count:empty { display: none; }
+.photo-button { position: relative; }
+.photo-button .photo-count { inset: 4px 2px auto auto; min-width: 16px; border-radius: var(--pill); background: var(--accent); color: var(--on-accent); line-height: 16px; }
+.composer > .round-button { grid-area: send; }
+:is(#send, #model-submit):disabled::before, .composer:not(.has-draft) > :is(#send, #model-submit)::before { background: color-mix(in srgb, var(--fg-primary) 8%, var(--field)); }
+:is(#send, #model-submit):disabled .icon, .composer:not(.has-draft) > :is(#send, #model-submit) .icon { color: var(--fg-muted); }
+#interrupt::before { background: var(--fg-primary); }
+#interrupt .icon { width: 11px; height: 11px; border-radius: 2px; background: var(--bg-canvas); }
+#interrupt .icon use { display: none; }
+#model-form .composer { margin-block-start: var(--sp-2); }

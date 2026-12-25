@@ -21,7 +21,7 @@ async function main() {
     const openThread = title => page.getByText(title, { exact: true }).click();
     const work = page.locator(".work");
     const header = work.locator(":scope > summary");
-    const disclosed = work.locator(".work-entry[open] .work-output > pre");
+    const disclosed = work.locator(".work-entry[open] .work-output pre");
     const activity = page.locator(".work-current");
     const label = "cargo test --workspace を実行中";
 

@@ -1,0 +1,54 @@
+.diff-list { display: grid; grid-template-columns: minmax(0, 1fr); }
+.diff-file { min-width: 0; }
+.diff-file > summary { position: sticky; top: 0; z-index: var(--z-float); display: flex; align-items: center; gap: var(--sp-2); min-height: 48px; padding: var(--sp-1) var(--sp-3); border-radius: var(--r-md); background: var(--card); }
+.diff-file > summary > .icon { color: var(--fg-secondary); }
+.diff-file[open] > summary > .chevron { transform: rotate(90deg); }
+.diff-path { flex: 1; min-width: 0; overflow-wrap: break-word; }
+.diff-counts { flex: none; font-size: var(--text-xs); }
+.diff-body, .review-file { min-width: 0; margin-block-end: var(--sp-2); border-radius: var(--r-md); background: var(--log); }
+.diff-body > :is(.status-error, .muted), .review-file > .muted { padding: var(--sp-3); }
+.patch { padding-block: var(--sp-2); }
+.diff-lines, .review-lines { width: max-content; min-width: 100%; }
+.diff-line { display: grid; grid-template-columns: 4ch 4ch 2ch max-content; white-space: pre; }
+.diff-line:last-child .line-code { min-height: 1lh; }
+.line-no { padding-inline-end: var(--sp-half); color: var(--fg-muted); text-align: end; }
+.line-mark { text-align: center; }
+.line-code { padding-inline-end: var(--sp-3); }
+.diff-line.hunk { display: block; padding: var(--sp-1) var(--sp-3); color: var(--fg-secondary); }
+.diff-line.hunk > .line-code { padding: 0; }
+:is(.diff-line, .review-line).added { color: var(--fg-primary); background: color-mix(in srgb, var(--success) 14%, var(--log)); }
+:is(.diff-line, .review-line).removed { color: var(--fg-primary); background: color-mix(in srgb, var(--danger) 14%, var(--log)); }
+.diff-line.added .line-mark { color: var(--success); }
+.diff-line.removed .line-mark { color: var(--danger); }
+
+.workspace-actions { display: flex; }
+.work-sheet > .segment { flex: none; margin: 0 var(--sp-4) var(--sp-2); max-width: none; --segment-on: var(--card); }
+.work-sheet > .segment button { flex-basis: 0; }
+.work-sheet > .error { width: auto; margin: 0 var(--sp-4) var(--sp-2); }
+.work-sheet .dialog-body { display: flex; flex-direction: column; gap: var(--sp-2); }
+.work-sheet .dialog-body > * { flex: none; }
+.work-sheet .dialog-body > :empty { display: none; }
+.work-sheet h3 { padding: var(--sp-2) var(--sp-3) 0; color: var(--fg-secondary); font-size: var(--text-xs); }
+.work-sheet .dialog-body > .muted, .work-sheet .diff-list > .muted { padding: var(--sp-3); }
+.work-sheet .form { padding-inline: var(--sp-3); }
+.work-sheet .scroll-x:has(> :is(.workspace-text, .terminal-output)) { display: flex; flex-direction: column; flex: 1; min-height: 8rem; border-radius: var(--r-md); background: var(--log); }
+.workspace-text, .terminal-output { flex: 1; min-height: 0; overflow: auto; padding: var(--sp-3); }
+.terminal-output { user-select: text; }
+.terminal-cell { position: absolute; visibility: hidden; font: var(--text-xs)/1.6 var(--mono); }
+.workspace-image { max-width: 100%; height: auto; align-self: start; border-radius: var(--r-md); }
+.terminal-line { display: flex; align-items: center; gap: var(--sp-1); }
+.terminal-input { flex: 1; min-width: 0; font-family: var(--mono); }
+.terminal-keys { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.terminal-keys button { padding-inline: var(--sp-2); font-size: var(--text-xs); }
+
+.review-controls { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: var(--sp-2); flex: none; margin: 0 var(--sp-4) var(--sp-2); }
+.review-controls:empty { display: none; }
+.review-patch { font-family: var(--mono); }
+.review-hunk { padding: var(--sp-1) var(--sp-3); color: var(--fg-muted); white-space: pre; }
+.review-line { display: grid; grid-template-columns: 4ch 4ch auto minmax(max-content, 1fr); align-items: center; }
+.review-line > span { padding-inline-end: 1ch; color: var(--fg-muted); font-size: var(--text-xs); text-align: end; }
+.review-line .icon { width: var(--icon-meta); height: var(--icon-meta); }
+.review-line > code { padding-inline: var(--sp-1) var(--sp-3); color: var(--fg-primary); white-space: pre; }
+/* These fill the sheet, so their bar keeps its place instead of resizing them. */
+.scroll-x:not([data-overflow]) > :is(.workspace-text, .terminal-output) + .scroll-x-bar { display: block; flex: none; height: var(--sp-4); }
+.scroll-x:not([data-overflow]) > :is(.workspace-text, .terminal-output) + .scroll-x-bar > i { display: none; }

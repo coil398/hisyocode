@@ -1,0 +1,159 @@
+/* Menu row: icon, label, and a value or a mark at the end. */
+.rows { display: grid; grid-template-columns: minmax(0, 1fr); }
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  width: 100%;
+  min-height: 48px;
+  padding: var(--sp-1) var(--sp-3);
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--fg-primary);
+  font-size: var(--text-base);
+  font-weight: 400;
+  text-align: start;
+  text-decoration: none;
+}
+.row > .icon { color: var(--fg-secondary); }
+.row:disabled { color: var(--fg-muted); }
+.row > span:first-of-type { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.row > .row-value {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  gap: var(--sp-2);
+  min-width: 0;
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row:has(> .row-value) > span:first-of-type { flex: 1 0 auto; }
+.row-value > span:not(.effort-bars) { overflow: hidden; text-overflow: ellipsis; }
+
+.pick { position: relative; display: flex; align-items: center; cursor: pointer; }
+.pick-value { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick > .icon:last-of-type { width: var(--icon-meta); height: var(--icon-meta); color: var(--fg-secondary); }
+.pick select { position: absolute; inset: 0; height: 100%; opacity: 0; cursor: inherit; }
+.pick:has(select:focus-visible) { outline: 1px solid var(--ring); outline-offset: -1px; }
+.pick:has(select:disabled) { color: var(--fg-muted); cursor: default; }
+
+.select-control { position: relative; display: block; min-width: 0; }
+.select-control select { appearance: none; padding-inline-end: var(--sp-8); text-overflow: ellipsis; }
+.select-control .icon {
+  position: absolute;
+  inset-inline-end: var(--sp-3);
+  inset-block-start: calc(50% - var(--icon-meta) / 2);
+  width: var(--icon-meta);
+  height: var(--icon-meta);
+  color: var(--fg-secondary);
+  pointer-events: none;
+}
+
+.pills { display: flex; gap: var(--sp-1-5); overflow-x: auto; scrollbar-width: none; }
+.pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1-5);
+  flex: none;
+  padding-inline: var(--sp-3);
+  background: none;
+  color: var(--fg-secondary);
+  isolation: isolate;
+}
+.pill::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: calc(50% - var(--control-h) / 2) 0;
+  border-radius: var(--pill);
+  background: var(--field);
+}
+.pill .icon { width: 16px; height: 16px; }
+.pill[aria-checked=true] { color: var(--bg-canvas); font-weight: 600; }
+.pill[aria-checked=true]::before { background: var(--fg-primary); }
+.pill:is(:hover, :active):not(:disabled) { box-shadow: none; }
+.pill:active::before { background: color-mix(in srgb, var(--fg-primary) 16%, var(--field)); }
+.pill[aria-checked=true]:active::before { background: color-mix(in srgb, var(--bg-canvas) 20%, var(--fg-primary)); }
+
+.segment { display: flex; gap: var(--sp-half); max-width: 100%; padding: var(--sp-half); border-radius: var(--r-md); background: var(--field); }
+.segment button { flex: 1 1 auto; padding-inline: var(--sp-2); border-radius: calc(var(--r-md) - var(--sp-half)); background: none; color: var(--fg-secondary); font-weight: 400; }
+.segment button:is([aria-checked=true], [aria-selected=true]) { background: var(--segment-on, var(--card)); color: var(--fg-primary); font-weight: 600; }
+
+.search-bar { position: relative; }
+.search-bar .icon { position: absolute; inset: calc(50% - 8px) auto auto var(--sp-3); width: 16px; height: 16px; color: var(--fg-secondary); pointer-events: none; }
+.search-bar input { min-height: var(--touch-target); padding-inline-start: 36px; }
+
+/* The status keeps a 6px dot beside its word. Trouble also colors the word. */
+.state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+  --state-dot: var(--idle);
+}
+.state-dot, .connection::before, .thread-trailing.elapsed::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: var(--pill);
+  background: var(--state-dot);
+}
+.state-text:empty { display: none; }
+.state[data-status=completed] { --state-dot: var(--done); }
+.state[data-status=running] { --state-dot: var(--success); }
+.state:is([data-status=starting], [data-status=report]) { --state-dot: var(--info); }
+.state:is([data-status=waitingApproval], [data-status=attention]) { --state-dot: var(--warn); color: var(--warn); }
+.state[data-status=failed] { --state-dot: var(--danger); color: var(--danger); }
+
+/* A quiet line whose content starts on the text edge. Its pressed area reaches past both sides. */
+.line-button {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--touch-target);
+  margin-inline: calc(-1 * var(--sp-2));
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-md);
+  color: var(--fg-secondary);
+  font-size: var(--text-sm);
+  font-weight: 400;
+}
+button.line-button { padding-inline: var(--sp-2); }
+.line-button > .icon { width: 16px; height: 16px; }
+
+/* Wide content scrolls inside its own frame above a bar that shows where it continues. */
+.scroll-x { position: relative; min-width: 0; max-width: 100%; }
+.scroll-x-view { overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+.scroll-x-view::-webkit-scrollbar { display: none; }
+.scroll-x-view:is(pre), .scroll-x-view pre { white-space: pre; overflow-wrap: normal; }
+.scroll-x-bar { display: none; }
+.scroll-x[data-overflow] > .scroll-x-bar {
+  display: flex;
+  align-items: center;
+  position: sticky;
+  /* Sticky positions count from inside the padding of the scroller. */
+  bottom: calc(-1 * var(--scroll-inset, 0px));
+  height: var(--sp-4);
+  padding-inline: var(--sp-3);
+  background: var(--log);
+  touch-action: none;
+}
+.scroll-x-bar > i { width: var(--thumb-width); height: 3px; margin-inline-start: var(--thumb-left); border-radius: var(--pill); background: var(--line-strong); }
+
+.form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
+.form label { display: grid; gap: var(--sp-1); min-width: 0; }
+.form-actions button { padding-inline: var(--sp-2); }
+.form-actions { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: var(--sp-2); margin-block-start: var(--sp-2); }
+
+.effort-bars { display: inline-flex; align-items: end; gap: 1px; flex: none; }
+.effort-bars i { width: var(--sp-half); height: min(var(--icon-meta), calc(var(--sp-1) + var(--bar-step) * var(--sp-half))); background: var(--line-strong); }
+.effort-bars i[data-filled] { background: var(--fg-primary); }
+
+.file-link { min-width: 0; min-height: 0; padding: 0; border-radius: var(--r-xs); background: none; color: var(--accent); font: var(--text-xs) var(--mono); text-align: start; overflow-wrap: anywhere; }

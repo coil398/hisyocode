@@ -1,0 +1,11 @@
+@media (min-width: 900px) {
+  body, body:has(#thread-list:not([hidden])) { --nav-surface: var(--bg-canvas); }
+  main { display: grid; grid-template-columns: minmax(var(--sheet-w), 28vw) minmax(0, 1fr); }
+  main > :is(#thread-list, #project-board, #conversation) { position: static; min-width: 0; min-height: 0; }
+  body:has(#thread-list:not([hidden])) #back[hidden] ~ .heading h1 { font: 600 var(--text-base)/1.35 var(--body); }
+  body:not(:has(#project-board:not([hidden]))) #back { display: none; }
+  body:not(:has(#project-board:not([hidden]))) #back:not([hidden]) ~ .heading { padding-inline-start: var(--sp-3); }
+  dialog.sheet { inset: calc(var(--viewport-height, 100dvh) / 2) 0 auto; padding-block-end: var(--sp-2); border-radius: var(--r-xl); transform: translateY(-50%); }
+  dialog.sheet > .dialog-heading::before { display: none; }
+  .tall-sheet[open] { height: min(calc(var(--viewport-height, 100dvh) - var(--sp-8)), 44rem); }
+}

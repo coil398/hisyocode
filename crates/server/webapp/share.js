@@ -49,7 +49,7 @@ export function installShare({ rpc, element, button, icon, state, handleError, i
     failure.setAttribute("role", "status");
     const summary = element("p", [shared.text && "テキスト", ...shared.files.map(file => file.name)]
       .filter(Boolean).join("、"), "muted");
-    const list = element("div", null, "workspace-list");
+    const list = element("div", null, "rows");
     const threads = state.sidebar.sections.flatMap(section => section.threads.filter(thread => !thread.depth));
     for (const thread of threads) {
       const row = button(null, async event => {
@@ -66,9 +66,8 @@ export function installShare({ rpc, element, button, icon, state, handleError, i
           for (const control of list.children) control.disabled = false;
           if (error?.message === "接続が解除されました") handleError(error);
         }
-      }, "workspace-row");
-      row.append(element("span", thread.title));
-      row.append(icon("chevron-right"));
+      }, "row");
+      row.append(element("span", thread.title), icon("chevron-right"));
       list.append(row);
     }
     body.replaceChildren(summary, failure, list);

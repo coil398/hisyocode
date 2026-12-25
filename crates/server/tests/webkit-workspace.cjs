@@ -19,9 +19,13 @@ async function main() {
     const tab = name => dialog.getByRole("tab", { name, exact: true });
     await page.goto(process.argv[2]);
     await page.getByText("Workspace thread", { exact: true }).click();
-    const open = page.getByRole("button", { name: "作業フォルダ", exact: true });
-    await open.waitFor();
-    assert.equal(await open.evaluate(node => node.getBoundingClientRect().width >= 44), true);
+    const open = async name => {
+      await page.getByRole("button", { name: "スレッドの操作", exact: true }).click();
+      const action = page.locator("#thread-actions").getByRole("button", { name, exact: true });
+      assert.equal(await action.evaluate(node => node.getBoundingClientRect().height >= 44), true);
+      await action.click();
+      await dialog.waitFor();
+    };
 
     // File link in the conversation opens the file.
     await page.getByRole("button", { name: "main.rs", exact: true }).click();
@@ -51,14 +55,14 @@ async function main() {
     await page.waitForFunction(() => document.querySelector(".terminal-output").textContent.includes("terminal-42"));
     await shot("terminal");
     await dialog.getByRole("button", { name: "閉じる", exact: true }).click();
-    await open.click();
+    await open("作業フォルダ");
     await tab("ターミナル").click();
     await page.waitForFunction(() => document.querySelector(".terminal-output").textContent.includes("terminal-42"));
 
     // Review each scope, verify an added line, and quote it into the existing draft.
     await dialog.getByRole("button", { name: "閉じる", exact: true }).click();
     await page.locator("#prompt").fill("変更を確認してください。");
-    await open.click();
+    await open("作業フォルダ");
     await tab("変更").click();
     const scope = dialog.getByRole("combobox", { name: "差分の種類" });
     await dialog.getByRole("combobox", { name: "リポジトリ" }).waitFor();
@@ -82,7 +86,7 @@ async function main() {
     await page.getByText("利用枠 75%", { exact: true }).click();
     await page.getByText(/5h 残り 75% · リセット/).waitFor();
 
-    await page.getByRole("button", { name: "差分", exact: true }).click();
+    await open("差分");
     await dialog.getByText("notes.txt", { exact: true }).waitFor();
     await dialog.getByRole("button", { name: "更新", exact: true }).click();
     await dialog.getByText("notes.txt", { exact: true }).waitFor();
@@ -195,7 +199,7 @@ async function main() {
     const list = desktop.locator("#thread-list");
     await list.getByText("Workspace thread", { exact: true }).click();
     await desktop.locator("#compose").waitFor({ state: "hidden" }).catch(() => {});
-    await desktop.getByRole("button", { name: "差分", exact: true }).waitFor();
+    await desktop.getByRole("button", { name: "スレッドの操作", exact: true }).waitFor();
     await desktop.getByText("を直しました").waitFor();
     assert.equal(await list.isVisible(), true);
     assert.equal(await desktop.locator("#conversation").isVisible(), true);

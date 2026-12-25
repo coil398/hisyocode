@@ -110,8 +110,8 @@ async function refreshMenuPins(page) {
   await page.locator("#thread-menu").click();
   await page.locator("#thread-settings[open]").waitFor();
   assert.equal(await page.locator("#thread-pin").textContent(), "ピン解除");
-  assert.equal(await page.locator("#thread-pin-up").isVisible(), false);
-  assert.equal(await page.locator("#thread-pin-down").isVisible(), true);
+  await page.locator("#thread-pin-up:disabled").waitFor();
+  assert.equal(await page.locator("#thread-pin-down").isEnabled(), true);
   await page.locator("#thread-settings [data-close]").click();
   await page.locator("#back").click();
   const badge = page.locator('[data-section="closed"] .unread-count');
@@ -148,7 +148,7 @@ async function queueSidebarEdits(page) {
   await page.locator("#thread-pin-up").click();
   await page.locator("#connection").waitFor();
   await page.locator("#thread-menu").click();
-  assert.equal(await page.locator("#thread-pin-up").isVisible(), false);
+  await page.locator("#thread-pin-up:disabled").waitFor();
   await page.locator("#thread-read").click();
   await page.locator("#thread-menu").click();
   await page.locator("#thread-pin").click();
@@ -242,14 +242,18 @@ async function main() {
       await firstMessage.waitFor();
       assert.equal(await page.locator("#turns .speaker").count(), 0);
       const messageMenu = firstMessage.locator(".message-actions");
-      await messageMenu.locator("summary").click();
-      await messageMenu.getByRole("button", { name: "引用" }).waitFor();
+      assert.equal(await messageMenu.evaluate(node => getComputedStyle(node).opacity), "0");
+      await firstMessage.locator(".bubble").click();
+      await page.waitForFunction(() => {
+        const actions = document.querySelector("#turns .message[data-open] > .message-actions");
+        return actions && getComputedStyle(actions).opacity === "1";
+      });
       await screenshot(page, `${theme}-mobile-menu`);
       await messageMenu.getByRole("button", { name: "引用" }).click();
       assert.match(await page.locator("#prompt").innerText(), /^> /);
-      assert.equal(await messageMenu.evaluate(node => node.open), false);
+      assert.equal(await page.locator("#turns .message[data-open]").count(), 0);
       await page.locator("#prompt").fill("");
-      await messageMenu.locator("summary").click();
+      await firstMessage.locator(".bubble").click();
       const spawn = messageMenu.getByRole("button", { name: "新しいスレッド" });
       await spawn.waitFor();
       await spawnScreenshot(page, `mobile-menu-${theme}`);
@@ -257,8 +261,8 @@ async function main() {
       await page.locator("#model[open]").waitFor();
       assert.match(await page.locator("#initial-prompt").innerText(), /^> /);
       assert.equal(await page.locator("#model-submit").getAttribute("aria-label"), "開く");
-      assert.equal(await page.locator("#provider").inputValue(), "codex");
-      assert.equal(await page.locator("#model-name").inputValue(), "model");
+      await page.locator('#model-list [data-model="model"][aria-checked=true]').waitFor({ state: "attached" });
+      assert.equal(await page.locator("#provider-options [aria-checked=true]").getAttribute("data-provider"), "codex");
       assert.equal(await page.locator("#permission").inputValue(), "Supervised");
       assert.equal(await page.locator("#project").evaluate(node => node.selectedOptions[0].textContent), "app");
       if (theme === "light") {

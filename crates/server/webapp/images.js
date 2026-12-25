@@ -1,17 +1,4 @@
-function node(tag, className, text) {
-  const element = document.createElement(tag);
-  if (className) element.className = className;
-  if (text) element.textContent = text;
-  return element;
-}
-
-function control(label, action, title) {
-  const button = node("button", "", label);
-  button.type = "button";
-  if (title) button.setAttribute("aria-label", title);
-  button.addEventListener("click", action);
-  return button;
-}
+import { button, element, icon, iconButton } from "./dom.js";
 
 const idPattern = /^[0-9a-f]{64}$/;
 const originals = id => "/phone/image/" + id;
@@ -47,32 +34,32 @@ export function observeGalleries(container) {
 export function gallery(items) {
   const images = items.filter(item => typeof item.id === "string" && idPattern.test(item.id));
   if (!images.length) return null;
-  const grid = node("span", "image-gallery");
+  const grid = element("span", null, "image-gallery");
   grid.dataset.columns = images.length === 1 ? "1" : images.length === 2 || images.length === 4 ? "2" : "3";
   for (const [index, item] of images.entries()) {
-    const button = control("", () => openImage(images, index), item.label);
-    button.className = "image-thumbnail";
-    button.dataset.thumbnail = item.id;
-    const image = node("img");
+    const thumbnail = button(null, () => openImage(images, index), "image-thumbnail");
+    if (item.label) thumbnail.setAttribute("aria-label", item.label);
+    thumbnail.dataset.thumbnail = item.id;
+    const image = element("img");
     image.alt = item.label;
     image.decoding = "async";
-    const fallback = node("span", "image-label", item.name || item.label);
+    const fallback = element("span", item.name || item.label, "image-label");
     fallback.hidden = true;
     image.addEventListener("load", () => {
       if (image.hasAttribute("src")) {
         image.width = image.naturalWidth;
         image.height = image.naturalHeight;
-        button.dataset.state = "ready";
+        thumbnail.dataset.state = "ready";
         fallback.hidden = true;
       }
     });
     image.addEventListener("error", () => {
       if (!image.hasAttribute("src")) return;
-      button.dataset.state = "failed";
+      thumbnail.dataset.state = "failed";
       fallback.hidden = false;
     });
-    button.append(image, fallback);
-    grid.append(button);
+    thumbnail.append(image, fallback);
+    grid.append(thumbnail);
   }
   return grid;
 }
@@ -130,26 +117,27 @@ export function closeImage() { activeDialog?.close(); }
 
 function openImage(images, initial) {
   closeImage();
-  const dialog = node("dialog", "image-dialog");
+  const dialog = element("dialog", null, "image-dialog");
   activeDialog = dialog;
   dialog.setAttribute("aria-label", "画像");
   dialog.setAttribute("closedby", "any");
-  const stage = node("div", "image-stage");
-  const photo = node("img", "image-full");
-  const fallback = node("span", "image-label");
-  const toolbar = node("div", "image-toolbar");
-  const open = node("a", "", "ファイルを開く");
+  const stage = element("div", null, "image-stage");
+  const photo = element("img", null, "image-full");
+  const fallback = element("span", null, "image-label");
+  const toolbar = element("div", null, "image-toolbar");
+  const open = element("a", "ファイルを開く");
   open.target = "_blank";
   open.rel = "noopener noreferrer";
-  const save = node("a", "", "保存");
-  const copy = control("コピー", copyImage);
+  const save = element("a", null, "icon-button");
+  save.title = "保存";
+  save.setAttribute("aria-label", save.title);
+  save.append(icon("download"));
+  const copy = button("コピー", copyImage);
   copy.disabled = !(navigator.clipboard?.write && window.ClipboardItem);
-  const close = control("×", () => dialog.close(), "閉じる");
+  const close = iconButton("x", "閉じる", () => dialog.close());
   close.autofocus = true;
-  const prev = control("←", () => move(-1), "前の画像");
-  prev.className = "image-previous";
-  const next = control("→", () => move(1), "次の画像");
-  next.className = "image-next";
+  const prev = iconButton("arrow-left", "前の画像", () => move(-1), "image-previous");
+  const next = iconButton("arrow-right", "次の画像", () => move(1), "image-next");
   let index = initial;
   let scale = 1;
   let x = 0;
@@ -197,7 +185,7 @@ function openImage(images, initial) {
       const blob = await response.blob();
       if (blob.type === "image/png") return blob;
       const bitmap = await createImageBitmap(blob);
-      const canvas = node("canvas");
+      const canvas = element("canvas");
       canvas.width = bitmap.width;
       canvas.height = bitmap.height;
       canvas.getContext("2d").drawImage(bitmap, 0, 0);

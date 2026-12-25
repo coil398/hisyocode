@@ -41,7 +41,7 @@ function screenshot(page, name) {
 async function screenshotBoth(page, name) {
   for (const colorScheme of ["dark", "light"]) {
     await page.emulateMedia({ colorScheme });
-    if (name === "connected") {
+    if (name === "restored") {
       const rgb = colors[colorScheme].success.slice(1).match(/../g).map(channel => parseInt(channel, 16));
       assert.equal(await page.locator("#connection").evaluate(node => getComputedStyle(node, "::before").backgroundColor),
         `rgb(${rgb.join(", ")})`);
@@ -76,10 +76,8 @@ async function main() {
       await page.goto(normalQr);
       assert.equal((await paired).status(), 200);
       await page.getByText("Web thread", { exact: true }).waitFor();
-      await page.getByText("接続しました", { exact: true }).waitFor();
+      assert.equal(await page.locator("#connection").isVisible(), false, "the first connection needs no notice");
       await screenshotBoth(page, "connected");
-      await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
-      await screenshotBoth(page, "hidden");
       serverAvailable = false;
       await page.route("**/phone", route => serverAvailable ? route.continue() : route.abort());
       await pageSocket?.close();

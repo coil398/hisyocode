@@ -1,6 +1,6 @@
-const CACHE = "hisyocode-shell-__HISYOCODE_VERSION__-10";
+const CACHE = "hisyocode-shell-__HISYOCODE_VERSION__-11";
 const ASSETS = [
-  "/", "/webapp/startup.js", "/webapp/app.js", "/webapp/markdown.js", "/webapp/images.js", "/webapp/workspace.js", "/webapp/share.js", "/webapp/app.css", "/webapp/manifest.webmanifest",
+  "/", "/webapp/startup.js", "/webapp/app.js", "/webapp/markdown.js", "/webapp/workspace.js", "/webapp/share.js", "/webapp/app.css", "/webapp/manifest.webmanifest",
   "/webapp/settings.js", "/webapp/icon-192.png", "/webapp/icon-512.png",
 ];
 

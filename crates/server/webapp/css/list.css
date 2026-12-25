@@ -1,0 +1,94 @@
+#thread-list {
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  background: var(--bg-rail);
+  padding-block-end: max(var(--sp-6), env(safe-area-inset-bottom));
+}
+#thread-list > * { width: min(100%, var(--list-width)); margin-inline: auto; }
+body:has(#thread-list:not([hidden])) #back[hidden] ~ .heading h1 { font-family: var(--display); font-size: var(--text-xl); line-height: 1.3; }
+body[data-list-scrolled]:has(#thread-list:not([hidden])) .topbar { box-shadow: 0 1px var(--line); }
+#search-bar { padding: var(--sp-1) var(--gutter) var(--sp-2); }
+#search-bar .icon { inset-inline-start: calc(var(--gutter) + var(--sp-3)); inset-block-start: calc(50% - 10px); }
+
+/* Group headings stay while their rows pass under them. */
+.project-heading {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-float);
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  padding-inline-end: var(--sp-1);
+  background: var(--bg-rail);
+  color: var(--fg-secondary);
+}
+.project-heading :is(h2, h3) { flex: 1; min-width: 0; font-size: var(--text-xs); font-weight: 600; }
+.project-heading :is(h2, h3):not(:has(button)) { padding-inline: var(--gutter); }
+.project-heading :is(h2, h3):not(:has(button)), .section-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-heading > :is(button:not(.icon-button), .unread-count) { font-size: var(--text-xs); }
+.project + .project { margin-block-start: var(--sp-2); }
+.workspace + .project-section { margin-block-start: 0; }
+.project-toggle.quiet { display: flex; align-items: center; gap: var(--sp-2); width: 100%; padding-inline: var(--gutter) var(--sp-3); font-weight: 600; text-align: start; }
+.project-toggle .chevron { order: 1; color: var(--fg-muted); }
+.project-toggle[aria-expanded=true] .chevron { transform: rotate(90deg); }
+.section-name { flex: 0 1 auto; min-width: 0; }
+.project-count { margin-inline-start: auto; color: var(--fg-muted); font-weight: 400; }
+.project-toggle:not(:has(.project-count)) .chevron { margin-inline-start: auto; }
+.unread-count { padding-inline: var(--sp-1-5); border-radius: var(--pill); background: var(--accent); color: var(--on-accent); font-size: var(--text-micro); font-weight: 600; }
+
+.thread-group { list-style: none; margin: 0; padding: 0; }
+.thread-group-shell, .thread-entry { display: grid; grid-template: 1fr / minmax(0, 1fr); }
+.disclosure-content, .thread-entry-content { min-width: 0; min-height: 0; }
+.thread {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--icon-mark) minmax(0, 1fr) auto;
+  align-items: center;
+  align-content: center;
+  gap: 1px var(--sp-3);
+  min-height: 52px;
+  padding: var(--sp-2) var(--gutter) var(--sp-2) calc(var(--gutter) + var(--depth, 0) * var(--sp-6));
+  color: var(--fg-primary);
+  text-decoration: none;
+}
+.thread[aria-current] { background: var(--bg-elevated); }
+.provider-mark { grid-row: 1 / span 2; display: flex; justify-content: center; }
+.provider-mark .icon { width: var(--icon-mark); height: var(--icon-mark); }
+.thread:not(:has(.thread-subtitle)) .provider-mark { grid-row: 1; }
+.thread-title, .thread-subtitle { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-title { grid-area: 1 / 2; font-size: var(--text-base); line-height: 1.35; }
+.thread:not(:has(.thread-trailing)) .thread-title { grid-column-end: -1; }
+.unread .thread-title { font-weight: 600; }
+.thread-subtitle { grid-area: 2 / 2 / 3 / -1; color: var(--fg-muted); font-size: var(--text-xs); }
+.thread-trailing { grid-area: 1 / 3; justify-self: end; color: var(--fg-muted); font-size: var(--text-xs); white-space: nowrap; }
+.thread-trailing.elapsed { display: inline-flex; align-items: center; gap: var(--sp-1); color: var(--fg-secondary); --state-dot: var(--success); }
+/* The unread dot has its own place in the margin, so it never moves the row. */
+.unread-badge { position: absolute; inset: calc(50% - 3px) auto auto calc((var(--gutter) - 6px) / 2); width: 6px; height: 6px; border-radius: var(--pill); }
+.unread .unread-badge { background: var(--accent); }
+.thread[data-child] { min-height: var(--touch-target); padding-block: var(--sp-1); }
+.thread[data-child] .thread-title { font-size: var(--text-sm); }
+.thread[data-child] .provider-mark .icon { width: 16px; height: 16px; }
+.thread[data-child]::before { content: ""; position: absolute; inset: 0 auto 0 calc(var(--gutter) + var(--icon-mark) / 2 + (var(--depth) - 1) * var(--sp-6)); width: 1px; background: var(--line); }
+
+#thread-list:has(#empty-list:not([hidden])) { display: grid; place-items: center; }
+#thread-list:has(#empty-list:not([hidden])) > #list { display: none; }
+.empty-page { display: grid; justify-items: center; gap: var(--sp-2); color: var(--fg-secondary); font-size: var(--text-base); }
+.empty-page .icon { width: var(--sp-8); height: var(--sp-8); color: var(--fg-muted); }
+.empty-page button { margin-block-start: var(--sp-2); }
+
+#project-board { overflow-y: auto; overscroll-behavior-y: contain; padding: var(--sp-2) var(--gutter) max(var(--sp-6), env(safe-area-inset-bottom)); background: var(--bg-canvas); }
+.project-board-content { display: grid; gap: var(--sp-2); max-width: var(--list-width); margin-inline: auto; }
+.project-goal, .project-task-prompt { white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-coordinator.row, .project-task { border-radius: var(--r-lg); background: var(--card); }
+.project-task { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); padding: var(--sp-1); }
+.project-task-content { flex: 1 1 min-content; min-width: min(100%, 12rem); display: grid; align-content: center; gap: var(--sp-half); padding: var(--sp-2); text-align: start; }
+button.quiet.project-task-content { padding: var(--sp-2); }
+.project-task-title { color: var(--fg-primary); font-size: var(--text-base); font-weight: 400; overflow-wrap: anywhere; }
+.project-task-meta, .project-task-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-half) var(--sp-2); }
+.project-task-meta { color: var(--fg-secondary); font-size: var(--text-xs); font-weight: 400; }
+.project-task-actions { margin-inline-start: auto; }
+.project-task-prompt { width: 100%; padding: 0 var(--sp-2) var(--sp-2); }
+.project-board-content > .error { width: 100%; margin: 0; }
+.project-finished > summary { display: flex; align-items: center; gap: var(--sp-2); min-height: var(--touch-target); border-radius: var(--r-md); color: var(--fg-secondary); }
+.project-finished[open] > summary .chevron { transform: rotate(90deg); }
+.project-finished > .project-task + .project-task { margin-block-start: var(--sp-2); }

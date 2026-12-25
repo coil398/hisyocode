@@ -49,10 +49,10 @@ const server = http.createServer((request, response) => {
   const url = new URL(request.url, "http://localhost");
   if (url.pathname === "/" || url.pathname.startsWith("/webapp/")) {
     const name = url.pathname === "/" ? "index.html" : path.basename(url.pathname);
-    const dir = ["index.html", "app.css", "manifest.webmanifest"].includes(name) ? generated : source;
+    const built = path.join(generated, name);
     const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".png": "image/png" };
     response.setHeader("Content-Type", mime[path.extname(name)] || "application/json");
-    return fs.createReadStream(path.join(dir, name)).on("error", () => response.end()).pipe(response);
+    return fs.createReadStream(fs.existsSync(built) ? built : path.join(source, name)).on("error", () => response.end()).pipe(response);
   }
   if (url.pathname === "/pair") {
     response.setHeader("Content-Type", "application/json");
@@ -112,19 +112,21 @@ async function main() {
     const page = await browser.newPage({ ...devices["iPhone 13"], viewport: { width: 390, height: 844 }, serviceWorkers: "block" });
     page.setDefaultTimeout(8000);
     await page.routeWebSocket("**/phone", socket => socket.close());
+    const chosen = () => page.evaluate(() => Object.fromEntries(["provider", "model", "effort"].map(name =>
+      [name, document.querySelector(`#launch-model [data-${name}][aria-checked=true]`)?.dataset[name] ?? null])));
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(`${origin}/#k=fixture-invite-for-webkit`);
     await page.getByText("会話", { exact: true }).first().waitFor();
-    await page.getByText("会話", { exact: true }).first().click();
-    await page.locator("#prompt").waitFor();
     assert.equal(listReads, 1, "opening the initial list should only request it once");
-    assert.equal(await page.evaluate(() => matchMedia("(hover: none) and (pointer: coarse)").matches), true);
-
     await page.getByRole("button", { name: "設定", exact: true }).click();
     await page.getByRole("button", { name: "この端末", exact: true }).click();
     assert.equal(await page.getByRole("switch", { name: "Shift+Enter で送信", exact: true }).count(), 0);
     await page.getByRole("button", { name: "戻る", exact: true }).click();
+    await page.locator("#settings").waitFor({ state: "hidden" });
+    await page.getByText("会話", { exact: true }).first().click();
+    await page.locator("#prompt").waitFor();
+    assert.equal(await page.evaluate(() => matchMedia("(hover: none) and (pointer: coarse)").matches), true);
 
     const prompt = page.locator("#prompt");
     assert.equal(await prompt.getAttribute("contenteditable"), "true");
@@ -217,35 +219,33 @@ async function main() {
     await paste(initial, { images: 1, html: "<b>新規の画像</b>", text: "新規の画像" });
     assert.equal(await initial.innerHTML(), "新規の画像");
     assert.equal(await page.locator("#initial-photos").evaluate(node => node.files.length), 1);
-    await page.locator("#model .model-close").click();
+    await page.locator("#model [data-close]").click();
     await page.locator("#new-thread").click();
     await page.locator("#launch-model-button").click();
-    await page.locator("#provider-label").waitFor({ state: "visible" });
-    await page.locator("#provider").selectOption("claude");
-    await page.locator("#model-name").selectOption("claude-opus");
-    await page.locator("#effort").selectOption("high");
+    await page.locator("#provider-options").waitFor();
+    await page.locator('[data-provider="claude"]').click();
+    await page.locator('[data-model="claude-opus"]').click();
+    await page.locator('[data-effort="high"]').click();
+    await page.locator("#launch-model").waitFor({ state: "hidden" });
     await page.locator("#permission").selectOption("AutoEdits");
-    assert.equal(await page.locator("#permission option:checked").textContent(), "編集は自動");
-    await page.locator("#launch-model [data-close]").click();
+    assert.equal(await page.locator("#permission-label .pick-value").textContent(), "編集は自動");
     await page.locator("#initial-prompt").fill("開始");
     await page.locator("#model-submit").click();
     await page.waitForFunction(() => location.hash.includes("new-1"));
     await page.locator("#back").click();
     await page.locator("#new-thread").click();
     await page.locator("#launch-model-button").click();
-    await page.locator("#provider-label").waitFor({ state: "visible" });
-    assert.equal(await page.locator("#provider").inputValue(), "claude");
-    assert.equal(await page.locator("#model-name").inputValue(), "claude-opus");
-    assert.equal(await page.locator("#effort").inputValue(), "high");
+    await page.locator("#provider-options").waitFor();
+    assert.deepEqual(await chosen(), { provider: "claude", model: "claude-opus", effort: "high" });
     assert.equal(await page.locator("#permission").inputValue(), "AutoEdits");
     await page.locator("#launch-model [data-close]").click();
-    await page.locator("#model .model-close").click();
+    await page.locator("#model [data-close]").click();
     await page.locator("#new-thread").click();
     await page.locator("#launch-model-button").click();
-    await page.locator("#provider").selectOption("claude");
-    await page.locator("#model-name").selectOption("");
+    await page.locator('[data-provider="claude"]').click();
+    await page.locator('[data-model=""]').click();
+    await page.locator("#launch-model").waitFor({ state: "hidden" });
     await page.locator("#permission").selectOption("Auto");
-    await page.locator("#launch-model [data-close]").click();
     await page.locator("#initial-prompt").fill("既定で開始");
     await page.locator("#model-submit").click();
     await page.waitForFunction(() => location.hash.includes("new-2"));
@@ -254,13 +254,11 @@ async function main() {
     await page.locator("#back").click();
     await page.locator("#new-thread").click();
     await page.locator("#launch-model-button").click();
-    assert.equal(await page.locator("#provider").inputValue(), "claude");
-    assert.equal(await page.locator("#model-name").inputValue(), "");
-    assert.equal(await page.locator("#effort").inputValue(), "");
+    assert.deepEqual(await chosen(), { provider: "claude", model: "", effort: null });
     assert.equal(await page.locator("#permission").inputValue(), "Auto");
 
     await page.locator("#launch-model [data-close]").click();
-    await page.locator("#model .model-close").click();
+    await page.locator("#model [data-close]").click();
     await page.evaluate(async () => fetch("/fixture", { method: "POST", body: JSON.stringify({
       threadStatus: "running", canInterrupt: true, canSendNow: true,
     }) }));
@@ -272,7 +270,7 @@ async function main() {
     await prompt.fill("実行中に送る");
     await page.locator("#send").waitFor({ state: "visible" });
     assert.equal(await page.locator("#interrupt").isVisible(), false);
-    assert.equal(await page.locator(".composer-actions button").allTextContents().then(texts =>
+    assert.equal(await page.locator("#compose button").allTextContents().then(texts =>
       texts.some(text => ["今すぐ送る", "キュー"].includes(text.trim()))), false);
     await page.locator("#send").click();
     await page.waitForFunction(() => document.querySelector("#prompt").innerText === "");
@@ -318,7 +316,7 @@ async function main() {
       node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, cancelable: true })));
     assert.equal(composing, true);
     await desktop.keyboard.press("Shift+Enter");
-    await desktop.keyboard.press("Control+b");
+    await desktop.keyboard.press("ControlOrMeta+b");
     await desktop.keyboard.insertText("二行目");
     assert.equal(await desktopPrompt.innerText(), "キーボード\n二行目");
     assert.equal(await desktopPrompt.locator("b, strong, [style]").count(), 0);

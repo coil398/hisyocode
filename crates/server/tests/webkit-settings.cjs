@@ -141,12 +141,11 @@ async function main() {
     await settings.waitFor({ state: "hidden" });
     await page.getByText("Web thread", { exact: true }).click();
     await page.locator("#conversation").waitFor();
-    await page.getByRole("button", { name: "設定", exact: true }).click();
-    await settings.waitFor();
-    await page.goBack();
-    await page.locator("#conversation").waitFor();
+    assert.equal(await page.getByRole("button", { name: "設定", exact: true }).count(), 0);
     // The device preference survives a full reload and never changes the desktop send key.
     await page.reload();
+    await page.locator("#conversation").waitFor();
+    await page.locator("#back").click();
     await page.getByRole("button", { name: "設定", exact: true }).click();
     await tab("この端末").click();
     assert.equal(await choice("文字の大きさ", "大きめ").getAttribute("aria-checked"), "true");
