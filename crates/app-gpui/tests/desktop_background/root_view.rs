@@ -94,7 +94,7 @@ impl Adapter for AdapterWithoutSendId {
     fn capabilities(&self) -> Capabilities { self.fake.capabilities() }
 
     fn start(&self, params: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
-        let mcp = mcp_selection::session_servers(&self.home, &params.location, Some(&params.cwd), Provider::Codex)
+        let mcp = mcp_selection::session_servers(&self.home, &params.location, Some(&params.cwd), Provider::Codex, params.account_profile.as_deref())
             .unwrap().into_iter().find(|row| row.server.source == Source::Hisyocode).and_then(|row| row.target);
         self.launches.send((params.clone(), mcp)).unwrap();
         self.fake.start(params, events).map(|live| Box::new(LiveWithoutSendId(live)) as Box<dyn Live>)
@@ -310,7 +310,7 @@ fn resident_threads_use_the_local_sidebar_composer_and_history(cx: &mut TestAppC
         assert_eq!(links::load_background_view(home).as_deref(), Some(thread.0.as_str()));
     });
     supervisor.set_mcp_endpoint(None).unwrap();
-    assert!(!mcp_selection::session_servers(home, &Location::Native, Some(&project), Provider::Codex)
+    assert!(!mcp_selection::session_servers(home, &Location::Native, Some(&project), Provider::Codex, None)
         .unwrap().iter().any(|entry| entry.server.source == Source::Hisyocode));
     supervisor.shutdown();
     assert_no_legacy_keys(&home.join(".hisyocode"));

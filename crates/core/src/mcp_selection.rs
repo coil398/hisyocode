@@ -540,6 +540,24 @@ impl ClaudeSources {
         }
         result
     }
+
+    /// `deniedMcpServers` は名前だけを見る。同じ名前で使うサーバーが残る分は拒否せず、
+    /// Claude の優先順位で負ける分は `forwarded` に入れて `--mcp-config` で勝たせる。
+    fn denied<'a>(
+        &self, prefs: &Preferences, disabled: impl Iterator<Item = &'a Server>, own: bool,
+        forwarded: &mut Map<String, Value>,
+    ) -> BTreeSet<&'a str> {
+        let mut kept = self.selected(prefs);
+        let mut denied = BTreeSet::new();
+        for server in disabled.filter(|server| !own || server.name != HISYOCODE_SERVER) {
+            if !kept.contains_key(&server.name) {
+                denied.insert(server.name.as_str());
+            } else if server.source == Source::Project {
+                forwarded.extend(kept.remove_entry(&server.name));
+            }
+        }
+        denied
+    }
 }
 
 fn plugin_servers(dir: &Path, spec: &Value, servers: &mut Map<String, Value>) {
@@ -749,15 +767,30 @@ fn describe(definition: &Value) -> (Option<String>, Option<String>) {
 }
 
 /// MCP servers that a session of `provider` in `cwd` sees, with their state.
+/// `account` is the named account the session runs with.
 pub fn session_servers(
     home: &Path,
     location: &Location,
     cwd: Option<&Path>,
     provider: Provider,
+    account: Option<&str>,
 ) -> Result<Vec<SessionServer>, String> {
     let _timer = crate::dlog::slow("mcp.session_servers");
-    let paths = Paths::resolve(home, location, cwd).map_err(|error| error.to_string())?;
+    let mut paths = Paths::resolve(home, location, cwd).map_err(|error| error.to_string())?;
     let prefs = crate::ui_prefs::load(home).mcp;
+    // 名前付きアカウントの起動と同じ設定フォルダと、アプリに登録した定義を読む。
+    let id = match provider { Provider::Claude => "claude", Provider::Codex => "codex" };
+    let profile = crate::account_profiles::selected(home, location, id, account).map_err(|error| error.to_string())?;
+    let added = if let Some(profile) = profile {
+        match provider {
+            Provider::Claude => paths.claude_config = Some(profile.host),
+            Provider::Codex => paths.codex_home = Some(profile.host),
+        }
+        let entries = managed::read(home).unwrap_or_default();
+        managed::profile_definitions(&paths, provider, &entries, &Preferences::default())
+    } else {
+        Vec::new()
+    };
     let state = |server: &Server| {
         if prefs.enabled(provider, server) { State::On } else { State::Off }
     };
@@ -772,7 +805,12 @@ pub fn session_servers(
     }
     match provider {
         Provider::Claude => {
-            let sources = ClaudeSources::read(&paths);
+            let mut sources = ClaudeSources::read(&paths);
+            for (server, definition) in added {
+                if !sources.definitions.keys().any(|known| known.name == server.name) {
+                    sources.definitions.insert(server, definition);
+                }
+            }
             // Project definitions win over user ones, and user ones over plugins.
             let rank = |source: Source| match source {
                 Source::Project => 0,
@@ -784,12 +822,14 @@ pub fn session_servers(
             let mut seen = BTreeSet::new();
             for (server, definition) in ordered {
                 let (transport, target) = describe(definition);
-                let state = if !seen.insert(server.name.clone()) {
+                let state = if state(server) == State::Off {
+                    State::Off
+                } else if !seen.insert(server.name.clone()) {
                     State::Shadowed
                 } else if sources.rejected.contains(&server.name) {
                     State::Disabled
                 } else {
-                    state(server)
+                    State::On
                 };
                 out.push(SessionServer { server: server.clone(), state, transport, target });
             }
@@ -799,7 +839,12 @@ pub fn session_servers(
             }
         }
         Provider::Codex => {
-            let config = CodexConfig::read(&paths);
+            let mut config = CodexConfig::read(&paths);
+            for (server, _) in added {
+                if !config.inventory.iter().any(|known| known.name == server.name) {
+                    config.inventory.insert(server);
+                }
+            }
             let plugins = prefs.codex_off.iter().filter(|server| server.codex_plugin().is_some()).cloned();
             for server in config.inventory.iter().cloned().chain(plugins) {
                 let state = if config.winners.get(&server.name).is_some_and(|source| *source != server.source) {
@@ -859,44 +904,29 @@ pub(crate) fn claude_launch(
             .map(|(name, definition)| (name.clone(), definition.clone()))
             .collect();
         let mut selected = selected;
-        for (name, definition) in managed::profile_definitions(&paths, Provider::Claude, &managed_entries, &prefs) {
-            if config["mcpServers"].get(&name).is_none() && project["mcpServers"].get(&name).is_none() {
-                selected.insert(name, definition);
+        for (server, definition) in managed::profile_definitions(&paths, Provider::Claude, &managed_entries, &prefs) {
+            if config["mcpServers"].get(&server.name).is_none() && project["mcpServers"].get(&server.name).is_none() {
+                selected.insert(server.name, definition);
             }
         }
         let sources = ClaudeSources::read(&paths);
         let mut effective = sources.selected(&prefs);
         effective.extend(selected.clone());
         launch.env.extend(managed::credentials_for(home, &paths, Provider::Claude, &managed_entries, &effective, None));
-        if let Some(endpoint) = own {
-            selected.insert(HISYOCODE_SERVER.into(), hisyocode_definition(endpoint));
-        }
-        if !selected.is_empty() {
-            let bytes = serde_json::to_vec(&json!({"mcpServers": selected})).map_err(launch_error)?;
-            let config = private_config(&paths, &bytes).map_err(launch_error)?;
-            launch.args.extend(["--mcp-config".into(), paths.cli_path(&config)]);
-            launch.config = Some(config);
-        }
         // Preserve native filtering of explicitly disabled servers even when
         // the named profile has no local MCP definitions.
-        let denied: BTreeSet<_> = sources.definitions.keys()
+        let disabled = sources.definitions.keys()
             .chain(sources.connectors.iter())
-            .filter(|server| !prefs.enabled(Provider::Claude, server))
-            .map(|server| server.name.as_str())
-            .collect();
-        if !denied.is_empty() {
-            let rules: Vec<_> = denied.into_iter().map(|name| json!({"serverName": name})).collect();
-            launch.args.extend([
-                "--settings".into(),
-                json!({"deniedMcpServers": rules}).to_string(),
-            ]);
-        }
+            .filter(|server| !prefs.enabled(Provider::Claude, server));
+        let denied = sources.denied(&prefs, disabled, own.is_some(), &mut selected);
+        add_config(&mut launch, &paths, selected, own)?;
+        deny(&mut launch, denied);
         return Ok(launch);
     }
     if prefs.claude_off.is_empty() && managed_entries.is_empty() {
-        if let Some(endpoint) = own {
+        if own.is_some() {
             let paths = Paths::resolve(home, location, None)?;
-            add_own_config(&mut launch, &paths, Some(endpoint))?;
+            add_config(&mut launch, &paths, Map::new(), own)?;
         }
         return Ok(launch);
     }
@@ -908,7 +938,7 @@ pub(crate) fn claude_launch(
         || (!prefs.claude_ai
             && prefs.claude_off.iter().all(|server| server.source == Source::ClaudeAi))
     {
-        add_own_config(&mut launch, &paths, own)?;
+        add_config(&mut launch, &paths, Map::new(), own)?;
         return Ok(launch);
     }
     let disabled: BTreeSet<_> = sources
@@ -921,10 +951,9 @@ pub(crate) fn claude_launch(
                 .iter()
                 .filter(|server| prefs.claude_ai && server.source == Source::ClaudeAi),
         )
-        .map(|server| server.name.as_str())
         .collect();
     if disabled.is_empty() {
-        add_own_config(&mut launch, &paths, own)?;
+        add_config(&mut launch, &paths, Map::new(), own)?;
         return Ok(launch);
     }
     // Strict mode also removes live account connectors. Let Claude resolve and
@@ -935,15 +964,10 @@ pub(crate) fn claude_launch(
             .values()
             .any(|def| def.to_string().contains("${user_config."));
     if native_filter {
-        let denied: Vec<_> = disabled
-            .into_iter()
-            .map(|name| json!({ "serverName": name }))
-            .collect();
-        launch.args.extend([
-            "--settings".into(),
-            json!({ "deniedMcpServers": denied }).to_string(),
-        ]);
-        add_own_config(&mut launch, &paths, own)?;
+        let mut forwarded = Map::new();
+        let denied = sources.denied(&prefs, disabled.into_iter(), own.is_some(), &mut forwarded);
+        deny(&mut launch, denied);
+        add_config(&mut launch, &paths, forwarded, own)?;
     } else {
         if let Some(endpoint) = own {
             selected.insert(HISYOCODE_SERVER.into(), hisyocode_definition(endpoint));
@@ -968,17 +992,24 @@ pub(crate) fn claude_launch(
     Ok(launch)
 }
 
-/// Adds hisyocode's server alongside the agent's own MCP configuration.
-fn add_own_config(
+fn deny(launch: &mut ClaudeLaunch, names: BTreeSet<&str>) {
+    if names.is_empty() { return }
+    let rules: Vec<_> = names.into_iter().map(|name| json!({"serverName": name})).collect();
+    launch.args.extend(["--settings".into(), json!({"deniedMcpServers": rules}).to_string()]);
+}
+
+/// Adds servers and hisyocode's own one alongside the agent's own MCP configuration.
+fn add_config(
     launch: &mut ClaudeLaunch,
     paths: &Paths,
+    mut servers: Map<String, Value>,
     own: Option<&LaunchEndpoint>,
 ) -> Result<(), AgentError> {
-    let Some(endpoint) = own else { return Ok(()) };
-    let bytes = serde_json::to_vec(&json!({
-        "mcpServers": {HISYOCODE_SERVER: hisyocode_definition(endpoint)}
-    }))
-    .map_err(launch_error)?;
+    if let Some(endpoint) = own {
+        servers.insert(HISYOCODE_SERVER.into(), hisyocode_definition(endpoint));
+    }
+    if servers.is_empty() { return Ok(()) }
+    let bytes = serde_json::to_vec(&json!({"mcpServers": servers})).map_err(launch_error)?;
     let config = private_config(paths, &bytes).map_err(launch_error)?;
     launch.args.extend(["--mcp-config".into(), paths.cli_path(&config)]);
     launch.config = Some(config);
@@ -999,6 +1030,9 @@ pub(crate) fn codex_launch(
         format!("mcp_servers.{HISYOCODE_SERVER}.url={}", toml::Value::String(endpoint.url.clone())),
         "-c".to_owned(),
         format!("mcp_servers.{HISYOCODE_SERVER}.bearer_token_env_var={}", toml::Value::String(HISYOCODE_TOKEN_ENV.into())),
+        // 同じ名前のユーザー定義をオフにしていても、こちらは使う。
+        "-c".to_owned(),
+        format!("mcp_servers.{HISYOCODE_SERVER}.enabled=true"),
     ]).collect();
     let entries = managed::read(home).unwrap_or_else(|_| {
         crate::dlog::err("mcp.credentials", "store unreadable");
@@ -1012,7 +1046,7 @@ pub(crate) fn codex_launch(
     let mut config = CodexConfig::read(&paths);
     let inventory = std::mem::take(&mut config.inventory);
     if profile_home.is_some() {
-        for (name, definition) in managed::profile_definitions(&paths, Provider::Codex, &entries, &prefs) {
+        for (Server { name, .. }, definition) in managed::profile_definitions(&paths, Provider::Codex, &entries, &prefs) {
             if !inventory.iter().any(|server| server.name == name) {
                 if let Ok(definition) = toml::Value::try_from(definition) {
                     own.extend(["-c".into(), format!("mcp_servers.{name}={definition}")]);
@@ -1327,7 +1361,7 @@ mod tests {
         let mut prefs = crate::ui_prefs::UiPrefs::default();
         prefs.mcp.set_enabled(Provider::Claude, server(Source::Project, "project"), false);
         crate::ui_prefs::save(home.path(), &prefs).unwrap();
-        let rows = session_servers(home.path(), &Location::Native, Some(&cwd), Provider::Claude).unwrap();
+        let rows = session_servers(home.path(), &Location::Native, Some(&cwd), Provider::Claude, None).unwrap();
         let find = |source, name: &str| rows.iter().find(|row| row.server == server(source, name)).unwrap();
         assert_eq!(find(Source::Project, "project").state, State::Off);
         assert_eq!(find(Source::Project, "rejected").state, State::Disabled);
@@ -1338,7 +1372,7 @@ mod tests {
         assert_eq!(personal.transport.as_deref(), Some("http"));
         assert_eq!(personal.target.as_deref(), Some("https://example.invalid"));
         assert_eq!(find(Source::Project, "local").target.as_deref(), Some("local"));
-        let codex = session_servers(home.path(), &Location::Native, Some(&cwd), Provider::Codex).unwrap();
+        let codex = session_servers(home.path(), &Location::Native, Some(&cwd), Provider::Codex, None).unwrap();
         assert_eq!(codex.len(), 2);
     }
 
@@ -1448,9 +1482,10 @@ mod tests {
         assert_eq!(args, [
             "-c", r#"mcp_servers.hisyocode.url="http://127.0.0.1:17475/mcp""#,
             "-c", r#"mcp_servers.hisyocode.bearer_token_env_var="HISYOCODE_MCP_TOKEN""#,
+            "-c", "mcp_servers.hisyocode.enabled=true",
         ]);
 
-        let rows = session_servers(home.path(), &Location::Native, Some(&cwd), Provider::Codex).unwrap();
+        let rows = session_servers(home.path(), &Location::Native, Some(&cwd), Provider::Codex, None).unwrap();
         assert_eq!(rows[0].server.source, Source::Hisyocode);
 
         params.location = Location::Wsl { distro: "fixture".into() };
@@ -1599,6 +1634,102 @@ mod tests {
         assert!(launch.config.is_none());
     }
 
+    fn denied_names(launch: &ClaudeLaunch) -> Vec<String> {
+        let Some(at) = launch.args.iter().position(|arg| arg == "--settings") else { return Vec::new() };
+        serde_json::from_str::<Value>(&launch.args[at + 1]).unwrap()["deniedMcpServers"].as_array().unwrap()
+            .iter().map(|rule| rule["serverName"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn deny_rules_keep_hisyocode_and_enabled_same_named_servers() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let project = root.join("project");
+        let profile = root.join("profile");
+        let account = json!({"mcpServers": {
+            "hisyocode": {"command": "manual"}, "context7": {"command": "user"},
+            "docs": {"command": "user"}, "gone": {"command": "user"}
+        }});
+        write(&root.join(".claude.json"), account.clone());
+        write(&profile.join(".claude.json"), account);
+        write(&project.join(".mcp.json"), json!({"mcpServers": {
+            "context7": {"command": "project"}, "docs": {"command": "project"}
+        }}));
+        let mut prefs = crate::ui_prefs::UiPrefs::default();
+        prefs.mcp.claude_ai = true;
+        for off in [
+            server(Source::User, "hisyocode"), server(Source::User, "context7"),
+            server(Source::Project, "docs"), server(Source::User, "gone"),
+        ] {
+            prefs.mcp.set_enabled(Provider::Claude, off, false);
+        }
+        crate::ui_prefs::save(root, &prefs).unwrap();
+        let own = LaunchEndpoint { url: "http://localhost:1234/mcp".into(), token: "fixture".into() };
+        for profile in [Some(profile.as_path()), None] {
+            let launch = claude_launch(root, &Location::Native, &project, profile, Some(&own)).unwrap();
+            assert_eq!(denied_names(&launch), ["gone"], "{profile:?}");
+            // フォルダの定義をオフにしたら、ユーザーの定義を渡して優先させる。
+            assert_eq!(read_json(launch.config.as_deref().unwrap()), json!({"mcpServers": {
+                "hisyocode": hisyocode_definition(&own), "docs": {"command": "user"}
+            }}), "{profile:?}");
+            let launch = claude_launch(root, &Location::Native, &project, profile, None).unwrap();
+            assert_eq!(denied_names(&launch), ["gone", "hisyocode"], "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn codex_keeps_hisyocode_enabled_when_the_same_named_user_server_is_off() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".codex")).unwrap();
+        fs::write(home.path().join(".codex/config.toml"), "[mcp_servers.hisyocode]\nurl = 'http://manual.invalid'\n").unwrap();
+        let mut prefs = crate::ui_prefs::UiPrefs::default();
+        prefs.mcp.set_enabled(Provider::Codex, server(Source::User, "hisyocode"), false);
+        crate::ui_prefs::save(home.path(), &prefs).unwrap();
+        let own = LaunchEndpoint { url: "http://localhost:1234/mcp".into(), token: "fixture".into() };
+        let args = codex_args(home.path(), &Location::Native, home.path(), None, Some(&own)).unwrap();
+        // Codex は `-c` を順に重ねる。
+        let mut config = toml::Table::new();
+        for value in args.iter().skip(1).step_by(2) {
+            merge_codex_config(&mut config, value.parse().unwrap());
+        }
+        assert_eq!(config["mcp_servers"]["hisyocode"]["enabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn an_enabled_user_server_is_shown_and_started_when_the_folder_one_is_off() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = fixture(home.path());
+        let mut prefs = crate::ui_prefs::UiPrefs::default();
+        prefs.mcp.set_enabled(Provider::Claude, server(Source::Project, "same"), false);
+        crate::ui_prefs::save(home.path(), &prefs).unwrap();
+        let rows = session_servers(home.path(), &Location::Native, Some(&cwd), Provider::Claude, None).unwrap();
+        let state = |source| rows.iter().find(|row| row.server == server(source, "same")).unwrap().state;
+        assert_eq!(state(Source::Project), State::Off);
+        assert_eq!(state(Source::User), State::On);
+        let launch = claude_launch(home.path(), &Location::Native, &cwd, None, None).unwrap();
+        assert_eq!(read_json(launch.config.as_deref().unwrap())["mcpServers"]["same"]["command"], "user");
+    }
+
+    #[test]
+    fn session_servers_read_the_selected_account() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let accounts = root.join(".hisyocode");
+        write(&root.join(".claude.json"), json!({"mcpServers": {"a": {"command": "a"}}}));
+        write(&accounts.join("claude-profiles/work/.claude.json"), json!({"mcpServers": {"b": {"command": "b"}}}));
+        fs::create_dir_all(root.join(".codex")).unwrap();
+        fs::write(root.join(".codex/config.toml"), "[mcp_servers.a]\ncommand = 'a'\n").unwrap();
+        fs::create_dir_all(accounts.join("codex-profiles/work")).unwrap();
+        fs::write(accounts.join("codex-profiles/work/config.toml"), "[mcp_servers.b]\ncommand = 'b'\n").unwrap();
+        for provider in [Provider::Claude, Provider::Codex] {
+            for (account, expected) in [(None, "a"), (Some("work"), "b")] {
+                let rows = session_servers(root, &Location::Native, Some(root), provider, account).unwrap();
+                let names: Vec<_> = rows.iter().map(|row| row.server.name.as_str()).collect();
+                assert_eq!(names, [expected], "{provider:?}");
+            }
+        }
+    }
+
     #[test]
     fn claude_launch_matrix_preserves_connector_and_local_choices() {
         let home = tempfile::tempdir().unwrap();
@@ -1667,7 +1798,7 @@ mod tests {
         prefs.mcp.set_enabled(Provider::Codex, plugin.clone(), false);
         crate::ui_prefs::save(root, &prefs).unwrap();
 
-        let rows = session_servers(root, &Location::Native, None, Provider::Codex).unwrap();
+        let rows = session_servers(root, &Location::Native, None, Provider::Codex, None).unwrap();
         assert!(rows.iter().any(|row| row.server == plugin && row.state == State::Off));
         assert_eq!(plugin.display_name(Provider::Codex), "docs.server");
         let args = codex_args(root, &Location::Native, root, None, None).unwrap();

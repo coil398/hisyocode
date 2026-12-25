@@ -20,6 +20,7 @@ enum McpSource {
         provider: Provider,
         location: Location,
         cwd: Option<PathBuf>,
+        account: Option<String>,
         selection: Option<String>,
         live: Option<ThreadId>,
         live_started_at_ms: Option<u64>,
@@ -181,7 +182,8 @@ impl RootView {
                 let live_started_at_ms = live_info.as_ref().map(|thread| thread.started_at_ms);
                 let live = live_info.map(|thread| thread.thread_id.clone());
                 return Some(McpSource::Local {
-                    provider, location, cwd, selection: Some(id.clone()), live, live_started_at_ms,
+                    provider, location, cwd, account: self.thread_account_profile(session).map(str::to_owned),
+                    selection: Some(id.clone()), live, live_started_at_ms,
                 });
             }
             if matches!(kind, "opencode" | "devin" | "cursor" | "agy" | "antigravity" | "grok" | "deepseek") {
@@ -208,6 +210,7 @@ impl RootView {
             provider,
             location,
             cwd,
+            account: self.new_thread.account_profile.clone(),
             selection: None,
             live: None,
             live_started_at_ms: None,
@@ -237,8 +240,8 @@ impl RootView {
         cx.spawn(async move |view, cx| {
             let (rows, runtime, cli) = cx.background_executor().spawn(async move {
                 match source {
-                    McpSource::Local { provider, location, cwd, live, .. } => {
-                        let rows = mcp_selection::session_servers(&home, &location, cwd.as_deref(), provider);
+                    McpSource::Local { provider, location, cwd, account, live, .. } => {
+                        let rows = mcp_selection::session_servers(&home, &location, cwd.as_deref(), provider, account.as_deref());
                         let runtime = live.map(|thread| initial_client.mcp_status(&thread));
                         (Some(rows), runtime, None)
                     }

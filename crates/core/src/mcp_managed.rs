@@ -936,8 +936,8 @@ fn unix_now() -> u64 {
 /// the application without changing the account's files or project trust.
 pub(super) fn profile_definitions(
     paths: &Paths, provider: Provider, entries: &[Entry], prefs: &Preferences,
-) -> Map<String, Value> {
-    let mut defs = Map::new();
+) -> Vec<(super::Server, Value)> {
+    let mut defs = Vec::new();
     let project = project_path(paths);
     for scoped in [false, true] {
         for entry in entries.iter().filter(|entry| entry.location == paths.location && entry.server.enabled(provider)) {
@@ -949,7 +949,7 @@ pub(super) fn profile_definitions(
             };
             if include && prefs.enabled(provider, &entry.selection()) {
                 if let Ok(definition) = entry.definition(provider) {
-                    defs.insert(entry.server.name.clone(), definition);
+                    defs.push((entry.selection(), definition));
                 }
             }
         }
@@ -1397,7 +1397,7 @@ mod tests {
         for provider in [Provider::Claude, Provider::Codex] {
             assert!(prefs.mcp.enabled(provider, &server));
             assert_eq!(launch_env(home, &Location::Native, home, provider).len(), 1);
-            let rows = super::super::session_servers(home, &Location::Native, Some(home), provider).unwrap();
+            let rows = super::super::session_servers(home, &Location::Native, Some(home), provider, None).unwrap();
             assert!(rows.iter().any(|row| row.server == server && row.state == State::On));
             prefs.mcp.set_enabled(provider, server.clone(), false);
         }
@@ -1405,7 +1405,7 @@ mod tests {
         save(home, &Location::Native, Some(&saved.id), saved.server.clone(), SecretEdits::default()).unwrap();
         for provider in [Provider::Claude, Provider::Codex] {
             assert!(launch_env(home, &Location::Native, home, provider).is_empty());
-            let rows = super::super::session_servers(home, &Location::Native, Some(home), provider).unwrap();
+            let rows = super::super::session_servers(home, &Location::Native, Some(home), provider, None).unwrap();
             assert!(rows.iter().any(|row| row.server == server && row.state == State::Off));
         }
         let claude = super::super::claude_launch(home, &Location::Native, home, None, None).unwrap();
@@ -1444,7 +1444,7 @@ mod tests {
         assert!(config["projects"][root]["mcpServers"]["remote"].is_object());
         assert_eq!(config["projects"].as_object().unwrap().len(), 1);
         for cwd in [&repo, &sub, &sibling] {
-            let rows = super::super::session_servers(home, &Location::Native, Some(cwd), Provider::Claude).unwrap();
+            let rows = super::super::session_servers(home, &Location::Native, Some(cwd), Provider::Claude, None).unwrap();
             assert!(rows.iter().any(|row| row.server.name == "remote" && row.server.source == Source::Project));
             assert_eq!(list(home, &Location::Native, Some(cwd)).unwrap()[0].id, saved.id);
             assert_eq!(launch_env(home, &Location::Native, cwd, Provider::Claude).len(), 1);

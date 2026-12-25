@@ -129,7 +129,8 @@ impl PanelReaders {
             "agent.sessionMcp" => {
                 let provider = hisyocode_core::mcp_selection::Provider::for_id(provider.as_str())
                     .ok_or("このセッションの MCP は読めません")?;
-                encode(hisyocode_core::mcp_selection::session_servers(&home, &params.location, Some(&params.cwd), provider)?)
+                encode(hisyocode_core::mcp_selection::session_servers(
+                    &home, &params.location, Some(&params.cwd), provider, params.account_profile.as_deref())?)
             }
             "agent.sessionHooks" | "agent.sessionPrompts" => {
                 let fs = self.filesystems.resolve(home.clone(), &params.location).ok_or("設定を読めません")?;
@@ -1508,6 +1509,19 @@ mod tests {
         assert_eq!(response.error, None);
         let rows: Vec<SessionServer> = serde_json::from_value(response.body.unwrap()).unwrap();
         assert!(rows.iter().any(|row| row.server.source == Source::Project && row.server.name == "fixture-mcp"));
+
+        // 名前付きアカウントで動くスレッドは、そのアカウントの設定を返す。
+        let _isolated = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let account = home.join(".hisyocode/claude-profiles/work");
+        fs::create_dir_all(&account).unwrap();
+        fs::write(account.join(".claude.json"), r#"{"mcpServers":{"work-mcp":{"command":"fixture"}}}"#).unwrap();
+        hisyocode_core::account_profiles::remember_claude(&home, &Location::Native, Some("work")).unwrap();
+        let (mut rpc, thread) = remote_panel_thread("claude", project.path(), "remote-mcp-work");
+        let response = rpc.call(request("mcp", "agent.sessionMcp", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let rows: Vec<SessionServer> = serde_json::from_value(response.body.unwrap()).unwrap();
+        assert!(rows.iter().any(|row| row.server.name == "work-mcp"));
     }
 
     #[test]
