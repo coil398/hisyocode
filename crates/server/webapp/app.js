@@ -115,11 +115,18 @@ function setThreadStatus(node, status, text) {
   if (node.dataset.status !== status) node.dataset.status = status;
 }
 
+// The page keeps retrying. This only says why the conversation is still empty.
+function drawUnread(text) {
+  if (!state.target || state.detail || $("turns").textContent === text) return;
+  $("turns").replaceChildren(element("p", text, "empty-page"));
+}
+
 function setOnline(online) {
   const wasOnline = state.online;
   state.online = online;
   clearTimeout(state.connectionTimer);
   if (online) {
+    show("reconnect", false);
     $("connection").classList.remove("connection-waiting");
     if (!wasOnline) {
       const notice = $("connection");
@@ -141,6 +148,8 @@ function setOnline(online) {
       const waiting = Date.now() - state.connectionSince < 4000;
       statusLabel($("connection-label"), waiting ? "接続中" : "PC と切断中", waiting);
       $("connection").classList.toggle("connection-waiting", waiting);
+      show("reconnect", !waiting);
+      drawUnread(waiting ? "読み込み中…" : "PC と切断中のため、会話を表示できません");
       show("connection", true);
       if (waiting) state.connectionTimer = setTimeout(updateConnectionLabel, 4000 - (Date.now() - state.connectionSince));
     };
@@ -165,6 +174,13 @@ notice.addEventListener("mouseenter", () => {
 });
 notice.addEventListener("mouseleave", () => {
   if (notice.classList.contains("connection-success") && !notice.hidden) startConnectionNotice();
+});
+
+$("reconnect").addEventListener("click", () => {
+  state.connectionSince = Date.now();
+  socketRetryAt = 0;
+  setOnline(false);
+  restartRefresh();
 });
 
 let viewing = !document.hidden;
@@ -948,7 +964,7 @@ function routeToLocation({ freshList = false } = {}) {
   const saved = state.target && cache.details.find(row =>
     (threadId && row.thread.threadId === threadId) || (key && row.thread.key === key));
   if (saved) applyDetail(saved, false);
-  else if (state.target) $("turns").append(element("p", "読み込み中…", "muted"));
+  else drawUnread("読み込み中…");
   if (freshList && !state.target && !project) {
     // connect already fetched the list. Keep queued edits immediate.
     clearTimeout(state.timer);
@@ -1014,14 +1030,22 @@ function renderValue(id, value, render) {
   render(content);
 }
 
+// Long turns arrive in fixed parts, so position in the conversation is the turn and its part.
+const compareTurns = (a, b) => a.index - b.index || (a.part || 0) - (b.part || 0);
+
 function applyDetail(detail, fresh = true) {
   const previous = state.detail;
   const changed = !previous || JSON.stringify(previous) !== JSON.stringify(detail);
-  const first = detail.turns[0]?.index;
+  const first = detail.turns[0];
   if (previous && detail.totalTurns < previous.totalTurns) state.earlier = [];
-  else if (previous && first != null) {
-    const lastEarlier = state.earlier.at(-1)?.index ?? -1;
-    state.earlier.push(...previous.turns.filter(turn => turn.index > lastEarlier && turn.index < first));
+  else if (previous && first) {
+    // Nothing in common means parts in between are missing. Older ones can be loaded again.
+    if (previous.turns.length && compareTurns(previous.turns.at(-1), first) < 0) state.earlier = [];
+    else {
+      const lastEarlier = state.earlier.at(-1);
+      state.earlier.push(...previous.turns.filter(turn =>
+        (!lastEarlier || compareTurns(turn, lastEarlier) > 0) && compareTurns(turn, first) < 0));
+    }
   }
   state.detail = detail;
   state.target = target(detail.thread);
@@ -1197,13 +1221,13 @@ const messageSources = new WeakMap();
 
 function drawTurns() {
   const turns = [...state.earlier, ...state.detail.turns];
-  show("older", turns.length < state.detail.totalTurns && turns.length > 0);
+  show("older", turns.length > 0 && (turns[0].part > 0 || new Set(turns.map(turn => turn.index)).size < state.detail.totalTurns));
   const body = $("turns");
   const old = new Map(Array.from(body.children, node => [node.dataset.index, node]));
   const result = [];
   for (const turn of turns) {
-    const index = String(turn.index);
-    const canDiff = turn !== turns.at(-1) || !isActive(state.detail.thread.status) || turn.items.some(item => item.kind === "file");
+    const index = `${turn.index}:${turn.part || 0}`;
+    const canDiff = !turn.continues && (turn !== turns.at(-1) || !isActive(state.detail.thread.status) || turn.items.some(item => item.kind === "file"));
     const running = turn === turns.at(-1) && state.detail.thread.status === "running";
     const finalMessage = turn === turns.at(-1) && state.detail.thread.status === "interrupted"
       ? turn.items.findLastIndex(item => (item.kind === "assistant" || item.kind === "user") && item.text) : -1;
@@ -1334,7 +1358,7 @@ function drawTurns() {
       } else summary.querySelector(".work-label").classList.add("shimmer");
     }
     finishWork();
-    if (canDiff && turn.items.some(item => ["user", "file", "command"].includes(item.kind))) {
+    if (canDiff && (turn.part || turn.items.some(item => ["user", "file", "command"].includes(item.kind)))) {
       const diff = button(null, () => showDiff(turn.index), "quiet turn-diff");
       diff.append(icon("file-diff"), "このターンの差分");
       place(diff);
@@ -1499,6 +1523,7 @@ function drawQueue(container) {
 function handleError(error, id) {
   if (error === revoked) showPair();
   if (error === unreachable && state.connected) { setOnline(false); return; }
+  if (error instanceof RpcRejection) drawUnread("会話を読み込めませんでした");
   errorMessage(error, error === revoked ? "error" : id);
 }
 
@@ -1540,11 +1565,11 @@ async function changeThreadPermission(event) {
 
 async function olderTurns() {
   const control = $("older");
-  const before = (state.earlier[0] || state.detail.turns[0]).index;
+  const { index: before, part: beforePart } = state.earlier[0] || state.detail.turns[0];
   const route = state.route;
   control.disabled = true;
   try {
-    const page = await rpc("phone.detail", { ...state.target, before, web: true });
+    const page = await rpc("phone.detail", { ...state.target, before, beforePart, web: true });
     if (route !== state.route) return;
     const scroll = $("transcript");
     const priorHeight = scroll.scrollHeight;
