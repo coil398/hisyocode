@@ -87,6 +87,7 @@ async function connect() {
 
 function restoreCache() {
   if (!loadCache()) return false;
+  state.opened = new Set(cache.opened);
   state.connected = true;
   state.connectionSince = Date.now();
   setOnline(false);

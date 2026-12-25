@@ -96,3 +96,4 @@ button.quiet.project-task-content { padding: var(--sp-2); }
 .project-finished > summary { display: flex; align-items: center; gap: var(--sp-2); min-height: var(--touch-target); border-radius: var(--r-md); color: var(--fg-secondary); }
 .project-finished[open] > summary .chevron { transform: rotate(90deg); }
 .project-finished > .project-task + .project-task { margin-block-start: var(--sp-2); }
+.section-loading { padding: var(--sp-2) var(--gutter); font-size: var(--text-sm); }

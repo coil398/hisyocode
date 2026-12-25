@@ -221,18 +221,18 @@ function visibleSections(sections, query) {
 }
 
 // Sections closed on the desktop arrive without rows until this device asks for them.
-const sectionOpen = section => section.collapsed ? state.opened.has(section.id) : !state.collapsed.has(section.id);
+const sectionOpen = section => !state.collapsed.has(section.id) && (!section.collapsed || state.opened.has(section.id));
 
 function toggleSection(id) {
   const section = state.sidebar.sections.find(section => section.id === id);
   if (!section) return;
-  if (sectionOpen(section)) {
-    state.opened.delete(id);
-    state.collapsed.add(id);
-  } else {
+  if (sectionOpen(section)) state.collapsed.add(id);
+  else {
     state.collapsed.delete(id);
     if (section.collapsed) {
       state.opened.add(id);
+      cache.opened = [...state.opened];
+      saveCache();
       restartRefresh();
     }
   }

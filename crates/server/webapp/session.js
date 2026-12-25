@@ -16,7 +16,7 @@ export const state = {
 export const wide = matchMedia("(min-width: 900px)");
 
 const cacheKey = "hisyocode-phone-sidebar";
-export const cache = { sidebar: null, details: [] };
+export const cache = { sidebar: null, opened: [], details: [] };
 
 export function saveCache() {
   try { localStorage.setItem(cacheKey, JSON.stringify(cache)); }
@@ -33,6 +33,7 @@ export function loadCache() {
 
 export function clearCache() {
   cache.sidebar = null;
+  cache.opened = [];
   cache.details = [];
   try { localStorage.removeItem(cacheKey); } catch { /* Storage may be disabled. */ }
 }

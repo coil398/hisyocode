@@ -324,6 +324,17 @@ async function main() {
         await archived.waitFor({ state: "hidden" });
         await page.waitForTimeout(1500);
         assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+        // Closing and opening again at once stays open, and so does a reload.
+        await toggle.click();
+        await toggle.click();
+        await toggle.click();
+        await page.waitForTimeout(1500);
+        assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+        await page.reload();
+        await archived.waitFor();
+        await page.waitForTimeout(1500);
+        assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+        await toggle.click();
       }
       if (theme === "dark") assert.ok(navigationWithinBudget, "QR to list exceeds 0.5 seconds");
     }

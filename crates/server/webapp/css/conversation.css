@@ -105,7 +105,7 @@ body[data-keyboard] #pending { max-height: calc(var(--viewport-height, 100dvh) *
 .queued { margin-block: var(--sp-2); padding-block-end: var(--sp-1); }
 .queued strong { color: var(--fg-secondary); font-size: var(--text-xs); }
 .queued p { white-space: pre-wrap; }
-#outbox { margin-block-start: var(--sp-6); }
+#outbox, #queue > .message.user { margin-block-start: var(--sp-6); }
 #outbox:empty { display: none; }
 .sent-images { display: flex; flex-wrap: wrap; justify-content: end; gap: var(--sp-1); margin-block-start: var(--sp-1); }
 .sent-images img { width: 72px; height: 72px; object-fit: cover; border-radius: var(--r-md); }
