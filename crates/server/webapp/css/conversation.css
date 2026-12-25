@@ -10,7 +10,7 @@
   box-shadow: inset 0 1px var(--line);
 }
 .transcript > *, .composer-dock > *, #pending > * { width: 100%; max-width: var(--chat-w); margin-inline: auto; }
-#older { display: block; width: auto; margin-block-end: var(--sp-2); }
+#older { margin-block: 0 var(--sp-2); text-align: center; font-size: var(--text-sm); }
 #activity { width: auto; margin-inline: calc(-1 * var(--sp-2)); }
 @media (min-width: 792px) { #activity { max-width: calc(var(--chat-w) + var(--sp-4)); margin-inline: auto; } }
 

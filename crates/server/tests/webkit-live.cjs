@@ -18,6 +18,8 @@ async function main() {
 
     let step = 0;
     let growing = "tools";
+    let busy = 0;
+    let broken = false;
     const command = n => item("command", `cat ${n}`, `output ${n}`);
     const turn = () => {
       const items = [item("user", "確認してください"), item("assistant", "先に調べます。")];
@@ -37,6 +39,10 @@ async function main() {
     await page.route("**/phone", async route => {
       const frame = route.request().postDataJSON();
       const { method } = frame;
+      if (method === "phone.detail" && (busy || broken)) {
+        if (busy) busy -= 1;
+        return route.fulfill({ json: { id: frame.id, error: broken ? "会話が見つかりません" : "PC が応答しませんでした" } });
+      }
       // Every reply here is new, so never ask whether the last one still holds.
       delete frame.body.known;
       const response = await route.fetch({ postData: frame });
@@ -120,6 +126,23 @@ async function main() {
     // The actions quote the whole text it now has.
     await reply.getByRole("button", { name: "引用", includeHidden: true }).evaluate(node => node.click());
     assert.match(await page.locator("#prompt").innerText(), /続き 文文/);
+
+    // A PC that is briefly busy keeps the conversation without a message, and updates continue.
+    busy = 3;
+    const shown = await page.locator("#turns").innerText();
+    while (busy) {
+      assert.equal(await page.locator("#error").isVisible(), false);
+      assert.ok((await page.locator("#turns").innerText()).startsWith(shown.slice(0, 20)));
+      await page.waitForTimeout(50);
+    }
+    const resumed = step;
+    while (step < resumed + 2) await page.waitForTimeout(50);
+    assert.equal(await page.locator("#error").isVisible(), false);
+    // Any other refresh error is shown, and goes away with the next reply.
+    broken = true;
+    await page.locator("#error").getByText("会話が見つかりません").waitFor();
+    broken = false;
+    await page.locator("#error").waitFor({ state: "hidden" });
 
     console.log(JSON.stringify(results));
     for (const [name, result] of Object.entries(results)) {

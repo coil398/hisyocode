@@ -81,6 +81,8 @@ pub(crate) fn status(home: &Path) -> Value {
 
 #[derive(Default)]
 pub(crate) struct Phone {
+    /// Read before the request reached this thread.
+    pub(crate) page: Option<HistoryPage>,
     pub(crate) images: crate::phone::phone_images::PhoneImages,
     sessions: Vec<Session>,
     scanned: Option<Instant>,
@@ -95,6 +97,30 @@ pub(crate) struct Phone {
     web_started: std::collections::HashSet<String>,
     terminals: HashMap<String, workspace::PhoneTerminal>,
 }
+
+pub(crate) struct HistoryPage {
+    id: String,
+    before: Option<u64>,
+    session: Session,
+    total: usize,
+}
+
+fn page_before(body: &Value) -> Result<Option<u64>, String> {
+    let before: Option<u64> = decode(body.get("before").cloned().unwrap_or(Value::Null))?;
+    // The cursor can point into a turn, which then belongs to the page itself.
+    Ok(before.map(|before| before + u64::from(before_part(body) > 0)))
+}
+
+pub(crate) fn read_page(sidebar: &SidebarSnapshot, body: &Value) -> Option<HistoryPage> {
+    let _timer = hisyocode_core::dlog::slow("phone.page");
+    let target: Target = decode(body.clone()).ok()?;
+    let id = &sidebar.session(&target.key, target.thread_id.as_deref())?.id.0;
+    let before = page_before(body).ok()?;
+    let (session, total) = sidebar.history.as_ref()?(id, before, PAGE_TURNS)?;
+    Some(HistoryPage { id: id.clone(), before, session, total })
+}
+
+const PAGE_TURNS: usize = 25;
 
 struct TurnSnapshot {
     repo: PathBuf,
@@ -817,10 +843,12 @@ impl Phone {
         if let Some(summary) = &session {
             if let Some(snapshot) = backend.phone_sidebar().and_then(|source| source.snapshot()) {
                 if matches!(method, "phone.detail" | "phone.turnDiff") {
-                    let before: Option<u64> = decode(body.get("before").cloned().unwrap_or(Value::Null))?;
-                    // The cursor can point into a turn, which then belongs to the page itself.
-                    let before = before.map(|before| before + u64::from(before_part(&body) > 0));
-                    let cached = (method == "phone.detail").then(|| snapshot.history.as_ref()?.as_ref()(&summary.id.0, before, 25)).flatten();
+                    let before = page_before(&body)?;
+                    let page = self.page.take().filter(|page| page.id == summary.id.0 && page.before == before);
+                    let cached = (method == "phone.detail").then(|| match page {
+                        Some(page) => Some((page.session, page.total)),
+                        None => snapshot.history.as_ref()?.as_ref()(&summary.id.0, before, PAGE_TURNS),
+                    }).flatten();
                     if let Some((mut detail, count)) = cached {
                         detail.id.0.clone_from(&summary.id.0);
                         total_turns = Some(count);

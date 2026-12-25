@@ -82,12 +82,19 @@ fn phone_reply<I, B: Backend + 'static>(
         _ => {
             let id = request.id.clone();
             let home = home.to_owned();
+            // Reading a long conversation here keeps sends and other devices from waiting behind it.
+            let page = (kind == DeviceKind::Web && request.method == "phone.detail")
+                .then(|| shared.phone_sidebar.as_ref()?.snapshot()).flatten()
+                .and_then(|sidebar| crate::phone::phone_rpc::read_page(&sidebar, &request.body));
             let budget = if write_method(&request.method) { PHONE_WRITE_WAIT } else { PHONE_READ_WAIT };
             let deadline = Instant::now() + budget;
             let (reply, result) = mpsc::channel();
             let job: Job<B> = Box::new(move |loopback, phone| {
                 if Instant::now() < deadline {
+                    let _timer = hisyocode_core::dlog::slow_op("phone.rpc", &request.method);
+                    phone.page = page;
                     let _ = reply.send(phone.call_for_device(loopback, &home, &device_id, request, kind));
+                    phone.page = None;
                 }
             });
             return match shared.rpc.try_send(job) {

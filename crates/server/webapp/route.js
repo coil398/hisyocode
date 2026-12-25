@@ -1,7 +1,7 @@
 import { $, element, errorMessage, setText, show } from "./dom.js";
 import { cache, isActive, state, target, wide } from "./session.js";
 import { closeImage } from "./images.js";
-import { drawUnread, handleError, liveRead, listLoading, readChanges, rpc, setOnline, unreachable } from "./connection.js";
+import { drawUnread, handleError, isBusy, liveRead, listLoading, readChanges, rpc, setOnline, unreachable } from "./connection.js";
 import { fetchSidebar, flushSidebarEdits, markCurrent, sidebarThreads, updateListActions } from "./list.js";
 import { agentProjectId } from "./project.js";
 import { applyDetail, followTranscript } from "./conversation.js";
@@ -106,6 +106,25 @@ export function routeToLocation({ freshList = false } = {}) {
 }
 
 let refreshingRevision;
+let busySince = 0;
+let refreshError = null;
+
+// A busy PC keeps the last screen. Only a long wait is worth a message, and the next reply takes it away.
+function refreshFailed(error) {
+  if (isBusy(error)) {
+    busySince ||= Date.now();
+    if (Date.now() - busySince < 30000) return;
+  }
+  refreshError = error.message;
+  handleError(error);
+}
+
+function refreshed() {
+  busySince = 0;
+  const shown = $("error").textContent;
+  if (!$("error").hidden && (shown === unreachable.message || shown === refreshError)) errorMessage(null);
+  refreshError = null;
+}
 
 export function restartRefresh() {
   state.revision += 1;
@@ -138,11 +157,11 @@ async function refresh() {
       delay = listRefreshMs;
     }
     await flushSidebarEdits();
-    if (!$("error").hidden && $("error").textContent === unreachable.message) errorMessage(null);
+    refreshed();
   } catch (error) {
     if (revision === state.revision) {
       if (error === unreachable) setOnline(false);
-      else if (error !== listLoading) handleError(error);
+      else if (error !== listLoading) refreshFailed(error);
     }
   } finally {
     if (refreshingRevision === revision) refreshingRevision = undefined;

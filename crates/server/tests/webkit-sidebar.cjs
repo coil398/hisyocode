@@ -256,7 +256,8 @@ async function main() {
       await page.getByText("リリース手順を確認します（27）", { exact: true }).waitFor();
       await listTime(page);
       console.log(`${theme} click_to_cached_history_paint_ms=${Date.now() - detailStart}`);
-      const firstMessage = page.locator("#turns .message").first();
+      // Older pages load above it, so name the turn instead of taking the first one.
+      const firstMessage = page.locator("#turns > .turn", { hasText: "リリース手順を確認します（27）" }).locator(".message").first();
       await firstMessage.waitFor();
       assert.equal(await page.locator("#turns .speaker").count(), 0);
       const messageMenu = firstMessage.locator(".message-actions");

@@ -223,7 +223,8 @@ fn waiting_reports_the_latest_turn_and_its_failure() {
     assert_eq!(rest["has_more"], false);
 
     let latest = wait(json!({"thread_id":id,"timeout_ms":2000}));
-    assert_eq!(latest["next_seq"], rest["next_seq"]);
+    // 応答が終わった後の記録が、間に足されることがある。
+    assert!(latest["next_seq"].as_u64() >= rest["next_seq"].as_u64());
     assert_eq!(latest["last_error"], "上限です");
     let text = latest["events"].to_string();
     assert!(!text.contains("前の返答") && !text.contains("available_commands"), "{text}");

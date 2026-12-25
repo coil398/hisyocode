@@ -205,7 +205,12 @@ mod tests {
             std::fs::write(&program, format!("#!/bin/sh\necho run >> '{}'\necho '{version}'\n", runs.display())).unwrap();
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        let probe = || probe("tool", program.to_str().unwrap()).version;
+        // A child that another test is starting can briefly hold the new file open, and then it cannot run.
+        let probe = || (0..50).find_map(|_| {
+            let version = probe("tool", program.to_str().unwrap()).version;
+            if version.is_none() { std::thread::sleep(Duration::from_millis(20)); }
+            version
+        });
         let count = || std::fs::read_to_string(&runs).unwrap().lines().count();
         install("tool 1.0");
         assert_eq!(probe().as_deref(), Some("tool 1.0"));

@@ -40,7 +40,7 @@ const PHONE_INVITE_TTL: Duration = Duration::from_secs(120);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_WAIT: Duration = Duration::from_millis(200);
 const PHONE_LIST_WAIT: Duration = Duration::from_millis(250);
-const PHONE_READ_WAIT: Duration = Duration::from_secs(3);
+const PHONE_READ_WAIT: Duration = Duration::from_secs(8);
 const PHONE_WRITE_WAIT: Duration = Duration::from_secs(8);
 const PHONE_LIST_LOADING: &str = "スレッド一覧を読み込み中";
 const BACKEND_BUSY: &str = "PC が処理中です";
@@ -284,7 +284,7 @@ where
         };
         let stop = Arc::new(AtomicBool::new(false));
         let phone_invite = PhoneInviteSlot::default();
-        let (rpc, jobs) = mpsc::sync_channel::<Job<B>>(1);
+        let (rpc, jobs) = mpsc::sync_channel::<Job<B>>(16);
         if desktop_link.is_some() {
             if let Some(supervisor) = backend.supervisor() {
                 supervisor.enable_subscription_journal();

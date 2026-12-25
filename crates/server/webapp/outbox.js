@@ -1,12 +1,11 @@
 import { $, button, element, errorMessage, renderValue } from "./dom.js";
 import { state } from "./session.js";
-import { RpcRejection, handleError, invalidReply, revoked, rpc, unreachable } from "./connection.js";
+import { handleError, invalidReply, isBusy, revoked, rpc, unreachable } from "./connection.js";
 import { followTranscript } from "./conversation.js";
 import { focusPromptEnd, photosChanged, promptParts, promptText, setPromptText } from "./composer.js";
 import { restartRefresh } from "./route.js";
 
 const sameThread = (a, b) => Boolean(a && b) && (a.key && a.key === b.key || a.threadId && a.threadId === b.threadId);
-const retryable = ["PC が応答しませんでした", "PC が処理中です", "PC に接続できません"];
 const currentOutbox = () => state.outbox.filter(item => sameThread(item.target, state.target));
 
 // Where each message sits in the conversation, so an older message with the same text is not mistaken for this one.
@@ -49,8 +48,7 @@ async function deliverSent(item) {
       if (!state.outbox.includes(item)) return;
       if (error === revoked) return handleError(error);
       // The PC recognizes the same sendId, so trying again never sends the prompt twice.
-      const temporary = error === unreachable || error === invalidReply ||
-        error instanceof RpcRejection && retryable.includes(error.message);
+      const temporary = error === unreachable || error === invalidReply || isBusy(error);
       if (temporary && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 1000));
         continue;

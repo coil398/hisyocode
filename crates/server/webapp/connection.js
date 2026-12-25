@@ -10,6 +10,10 @@ export const listLoading = new Error("スレッド一覧を読み込み中");
 export const invalidReply = new Error("PC の応答を読めません");
 export class RpcRejection extends Error {}
 
+// The PC is there but busy. Asking again later works.
+const busyReplies = ["PC が応答しませんでした", "PC が処理中です", "PC に接続できません"];
+export const isBusy = error => error instanceof RpcRejection && busyReplies.includes(error.message);
+
 const waitingDelay = 300;
 const lostDelay = 4000;
 const restoredDuration = 2000;

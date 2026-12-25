@@ -704,7 +704,8 @@ with open(sys.argv[1], "w") as log:
     live.stop().unwrap();
 
     let wire: Vec<Value> = fs::read_to_string(log).unwrap().lines()
-        .map(|line| serde_json::from_str(line).unwrap()).collect();
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|v: &Value| !matches!(v["request"]["subtype"].as_str(), Some("get_usage" | "initialize" | "get_context_usage"))).collect();
     let modes: Vec<_> = wire.iter().filter(|row| row["request"]["subtype"] == "set_permission_mode")
         .map(|row| row["request"]["mode"].as_str().unwrap()).collect();
     assert_eq!(modes, ["plan", "plan", "acceptEdits"]);

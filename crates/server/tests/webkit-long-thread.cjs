@@ -72,9 +72,28 @@ async function main() {
     assert.ok(!/\d+:\d\d/.test(progress), progress);
     await shot(page, "opened");
     const parts = await page.locator("#turns > .turn").count();
-    await page.locator("#transcript").evaluate(node => { node.scrollTop = 0; });
-    await page.getByRole("button", { name: "前の会話を表示" }).click();
+    assert.equal(await page.getByRole("button", { name: "前の会話を表示" }).count(), 0);
+    // Scrolling up loads more on its own, and what the reader was looking at stays put.
+    const position = () => page.evaluate(() => {
+      const top = document.querySelector("#transcript").getBoundingClientRect().top;
+      window.reading ??= [...document.querySelectorAll("#turns .message")].find(node => node.getBoundingClientRect().top >= top);
+      return window.reading.isConnected ? window.reading.getBoundingClientRect().top : null;
+    });
+    await page.locator("#transcript").evaluate(node => { node.scrollTop = 300; });
+    const reading = await position();
     await page.waitForFunction(count => document.querySelectorAll("#turns > .turn").length > count, parts);
+    await page.waitForTimeout(500);
+    assert.ok(Math.abs(await position() - reading) <= 1, `moved from ${reading} to ${await position()}`);
+    const ahead = await page.locator("#transcript").evaluate(node => [node.scrollTop / node.clientHeight, document.querySelectorAll("#turns > .turn").length]);
+    console.log(`loaded ahead: ${ahead[0].toFixed(1)} screens, ${parts} to ${ahead[1]} parts`);
+    assert.ok(ahead[0] >= 2 && await page.locator("#older").evaluate(node => !node.hidden), "only nearby pages load");
+    // Reaching the start leaves nothing to load.
+    for (let n = 0; n < 200 && await page.locator("#older").isVisible(); n += 1) {
+      await page.locator("#transcript").evaluate(node => { node.scrollTop = 0; });
+      await page.waitForTimeout(150);
+    }
+    assert.equal(await page.locator("#older").isVisible(), false);
+    await page.getByText("reply 00000", { exact: true }).waitFor();
     const replies = await page.locator("#turns .message").evaluateAll(nodes =>
       nodes.map(node => Number(/reply (\d+)/.exec(node.textContent)?.[1])).filter(Number.isFinite));
     assert.ok(replies.every((n, i) => !i || n === replies[i - 1] + 1), "parts join without gaps or repeats");
@@ -87,14 +106,15 @@ async function main() {
     // Opened conversations stay readable while the PC is unreachable.
     online = false;
     await page.locator("#back").click();
-    await page.getByText("PC と切断中", { exact: true }).waitFor();
+    // The notice takes 4 seconds, and leaving a page of 3000 replies is slow on a busy machine.
+    await page.getByText("PC と切断中", { exact: true }).waitFor({ timeout: 30000 });
     await asleep.click();
     await page.getByText("reply 02999", { exact: true }).waitFor();
     await shot(page, "offline-saved");
     await page.locator("#back").click();
     await page.locator("a.thread", { hasText: "Unopened" }).click();
     await page.getByText("PC と切断中のため、会話を表示できません", { exact: true }).waitFor();
-    assert.equal(await page.getByText("読み込み中", { exact: true }).count(), 0);
+    assert.equal(await page.getByText("読み込み中", { exact: true }).locator("visible=true").count(), 0);
     await page.evaluate(() => Promise.all(document.getAnimations().filter(animation =>
       animation.effect.getTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => {}))));
     const notice = await page.locator("#connection").boundingBox();

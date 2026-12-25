@@ -1,7 +1,7 @@
 import { $, element, icon, renderValue, setThreadStatus, show, statusLabel, syncPick } from "./dom.js";
 import { cacheDetail, isActive, providerName, state, target, threadStatusName } from "./session.js";
 import { clock } from "./motion.js";
-import { handleError, rpc } from "./connection.js";
+import { handleError, isBusy, rpc, unreachable } from "./connection.js";
 import { sidebarThreads } from "./list.js";
 import { drawApprovals, drawQueue } from "./approvals.js";
 import { drawTurns } from "./turns.js";
@@ -61,6 +61,7 @@ export function applyDetail(detail, fresh = true) {
   if (!fresh) return;
   if (changed) cacheDetail(detail);
   markRead(detail);
+  loadOlder();
 }
 
 function markRead(detail) {
@@ -72,7 +73,7 @@ function markRead(detail) {
   rpc("phone.read", { ...state.target, observed: detail.observed }).catch(error => {
     if (state.route !== route) return;
     state.marked = null;
-    handleError(error);
+    if (!isBusy(error)) handleError(error);
   });
 }
 
@@ -131,25 +132,41 @@ export function followTranscript() {
   show("latest", !state.following);
 }
 
-async function olderTurns() {
-  const control = $("older");
-  const { index: before, part: beforePart } = state.earlier[0] || state.detail.turns[0];
+let loadingOlder = false;
+let olderRetryAt = 0;
+let lastScroll = 0;
+
+// Fetch the next page about two screens before the reader reaches it.
+async function loadOlder() {
+  const scroll = $("transcript");
+  const near = () => !$("older").hidden && scroll.scrollTop < scroll.clientHeight * 2;
+  if (loadingOlder || !state.online || !state.detail || Date.now() < olderRetryAt || !scroll.clientHeight || !near()) return;
+  loadingOlder = true;
+  const oldest = () => state.earlier[0] || state.detail?.turns[0];
+  const { index: before, part: beforePart } = oldest();
   const route = state.route;
-  control.disabled = true;
+  let loaded = false;
   try {
     const page = await rpc("phone.detail", { ...state.target, before, beforePart, web: true });
-    if (route !== state.route) return;
-    const scroll = $("transcript");
-    const priorHeight = scroll.scrollHeight;
-    const priorTop = scroll.scrollTop;
+    // Safari drops a position set while the page is still gliding.
+    while (performance.now() - lastScroll < 100) await new Promise(resolve => setTimeout(resolve, 50));
+    const first = oldest();
+    if (route !== state.route || first?.index !== before || first.part !== beforePart || !page.turns.length) return;
+    const top = scroll.getBoundingClientRect().top;
+    const anchor = [...$("turns").children].find(node => node.getBoundingClientRect().bottom > top);
+    const place = anchor?.getBoundingClientRect().top;
     state.earlier.unshift(...page.turns);
     drawTurns();
-    scroll.scrollTop = priorTop + scroll.scrollHeight - priorHeight;
+    if (state.following) followTranscript();
+    else if (anchor) scroll.scrollTop += anchor.getBoundingClientRect().top - place;
+    loaded = true;
   } catch (error) {
-    handleError(error);
+    olderRetryAt = Date.now() + 5000;
+    if (error !== unreachable && !isBusy(error)) handleError(error);
   } finally {
-    control.disabled = false;
+    loadingOlder = false;
   }
+  if (loaded) loadOlder();
 }
 
 async function changePermission(event) {
@@ -173,12 +190,13 @@ async function changePermission(event) {
   }
 }
 
-$("older").addEventListener("click", olderTurns);
 $("thread-permission").addEventListener("change", changePermission);
 $("transcript").addEventListener("scroll", () => {
   const scroll = $("transcript");
   state.following = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
   show("latest", !state.following);
+  lastScroll = performance.now();
+  loadOlder();
 }, { passive: true });
 $("latest").addEventListener("click", () => { state.following = true; followTranscript(); });
 

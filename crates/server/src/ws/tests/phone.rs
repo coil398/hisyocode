@@ -178,6 +178,50 @@ fn phone_posts_respond_while_session_scan_is_blocked() {
 }
 
 #[test]
+fn phone_posts_respond_while_a_conversation_is_read() {
+    use crate::phone::phone_sidebar::{PhoneSidebar, SidebarSnapshot};
+    use hisyocode_core::threads::ThreadKey;
+    let home = tempfile::tempdir().unwrap();
+    let paired = crate::phone::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let session = fixture_session("long", "Long thread", AgentKind::Codex);
+    let key = ThreadKey::of(&session);
+    let (entered, reading) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let page = session.clone();
+    let sidebar = PhoneSidebar::default();
+    sidebar.publish(SidebarSnapshot {
+        host_pins: true, collapsed_sections: Default::default(), groups: Vec::new(), sections: Vec::new(),
+        projects: Vec::new(), sessions: Arc::new(vec![session]), thread_keys: [key.clone()].into_iter().collect(),
+        project_boards: Default::default(),
+        history: Some(Arc::new(move |_, _, _| {
+            entered.send(()).unwrap();
+            let _ = lock(&blocked).recv();
+            Some((page.clone(), 7))
+        })),
+    });
+    let mut backend = MemoryBackend::new();
+    backend.phone_home = Some(home.path().to_owned());
+    backend.phone_sidebar = Some(sidebar);
+    let (server, _) = started_with(backend);
+    let rpc = |method, body| phone_response(
+        &server.shared, &paired.token, frame("phone", method, body).as_bytes(), DeviceKind::Web, false,
+    );
+    let (status, detail) = thread::scope(|scope| {
+        let detail = scope.spawn(|| rpc("phone.detail", serde_json::json!({ "key": key.0, "web": true })));
+        reading.recv_timeout(Duration::from_secs(20)).expect("history read started");
+        let status = rpc("phone.status", serde_json::json!({}));
+        release.send(()).unwrap();
+        drop(release);
+        (status, detail.join().unwrap())
+    });
+    assert_eq!(status.error, None, "other requests do not wait for the read");
+    assert_eq!(detail.error, None);
+    assert_eq!(detail.body.unwrap()["totalTurns"], 7);
+    assert!(reading.try_recv().is_err(), "one request reads the history once");
+}
+
+#[test]
 fn phone_settings_requires_pairing_and_only_exposes_shared_settings() {
     use hisyocode_core::{providers::defaults, secretary::extra, project::project_meta, settings::settings_layers, settings::sidebar_plugins, ui_prefs};
     use serde_json::json;

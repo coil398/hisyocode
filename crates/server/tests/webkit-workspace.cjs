@@ -237,7 +237,7 @@ async function main() {
     await desktop.locator("#back").click();
     await desktop.waitForFunction(() => !location.hash);
     await desktop.setViewportSize({ width: 1280, height: 800 });
-    assert.equal(await desktop.getByText("を直しました").count(), 0);
+    await desktop.waitForFunction(() => !document.querySelector("#turns").textContent.includes("を直しました"));
     await list.getByText("Workspace thread", { exact: true }).click();
     await desktop.getByText("を直しました").waitFor();
     console.log("WebKit workspace passed");
