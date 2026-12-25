@@ -1352,7 +1352,6 @@ fn render_attachments(
         if *is_image {
             if let Some(file_path) = resolved.clone() {
                 let thumb = div()
-                    .image_cache(crate::ui::file_image_cache(&file_path))
                     .id(SharedString::from(format!("transcript-attachment-{turn}-{item_index}-{index}")))
                     .debug_selector(|| "transcript-attachment-thumb".into())
                     .flex_shrink_0()
@@ -1366,7 +1365,7 @@ fn render_attachments(
                     .cursor_pointer()
                     .hover(move |style| style.border_color(rgb(theme.line_strong)))
                     .tooltip(crate::theme::tooltip(format!("画像を開く · {name}")))
-                    .child(gpui::img(file_path.clone()).size_full().object_fit(gpui::ObjectFit::Contain))
+                    .child(crate::transcript_image::attachment_thumbnail(&file_path, cx.weak_entity()).size_full())
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.last_error = root.load_file_view(&file_path).err();
                         cx.notify();

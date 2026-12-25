@@ -68,6 +68,30 @@ pub(crate) fn file_thumbnail(path: PathBuf) -> impl IntoElement + Styled {
     )
 }
 
+/// A sent attachment, scaled into the element. Decoded images stay in the conversation's shared cache.
+pub(crate) fn attachment_thumbnail(path: &Path, root: WeakEntity<RootView>) -> impl IntoElement + Styled {
+    let image = ConversationImage { label: String::new(), source: ImageSource::Stored(path.to_string_lossy().into()) };
+    let context = Arc::new(ImageContext { cwd: None, location: Default::default() });
+    canvas(
+        move |bounds, window, cx| {
+            if !bounds.intersects(&window.content_mask().bounds) {
+                return None;
+            }
+            let limit = |side: Pixels| (f32::from(side) * window.scale_factor()) as u32;
+            let size = DecodeSize::Thumbnail(limit(bounds.size.width), limit(bounds.size.height));
+            match request_image(Request::new(image, context, size), root, window, cx) {
+                Some(State::Ready(image, _)) => Some(image),
+                _ => None,
+            }
+        },
+        |bounds, image, window, _| {
+            let Some(image) = image else { return };
+            let bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+            let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
+        },
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeSize {
     Thumbnail(u32, u32),

@@ -18193,6 +18193,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn attached_image_stays_decoded_across_fades_and_scrolling(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("attached.png");
+        image::RgbImage::new(640, 480).save(&png).unwrap();
+        let mut row = session("attachment-flicker", "画像", TurnStatus::Completed);
+        row.turns[0].items = vec![
+            TurnItem::UserMessage { text: "この画像を見て".into() },
+            TurnItem::Attachment { path: png.clone() },
+        ];
+        row.turns[0].items.extend((0..60).map(|index| TurnItem::AssistantMessage { text: format!("発言 {index}") }));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let scroll = |cx: &mut gpui::VisualTestContext, item_ix| {
+            view.update(cx, |root, cx| {
+                root.detail_list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: px(0.) });
+                cx.notify();
+            });
+            draw(cx);
+        };
+        draw(cx);
+        scroll(cx, 0);
+        cx.run_until_parked();
+        draw(cx);
+        let ready = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| crate::transcript_image::attachment_ready(&png, cx));
+        assert!(ready(cx), "the attachment never loaded");
+        let decodes = cx.update(|_, cx| crate::transcript_image::test_decodes(cx));
+
+        // The opening fade ends and its wrapper goes away.
+        cx.executor().advance_clock(crate::theme::MOTION_BASE);
+        draw(cx);
+        assert!(ready(cx));
+        scroll(cx, 61);
+        scroll(cx, 0);
+        assert!(cx.debug_bounds("transcript-attachment-thumb").is_some());
+        assert!(ready(cx), "returning to the attachment loads it again");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| crate::transcript_image::test_decodes(cx)), decodes);
+    }
+
+    #[gpui::test]
     fn settings_scroll_reaches_the_end_on_wide_window(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(vec![session("settings-scroll", "設定", TurnStatus::Completed)]);
