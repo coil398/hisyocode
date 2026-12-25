@@ -51,7 +51,8 @@ pub(super) struct FreshThread {
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
     pub(super) project: Option<hisyocode_core::work_split::UuidString>,
-    pub(super) coordinator: bool,
+    /// 調整役がいないプロジェクトで、普通のスレッドを選んだ。
+    pub(super) ordinary: bool,
     pub(super) provider: Option<ProviderId>,
     pub(super) location: Location,
     pub(super) remote: Option<String>,
@@ -90,6 +91,7 @@ pub(super) struct FreshLaunch {
     pub(super) preview: Session,
     pub(super) project: Option<hisyocode_core::work_split::UuidString>,
     pub(super) workspace: Option<u64>,
+    coordinator: bool,
     state: FreshLaunchState,
 }
 
@@ -105,6 +107,10 @@ enum FreshLaunchState {
 }
 
 impl FreshLaunch {
+    pub(super) fn starting_coordinator(&self, project: &hisyocode_core::work_split::UuidString) -> bool {
+        self.coordinator && self.project.as_ref() == Some(project) && matches!(self.state, FreshLaunchState::Starting)
+    }
+
     pub(super) fn sent(&self) -> bool {
         matches!(self.state, FreshLaunchState::Sent)
     }
@@ -2010,16 +2016,15 @@ impl RootView {
             return self.workspace_folder_picker_key(key);
         }
         if menu == ComposerMenu::Project {
-            let entries = &self.agent_projects.entries;
-            let row = self.picker.highlight.unwrap_or_else(|| entries.iter()
-                .position(|project| Some(&project.id) == self.new_thread.project.as_ref())
-                .map_or(0, |index| index + 1));
+            let mut options = self.fresh_project_options();
+            let row = self.picker.highlight
+                .unwrap_or_else(|| options.iter().position(|option| option.selected).unwrap_or(0));
             match key {
                 "up" => self.picker.highlight = Some(row.saturating_sub(1)),
-                "down" => self.picker.highlight = Some((row + 1).min(entries.len())),
+                "down" => self.picker.highlight = Some((row + 1).min(options.len() - 1)),
                 "enter" => {
-                    let id = row.checked_sub(1).and_then(|index| entries.get(index)).map(|project| project.id.clone());
-                    self.select_fresh_project(id);
+                    let option = options.swap_remove(row.min(options.len() - 1));
+                    self.select_fresh_project(option.project, option.coordinator);
                 }
                 _ => return false,
             }
@@ -2441,13 +2446,15 @@ impl RootView {
             self.set_fresh_target(None, Location::Native);
         }
         self.apply_fresh_defaults();
-        self.select_fresh_project(Some(id));
+        self.select_fresh_project(Some(id), true);
         Ok(())
     }
 
-    pub(super) fn select_fresh_project(&mut self, project: Option<hisyocode_core::work_split::UuidString>) {
+    pub(super) fn select_fresh_project(
+        &mut self, project: Option<hisyocode_core::work_split::UuidString>, coordinator: bool,
+    ) {
         self.new_thread.project = project;
-        self.new_thread.coordinator = false;
+        self.new_thread.ordinary = !coordinator;
         self.remember_fresh_choice();
         self.focus_composer();
     }
@@ -2478,7 +2485,7 @@ impl RootView {
         }
         self.new_thread.workspace = Some(id);
         self.new_thread.project = None;
-        self.new_thread.coordinator = false;
+        self.new_thread.ordinary = false;
         self.apply_fresh_defaults();
         self.remember_fresh_folder();
         Ok(())
@@ -2498,7 +2505,7 @@ impl RootView {
             self.composer = previous;
         }
         self.new_thread.open = false;
-        self.new_thread.coordinator = false;
+        self.new_thread.ordinary = false;
         self.new_thread.waiting_default_permission = false;
         self.sync_thread_draft();
         if let Some(key) = self.displayed_key() {
@@ -2676,7 +2683,7 @@ impl RootView {
             self.new_thread.provider_accounts.clear();
             if remote.is_some() {
                 self.new_thread.project = None;
-                self.new_thread.coordinator = false;
+                self.new_thread.ordinary = false;
             }
             self.new_thread.remote = remote;
             self.new_thread.location = location;
@@ -2907,6 +2914,7 @@ impl RootView {
         let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
         let home = self.refresh_home();
         let project = self.new_thread.project.clone();
+        let coordinator = params.project.as_ref().is_some_and(|project| project.coordinator);
         let checkpoint_cwd = match &worktree {
             Some(FreshWorktree::Create { project, .. }) => &project.cwd,
             _ => &params.cwd,
@@ -2964,7 +2972,7 @@ impl RootView {
                 if let Some(on) = ultracode {
                     root.save_thread_ultracode(key.clone(), on);
                 }
-                root.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, project, state: FreshLaunchState::Starting });
+                root.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, project, coordinator, state: FreshLaunchState::Starting });
                 if select {
                     root.remember_fresh_folder();
                     if ordinary {

@@ -15,6 +15,8 @@ pub(super) struct SidebarIndex {
     pub statuses: SidebarStatuses,
     pub project_pins: BTreeSet<String>,
     membership: BTreeMap<ThreadKey, (String, String)>,
+    /// 別のフォルダやワークスペースから、始めた側の下に並べたスレッド。
+    pub adopted: BTreeSet<ThreadKey>,
     groups: Vec<(String, String)>,
     host_pins: bool,
     pub owned_revision: (u64, u64),
@@ -99,9 +101,16 @@ impl SidebarIndex {
 pub(super) struct SidebarStatuses {
     rows: BTreeMap<ThreadKey, RowStatus>,
     pending: BTreeSet<ThreadKey>,
+    /// 自分で始めたスレッドを子に持つ行。閉じるまで開いて出す。
+    launchers: BTreeSet<ThreadKey>,
 }
 
 impl SidebarStatuses {
+    pub fn opens(&self, key: &ThreadKey, children: &[ThreadKey]) -> bool {
+        self.launchers.contains(key)
+            || children.iter().any(|child| matches!(self.get(child), RowStatus::Attention(_)))
+    }
+
     pub fn build(
         children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
         own: &BTreeMap<ThreadKey, RowStatus>,
@@ -162,6 +171,7 @@ pub(super) struct SidebarRequest {
     workspaces: Workspaces,
     agent_projects: Arc<projects::Projects>,
     active_segments: BTreeMap<ThreadKey, ThreadKey>,
+    launchers: BTreeMap<ThreadKey, ThreadKey>,
     owned_aliases: BTreeMap<ThreadKey, ThreadKey>,
     fresh_projects: BTreeMap<ThreadKey, hisyocode_core::work_split::UuidString>,
     projects: project_meta::Store,
@@ -193,6 +203,9 @@ impl SidebarRequest {
             agent_projects: root.agent_projects.clone(),
             active_segments: root.provider_switch.store.chains.keys().filter_map(|anchor| {
                 Some((anchor.clone(), root.provider_switch.store.active_segment(anchor)?.key.clone()))
+            }).collect(),
+            launchers: root.sidebar.store.threads.iter().filter_map(|(key, meta)| {
+                Some((root.thread_anchor(key), root.thread_anchor(meta.launched_by.as_ref()?)))
             }).collect(),
             owned_aliases: root.live.threads.iter().filter_map(|info| {
                 let native = info.native_session_id.as_deref()?;
@@ -305,7 +318,15 @@ impl SidebarIndex {
         }
         let visible: BTreeSet<_> = sections.iter().flat_map(|(_, _, keys)| keys.iter())
             .chain(settled.iter()).cloned().collect();
-        let (mut parents, mut children) = session_list::thread_tree(sessions, &visible);
+        let native: BTreeMap<_, _> = request.owned_aliases.iter().map(|(native, owned)| (owned, native)).collect();
+        let listed = |key: &ThreadKey| {
+            native.get(key).filter(|_| !visible.contains(key)).map_or(key, |native| *native).clone()
+        };
+        let launchers = request.launchers.iter().map(|(key, launcher)| (listed(key), listed(launcher))).collect();
+        let (mut parents, mut children) = session_list::thread_tree(sessions, &visible, &launchers);
+        let launched: BTreeSet<_> = parents.iter()
+            .filter(|(key, parent)| launchers.get(*key) == Some(*parent))
+            .map(|(key, _)| key.clone()).collect();
         let pending = pending_counts(&request.pending);
         let live: HashMap<_, _> = request
             .live
@@ -353,12 +374,12 @@ impl SidebarIndex {
             own.insert(key, status);
         }
         // A subthread shares the project of its top-level thread.
-        for (key, parent) in &parents {
-            let mut ancestor = parent;
-            while let Some(next) = parents.get(ancestor) {
+        for key in parents.keys() {
+            let mut ancestor = key;
+            while let Some(next) = parents.get(ancestor).filter(|_| !launched.contains(ancestor)) {
                 ancestor = next;
             }
-            if projects::is_group(&membership[ancestor].0) {
+            if ancestor != key && projects::is_group(&membership[ancestor].0) {
                 membership.insert(key.clone(), membership[ancestor].clone());
             }
         }
@@ -464,6 +485,20 @@ impl SidebarIndex {
                 }
             }
         }
+        // 始めた側と別のフォルダやワークスペースで動くスレッドも、同じ親の下に並べる。
+        let adopted: BTreeMap<_, _> = parents.keys().filter_map(|key| {
+            let mut ancestor = key;
+            while let Some(parent) = parents.get(ancestor).filter(|_| !pinned.contains(ancestor)) {
+                let (own, target) = (&membership[ancestor].0, &membership[parent].0);
+                if own != target && (!launched.contains(ancestor) || projects::is_group(own) || projects::is_group(target)) {
+                    break;
+                }
+                ancestor = parent;
+            }
+            (membership[ancestor].0 != membership[key].0).then(|| (key.clone(), membership[ancestor].clone()))
+        }).collect();
+        let adopted_keys = adopted.keys().cloned().collect();
+        membership.extend(adopted);
         let coordinators = membership.iter().filter_map(|(key, (group, _))| {
             let project = projects::group_project_id(group)?;
             let coordinator = request.agent_projects.board(&project)?.coordinator.as_ref()?;
@@ -471,7 +506,7 @@ impl SidebarIndex {
             (coordinator == key || coordinator == active || request.owned_aliases.get(active) == Some(coordinator))
                 .then(|| key.clone())
         }).collect();
-        let (mut sections, statuses) = RootView::grouped_sidebar_sections(
+        let (mut sections, mut statuses) = RootView::grouped_sidebar_sections(
             &request.workspaces,
             &request.agent_projects,
             sections,
@@ -488,6 +523,7 @@ impl SidebarIndex {
             keys.retain(|key| !pinned.contains(key));
             !keys.is_empty()
         });
+        statuses.launchers = launched.iter().filter_map(|key| parents.get(key).cloned()).collect();
         let groups = sections.iter().filter(|(id, _, _)| workspaces::sidebar_group(id) == Some(id.as_str()))
             .map(|(id, label, _)| (id.clone(), label.clone())).collect();
         let host_pins = request.mode == ListMode::Status && !request.workspaces.grouped();
@@ -544,7 +580,7 @@ impl SidebarIndex {
             layout: (sections, parents, children),
             filtered,
             statuses,
-            project_pins, membership, groups, host_pins,
+            project_pins, membership, adopted: adopted_keys, groups, host_pins,
             owned_revision: request.owned_revision,
             unread: Default::default(),
             phone_view: Default::default(),
@@ -744,10 +780,22 @@ impl RootView {
         })
     }
 
+    /// 閉じた子も渡し、スマホ側で開けるようにする。
+    fn phone_thread_rows(
+        &self, key: &ThreadKey, depth: usize, index: &SidebarIndex, rows: &mut Vec<(ThreadKey, usize, Option<bool>)>,
+    ) {
+        let kids = index.layout.2.get(key).map_or(&[][..], Vec::as_slice);
+        let open = (!kids.is_empty()).then(|| self.children_open(key, kids, &index.statuses));
+        rows.push((key.clone(), depth, open));
+        for child in kids {
+            self.phone_thread_rows(child, depth + 1, index, rows);
+        }
+    }
+
     fn phone_sidebar_snapshot(&self, index: &SidebarIndex) -> SidebarSnapshot {
         use hisyocode_core::terminal::ProjectDirectory;
 
-        let (sections, parents, children) = &index.layout;
+        let (sections, parents, _) = &index.layout;
         let unread = index.unread(&self.unread);
         let local = |key: &ThreadKey| !key.0.starts_with('@') && !self.list.is_opened_external(key);
         let local_groups: BTreeSet<_> = sections.iter()
@@ -776,8 +824,13 @@ impl RootView {
                 && !keys.iter().any(|key| local(key) && !parents.contains_key(key)) {
                 continue;
             }
-            let threads = self.section_rows(name, keys, parents, children, &index.statuses)
-                .into_iter().filter(|(_, key, _, _, _)| local(key)).filter_map(|(_, key, depth, _, _)| {
+            let mut rows = Vec::new();
+            if self.section_open(name) {
+                for key in keys.iter().filter(|key| !parents.contains_key(*key)) {
+                    self.phone_thread_rows(key, 0, index, &mut rows);
+                }
+            }
+            let threads = rows.into_iter().filter(|(key, _, _)| local(key)).filter_map(|(key, depth, children_open)| {
                     let session = self.sidebar_session(&key)?;
                     let status = index.statuses.get(&key);
                     Some(SidebarThread {
@@ -810,7 +863,7 @@ impl RootView {
                         completed_at: (status == RowStatus::Completed).then(|| session_list::sidebar_completed_at(session)).flatten(),
                         elapsed: None,
                         completed_ago: None,
-                        depth, key,
+                        depth, children_open, key,
                     })
                 }).collect();
             mirror.push(SidebarSection {
@@ -994,6 +1047,73 @@ mod tests {
                 RowStatus::Running
             );
         });
+    }
+
+    #[test]
+    fn launched_threads_nest_across_folders_and_roll_up_their_status() {
+        let key = |id: &str| ThreadKey(format!("codex/{id}"));
+        let sessions = [
+            ("main", "/work/app", TurnStatus::Completed),
+            ("child", "/work/worktree", TurnStatus::Running),
+            ("grandchild", "/work/docs", TurnStatus::WaitingApproval),
+            ("neighbor", "/work/worktree", TurnStatus::Completed),
+        ].map(|(id, cwd, status)| {
+            let mut session = crate::root::test_session(id, id, status);
+            session.cwd = Some(cwd.into());
+            session
+        });
+        let mut root = RootView::with_sessions(sessions.to_vec());
+        for (child, parent) in [("child", "main"), ("grandchild", "child")] {
+            root.sidebar.store.set_launched_by(key(child), Some(key(parent)), 1);
+        }
+        let index = root.compute_sidebar_index();
+        let (sections, parents, children) = &index.layout;
+        assert_eq!(parents, &BTreeMap::from([(key("child"), key("main")), (key("grandchild"), key("child"))]));
+        assert_eq!(index.membership[&key("grandchild")], index.membership[&key("main")]);
+        assert_ne!(index.membership[&key("neighbor")], index.membership[&key("main")]);
+        assert!(index.statuses.pending(&key("main")));
+        assert!(root.children_open(&key("main"), &children[&key("main")], &index.statuses));
+        let folder = index.membership[&key("main")].0.clone();
+        assert!(sections.iter().filter(|(id, _, keys)| workspaces::sidebar_group(id) == Some(folder.as_str()) && !keys.is_empty())
+            .all(|(id, _, _)| id.ends_with("/active")), "{sections:?}");
+        let worktree = index.membership[&key("neighbor")].0.clone();
+        root.request_folder_removal(Some(&folder)).unwrap();
+        assert_eq!(root.pending_confirm.take().unwrap().thread_keys, [key("main")]);
+        root.request_folder_removal(Some(&worktree)).unwrap();
+        assert_eq!(root.pending_confirm.take().unwrap().thread_keys, [key("neighbor")]);
+
+        root.sidebar.store.set_pins(&[key("child")], 2);
+        let index = root.compute_sidebar_index();
+        assert_eq!(index.layout.1, BTreeMap::from([(key("grandchild"), key("child"))]));
+        root.sidebar.store.set_pins(&[], 3);
+        root.sidebar.store.archive(key("main"), 4);
+        let index = root.compute_sidebar_index();
+        assert!(!index.layout.1.contains_key(&key("child")));
+        assert!(index.layout.0.iter().any(|(id, _, keys)| id != ARCHIVE_SECTION && keys.contains(&key("child"))));
+    }
+
+    #[test]
+    fn launched_threads_follow_a_switched_parent() {
+        use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+        let session = |id: &str, agent| {
+            let mut session = crate::root::test_session(id, id, TurnStatus::Completed);
+            session.agent = agent;
+            session
+        };
+        let anchor = session("anchor", AgentKind::Codex);
+        let tail = session("tail", AgentKind::Claude);
+        let child = session("child", AgentKind::Codex);
+        let [anchor_key, tail_key, child_key] = [&anchor, &tail, &child].map(ThreadKey::of);
+        let mut root = RootView::with_sessions(vec![anchor, tail, child]);
+        root.provider_switch.store.chains.insert(anchor_key.clone(), SwitchChain {
+            anchor: anchor_key.clone(),
+            segments: [(&anchor_key, "codex"), (&tail_key, "claude")].into_iter().map(|(key, provider)| SwitchSegment {
+                key: key.clone(), provider: provider.into(), model: None, started_at: None,
+            }).collect(),
+            pending: None,
+        });
+        root.sidebar.store.set_launched_by(child_key.clone(), Some(tail_key), 1);
+        assert_eq!(root.compute_sidebar_index().layout.1.get(&child_key), Some(&anchor_key));
     }
 
     #[test]

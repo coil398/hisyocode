@@ -51,6 +51,9 @@ body[data-list-scrolled]:has(#thread-list:not([hidden])) .topbar { box-shadow: 0
   color: var(--fg-primary);
   text-decoration: none;
 }
+.thread-entry-content:has(.children-toggle) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.thread-entry-content:has(.children-toggle) .thread { padding-inline-end: 0; }
+.children-toggle[aria-expanded=true] .icon { transform: rotate(90deg); }
 .thread[aria-current] { background: var(--bg-elevated); }
 .provider-mark { grid-row: 1 / span 2; display: flex; justify-content: center; }
 .provider-mark .icon { width: var(--icon-mark); height: var(--icon-mark); }

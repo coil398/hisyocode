@@ -646,14 +646,19 @@ impl RootView {
                     .overflow_y_scroll()
                     .children(actions.into_iter().map(&mut action))
                     .when(groups[index].0 == ThreadSubmenu::Project, |menu| {
-                        let active = self.active_switch_key(key);
-                        let selected = self.agent_projects.project_of(active)
-                            .or_else(|| self.sidebar_session(active).and_then(|session| {
-                                self.live.thread_info(&session.id.0)
-                                    .and_then(|info| self.agent_projects.project_of(&ThreadKey::of_agent(info)))
-                            }))
-                            .or_else(|| self.agent_projects.project_of(key));
-                        menu.children(std::iter::once((None, self.label("なし").to_owned()))
+                        let selected = self.thread_agent_project(key);
+                        menu.when(self.can_become_coordinator(key), |menu| {
+                            let key = key.clone();
+                            menu.child(thread_menu_row("thread-coordinate", self.label("調整役にする"), theme)
+                                .debug_selector(|| "thread-coordinate".into())
+                                .flex_shrink_0()
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.make_coordinator(&key).err();
+                                    cx.notify();
+                                })))
+                                .child(div().mx_1().my_1().h(px(1.)).flex_shrink_0().bg(rgb(theme.line)))
+                        })
+                        .children(std::iter::once((None, self.label("なし").to_owned()))
                             .chain(self.agent_projects.entries.iter().map(|project| (Some(project.id.clone()), project.name.clone())))
                             .enumerate().map(|(index, (id, name))| {
                                 let key = key.clone();

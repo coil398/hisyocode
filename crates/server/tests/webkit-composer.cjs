@@ -13,6 +13,17 @@ const thread = { provider: "codex", threadId: "thread-1", key: "codex/thread-1",
   subtitle: "hisyocode", location, status: "completed", statusLabel: "完了", depth: 0 };
 const otherThread = { ...thread, threadId: "thread-2", key: "codex/thread-2", title: "別の会話" };
 const sidebar = { sections: [{ id: "threads", name: "スレッド", threads: [thread, otherThread] }], projects: [project] };
+const projectSidebar = { projects: [project], sections: [
+  { id: "agent-project:release", name: "Release", threads: [] },
+  { id: "agent-project:release/coordinator", group: "agent-project:release", name: "調整役", threads: [
+    { ...thread, title: "メイン", childrenOpen: true },
+    { ...otherThread, title: "任せた仕事", provider: "claude", depth: 1, childrenOpen: false },
+    { ...thread, threadId: "thread-3", key: "codex/thread-3", title: "孫の仕事", depth: 2 },
+  ] },
+] };
+let projectView = false;
+let projectCoordinator = null;
+const starts = [];
 const agents = [
   { id: "codex", images: true, permissions: ["Supervised", "AutoEdits", "Auto"], defaultPermission: "Supervised",
     defaults: { model: "gpt-default", effort: "medium" } },
@@ -69,6 +80,8 @@ const server = http.createServer((request, response) => {
     if (url.pathname === "/fixture") {
       const fixture = JSON.parse(data);
       if (typeof fixture.supportsImages === "boolean") supportsImages = fixture.supportsImages;
+      if (typeof fixture.projectView === "boolean") projectView = fixture.projectView;
+      if (fixture.projectCoordinator !== undefined) projectCoordinator = fixture.projectCoordinator;
       if (fixture.threadStatus) threadStatus = fixture.threadStatus;
       if (typeof fixture.canSend === "boolean") canSend = fixture.canSend;
       if (typeof fixture.canInterrupt === "boolean") canInterrupt = fixture.canInterrupt;
@@ -78,13 +91,15 @@ const server = http.createServer((request, response) => {
     const { id, method, body: params } = JSON.parse(data);
     let body = {};
     switch (method) {
-      case "phone.list": listReads++; body = sidebar; break;
+      case "phone.list": listReads++; body = projectView ? projectSidebar : sidebar; break;
       case "phone.detail": body = detail(params.threadId); break;
       case "phone.settings": body = settings; break;
       case "phone.notifications": body = { registered: false, filters: {} }; break;
       case "phone.options": body = agents; break;
       case "agent.models": body = models; break;
-      case "phone.start": started++; body = { threadId: `new-${started}` }; break;
+      case "phone.project": body = { id: "release", name: "Release", coordinator: projectCoordinator,
+        folder: { cwd: project.cwd, location }, tasks: [] }; break;
+      case "phone.start": started++; starts.push(params); body = { threadId: `new-${started}` }; break;
       case "phone.send": sends.push(params); break;
       default: body = {};
     }
@@ -324,6 +339,43 @@ async function main() {
     await desktop.keyboard.press("Enter");
     await desktop.waitForFunction(() => document.querySelector("#prompt").innerText === "");
     assert.deepEqual(sends[2].parts, [{ type: "text", text: "キーボード\n二行目" }]);
+
+    const fixture = values => desktop.evaluate(values => fetch("/fixture", { method: "POST", body: JSON.stringify(values) }), values);
+    await fixture({ projectView: true });
+    const projects = await browser.newPage({ ...devices["iPhone 13"], serviceWorkers: "block" });
+    projects.setDefaultTimeout(8000);
+    await projects.routeWebSocket("**/phone", socket => socket.close());
+    await projects.goto(`${origin}/#k=fixture-invite-for-webkit`);
+    const row = key => projects.locator(`#list [data-thread="${key}"]`);
+    await row("codex/thread-2").waitFor();
+    const left = key => row(key).locator(".provider-mark").evaluate(node => node.getBoundingClientRect().left);
+    assert.ok(await left("codex/thread-2") > await left("codex/thread-1"));
+    assert.equal(await row("codex/thread-3").count(), 0);
+    await projects.getByRole("button", { name: "子スレッドを開く", exact: true }).click();
+    await row("codex/thread-3").waitFor();
+    await projects.getByRole("button", { name: "子スレッドを閉じる", exact: true }).first().click();
+    assert.deepEqual(await projects.locator("#list [data-thread]").evaluateAll(rows => rows.map(row => row.dataset.thread)), ["codex/thread-1"]);
+    const launchProject = async (title, change) => {
+      const heading = projects.locator('[data-section="agent-project:release"]');
+      await heading.getByRole("button", { name: "新規スレッド", exact: true }).click();
+      await projects.locator("#model-submit:not([disabled])").waitFor();
+      assert.equal(await projects.locator("#model-title").textContent(), title);
+      await change?.();
+      await projects.locator("#initial-prompt").fill("依頼");
+      await projects.locator("#model-submit").click();
+      await projects.locator("#model").waitFor({ state: "hidden" });
+      await projects.locator("#back").click();
+      return starts.at(-1);
+    };
+    assert.partialDeepStrictEqual(await launchProject("Release・調整役"), { project: "release", coordinator: true });
+    assert.partialDeepStrictEqual(await launchProject("Release・調整役", async () => {
+      await projects.locator("#role").selectOption("ordinary");
+      assert.equal(await projects.locator("#model-title").textContent(), "Release · 新規スレッド");
+    }), { project: "release", coordinator: false });
+    await fixture({ projectCoordinator: "codex/thread-1" });
+    assert.partialDeepStrictEqual(await launchProject("Release · 新規スレッド", async () => {
+      assert.equal(await projects.locator("#role-label").isVisible(), false);
+    }), { project: "release", coordinator: false });
     console.log("WebKit composer passed (iPhone 13, running/waiting sends, multiline drafts, plain text/image paste, launch selection memory)");
   } finally {
     await browser.close();

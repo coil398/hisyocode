@@ -174,6 +174,7 @@ fn merge_meta(target: &mut ThreadMeta, old: ThreadMeta) {
         side_session,
         order,
         parent,
+        launched_by,
         links,
         unlinked,
         kept_at,
@@ -369,6 +370,7 @@ fn rewrite_meta(meta: &mut MetaStore, keys: &mut Keys<'_>) -> bool {
     let mut changed = false;
     for (key, item) in &mut meta.threads {
         changed |= keys.optional(&mut item.parent);
+        changed |= keys.optional(&mut item.launched_by);
         if matches!(keys, Keys::Replace(replacements) if replacements.contains_key(key)) {
             item.launch_route = None;
         }

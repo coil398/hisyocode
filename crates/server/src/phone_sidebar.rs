@@ -392,11 +392,11 @@ fn section_kind(id: &str) -> &str {
 
 fn section_order(kind: &str, group: Option<&str>) -> usize {
     let order = if group.is_some_and(|group| group.starts_with("workspace:") || group.starts_with("agent-project:")) {
-        ["pinned", "working", "active", "settled", "snoozed", "done", "archive"]
+        ["coordinator", "pinned", "working", "active", "settled", "snoozed", "done", "archive"]
     } else {
-        ["pinned", "active", "working", "settled", "snoozed", "done", "archive"]
+        ["coordinator", "pinned", "active", "working", "settled", "snoozed", "done", "archive"]
     };
-    order.iter().position(|status| *status == kind).unwrap_or(1)
+    order.iter().position(|status| *status == kind).unwrap_or(2)
 }
 
 #[derive(Clone, Serialize)]
@@ -432,6 +432,9 @@ pub struct SidebarThread {
     #[serde(skip)]
     pub origin_kind: &'static str,
     pub depth: usize,
+    /// 子がある行だけに入る、開閉の既定。閉じた子の行も続けて渡す。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children_open: Option<bool>,
     #[serde(skip)]
     pub started_at: Option<u64>,
     pub elapsed: Option<String>,
@@ -460,7 +463,7 @@ mod tests {
             key: ThreadKey(key.into()), thread_id: key.into(), title: key.into(),
             provider: "codex".into(), agent: "Codex".into(), subtitle: String::new(),
             status, status_label: "", status_hint: None, unread: true, unread_children: 0,
-            depth, active, pin: None,
+            depth, active, pin: None, children_open: None,
             origin_group: Some("folder:example".into()),
             origin_kind: match status { "running" => "working", "completed" => "settled", _ => "active" },
             started_at: None, completed_at: None,

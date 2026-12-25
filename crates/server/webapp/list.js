@@ -40,6 +40,7 @@ export function forgetSidebar() {
   savedPinChanges.length = 0;
   appliedSidebarRequest = sidebarRequest;
   state.collapsed.clear();
+  state.openThreads.clear();
   $("list").replaceChildren();
   badge(0);
 }
@@ -218,11 +219,24 @@ function visibleSections(sections, query) {
     groupMatches.has(section.group) || groupsWithMatches.has(section.id));
 }
 
+const childrenOpen = thread => state.openThreads.get(thread.key) ?? thread.childrenOpen;
+
+// The sidebar always carries every child, so a phone can open what the desktop keeps closed.
+function openRows(threads) {
+  let closed = Infinity;
+  return threads.filter(thread => {
+    if (thread.depth > closed) return false;
+    closed = thread.childrenOpen === undefined || childrenOpen(thread) ? Infinity : thread.depth;
+    return true;
+  });
+}
+
 let threadOrder = "";
 
 function drawSidebar(sections, query) {
   const list = $("list");
-  const visible = visibleSections(sections, query);
+  const visible = visibleSections(sections, query)
+    .map(section => query ? section : { ...section, threads: openRows(section.threads) });
   const order = JSON.stringify(visible.map(section => [section.id, section.threads.map(thread => thread.key)]));
   const oldPositions = new Map();
   if (order !== threadOrder && !document.hidden && matchMedia("(prefers-reduced-motion: no-preference)").matches) {
@@ -327,7 +341,8 @@ function sectionHeading(section, hasChildren, total) {
 
 function threadRow(existing, thread, entering) {
   const item = existing || element("li", null, "thread-entry");
-  const content = JSON.stringify(thread);
+  const open = childrenOpen(thread);
+  const content = JSON.stringify([thread, open]);
   if (item.dataset.content === content) return item;
   item.dataset.content = content;
   if (!existing) {
@@ -349,6 +364,20 @@ function threadRow(existing, thread, entering) {
     const row = element("div", null, "thread-entry-content");
     row.append(link);
     item.append(row);
+  }
+  let toggle = item.querySelector(".children-toggle");
+  if (thread.childrenOpen === undefined) toggle?.remove();
+  else {
+    if (!toggle) {
+      toggle = iconButton("chevron-right", "", () => {
+        state.openThreads.set(item.dataset.key, toggle.getAttribute("aria-expanded") !== "true");
+        drawSidebar(state.sidebar.sections, state.renderedQuery);
+      }, "children-toggle");
+      item.querySelector(".thread-entry-content").append(toggle);
+    }
+    toggle.title = open ? "子スレッドを閉じる" : "子スレッドを開く";
+    toggle.setAttribute("aria-label", toggle.title);
+    toggle.setAttribute("aria-expanded", String(open));
   }
   const link = item.querySelector(".thread");
   link.href = threadHash(thread);

@@ -525,7 +525,11 @@ impl RootView {
                 .map(|thread| ThreadKey::with_id(session, &thread)))
             .unwrap_or_else(|| anchor.clone());
         let params = StartParams {
-            project: hisyocode_core::agent_projects::launch_for_thread(&home, &thread_key),
+            project: hisyocode_core::agent_projects::launch_for_thread(&home, &thread_key)
+                .map(|project| hisyocode_core::agent::ProjectLaunch {
+                    coordinator: self.coordinated_project(&anchor).is_some_and(|id| id.to_string() == project.id),
+                    ..project
+                }),
             side_session: false,
             account_profile: None,
             cwd,

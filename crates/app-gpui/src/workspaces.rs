@@ -281,7 +281,7 @@ impl RootView {
         for (group, label, mut buckets) in groups {
             result.push((group.clone(), label, Vec::new()));
             let order: &[&str] = if group.starts_with("workspace:") || projects::is_group(&group) {
-                &["pinned", "coordinator", "working", "active", "settled"]
+                &["coordinator", "pinned", "working", "active", "settled"]
             } else {
                 &["pinned", "active", "working", "settled", "snoozed"]
             };
@@ -589,10 +589,12 @@ impl RootView {
             .ok_or("フォルダのスレッドを選んでください")?;
         let (_, name, _) = sections.iter().find(|(section, _, _)| section == group)
             .ok_or("フォルダが見つかりません")?;
+        let index = self.cached_sidebar_layout();
         let thread_keys: Vec<_> = sections.iter()
             .filter(|(section, _, _)| sidebar_group(section) == Some(group))
-            .flat_map(|(_, _, keys)| keys.iter().cloned())
+            .flat_map(|(_, _, keys)| keys.iter().filter(|key| !index.adopted.contains(*key)).cloned())
             .collect();
+        drop(index);
         self.pending_confirm = Some(PendingConfirm {
             command: "folder.remove".into(),
             title: "一覧から消す".into(),

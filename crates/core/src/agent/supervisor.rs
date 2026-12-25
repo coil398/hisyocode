@@ -768,7 +768,7 @@ impl Supervisor {
         if let Some((home, (member, delivery_changed, inherited))) = home.as_deref().zip(project) {
             let key = ThreadKey::for_runtime(provider.as_str(), &id.0);
             if (!restored || inherited) && member != Member::default() {
-                let coordinator = member.project.clone().filter(|_| !restored && member.coordinator);
+                let coordinator = member.project.clone().filter(|_| member.coordinator);
                 let saved = agent_projects::update_member(home, &key, |saved| *saved = member);
                 if project_result("agent_projects.start", saved).is_some() {
                     if let Some(project) = coordinator {
@@ -2529,6 +2529,64 @@ mod tests {
             permission_mode: PermissionMode::AutoReview, ..launch(true)
         }).is_err());
         assert_eq!(tasks::load(home, &project.id).unwrap().coordinator, Some(key(&replacement)));
+    }
+
+    #[test]
+    fn replacing_the_coordinator_delivers_both_roles_with_the_next_prompt() {
+        use crate::agent_projects::tasks;
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let project = agent_projects::create(home, "課題".into(), "".into(), "指示".into(), vec![]).unwrap();
+        let (fake, sup) = boot(FakeScript::new("native-project"));
+        sup.subscribe_to_history(home.to_owned());
+        let start = |coordinator| sup.start(&provider(), StartParams {
+            project: Some(super::super::ProjectLaunch { id: project.id.to_string(), coordinator, instructions: None }),
+            initial_prompt: Some("依頼".into()),
+            ..params()
+        }).unwrap();
+        let previous = start(true);
+        let next = start(false);
+        let bystander = start(false);
+        let key = |thread: &ThreadId| ThreadKey::for_runtime(provider().as_str(), thread.as_str());
+
+        tasks::set_coordinator(home, &project.id, key(&next)).unwrap();
+
+        let members = agent_projects::members(home).unwrap();
+        assert_eq!([&previous, &next, &bystander].map(|thread| members[&key(thread)].coordinator), [false, true, false]);
+        assert!(members.values().all(|member| member.project.as_ref() == Some(&project.id)));
+        assert_eq!(tasks::load(home, &project.id).unwrap().coordinator, Some(key(&next)));
+        let send = |thread| {
+            sup.send(thread, "次の依頼").unwrap();
+            let Some(FakeOp::Send(text)) = fake.calls().pop() else { panic!("missing send") };
+            text
+        };
+        let text = send(&next);
+        assert!(text.contains("以下が最新です") && text.contains("# 調整役"));
+        assert_eq!(send(&next), "次の依頼");
+        let text = send(&previous);
+        assert!(text.contains("以下が最新です") && !text.contains("# 調整役"));
+        assert_eq!(send(&bystander), "次の依頼");
+    }
+
+    #[test]
+    fn a_native_coordinator_keeps_its_role_after_the_first_resume() {
+        use crate::agent_projects::tasks;
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let project = agent_projects::create(home, "課題".into(), "".into(), "指示".into(), vec![]).unwrap();
+        let native = ThreadKey::for_runtime(provider().as_str(), "native-project");
+        agent_projects::set_project(home, &native, Some(project.id.clone())).unwrap();
+        tasks::set_coordinator(home, &project.id, native).unwrap();
+        let (_, sup) = boot(FakeScript::new("native-project"));
+        sup.subscribe_to_history(home.to_owned());
+
+        sup.resume_owned(&provider(), StartParams {
+            resume_native_id: Some("native-project".into()), ..params()
+        }, ThreadId("h-resumed".into()), 0).unwrap();
+
+        let resumed = ThreadKey::for_runtime(provider().as_str(), "h-resumed");
+        assert_eq!(tasks::load(home, &project.id).unwrap().coordinator, Some(resumed.clone()));
+        assert!(agent_projects::members(home).unwrap()[&resumed].coordinator);
     }
 
     struct NativeInstructionsAdapter(FakeAdapter);

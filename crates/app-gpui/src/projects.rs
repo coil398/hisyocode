@@ -68,6 +68,13 @@ impl Projects {
     }
 }
 
+pub(super) struct FreshProjectOption {
+    pub(super) project: Option<UuidString>,
+    pub(super) coordinator: bool,
+    pub(super) label: String,
+    pub(super) selected: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Field {
     Name,
@@ -219,7 +226,7 @@ impl RootView {
         }
         hisyocode_core::dlog::kv("agent_projects.removed", &[("project", &id.to_string())]);
         if self.new_thread.project.as_ref() == Some(&id) {
-            self.select_fresh_project(None);
+            self.select_fresh_project(None, false);
         }
         self.reload_agent_projects();
         self.close_project_editor();
@@ -321,7 +328,102 @@ impl RootView {
     pub(super) fn fresh_project_launch(&self) -> Option<ProjectLaunch> {
         if self.new_thread.remote.is_some() { return None; }
         let project = self.agent_projects.get(self.new_thread.project.as_ref()?)?;
-        Some(ProjectLaunch { id: project.id.to_string(), instructions: None, coordinator: self.new_thread.coordinator })
+        Some(ProjectLaunch {
+            id: project.id.to_string(), instructions: None,
+            coordinator: !self.new_thread.ordinary && self.needs_coordinator(&project.id),
+        })
+    }
+
+    /// 開ける調整役がいない。起動中と、一覧を読み込む前の調整役は「いる」とみなす。
+    fn needs_coordinator(&self, project: &UuidString) -> bool {
+        let board = self.agent_projects.board(project);
+        !(board.is_some_and(|board| self.board_coordinator(board).is_some()
+                || self.initial_list_pending() && board.coordinator.is_some())
+            || self.fresh_launches.values().any(|launch| launch.starting_coordinator(project)))
+    }
+
+    /// 新しいスレッドで選べるプロジェクト。調整役がいなければ、調整役と普通のスレッドを並べる。
+    pub(super) fn fresh_project_options(&self) -> Vec<FreshProjectOption> {
+        let chosen = self.fresh_project_launch();
+        let mut options = vec![FreshProjectOption {
+            project: None, coordinator: false, label: self.label("なし").to_owned(), selected: chosen.is_none(),
+        }];
+        for project in &self.agent_projects.entries {
+            let roles: &[_] = if self.needs_coordinator(&project.id) {
+                &[(true, Some("調整役")), (false, Some("普通のスレッド"))]
+            } else {
+                &[(false, None)]
+            };
+            options.extend(roles.iter().map(|&(coordinator, role)| FreshProjectOption {
+                project: Some(project.id.clone()),
+                coordinator,
+                label: role.map_or_else(|| project.name.clone(), |role| format!("{}・{}", project.name, self.label(role))),
+                selected: chosen.as_ref().is_some_and(|chosen| {
+                    chosen.id == project.id.to_string() && chosen.coordinator == coordinator
+                }),
+            }));
+        }
+        options
+    }
+
+    /// メニューで選んだスレッドが、いま入っているプロジェクト。
+    pub(super) fn thread_agent_project(&self, key: &ThreadKey) -> Option<&AgentProject> {
+        let active = self.active_switch_key(key);
+        self.agent_projects.project_of(active)
+            .or_else(|| self.sidebar_session(active).and_then(|session| {
+                self.live.thread_info(&session.id.0)
+                    .and_then(|info| self.agent_projects.project_of(&ThreadKey::of_agent(info)))
+            }))
+            .or_else(|| self.agent_projects.project_of(key))
+    }
+
+    pub(super) fn can_become_coordinator(&self, key: &ThreadKey) -> bool {
+        self.sidebar_session(key).is_some_and(|session| session.parent.is_none())
+            && self.thread_agent_project(key).is_some_and(|project| self.coordinated_project(key) != Some(&project.id))
+    }
+
+    /// 既存のスレッドをプロジェクトの調整役にして、前に始めたスレッドを一覧でその下に並べる。
+    pub(super) fn make_coordinator(&mut self, key: &ThreadKey) -> Result<(), String> {
+        let project = self.thread_agent_project(key).ok_or("プロジェクトに入っていません")?.id.clone();
+        let anchor = self.thread_anchor(key);
+        let active = self.active_switch_key(&anchor).clone();
+        let segments: Vec<_> = self.provider_switch.store.chains.get(&anchor)
+            .map_or_else(|| vec![anchor.clone()], |chain| chain.segments.iter().map(|segment| segment.key.clone()).collect());
+        let live = self.sidebar_session(&active).and_then(|session| self.live.thread_info(&session.id.0)).map(ThreadKey::of_agent);
+        let keys = self.thread_project_keys(key);
+        let home = self.refresh_home();
+        self.sidebar_context = None;
+        self.thread_actions_open = false;
+        self.thread_submenu = None;
+        self.serial_command("project.coordinate", move || {
+            use hisyocode_core::{agent::launch, agent_projects::tasks, event_replay};
+
+            let owned = |key: &ThreadKey| {
+                let (_, id) = key.0.split_once('/')?;
+                event_replay::thread_id_for(&home, id)
+            };
+            let coordinator = live.or_else(|| {
+                let (provider, _) = active.0.split_once('/')?;
+                Some(ThreadKey(format!("{provider}/{}", owned(&active)?)))
+            }).unwrap_or(active);
+            agent_projects::set_projects(&home, &keys, Some(project.clone()))?;
+            tasks::set_coordinator(&home, &project, coordinator.clone())?;
+            let mut histories: Vec<_> = segments.iter().filter_map(owned).collect();
+            histories.extend(coordinator.0.split_once('/').map(|(_, id)| id.to_owned()));
+            histories.sort_unstable();
+            histories.dedup();
+            // 役割はもう保存した。過去のスレッドを集められなくても、調整役にはなっている。
+            if let Err(error) = launch::restore_launched(&home, &histories, &coordinator) {
+                hisyocode_core::dlog::err("thread.launched_by_restored", &format!("thread={} {error}", coordinator.0));
+            }
+            Ok(())
+        }, |root, result| {
+            root.reload_agent_projects();
+            root.sidebar.absorb_disk();
+            result?;
+            root.fill.note("調整役にしました");
+            Ok(())
+        })
     }
 
     pub(super) fn thread_project_keys(&self, key: &ThreadKey) -> Vec<ThreadKey> {
@@ -770,6 +872,154 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_project_without_a_coordinator_starts_with_one_and_later_threads_are_ordinary(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let project = agent_projects::create(home, "Release".into(), String::new(), String::new(), vec![
+            ProjectFolder { path: home.to_string_lossy().into_owned(), location: Location::Native, remote: None },
+        ]).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![]);
+            root.refresh.home = Some(home.to_owned());
+            root.term_base = Some(home.to_owned());
+            let mut script = FakeScript::new("native-project");
+            script.provider_id = Some("codex".into());
+            root.live = LivePanel::fake(script);
+            hisyocode_core::event_replay::persist_supervised(home.to_owned(), &root.live.supervisor_handle().unwrap());
+            root.reload_agent_projects();
+            root.open_project_thread(project.id.clone()).unwrap();
+            root
+        });
+        let labels = |root: &RootView| root.fresh_project_options().into_iter().map(|option| option.label).collect::<Vec<_>>();
+        let coordinator = |root: &RootView| root.fresh_project_launch().unwrap().coordinator;
+        view.read_with(cx, |root, _| {
+            assert_eq!(labels(root), ["なし", "Release・調整役", "Release・普通のスレッド"]);
+            assert!(coordinator(root));
+        });
+        click(cx, "fresh-project");
+        cx.simulate_keystrokes("down enter");
+        view.read_with(cx, |root, _| assert!(!coordinator(root)));
+        click(cx, "fresh-project");
+        cx.simulate_keystrokes("up enter");
+        let key = view.update(cx, |root, _| {
+            assert!(coordinator(root));
+            root.type_text("Coordinate");
+            root.dispatch("composer.send").unwrap();
+            root.displayed_key().unwrap()
+        });
+        assert_eq!(tasks::load(home, &project.id).unwrap().coordinator.as_ref(), Some(&key));
+        view.update(cx, |root, _| {
+            root.open_project_thread(project.id.clone()).unwrap();
+            assert_eq!(labels(root), ["なし", "Release"]);
+            assert!(!coordinator(root));
+            root.type_text("Ordinary");
+            root.dispatch("composer.send").unwrap();
+            let ordinary = root.displayed_key().unwrap();
+            let members = agent_projects::members(home).unwrap();
+            assert!(members[&key].coordinator && !members[&ordinary].coordinator);
+            assert_eq!(tasks::load(home, &project.id).unwrap().coordinator.as_ref(), Some(&key));
+            root.sidebar.store.archive(key.clone(), root.sidebar.now_ms);
+            root.open_project_thread(project.id.clone()).unwrap();
+            assert!(coordinator(root));
+        });
+    }
+
+    #[gpui::test]
+    fn thread_menu_replaces_the_coordinator_and_nests_its_past_launches(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent};
+        use hisyocode_core::event_replay::{self, ThreadMeta};
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let project = agent_projects::create(home, "Release".into(), String::new(), String::new(), vec![]).unwrap();
+        let key = |id: &str| ThreadKey(format!("codex/{id}"));
+        for id in ["h-previous", "h-main", "h-child", "h-elsewhere"] {
+            event_replay::save_meta(home, &ThreadMeta {
+                thread_id: id.into(), agent: "codex".into(), cwd: None, location: None, title: None,
+                native_session_id: None, model: None, parent: None, account_profile: None, side_session: false,
+            }).unwrap();
+            event_replay::append(home, &ThreadEvent {
+                thread_id: ThreadId(id.into()), seq: 1, at_ms: 1,
+                event: AgentEvent::Started { native_session_id: format!("native-{id}"), model: "model".into() },
+            }).unwrap();
+        }
+        let other = agent_projects::create(home, "Other".into(), String::new(), String::new(), vec![]).unwrap();
+        agent_projects::set_projects(home, &["h-previous", "h-main", "h-child"].map(key), Some(project.id.clone())).unwrap();
+        agent_projects::set_project(home, &key("h-elsewhere"), Some(other.id)).unwrap();
+        tasks::set_coordinator(home, &project.id, key("h-previous")).unwrap();
+        for (index, child) in ["h-child", "h-elsewhere"].into_iter().enumerate() {
+            for (phase, kind, text) in [
+                (ItemPhase::Started, ItemKind::ToolCall, "mcp__hisyocode__hisyocode_thread_launch {}".to_owned()),
+                (ItemPhase::Completed, ItemKind::Other { name: "tool_result".into() }, format!(r#"{{"thread_id":"{child}"}}"#)),
+            ] {
+                event_replay::append(home, &ThreadEvent {
+                    thread_id: ThreadId("h-main".into()), seq: 2 + index as u64 * 2 + u64::from(phase == ItemPhase::Completed), at_ms: 2,
+                    event: AgentEvent::Item {
+                        turn_id: "turn".into(), item_id: format!("call-{index}"), phase, kind, text, exit_code: None, outcome: None,
+                    },
+                }).unwrap();
+            }
+        }
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let sessions = ["h-previous", "h-main", "h-child", "h-elsewhere"].map(|id| {
+                super::super::tests::session(id, id, TurnStatus::Completed)
+            });
+            let mut root = RootView::with_sessions(sessions.to_vec());
+            root.refresh.home = Some(home.to_owned());
+            root.term_base = Some(home.to_owned());
+            root.sidebar = Sidebar::load_from(home.to_owned());
+            root.live = LivePanel::fake(FakeScript::new("native"));
+            root.reload_agent_projects();
+            root.list.select(1);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1280.), px(900.)));
+        view.read_with(cx, |root, _| assert!(root.sidebar_layout().1.is_empty()));
+        click(cx, "thread-actions");
+        click(cx, "thread-menu-project");
+        click(cx, "thread-coordinate");
+
+        assert_eq!(tasks::load(home, &project.id).unwrap().coordinator, Some(key("h-main")));
+        let members = agent_projects::members(home).unwrap();
+        assert!(members[&key("h-main")].coordinator && !members[&key("h-previous")].coordinator);
+        assert_eq!(members[&key("h-previous")].project.as_ref(), Some(&project.id));
+        view.read_with(cx, |root, _| {
+            assert!(root.last_error.is_none(), "{:?}", root.last_error);
+            assert!(!root.thread_actions_open);
+            assert_eq!(root.fill.status.as_deref(), Some("調整役にしました"));
+            assert!(!root.can_become_coordinator(&key("h-main")) && root.can_become_coordinator(&key("h-previous")));
+            let (sections, parents, _) = root.sidebar_layout();
+            assert_eq!(parents, BTreeMap::from([(key("h-child"), key("h-main"))]));
+            let (group, _) = Projects::group(&project);
+            assert_eq!(sections.iter().find(|(id, _, _)| *id == format!("{group}/coordinator")).unwrap().2, [key("h-main")]);
+            assert_eq!(root.sidebar.store.threads[&key("h-elsewhere")].launched_by, Some(key("h-main")));
+        });
+        draw(cx);
+        let parent = cx.debug_bounds("thread-codex/h-main").unwrap();
+        let child = cx.debug_bounds("thread-codex/h-child").unwrap();
+        assert!(child.top() >= parent.bottom() && child.left() > parent.left());
+        assert!(cx.debug_bounds("thread-coordinator-codex/h-main").is_some());
+        view.update(cx, |root, _| {
+            assert!(root.visible_sidebar_keys().contains(&key("h-child")));
+            root.open_children.insert(key("h-main"), false);
+            assert!(!root.visible_sidebar_keys().contains(&key("h-child")));
+
+            // AI を切り替えると、次の依頼は新しいスレッドで始まる。調整役も引き継ぐ。
+            let pending = hisyocode_core::provider_switch::PendingSwitch {
+                provider: "claude".into(), model: None, effort: None, budget_bytes: 0,
+                handoff_prompt: String::new(), handoff_bytes: 0, handoff_clips: 0, truncated: false,
+            };
+            for (id, coordinator) in [("h-main", true), ("h-previous", false)] {
+                let mut session = root.sidebar_session(&key(id)).unwrap().clone();
+                session.cwd = Some(home.to_owned());
+                let Ok(super::super::LocalSendTarget::SwitchProvider { params, .. }) = root.provider_switch_target(&session, &pending)
+                    else { panic!("missing switch target") };
+                assert_eq!(params.project.unwrap().coordinator, coordinator, "{id}");
+            }
+        });
+    }
+
+    #[gpui::test]
     fn workspace_thread_does_not_inherit_fresh_project_but_keeps_choice(cx: &mut gpui::TestAppContext) {
         let home = tempfile::tempdir().unwrap();
         let project = agent_projects::create(home.path(), "Release".into(), String::new(), String::new(), vec![]).unwrap();
@@ -784,7 +1034,7 @@ mod tests {
                 name: "Workspace".into(), folder: home.path().to_string_lossy().into_owned(), ..Default::default()
             });
             root.open_new_thread().unwrap();
-            root.select_fresh_project(Some(project.id.clone()));
+            root.select_fresh_project(Some(project.id.clone()), false);
             root.close_new_thread();
             root
         });

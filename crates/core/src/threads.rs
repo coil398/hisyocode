@@ -109,6 +109,10 @@ pub struct ThreadMeta {
     /// hisyocode が作ったフォーク / 切替の親。
     #[serde(default)]
     pub parent: Option<ThreadKey>,
+    /// エージェントがこのスレッドを始めたときの、始めた側。一覧の入れ子だけに使い、
+    /// 停止・完了・アーカイブでは `parent` のように扱わない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_by: Option<ThreadKey>,
     /// 手動または自動でつないだ PR と Issue。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::prlink::PrLink>,
@@ -147,6 +151,7 @@ impl Default for ThreadMeta {
             auto_settle: AutoSettle::Follow,
             changed_at: 0,
             parent: None,
+            launched_by: None,
             links: Vec::new(),
             unlinked: Vec::new(),
             kept_at: None,
@@ -292,6 +297,14 @@ impl MetaStore {
             }
             meta.parent = parent;
             true
+        })
+    }
+
+    pub fn set_launched_by(&mut self, key: ThreadKey, launcher: Option<ThreadKey>, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            let changed = meta.launched_by != launcher;
+            meta.launched_by = launcher;
+            changed
         })
     }
 
@@ -700,7 +713,7 @@ impl MetaStore {
         }
         edit_fields!(
             permission_mode, launch_route, model_override, effort, service_tier, ultracode,
-            title, generated_title, order, placement, auto_settle, parent,
+            title, generated_title, order, placement, auto_settle, parent, launched_by,
             links, unlinked, kept_at, closed_pr_handled, labels,
         );
         if !undo && before.placement != after.placement && matches!(after.placement, Placement::Settled { .. }) {
@@ -826,6 +839,7 @@ fn blank(meta: &ThreadMeta) -> bool {
         && meta.placement == Placement::Active
         && meta.auto_settle == AutoSettle::Follow
         && meta.parent.is_none()
+        && meta.launched_by.is_none()
         && meta.links.is_empty()
         && meta.unlinked.is_empty()
         && meta.kept_at.is_none()

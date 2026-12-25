@@ -270,6 +270,7 @@ fn resumes_after_plans_move_and_round_trips_other_stores() {
     event_meta(home, "h-child", "codex");
     let mut meta = MetaStore::default();
     meta.set_parent(child.clone(), Some(old.clone()), 1);
+    meta.set_launched_by(child.clone(), Some(old.clone()), 1);
     meta.save(home).unwrap();
     let mut switches = provider_switch::ProviderSwitchStore::default();
     switches.chains.insert(
@@ -476,6 +477,7 @@ fn resumes_after_plans_move_and_round_trips_other_stores() {
     plan_doc::save(home, &anchor, &plan).unwrap();
     let meta = MetaStore::load(home).unwrap();
     assert_eq!(meta.threads[&child].parent.as_ref(), Some(&anchor));
+    assert_eq!(meta.threads[&child].launched_by.as_ref(), Some(&anchor));
     meta.save(home).unwrap();
     let switches = provider_switch::load(home);
     assert_eq!(switches.chains[&anchor].anchor, anchor);

@@ -2356,7 +2356,11 @@ pub fn row_status(session: &Session) -> RowStatus {
     })
 }
 
-pub(crate) fn thread_tree(sessions: &[Session], visible: &BTreeSet<ThreadKey>) -> (
+/// `launchers` はエージェントが始めたスレッドと、その始めた側。
+/// プロバイダーの親が一覧にないときだけ、始めた側を親にする。
+pub(crate) fn thread_tree(
+    sessions: &[Session], visible: &BTreeSet<ThreadKey>, launchers: &BTreeMap<ThreadKey, ThreadKey>,
+) -> (
     BTreeMap<ThreadKey, ThreadKey>, BTreeMap<ThreadKey, Vec<ThreadKey>>,
 ) {
     let ids: std::collections::HashMap<_, _> = sessions.iter()
@@ -2370,8 +2374,10 @@ pub(crate) fn thread_tree(sessions: &[Session], visible: &BTreeSet<ThreadKey>) -
     for (key, session) in ordered {
         let parent = session.parent.as_ref()
             .filter(|id| *id != &session.id)
-            .and_then(|id| ids.get(id));
-        let Some(parent) = parent.filter(|key| visible.contains(*key)) else { continue };
+            .and_then(|id| ids.get(id))
+            .filter(|key| visible.contains(*key))
+            .or_else(|| launchers.get(&key).filter(|parent| visible.contains(*parent)));
+        let Some(parent) = parent else { continue };
         let mut ancestor = parent;
         while ancestor != &key {
             let Some(next) = parents.get(ancestor) else { break };
@@ -2536,7 +2542,7 @@ impl Render for SessionList {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::Theme::current();
         let sessions: BTreeMap<_, _> = self.sessions.iter().map(|session| (ThreadKey::of(session), session)).collect();
-        let (_, children) = thread_tree(&self.sessions, &sessions.keys().cloned().collect());
+        let (_, children) = thread_tree(&self.sessions, &sessions.keys().cloned().collect(), &BTreeMap::new());
         let own_status = |key: &ThreadKey| row_status(sessions[key]);
         let mut rows: Vec<_> = sessions.iter()
             .map(|(key, session)| (rollup_status(key, &children, &own_status), *session)).collect();

@@ -5263,7 +5263,7 @@ mod tests {
                     key: key.clone(), thread_id: session.id.0.clone(), title: session.id.0.clone(),
                     provider: "codex".into(), agent: "Codex".into(), subtitle: String::new(),
                     status: "completed", status_label: "完了", status_hint: None,
-                    unread: false, unread_children: 0, pin: meta.threads[key].pin, active: true, depth: 0,
+                    unread: false, unread_children: 0, pin: meta.threads[key].pin, active: true, depth: 0, children_open: None,
                     origin_group: Some("folder:example".into()), origin_kind: "settled",
                     started_at: None, elapsed: None, completed_at: None, completed_ago: None,
                 }).collect(),

@@ -10,7 +10,7 @@ export const target = thread => ({ key: thread.key, threadId: thread.threadId })
 
 export const state = {
   connected: false, sidebar: null, detail: null, earlier: [], route: "", target: null, project: null,
-  marked: null, timer: null, revision: 0, drafts: new Map(), pendingSends: new Map(), collapsed: new Set(),
+  marked: null, timer: null, revision: 0, drafts: new Map(), pendingSends: new Map(), collapsed: new Set(), openThreads: new Map(),
   online: false, connectionSince: 0, following: true, renderedQuery: null,
 };
 export const wide = matchMedia("(min-width: 900px)");

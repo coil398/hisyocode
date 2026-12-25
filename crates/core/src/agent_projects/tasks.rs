@@ -256,10 +256,27 @@ pub(crate) fn visit_coordinator(
     Ok(())
 }
 
+/// プロジェクトの調整役を `thread` にする。前の調整役は普通のスレッドに戻る。
+/// 役割が変わったスレッドには、次の依頼で最新の指示が届く。
 pub fn set_coordinator(home: &Path, project: &UuidString, thread: ThreadKey) -> Result<(), String> {
-    edit(home, project, |board| {
+    transact(home, |dir| {
+        super::load(home, project)?.ok_or("プロジェクトが見つかりません")?;
+        let mut board = load(home, project)?;
+        let mut members = super::members(home)?;
+        let mut changed = false;
+        for (key, member) in &mut members {
+            let coordinator = *key == thread;
+            if member.project.as_ref() == Some(project) && member.coordinator != coordinator {
+                member.coordinator = coordinator;
+                member.delivered = None;
+                changed = true;
+            }
+        }
+        if changed {
+            save_json(dir, "members.json", &members)?;
+        }
         board.coordinator = Some(thread);
-        Ok(())
+        save_json(&dir.join(project.to_string()), FILE, &board)
     })
 }
 
@@ -331,7 +348,7 @@ pub fn start(
     request: StartTask,
 ) -> Result<Task, AgentError> {
     let thread = supervisor.reserve_thread_id()?;
-    let (task, previous) = edit_with_project(home, project, |config, board| {
+    let (task, previous, coordinator) = edit_with_project(home, project, |config, board| {
         let (mut task, previous) = match request {
             StartTask::New(request) => (request.into_task(), None),
             StartTask::Proposed(id) => {
@@ -360,7 +377,7 @@ pub fn start(
         } else {
             board.tasks.push(task.clone());
         }
-        Ok(((task, previous), true))
+        Ok(((task, previous, board.coordinator.clone()), true))
     }).map_err(|message| AgentError::Io { message })?;
 
     let timer = std::time::Instant::now();
@@ -375,7 +392,7 @@ pub fn start(
             ("provider", task.launch.provider.as_str()),
         ],
     );
-    if let Err(error) = launch_task(supervisor, home, &project_id, &task, &thread) {
+    if let Err(error) = launch_task(supervisor, home, &project_id, &task, &thread, coordinator) {
         crate::dlog::err(
             "agent_projects.task_start",
             &format!("project={project_id} task={task_id} thread={thread:?} {error}"),
@@ -447,6 +464,7 @@ fn launch_task(
     project: &str,
     task: &Task,
     thread: &ThreadId,
+    coordinator: Option<ThreadKey>,
 ) -> Result<(), AgentError> {
     let spec = &task.launch;
     let worktree = if spec.worktree {
@@ -499,6 +517,7 @@ fn launch_task(
         task.prompt.clone(),
         Some(&task.title),
         Some(thread.clone()),
+        coordinator,
     );
     started.map(drop).map_err(|error| {
         if matches!(error, AgentError::SupervisorOutcomeUnknown { .. }) {
@@ -595,6 +614,18 @@ mod tests {
         assert_eq!(sup.list()[0].parent, None);
         let meta = crate::threads::MetaStore::load(home).unwrap();
         assert_eq!(meta.threads[&key].title.as_deref(), Some("仕事の題名"));
+        assert_eq!(meta.threads[&key].launched_by, None);
+        let coordinator = ThreadKey::for_runtime("codex", "h-coordinator");
+        set_coordinator(home, &id, coordinator.clone()).unwrap();
+        let reported = start(&sup, home, &id, StartTask::New(request(home, false))).unwrap();
+        let reported_key = ThreadKey::for_runtime("fake", reported.thread.as_ref().unwrap().as_str());
+        let meta = crate::threads::MetaStore::load(home).unwrap();
+        assert_eq!(meta.threads[&reported_key].launched_by.as_ref(), Some(&coordinator));
+        assert!(sup.list().iter().all(|info| info.parent.is_none() && !info.delegated));
+        edit(home, &id, |board| {
+            board.tasks.retain(|task| task.id != reported.id);
+            Ok(())
+        }).unwrap();
         assert!(cancel(home, &id, &task.id).is_err());
         assert_eq!(close(home, &id, &task.id).unwrap().state, TaskState::Closed);
         let canceled = propose(home, &id, request(home, false)).unwrap();

@@ -222,9 +222,8 @@ impl RootView {
                 if let Some(key) = self.board_coordinator(board) {
                     self.open_project_board_thread(&key);
                 } else {
-                    match self.open_project_thread(project.clone()) {
-                        Ok(()) => self.new_thread.coordinator = true,
-                        Err(error) => self.project_board_error(&project, "調整役を開始できませんでした", error),
+                    if let Err(error) = self.open_project_thread(project.clone()) {
+                        self.project_board_error(&project, "調整役を開始できませんでした", error);
                     }
                 }
             }
@@ -757,7 +756,7 @@ mod tests {
             assert!(root.fresh_project_launch().unwrap().coordinator);
         });
         click(cx, "fresh-project");
-        click(cx, "fresh-project-option-1");
+        click(cx, "fresh-project-option-2");
         view.read_with(cx, |root, _| assert!(!root.fresh_project_launch().unwrap().coordinator));
         view.update(cx, |root, cx| {
             root.open_project_board(project.id.clone());

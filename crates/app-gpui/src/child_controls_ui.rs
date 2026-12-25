@@ -2153,6 +2153,21 @@ mod tests {
         time::Duration,
     };
 
+    #[test]
+    fn a_launched_thread_is_not_a_controlled_child() {
+        let parent = session("parent", "親", TurnStatus::Running);
+        let launched = session("launched", "始めたスレッド", TurnStatus::WaitingApproval);
+        let mut delegated = session("delegated", "委譲", TurnStatus::Running);
+        delegated.parent = Some(parent.id.clone());
+        let [parent_key, launched_key, delegated_key] = [&parent, &launched, &delegated].map(ThreadKey::of);
+        let mut root = RootView::with_sessions(vec![parent, launched, delegated]);
+        root.sidebar.store.set_launched_by(launched_key.clone(), Some(parent_key.clone()), 1);
+
+        assert_eq!(root.compute_sidebar_index().layout.2[&parent_key].len(), 2);
+        let controlled: Vec<_> = root.children_of(parent_key, None).into_iter().map(|child| child.target.key).collect();
+        assert!(controlled.contains(&delegated_key) && !controlled.contains(&launched_key), "{controlled:?}");
+    }
+
     #[gpui::test]
     fn delegate_restarted_local_child_resolves_native_key(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::{agent::{delegate::{RemoteDelegation, save_remote_delegation}, ProviderId}, links::Remote};

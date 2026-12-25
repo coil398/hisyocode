@@ -800,7 +800,9 @@ fn collect_with_unread(
         .filter(|(key, _)| !hisyocode_core::threads::is_deleted(store.and_then(|store| store.threads.get(key))))
         .collect();
     let visible = sessions_by_key.keys().cloned().collect();
-    let (_, children) = session_list::thread_tree(sessions, &visible);
+    let launchers = store.into_iter().flat_map(|store| &store.threads)
+        .filter_map(|(key, meta)| Some((key.clone(), meta.launched_by.clone()?))).collect();
+    let (_, children) = session_list::thread_tree(sessions, &visible, &launchers);
     let own_status = |key: &ThreadKey| session_list::row_status(sessions_by_key[key]);
     let title = |key: &ThreadKey| {
         let session = sessions_by_key[key];

@@ -1758,7 +1758,7 @@ impl RootView {
                 let project = self.new_thread.project.as_ref().and_then(|id| self.agent_projects.get(id));
                 let label = self.label("プロジェクト");
                 let name = match project {
-                    Some(project) if self.new_thread.coordinator =>
+                    Some(project) if self.fresh_project_launch().is_some_and(|launch| launch.coordinator) =>
                         format!("{}・{}", project.name, self.label("調整役")),
                     Some(project) => project.name.clone(),
                     None => label.to_owned(),
@@ -1775,19 +1775,16 @@ impl RootView {
                             cx.notify();
                         })))
                     .when(self.composer_menu == Some(ComposerMenu::Project), |trigger| {
-                        let selected = project.map(|project| &project.id);
                         let panel = popup_surface("fresh-project-popup", theme).w(MENU_W_MAX)
                             .overflow_y_scroll().p(SP_1)
-                            .children(std::iter::once((None, self.label("なし").to_owned()))
-                                .chain(self.agent_projects.entries.iter().map(|project|
-                                    (Some(project.id.clone()), project.name.clone())))
-                                .enumerate().map(|(index, (id, name))| {
-                                    crate::ui::menu_row(("fresh-project-option", index), None, name, id.as_ref() == selected, true, theme)
+                            .children(self.fresh_project_options().into_iter()
+                                .enumerate().map(|(index, option)| {
+                                    crate::ui::menu_row(("fresh-project-option", index), None, option.label, option.selected, true, theme)
                                         .debug_selector(move || format!("fresh-project-option-{index}"))
                                         .flex_shrink_0()
                                         .when(self.picker.highlight == Some(index), |row| row.bg(rgb(theme.bg[2])))
                                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                            root.select_fresh_project(id.clone());
+                                            root.select_fresh_project(option.project.clone(), option.coordinator);
                                             cx.notify();
                                         }))
                                 }));

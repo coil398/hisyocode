@@ -10617,15 +10617,17 @@ impl RootView {
         rows: &mut Vec<(usize, ThreadKey, usize, usize, bool)>,
     ) {
         let kids = children.get(&key).map_or(&[][..], Vec::as_slice);
-        let open = self.open_children.get(&key).copied().unwrap_or_else(|| {
-            kids.iter().any(|child| matches!(statuses.get(child), RowStatus::Attention(_)))
-        });
+        let open = self.children_open(&key, kids, statuses);
         rows.push((index, key, depth, kids.len(), open));
         if open {
             for child in kids {
                 self.sidebar_rows(child.clone(), index, depth + 1, children, statuses, rows);
             }
         }
+    }
+
+    fn children_open(&self, key: &ThreadKey, children: &[ThreadKey], statuses: &SidebarStatuses) -> bool {
+        self.open_children.get(key).copied().unwrap_or_else(|| statuses.opens(key, children))
     }
 
     fn section_has_pending(

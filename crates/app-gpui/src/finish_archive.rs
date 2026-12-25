@@ -466,6 +466,27 @@ mod tests {
     }
 
     #[gpui::test]
+    fn launched_threads_archive_on_their_own(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let rows = [session("parent", "親", TurnStatus::Completed), session("child", "子", TurnStatus::Running)];
+        let [parent, child] = [&rows[0], &rows[1]].map(ThreadKey::of);
+        let (mut root, calls) = root(home.path(), rows.to_vec(), true);
+        root.sidebar.store.set_launched_by(child.clone(), Some(parent.clone()), 1);
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| observe(root, &parent, 101, Kind::Completed, false, cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        view.update(cx, |root, cx| {
+            assert!(root.is_archived_thread(&parent) && !root.is_archived_thread(&child));
+            let index = root.list.index_of(&child).unwrap();
+            root.list.sessions[index].turns[0].status = TurnStatus::Completed;
+            observe(root, &child, 102, Kind::Completed, false, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| assert!(root.is_archived_thread(&child)));
+    }
+
+    #[gpui::test]
     fn waits_for_working_child_and_queued_message(cx: &mut gpui::TestAppContext) {
         let home = tempfile::tempdir().unwrap();
         let parent = session("parent", "親", TurnStatus::Completed);

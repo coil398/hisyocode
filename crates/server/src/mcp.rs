@@ -104,7 +104,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "project_task_start",
-        description: "仕事を別のスレッドで始める。確認する設定なら提案として残す。",
+        description: "仕事を別のスレッドで始める。終わると報告が調整役に自動で届く。確認する設定なら提案として残す。",
         scope: Scope::Supervised,
     },
     Tool {
@@ -119,7 +119,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thread_launch",
-        description: "指定のワークスペースまたはフォルダで新しいスレッドを開始する。",
+        description: "指定のワークスペースまたはフォルダで新しいスレッドを開始する。呼び出し元のスレッドがあれば、一覧でその下に並ぶ。プロジェクトの調整役は代わりに project_task_start を使う。",
         scope: Scope::Supervised,
     },
     Tool {
@@ -1862,10 +1862,10 @@ fn launch(
     caller: Option<&str>,
 ) -> Result<Value, String> {
     let caller = lookup_caller(supervisor, caller)?;
-    let project = caller.as_ref().and_then(|(thread, _)| {
-        let info = live_thread(supervisor, thread)?;
-        hisyocode_core::agent_projects::launch_for_thread(home, &ThreadKey::of_agent(&info))
-    });
+    let launcher = caller.as_ref().and_then(|(thread, _)| live_thread(supervisor, thread))
+        .map(|info| ThreadKey::of_agent(&info));
+    let project = launcher.as_ref()
+        .and_then(|key| hisyocode_core::agent_projects::launch_for_thread(home, key));
     let has_caller_thread = caller.is_some();
     let caller_mode = caller_permission(supervisor, home, caller)?;
     let spec = resolve_launch(supervisor, home, scope, &args, caller_mode.as_ref(), !has_caller_thread)?;
@@ -1892,6 +1892,7 @@ fn launch(
         prompt,
         args.title.as_deref(),
         None,
+        launcher,
     ).map_err(|error| error.to_string())?;
     hisyocode_core::account_profiles::remember_launch(
         home, spec.provider.as_str(), &spec.location, spec.account.as_deref(),
@@ -2885,11 +2886,17 @@ mod resume_permissions_tests {
         assert_eq!(supervisor.start_meta(&child).unwrap().1.permission_mode, PermissionMode::Auto);
         let child_key = ThreadKey::for_runtime(provider.as_str(), &child.0);
         assert_eq!(hisyocode_core::agent_projects::project_of(home.path(), &child_key).unwrap(), Some(project.id));
+        let launched_by = |key: &ThreadKey| hisyocode_core::threads::MetaStore::load(home.path()).unwrap()
+            .threads.get(key).and_then(|meta| meta.launched_by.clone());
+        assert_eq!(launched_by(&child_key), Some(parent_key));
+        let info = live_thread(&supervisor, &child).unwrap();
+        assert!(info.parent.is_none() && !info.delegated);
         let standalone = call(&supervisor, home.path(), Scope::Supervised, "thread_launch", launch_args(None), || true, None).unwrap();
         let standalone = ThreadId(standalone["thread_id"].as_str().unwrap().to_owned());
         assert_eq!(supervisor.start_meta(&standalone).unwrap().1.permission_mode, PermissionMode::Supervised);
         let standalone_key = ThreadKey::for_runtime(provider.as_str(), &standalone.0);
         assert_eq!(hisyocode_core::agent_projects::project_of(home.path(), &standalone_key).unwrap(), None);
+        assert_eq!(launched_by(&standalone_key), None);
         assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_launch", launch_args(Some("full_access")), || true, Some(&caller)).is_err());
         assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_send", json!({"thread_id":child,"prompt":"again"}), || true, Some(&caller)).is_ok());
     }

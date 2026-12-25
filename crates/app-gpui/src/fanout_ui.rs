@@ -370,7 +370,9 @@ impl RootView {
                 .unwrap_or_else(|| ThreadKey::of(session))
         });
         let send = FanoutSend {
-            project: if fresh { self.fresh_project_launch() } else { None },
+            // 並べて始めるスレッドは、どれも調整役にしない。
+            project: self.fresh_project_launch().filter(|_| fresh)
+                .map(|project| hisyocode_core::agent::ProjectLaunch { coordinator: false, ..project }),
             project_source,
             id: uuid::Uuid::new_v4().to_string(),
             prompt,

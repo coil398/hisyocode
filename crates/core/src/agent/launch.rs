@@ -10,6 +10,8 @@ use crate::session::{PermissionMode, TurnItem};
 use crate::threads::{MetaStore, ThreadKey};
 use crate::{dlog, event_replay, events, storage};
 
+/// `launcher` はこのスレッドを始めさせたスレッド。一覧で親の下に並べるために保存する。
+#[allow(clippy::too_many_arguments)]
 pub fn start_thread(
     supervisor: &Supervisor,
     home: &Path,
@@ -18,6 +20,7 @@ pub fn start_thread(
     prompt: String,
     title: Option<&str>,
     reserved: Option<ThreadId>,
+    launcher: Option<ThreadKey>,
 ) -> Result<ThreadId, AgentError> {
     let permission = params.permission_mode.clone();
     let supervised = permission == PermissionMode::Supervised;
@@ -26,10 +29,26 @@ pub fn start_thread(
         Some(id) => id,
         None => supervisor.reserve_thread_id()?,
     };
+    let key = ThreadKey::for_runtime(provider.as_str(), &id.0);
+    let save_launcher = |launcher: Option<ThreadKey>| {
+        if let Err(error) = MetaStore::edit_saved(home, |store| {
+            let undo = store.set_launched_by(key.clone(), launcher, storage::now_ms());
+            ((), store.threads.get(&key) != undo.previous.as_ref())
+        }) {
+            dlog::err("thread.launched_by", &format!("thread={} {error}", id.0));
+        }
+    };
+    let launched = launcher.is_some();
+    if launched {
+        // 開始の知らせで一覧に出る前に、親を保存する。
+        save_launcher(launcher);
+    }
     if let Err(error) = supervisor.start_reserved(provider, params, id.clone()) {
-        if !matches!(error, AgentError::SupervisorOutcomeUnknown { .. })
-            || !confirmed_start(supervisor, home, provider, &id)
-        {
+        let unknown = matches!(error, AgentError::SupervisorOutcomeUnknown { .. });
+        if !unknown || !confirmed_start(supervisor, home, provider, &id) {
+            if launched && !unknown {
+                save_launcher(None);
+            }
             return Err(error);
         }
     }
@@ -91,7 +110,6 @@ pub fn start_thread(
         dlog::err("thread.permission", &format!("thread={} {error}", id.0));
     }
     if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
-        let key = ThreadKey::for_runtime(provider.as_str(), &id.0);
         if let Err(error) = MetaStore::edit_saved(home, |store| {
             let undo = store.set_title(key.clone(), title, storage::now_ms());
             let changed = store.threads.get(&key) != undo.previous.as_ref();
@@ -101,6 +119,53 @@ pub fn start_thread(
         }
     }
     Ok(id)
+}
+
+/// `launcher` の会話に残る `hisyocode_thread_launch` の結果から始めたスレッドを集め、
+/// 始めた側の記録がないものに `launcher` を保存する。`threads` は会話の履歴を持つスレッドの ID。
+pub fn restore_launched(home: &Path, threads: &[String], launcher: &ThreadKey) -> Result<Vec<ThreadKey>, String> {
+    let mut launched = Vec::new();
+    for thread in threads {
+        launched.extend(launched_threads(&events::load(home, thread)?).into_iter().filter_map(|id| {
+            let meta = event_replay::load_meta(home, &id)?;
+            Some(ThreadKey::for_runtime(&meta.agent, &id))
+        }));
+    }
+    launched.retain(|key| key != launcher && !threads.iter().any(|id| key.0.ends_with(&format!("/{id}"))));
+    let restored = MetaStore::edit_saved(home, |store| {
+        launched.retain(|key| store.threads.get(key).is_none_or(|meta| meta.launched_by.is_none()));
+        for key in &launched {
+            store.set_launched_by(key.clone(), Some(launcher.clone()), storage::now_ms());
+        }
+        let changed = !launched.is_empty();
+        (launched, changed)
+    })?;
+    dlog::kv("thread.launched_by_restored", &[("thread", &launcher.0), ("count", &restored.len().to_string())]);
+    Ok(restored)
+}
+
+fn launched_threads(records: &[super::ThreadEvent]) -> std::collections::BTreeSet<String> {
+    let mut calls = std::collections::HashSet::new();
+    let mut threads = std::collections::BTreeSet::new();
+    for record in records {
+        let AgentEvent::Item { item_id, kind, text, .. } = &record.event else { continue };
+        match kind {
+            ItemKind::ToolCall => {
+                let name = text.split_whitespace().next().unwrap_or("");
+                if name.strip_prefix("mcp__hisyocode__").unwrap_or(name) == "hisyocode_thread_launch" {
+                    calls.insert(item_id);
+                }
+            }
+            ItemKind::Other { name } if name == "tool_result" && calls.contains(item_id) => {
+                let result = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+                if let Some(id) = result["thread_id"].as_str().filter(|id| !id.starts_with('@')) {
+                    threads.insert(id.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    threads
 }
 
 pub(super) fn confirmed_start(
@@ -248,4 +313,125 @@ pub fn hide_if_empty(supervisor: &Supervisor, home: &Path, id: &ThreadId) {
         return;
     }
     event_replay::hide_if_no_prompt(home, &id.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::{FakeAdapter, FakeScript, ItemPhase, ThreadEvent};
+    use super::*;
+
+    fn params(home: &Path) -> StartParams {
+        StartParams {
+            project: None,
+            side_session: false,
+            account_profile: None,
+            cwd: home.to_owned(),
+            additional_folders: vec![],
+            model: None,
+            permission_mode: PermissionMode::Auto,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            service_tier: None,
+            location: super::super::location::Location::Native,
+        }
+    }
+
+    #[test]
+    fn the_launcher_is_saved_before_the_thread_appears_without_linking_the_processes() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("native")))]);
+        let provider = ProviderId("fake".into());
+        let parent = supervisor.start(&provider, params(home)).unwrap();
+        let launcher = ThreadKey::for_runtime("fake", parent.as_str());
+        let (send, receive) = std::sync::mpsc::channel();
+        let observed_home = home.to_owned();
+        supervisor.subscribe(Arc::new(move |event| {
+            if matches!(event.event, AgentEvent::Started { .. }) {
+                let key = ThreadKey::for_runtime("fake", event.thread_id.as_str());
+                let _ = send.send(MetaStore::load(&observed_home).unwrap().threads.get(&key).and_then(|meta| meta.launched_by.clone()));
+            }
+        }));
+
+        let child = start_thread(
+            &supervisor, home, &provider, params(home), "依頼".into(), None, None, Some(launcher.clone()),
+        ).unwrap();
+
+        assert_eq!(receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Some(launcher.clone()));
+        let saved = MetaStore::load(home).unwrap();
+        let meta = &saved.threads[&ThreadKey::for_runtime("fake", child.as_str())];
+        assert_eq!(meta.launched_by.as_ref(), Some(&launcher));
+        assert_eq!(meta.parent, None);
+        let info = supervisor.list().into_iter().find(|info| info.thread_id == child).unwrap();
+        assert!(info.parent.is_none() && !info.delegated);
+        supervisor.stop(&parent).unwrap();
+        assert!(!supervisor.status(&child).unwrap().is_exited());
+
+        let missing = ProviderId("missing".into());
+        let reserved = supervisor.reserve_thread_id().unwrap();
+        assert!(start_thread(
+            &supervisor, home, &missing, params(home), "依頼".into(), None, Some(reserved.clone()), Some(launcher),
+        ).is_err());
+        assert!(!MetaStore::load(home).unwrap().threads.contains_key(&ThreadKey::for_runtime("missing", reserved.as_str())));
+    }
+
+    #[test]
+    fn past_launches_are_restored_only_from_matching_tool_results() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        for (id, agent) in [("h-main", "claude"), ("h-claude", "claude"), ("h-codex", "codex"), ("h-owned", "codex"), ("h-read", "codex")] {
+            event_replay::save_meta(home, &event_replay::ThreadMeta {
+                thread_id: id.into(), agent: agent.into(), cwd: None, location: None, title: None,
+                native_session_id: None, model: None, parent: None, account_profile: None, side_session: false,
+            }).unwrap();
+        }
+        let result = |id: &str| format!(r#"{{"thread_id":"{id}","after_seq":0,"account":null}}"#);
+        let calls = [
+            ("mcp__hisyocode__hisyocode_thread_launch {}", result("h-claude")),
+            ("hisyocode_thread_launch {}", result("h-codex")),
+            ("mcp__hisyocode__hisyocode_thread_launch {}", result("h-owned")),
+            ("mcp__hisyocode__hisyocode_thread_launch {}", result("h-missing")),
+            ("mcp__hisyocode__hisyocode_thread_launch {}", result("h-main")),
+            ("mcp__hisyocode__hisyocode_thread_launch {}", result("@pc:h-read")),
+            ("mcp__hisyocode__hisyocode_thread_launch {}", "この承認方法には全権が必要".into()),
+            ("mcp__hisyocode__hisyocode_thread_read {}", result("h-read")),
+        ];
+        let mut seq = 0;
+        for (index, (call, result)) in calls.into_iter().enumerate() {
+            for (phase, kind, text) in [
+                (ItemPhase::Started, ItemKind::ToolCall, call.to_owned()),
+                (ItemPhase::Completed, ItemKind::Other { name: "tool_result".into() }, result),
+            ] {
+                seq += 1;
+                events::append(home, &ThreadEvent {
+                    thread_id: ThreadId("h-main".into()), seq, at_ms: seq,
+                    event: AgentEvent::Item {
+                        turn_id: "turn".into(), item_id: format!("call-{index}"), phase, kind, text,
+                        exit_code: None, outcome: None,
+                    },
+                }).unwrap();
+            }
+        }
+        let main = ThreadKey::for_runtime("claude", "h-main");
+        let owned = ThreadKey::for_runtime("codex", "h-owned");
+        let other = ThreadKey::for_runtime("claude", "h-other");
+        MetaStore::edit_saved(home, |store| {
+            store.set_launched_by(owned.clone(), Some(other.clone()), 1);
+            ((), true)
+        }).unwrap();
+
+        let restored = restore_launched(home, &["h-main".into()], &main).unwrap();
+
+        let expected = [ThreadKey::for_runtime("claude", "h-claude"), ThreadKey::for_runtime("codex", "h-codex")];
+        assert_eq!(restored, expected);
+        let store = MetaStore::load(home).unwrap();
+        assert!(expected.iter().all(|key| store.threads[key].launched_by.as_ref() == Some(&main)));
+        assert_eq!(store.threads[&owned].launched_by.as_ref(), Some(&other));
+        assert_eq!(store.threads.len(), 3);
+        assert!(restore_launched(home, &["h-main".into()], &main).unwrap().is_empty());
+    }
 }
