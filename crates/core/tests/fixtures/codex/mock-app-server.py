@@ -95,6 +95,15 @@ while True:
                 "message": "codex account authentication required to read rate limits",
             },
         })
+    elif method == "mcpServerStatus/list":
+        for name, error in (("broken", "spawn fixture-mcp ENOENT"), ("tools", "other")):
+            send({"method": "mcpServer/startupStatus/updated", "params": {
+                "threadId": thread_id, "name": name, "status": "failed", "error": error,
+            }})
+        send({"id": msg["id"], "result": {"data": [
+            {"name": "broken", "runtimeStatus": "failed", "toolsError": None},
+            {"name": "tools", "runtimeStatus": "failed", "toolsError": "tools/list failed"},
+        ], "nextCursor": None}})
     elif method == "turn/start":
         if os.environ.get("MOCK_MODELS"):
             record(msg)

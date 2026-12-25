@@ -143,6 +143,8 @@ struct LiveState {
     plan_mode: bool,
     /// `item/started` の fileChange の `changes`。承認の依頼が項目の ID で引く。
     file_changes: HashMap<String, Value>,
+    /// 起動できなかった MCP サーバーの理由。
+    mcp_errors: HashMap<String, String>,
 }
 
 struct PendingApproval {
@@ -233,7 +235,16 @@ impl Live for CodexLive {
                 })?;
             let (page, cursor) = parse_mcp_status_page(&response)?;
             rows.extend(page);
-            let Some(cursor) = cursor else { return Ok(rows) };
+            let Some(cursor) = cursor else {
+                // 一覧の toolsError は起動に失敗した理由を含まない。
+                let state = lock(&self.state);
+                for row in &mut rows {
+                    if row.connection == Some(super::McpConnection::Failed) && row.error.is_none() {
+                        row.error = state.mcp_errors.get(&row.name).cloned();
+                    }
+                }
+                return Ok(rows);
+            };
             params["cursor"] = json!(cursor);
         }
     }
@@ -752,7 +763,7 @@ fn start_live(
         // Overrides are only needed after a change. The first turn inherits the
         // thread configuration, including its additional writable roots.
         permission_mode: None, base_permission: params.permission_mode.clone(), plan_mode: false,
-        file_changes: HashMap::new(),
+        file_changes: HashMap::new(), mcp_errors: HashMap::new(),
     }));
 
     let pump_rpc = Arc::clone(&rpc);
@@ -1020,6 +1031,16 @@ fn pump(
                 let params = params.as_ref().unwrap_or(&Value::Null);
                 let native_id = lock(&state).native_id.clone();
                 if !should_process_notification(&method, params, native_id.as_deref()) {
+                    continue;
+                }
+                if method == "mcpServer/startupStatus/updated" {
+                    if let Some(name) = params["name"].as_str() {
+                        let errors = &mut lock(&state).mcp_errors;
+                        match params["error"].as_str() {
+                            Some(error) => { errors.insert(name.to_owned(), bound(error, DETAIL_MAX_BYTES)); }
+                            None => { errors.remove(name); }
+                        }
+                    }
                     continue;
                 }
                 if method == "item/started" {
@@ -2589,7 +2610,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
                 native_id: Some("thread-1".into()), current_turn: None, turn_model: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
                 permission_mode: Some(PermissionMode::AutoReview), base_permission: PermissionMode::FullAccess,
-                plan_mode: false, file_changes: HashMap::new(),
+                plan_mode: false, file_changes: HashMap::new(), mcp_errors: HashMap::new(),
             })),
             current_model: Mutex::new("gpt-test".into()), tier_catalog: TierCatalog::default(),
             effort: None, location: Location::Native, events,
@@ -3267,7 +3288,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
                 native_id: Some("thread-1".into()), current_turn: None, turn_model: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
                 permission_mode: Some(PermissionMode::AutoReview), base_permission: PermissionMode::AutoReview,
-                plan_mode: false, file_changes: HashMap::new(),
+                plan_mode: false, file_changes: HashMap::new(), mcp_errors: HashMap::new(),
             })),
             current_model: Mutex::new("gpt-test".into()), tier_catalog: TierCatalog::default(),
             effort: None, location: Location::Native, events,
@@ -3409,7 +3430,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
             state: Arc::new(Mutex::new(LiveState {
                 native_id: Some("thread-1".into()), current_turn: None, turn_model: None, starting_turns: VecDeque::new(), pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
-                permission_mode: None, base_permission: PermissionMode::Supervised, plan_mode: false, file_changes: HashMap::new(),
+                permission_mode: None, base_permission: PermissionMode::Supervised, plan_mode: false, file_changes: HashMap::new(), mcp_errors: HashMap::new(),
             })),
             current_model: Mutex::new("gpt-test".into()), tier_catalog: TierCatalog::default(),
             effort: None, location: Location::Native, events: tx,
@@ -3451,7 +3472,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
             unknown: AtomicU64::new(0),
             stopped: false,
             permission_mode: None, base_permission: PermissionMode::Supervised, plan_mode: false,
-            file_changes: HashMap::new(),
+            file_changes: HashMap::new(), mcp_errors: HashMap::new(),
         }));
         let pump_rpc = Arc::clone(&rpc);
         let pump_state = Arc::clone(&state);
@@ -3467,6 +3488,25 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
             events: tx,
         };
         (live, rx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_mcp_server_shows_why_it_did_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = launch_mock();
+        spec.env.push(("MOCK_LOG".into(), dir.path().join("wire.jsonl").to_string_lossy().into()));
+        let (live, _rx) = mock_live(spec);
+        // 通知は一覧の応答とは別のスレッドで読むので、届くまで繰り返す。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let rows = loop {
+            let rows = live.mcp_status().unwrap();
+            if rows[0].error.is_some() || std::time::Instant::now() >= deadline { break rows; }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(rows[0].error.as_deref(), Some("spawn fixture-mcp ENOENT"));
+        assert_eq!(rows[1].error.as_deref(), Some("tools/list failed"));
+        live.stop().unwrap();
     }
 
     #[cfg(unix)]
