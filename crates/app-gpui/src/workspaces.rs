@@ -247,6 +247,7 @@ impl RootView {
                 groups.push((group, workspace.name.clone(), Default::default()));
             }
         }
+        let found = groups.len();
         let mut empty_remotes = Vec::new();
         for (section, label, keys) in sections {
             if keys.is_empty() && section.starts_with('@') {
@@ -274,6 +275,8 @@ impl RootView {
             }
         }
         let mut result = Vec::new();
+        // 順番を決めていないフォルダは名前順に置き、会話の状態で動かさない。
+        groups[found..].sort_by(|(a, a_name, _), (b, b_name, _)| (a_name, a).cmp(&(b_name, b)));
         groups.sort_by_key(|(group, _, _)| (!projects::is_group(group), group_order(group)));
         for (group, label, mut buckets) in groups {
             result.push((group.clone(), label, Vec::new()));

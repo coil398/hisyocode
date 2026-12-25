@@ -1021,6 +1021,31 @@ mod tests {
     }
 
     #[test]
+    fn folder_headings_keep_their_order_when_threads_start_and_finish() {
+        let row = |id: &str, folder: &str, status| {
+            let mut session = crate::root::tests::session(id, id, status);
+            session.cwd = Some(format!("/w/{folder}").into());
+            session
+        };
+        for mode in [ListMode::Status, ListMode::Project] {
+            let mut previous: Option<Vec<String>> = None;
+            for (alpha, beta) in [
+                (TurnStatus::Running, TurnStatus::Completed),
+                (TurnStatus::Completed, TurnStatus::Running),
+                (TurnStatus::Running, TurnStatus::Running),
+            ] {
+                let mut root = RootView::with_sessions(vec![row("b", "beta", beta), row("a", "alpha", alpha)]);
+                root.list_mode = mode;
+                root.workspaces.grouped = Some(true);
+                let folders: Vec<_> = root.sidebar_sections().into_iter().map(|(id, _, _)| id)
+                    .filter(|id| workspaces::sidebar_group(id) == Some(id.as_str())).collect();
+                assert_eq!(folders.len(), 2, "{folders:?}");
+                assert_eq!(*previous.get_or_insert_with(|| folders.clone()), folders);
+            }
+        }
+    }
+
+    #[test]
     fn mcp_archive_uses_desktop_sidebar_and_persists_placement() {
         let home = tempfile::tempdir().unwrap();
         let session = crate::root::tests::session("mcp-archive", "MCP archive", TurnStatus::Completed);

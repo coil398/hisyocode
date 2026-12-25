@@ -948,7 +948,7 @@ pub fn sections_sorted(
                     || (!running_implicit_children.is_empty() && session.turns.iter().flat_map(|turn| &turn.items).any(|item| {
                         matches!(item, crate::session::TurnItem::Subagent { child } if child != &session.id && running_implicit_children.contains(child))
                     })) {
-                    working.push((if sort == ThreadSort::Created { session.started_at } else { session.updated_at }.unwrap_or(0), key));
+                    working.push((if sort == ThreadSort::Created { session.started_at } else { last_spoke_at(session) }.unwrap_or(0), key));
                 } else {
                     let order = if sort == ThreadSort::Manual { meta.and_then(|item| item.order) } else { None };
                     let at = if sort == ThreadSort::Created { session.started_at } else { session.updated_at };
@@ -975,6 +975,11 @@ pub fn sections_sorted(
         settled: settled.into_iter().map(|(_, key)| key).collect(),
         archived: archived.into_iter().map(|(_, key)| key).collect(),
     }
+}
+
+/// 最後に発言した時刻。返答の途中で進む `updated_at` と違い、動作中に並びが変わらない。
+fn last_spoke_at(session: &Session) -> Option<Timestamp> {
+    session.turns.last().and_then(|turn| turn.started_at).or(session.updated_at)
 }
 
 /// 作業フォルダの末尾。無いときは「その他」。
@@ -1014,7 +1019,7 @@ pub fn project_groups_sorted(
         let at = if sort == crate::sidebar_layout::ThreadSort::Created {
             session.started_at.or(session.updated_at)
         } else {
-            session.updated_at.or(session.started_at)
+            last_spoke_at(session).or(session.started_at)
         }
         .unwrap_or(0);
         buckets
@@ -2722,6 +2727,36 @@ mod tests {
         let kb = key_of(AgentKind::Codex, "b");
         assert_eq!(sections_sorted(&sessions, &store, 100, ThreadSort::Recent).settled, vec![ka.clone(), kb.clone()]);
         assert_eq!(sections_sorted(&sessions, &store, 100, ThreadSort::Created).settled, vec![kb, ka]);
+    }
+
+    #[test]
+    fn streaming_replies_do_not_reorder_running_threads() {
+        use crate::sidebar_layout::ThreadSort;
+        let row = |id: &str, cwd: &str, spoke: u64| {
+            let mut session = with_status(bare(AgentKind::Codex, id), TurnStatus::Running);
+            session.cwd = Some(PathBuf::from(cwd));
+            session.turns[0].started_at = Some(spoke);
+            session.updated_at = Some(spoke);
+            session
+        };
+        let mut sessions = [row("a", "/w/one", 10), row("b", "/w/two", 20), row("c", "/w/two", 5)];
+        let store = MetaStore::default();
+        let order = |sessions: &[Session]| (
+            sections_sorted(sessions, &store, 1_000, ThreadSort::Recent).working,
+            project_groups_sorted(sessions, &store, ThreadSort::Recent),
+        );
+        let before = order(&sessions);
+        assert_eq!(before.0[0], key_of(AgentKind::Codex, "b"));
+        for (index, at) in [(0, 30), (2, 40), (1, 50), (0, 60)] {
+            sessions[index].updated_at = Some(at);
+            assert_eq!(order(&sessions), before, "{index} が {at} に出力した");
+        }
+        let mut next = sessions[2].turns[0].clone();
+        next.started_at = Some(70);
+        sessions[2].turns.push(next);
+        let (working, groups) = order(&sessions);
+        assert_eq!(working[0], key_of(AgentKind::Codex, "c"));
+        assert_eq!(groups[0].1[0], key_of(AgentKind::Codex, "c"));
     }
 
     #[test]
