@@ -171,7 +171,8 @@ impl PhoneSidebar {
     }
 }
 
-pub type ReadHistory = Arc<dyn Fn(&str, Option<u64>) -> Option<(Session, usize)> + Send + Sync>;
+/// スレッドの ID、読み終わりのターン番号、件数から、その範囲の会話と全体のターン数を返す。
+pub type ReadHistory = Arc<dyn Fn(&str, Option<u64>, usize) -> Option<(Session, usize)> + Send + Sync>;
 
 pub struct ProjectBoardThreads {
     pub coordinator: Option<(ThreadKey, Option<ThreadKey>)>,

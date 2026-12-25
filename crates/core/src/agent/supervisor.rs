@@ -1645,7 +1645,7 @@ impl Supervisor {
     }
 
     // Execution cursors are queried from the owner, even when a display snapshot is available.
-    pub(crate) fn last_event_seq(&self, thread_id: &ThreadId) -> Result<Option<u64>, AgentError> {
+    pub fn last_event_seq(&self, thread_id: &ThreadId) -> Result<Option<u64>, AgentError> {
         resident_call!(self, SupervisorCall::LastEventSeq { thread: thread_id.clone() });
         Ok(find(&self.lock().sessions, thread_id).map(|session| session.seq))
     }

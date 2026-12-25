@@ -877,6 +877,7 @@ use body::{Change, Index as BodyIndex, Record};
 pub(crate) use history::file_identity;
 pub use history::{History, TurnStub, RECENT_TURNS};
 
+#[derive(Clone)]
 struct ReplayState {
     session: Session,
     native: Option<String>,

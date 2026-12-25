@@ -958,7 +958,7 @@ impl Phone {
             if let Some(snapshot) = backend.phone_sidebar().and_then(|source| source.snapshot()) {
                 if matches!(method, "phone.detail" | "phone.turnDiff") {
                     let before = decode(body.get("before").cloned().unwrap_or(Value::Null))?;
-                    let cached = (method == "phone.detail").then(|| snapshot.history.as_ref()?.as_ref()(&summary.id.0, before)).flatten();
+                    let cached = (method == "phone.detail").then(|| snapshot.history.as_ref()?.as_ref()(&summary.id.0, before, 25)).flatten();
                     if let Some((mut detail, count)) = cached {
                         detail.id.0.clone_from(&summary.id.0);
                         total_turns = Some(count);

@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use hisyocode_core::{
     agent::{
-        location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, Availability,
-        ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
+        location::Location, AgentEvent, ApprovalDecision, ApprovalKind, Availability,
+        ProviderId, SessionStatus, StartParams, Supervisor, ThreadEvent, ThreadId, ThreadInfo, TurnOutcome,
     },
     agent_projects::{self, accounts, memory, tasks},
     app_control::{self, Action},
-    event_replay::{self, ThreadMeta, live_meta},
-    session::{PermissionMode, Session, TurnItem},
+    event_replay::{self, History, ThreadMeta, live_meta},
+    session::{PermissionMode, Session, Turn, TurnItem},
     threads::ThreadKey,
     usage_history::LimitCache,
     work_split::UuidString,
@@ -26,8 +26,14 @@ use crate::mcp_auth::Scope;
 pub const VERSION: &str = "2025-11-25";
 const CURRENT: &str = "2026-07-28";
 const VERSIONS: [&str; 4] = [CURRENT, VERSION, "2025-06-18", "2025-03-26"];
+const NOT_FOUND: &str = "スレッドが見つかりません";
+const NO_THREAD_ID: &str = "thread_id を指定してください";
 const PROJECT_MEMORY_CALLER: &str = "プロジェクトに入っているスレッドから使ってください";
-const PROJECT_COORDINATOR_CALLER: &str = "調整役のスレッドから使ってください";
+const PROJECT_COORDINATOR_CALLER: &str = "このスレッドは調整役ではありません。スレッドの状況は hisyocode_thread_list で見られます";
+/// 会話とイベントを返すときの合計の目安。超えた分は次のページで返す。
+const PAGE_BYTES: usize = 200_000;
+/// 省くときに残すコマンド出力の、先頭と末尾それぞれのバイト数。
+const OUTPUT_EDGE: usize = 1_000;
 pub type RemoteCall = Arc<dyn Fn(&str, Scope, &str, Value) -> Result<Value, String> + Send + Sync>;
 pub fn supports_version(version: &str) -> bool {
     VERSIONS.contains(&version)
@@ -68,27 +74,27 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thread_list",
-        description: "ワークスペース、状態、件数を指定して所有スレッドを一覧する。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）を返す。effort が null なら指定なし。",
+        description: "ワークスペース、状態、件数を指定して所有スレッドを新しい順に一覧する。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）を返す。effort が null なら指定なし。",
         scope: Scope::Read,
     },
     Tool {
         name: "thread_read",
-        description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）も返す。",
+        description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。長いコマンド出力は途中を省き、量が多いと limit より少ないターンで区切る。前は offset より小さい offset、続きは next_offset で読む。pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）も返す。",
         scope: Scope::Read,
     },
     Tool {
         name: "project_memory_read",
-        description: "同じプロジェクトの記憶を読む。ids を省略すると見出しを一覧する。",
+        description: "プロジェクトに入っているスレッドだけが使える。同じプロジェクトの記憶を読む。ids を省略すると見出しを一覧する。",
         scope: Scope::Read,
     },
     Tool {
         name: "project_memory_save",
-        description: "同じプロジェクトに記憶を保存する。id があれば上書きする。",
+        description: "プロジェクトに入っているスレッドだけが使える。同じプロジェクトに記憶を保存する。id があれば上書きする。",
         scope: Scope::Supervised,
     },
     Tool {
         name: "project_memory_delete",
-        description: "同じプロジェクトの記憶を削除する。",
+        description: "プロジェクトに入っているスレッドだけが使える。同じプロジェクトの記憶を削除する。",
         scope: Scope::Supervised,
     },
     Tool {
@@ -123,7 +129,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thread_wait",
-        description: "ターン終了または承認・質問まで待機し、after_seq より後のイベントを読む。",
+        description: "ターン終了または承認・質問まで待機し、after_seq より後のイベントを読む。after_seq がなければ直近のターンのイベントを返す。",
         scope: Scope::Read,
     },
     Tool {
@@ -207,6 +213,18 @@ const TOOLS: &[Tool] = &[
         scope: Scope::Full,
     },
 ];
+
+fn coordinator_tool(name: &str) -> bool {
+    name == "project_status" || name.starts_with("project_task_")
+}
+
+/// 調整役の道具を一覧に出すか。起動直後でまだ引けないスレッドには出しておく。
+fn may_coordinate(supervisor: Option<&Supervisor>, caller: Option<&str>) -> bool {
+    let (Some(supervisor), Some(caller)) = (supervisor, caller) else { return false };
+    let Ok(Some((thread, _))) = lookup_caller(supervisor, Some(caller)) else { return true };
+    supervisor.start_meta_current(&thread).ok().flatten()
+        .is_none_or(|(_, params, _)| params.project.is_some_and(|project| project.coordinator))
+}
 
 fn app_tool(name: &str) -> bool {
     matches!(name, "app_windows" | "app_observe" | "app_act")
@@ -348,7 +366,7 @@ fn schema(name: &str) -> Value {
         "thread_launch" => (
             json!({
                 "workspace":{"type":"integer","minimum":1},
-                "folder":{"type":"string"},
+                "folder":{"type":"string","description":"作業フォルダ。workspace と一緒に渡すと、そのワークスペースの場所でこのフォルダを使う"},
                 "remote":{"type":"string","description":"workspace_list の computers にある ID"},
                 "location":location,
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
@@ -518,7 +536,9 @@ pub(crate) fn rpc(
         }),
         "ping" if !modern => json!({}),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().filter(|tool| scope >= tool.scope && (!app_tool(tool.name) || app_control::desktop(home).is_some())).map(|tool| json!({
+            let coordinator = may_coordinate(supervisor, caller);
+            json!({"tools":TOOLS.iter().filter(|tool| scope >= tool.scope && (!app_tool(tool.name) || app_control::desktop(home).is_some())
+                && (coordinator || !coordinator_tool(tool.name))).map(|tool| json!({
             "name":format!("hisyocode_{}",tool.name), "description":tool.description, "inputSchema":schema(tool.name),
             "annotations":{"readOnlyHint":tool.scope == Scope::Read}
         })).collect::<Vec<_>>()})
@@ -547,7 +567,7 @@ pub(crate) fn rpc(
             let output = if scope < tool.scope || !active() {
                 Err("権限がありません".into())
             } else if !args.is_object() {
-                Err("引数を確認".into())
+                Err("引数はオブジェクトで渡してください".into())
             } else if app_tool(tool.name) {
                 call_app(home, tool.name, args, &active).map(|(value, png)| {
                     screenshot = png;
@@ -582,7 +602,12 @@ pub(crate) fn rpc(
                         use base64::Engine as _;
                         content.push(json!({"type":"image","mimeType":"image/png","data":base64::engine::general_purpose::STANDARD.encode(png)}));
                     }
-                    json!({"content":content,"structuredContent":value,"isError":false})
+                    let mut result = json!({"content":content,"isError":false});
+                    // 会話の本文は大きいので、同じ内容を2回載せない。
+                    if !matches!(tool.name, "thread_read" | "thread_wait") {
+                        result["structuredContent"] = value;
+                    }
+                    result
                 }
                 Err(error) => {
                     let error = if app_tool(tool.name) {
@@ -627,7 +652,7 @@ fn browser_call(
         let url = args["url"].as_str().ok_or(browser::BAD_URL)?;
         Action::Navigate { url: browser::web_url(url)?.into() }
     } else {
-        let action: Action = serde_json::from_value(args).map_err(|_| browser::FAILED)?;
+        let action: Action = parse(args)?;
         match &action {
             Action::Navigate { .. } => return Err(browser::FAILED.into()),
             Action::Click { selector } | Action::Evaluate { selector, .. }
@@ -770,7 +795,7 @@ struct Respond {
 }
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
-    serde_json::from_value(args).map_err(|_| "引数を確認".into())
+    serde_json::from_value(args).map_err(|error| format!("引数を確認してください: {error}"))
 }
 
 #[derive(Deserialize)]
@@ -802,10 +827,18 @@ pub(crate) fn call_linked(
         return Err("設定は対象 PC の MCP に直接接続して操作します".into());
     }
     if tool.name == "thread_archive" {
-        let id = request.arguments.get("thread_id").and_then(Value::as_str).ok_or("引数を確認")?;
+        let id = request.arguments.get("thread_id").and_then(Value::as_str).ok_or(NO_THREAD_ID)?;
         return archive_on_desktop(supervisor, home, id, None, sidebar);
     }
+    if tool.name == "thread_read" {
+        return read(supervisor, home, parse(request.arguments)?, sidebar);
+    }
     call(supervisor, home, request.scope, tool.name, request.arguments, active, None)
+}
+
+/// 画面や記録で見える `codex/h-…` の形も受ける。
+fn owned_thread_id(id: &str) -> &str {
+    id.split_once('/').map(|(_, id)| id).filter(|id| id.starts_with("h-")).unwrap_or(id)
 }
 
 fn call_external(
@@ -827,7 +860,14 @@ fn call_external(
         .as_str()
         .and_then(|id| id.strip_prefix('@'))
         .and_then(|id| id.rsplit_once(':'))
-        .map(|(remote, id)| (remote.to_owned(), id.to_owned()));
+        .map(|(remote, id)| (remote.to_owned(), owned_thread_id(id).to_owned()));
+    if remote_thread.is_none() {
+        for key in ["thread_id", "parent_thread_id"] {
+            if let Some(id) = args[key].as_str().map(|id| owned_thread_id(id).to_owned()) {
+                args[key] = json!(id);
+            }
+        }
+    }
     let explicit_workspace = args["workspace"]
         .as_u64()
         .filter(|_| matches!(name, "thread_launch" | "thread_list"));
@@ -859,15 +899,16 @@ fn call_external(
             args["thread_id"] = json!(id);
         }
         if let Some(ws) = &remote_workspace {
-            let object = args.as_object_mut().ok_or("引数を確認")?;
+            let object = args.as_object_mut().ok_or("引数はオブジェクトで渡してください")?;
             object.remove("workspace");
             match name {
                 "thread_launch" => {
-                    if object.contains_key("folder") {
-                        return Err("workspace か folder を指定".into());
+                    if object.get("folder").is_none_or(Value::is_null) {
+                        object.insert("folder".into(), json!(ws.folder));
                     }
-                    object.insert("folder".into(), json!(ws.folder));
-                    object.insert("location".into(), json!(ws.location));
+                    if object.get("location").is_none_or(Value::is_null) {
+                        object.insert("location".into(), json!(ws.location));
+                    }
                     object.insert("additional_folders".into(), json!(ws.additional_folders));
                 }
                 "thread_list" => {
@@ -912,7 +953,9 @@ fn call_external(
     }
     let mut result = if name == "thread_archive" {
         archive_on_desktop(supervisor, home,
-            args.get("thread_id").and_then(Value::as_str).ok_or("引数を確認")?, caller, sidebar)?
+            args.get("thread_id").and_then(Value::as_str).ok_or(NO_THREAD_ID)?, caller, sidebar)?
+    } else if name == "thread_read" {
+        read(supervisor, home, parse(args)?, sidebar)?
     } else {
         call(supervisor, home, scope, name, args, active, caller)?
     };
@@ -948,14 +991,14 @@ fn call(
         }
         "workspace_list" => Ok(json!({"workspaces": Workspaces::load(home)?.workspaces})),
         "thread_list" => list(supervisor, home, parse(args)?),
-        "thread_read" => read(supervisor, home, parse(args)?),
+        "thread_read" => read(supervisor, home, parse(args)?, None),
         "work_split_draft" => {
             let draft: WorkSplitDraft = parse(args)?;
-            let parent = work_split_parent(supervisor, home, draft.thread_id)?;
+            let parent = work_split_parent(supervisor, home, draft.thread_id.clone())?;
             let plan = hisyocode_core::work_split::Plan::new(parent, draft.request, draft.proposal);
             plan.validate()?;
             hisyocode_core::work_split::save(home, &plan)?;
-            Ok(json!({"plan_id":plan.id,"parent":plan.parent}))
+            Ok(json!({"plan_id":plan.id,"parent":draft.thread_id}))
         }
         "work_split_list" => {
             let args: Read = parse(args)?;
@@ -1009,8 +1052,8 @@ fn call(
             Ok(json!({"ok":true}))
         }
         "thread_rename" => {
-            let thread_id = args.get("thread_id").and_then(Value::as_str).ok_or("引数を確認")?.to_owned();
-            let title = args.get("title").and_then(Value::as_str).ok_or("引数を確認")?.trim();
+            let thread_id = args.get("thread_id").and_then(Value::as_str).ok_or(NO_THREAD_ID)?.to_owned();
+            let title = args.get("title").and_then(Value::as_str).ok_or("title を指定してください")?.trim();
             if title.is_empty() {
                 return Err("タイトルを入力してください".into());
             }
@@ -1080,7 +1123,7 @@ fn work_split_values(home: &Path, parent: &ThreadKey) -> Result<Vec<Value>, Stri
 fn work_split_parent(supervisor: &Supervisor, home: &Path, id: String) -> Result<ThreadKey, String> {
     let id = ThreadId(id);
     let info = live_thread(supervisor, &id);
-    let session = session(supervisor, home, &id, info.as_ref())?.session;
+    let session = thread_header(supervisor, home, &id, info.as_ref()).ok_or(NOT_FOUND)?;
     visible_thread_permission(home, &session, Some(&id))?;
     Ok(ThreadKey::with_id(&session, &id.0))
 }
@@ -1099,52 +1142,68 @@ fn archive_on_desktop(
     Ok(json!({"ok":true}))
 }
 
-struct ThreadHistory {
-    session: Session,
-    pending: Vec<ApprovalRequest>,
-}
-
-fn session(
-    supervisor: &Supervisor,
-    home: &Path,
-    id: &ThreadId,
-    info: Option<&ThreadInfo>,
-) -> Result<ThreadHistory, String> {
-    let (session, events) = session_events(supervisor, home, id, info)?
-        .ok_or("スレッドが見つかりません")?;
-    let mut pending = supervisor.pending_ids_current(id).map_err(|error| error.to_string())?.unwrap_or_default();
-    let pending = events
-        .into_iter()
-        .rev()
-        .filter_map(|entry| match entry.event {
-            AgentEvent::Approval { request } if pending.remove(&request.id) => Some(request),
-            _ => None,
-        })
-        .collect();
-    Ok(ThreadHistory { session, pending })
-}
-
-fn session_events(
+/// 会話を読まずに、保存先のキー・場所・モデルだけを組む。送信や名前の変更をログの長さで待たせない。
+fn thread_header(
     supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>,
-) -> Result<Option<(Session, Vec<hisyocode_core::agent::ThreadEvent>)>, String> {
-    let live = info.and_then(|info| live_meta(supervisor, info));
-    if live.is_none() && !event_replay::list_thread_ids(home).contains(&id.0) {
-        return Ok(None);
+) -> Option<Session> {
+    let meta = info.and_then(|info| live_meta(supervisor, info)).or_else(|| event_replay::load_meta(home, &id.0))?;
+    let mut session = event_replay::session_from_events(&id.0, Some(&meta), &[]);
+    if meta.native_session_id.is_none() {
+        if let Some(native) = event_replay::native_session_id(home, &id.0) {
+            session.id = hisyocode_core::session::SessionId(native);
+        }
     }
-    let saved_meta = event_replay::load_meta(home, &id.0);
-    let mut events = hisyocode_core::events::load(home, &id.0).map_err(str::to_owned)?;
-    if let Some(info) = info {
-        let since = events.last().map_or(0, |event| event.seq);
-        events.extend(
-            supervisor
-                .events_since(&info.thread_id, since)
-                .map_err(|e| e.to_string())?
-                .events,
-        );
+    Some(session)
+}
+
+/// 必要な範囲だけを読む会話の履歴。
+struct ThreadPages<'a> {
+    supervisor: &'a Supervisor,
+    home: &'a Path,
+    id: &'a ThreadId,
+    /// デスクトップが持つ索引。
+    shared: Option<crate::phone_sidebar::ReadHistory>,
+    own: Option<History>,
+    /// ログがまだない起動直後のスレッド。
+    unsaved: Option<Session>,
+}
+
+impl<'a> ThreadPages<'a> {
+    fn open(
+        supervisor: &'a Supervisor, home: &'a Path, id: &'a ThreadId, info: Option<&ThreadInfo>,
+        sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
+    ) -> Result<Self, String> {
+        let unsaved = if hisyocode_core::events::log_path(home, &id.0)?.is_file() {
+            None
+        } else {
+            let meta = info.and_then(|info| live_meta(supervisor, info)).ok_or(NOT_FOUND)?;
+            let events = supervisor.events_since(id, 0).map_err(|error| error.to_string())?.events;
+            Some(event_replay::session_from_events(&id.0, Some(&meta), &events))
+        };
+        let shared = sidebar.and_then(|sidebar| sidebar.snapshot()).and_then(|snapshot| snapshot.history.clone());
+        Ok(Self { supervisor, home, id, shared, own: None, unsaved })
     }
-    let session =
-        event_replay::session_from_events(&id.0, live.as_ref().or(saved_meta.as_ref()), &events);
-    Ok(Some((session, events)))
+
+    /// `before` 番目より前の `limit` 件と、全体のターン数。
+    fn read(&mut self, before: Option<usize>, limit: usize) -> Result<(Session, usize), String> {
+        if let Some(session) = &self.unsaved {
+            let total = session.turns.len();
+            let end = before.unwrap_or(total).min(total);
+            let mut page = session.clone();
+            page.turns = page.turns.drain(end.saturating_sub(limit)..end).collect();
+            return Ok((page, total));
+        }
+        let before = before.map(|before| before as u64);
+        if let Some(page) = self.shared.as_ref().and_then(|read| read(&self.id.0, before, limit)) {
+            return Ok(page);
+        }
+        if self.own.is_none() {
+            let mut history = History::new(self.home, &self.id.0);
+            history.refresh()?;
+            self.own = Some(history);
+        }
+        self.own.as_ref().unwrap().snapshot_page(Some(self.supervisor), before, limit)
+    }
 }
 
 fn display_status(info: &ThreadInfo) -> SessionStatus {
@@ -1448,7 +1507,7 @@ fn project_task_row(
     if let Some(thread) = &task.thread {
         let info = live.iter().find(|info| &info.thread_id == thread);
         let status = info.map_or(SessionStatus::Exited { code: None }, display_status);
-        state = Some(state_with_error(status, last_error(supervisor, home, thread.as_str(), info).is_some()));
+        state = Some(state_with_error(status, hisyocode_core::events::last_turn_error(home, thread.as_str()).is_some()));
         for request in supervisor.pending_requests(thread) {
             if matches!(request.kind, ApprovalKind::UserInput { .. }) {
                 waiting_question = true;
@@ -1457,9 +1516,9 @@ fn project_task_row(
             }
         }
         if info.is_some() || event_replay::load_meta(home, thread.as_str()).is_some() {
-            match session(supervisor, home, thread, info) {
-                Ok(history) => {
-                    last_reply = history.session.turns.iter().rev().flat_map(|turn| turn.items.iter().rev())
+            match ThreadPages::open(supervisor, home, thread, info, None).and_then(|mut pages| pages.read(None, 10)) {
+                Ok((history, _)) => {
+                    last_reply = history.turns.iter().rev().flat_map(|turn| turn.items.iter().rev())
                         .find_map(|item| match item {
                             TurnItem::AssistantMessage { text } if !text.trim().is_empty() => {
                                 Some(text.trim_start().chars().take(240).collect::<String>())
@@ -1575,23 +1634,24 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
         }
         rows.len() >= limit
     };
-    for (meta, status, status_info) in live
+    let mut stopped: Vec<_> = event_replay::list_thread_ids(home)
+        .into_iter()
+        .filter(|id| !live.iter().any(|info| &info.thread_id.0 == id))
+        .map(|id| {
+            let updated = hisyocode_core::events::log_path(home, &id).ok()
+                .and_then(|path| path.metadata().ok()?.modified().ok());
+            (std::cmp::Reverse(updated), id)
+        })
+        .collect();
+    stopped.sort();
+    for (meta, status) in live
         .iter()
-        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info), Some(info))))
-        .chain(
-            event_replay::list_thread_ids(home)
-                .into_iter()
-                .filter(|id| !live.iter().any(|i| &i.thread_id.0 == id))
-                .filter_map(|id| {
-                    event_replay::load_meta(home, &id)
-                        .map(|meta| (meta, SessionStatus::Exited { code: None }, None))
-                }),
-        )
+        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info))))
+        .chain(stopped.into_iter().filter_map(|(_, id)| {
+            event_replay::load_meta(home, &id).map(|meta| (meta, SessionStatus::Exited { code: None }))
+        }))
     {
-        let last_error = match status_info {
-            Some(info) => last_error(supervisor, home, &meta.thread_id, Some(info)),
-            None => hisyocode_core::events::last_turn_error(home, &meta.thread_id),
-        };
+        let last_error = hisyocode_core::events::last_turn_error(home, &meta.thread_id);
         if append(meta, status, last_error) {
             break;
         }
@@ -1599,11 +1659,49 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
     Ok(json!({"threads":rows}))
 }
 
-fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, String> {
+fn read(
+    supervisor: &Supervisor, home: &Path, args: Read, sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
+) -> Result<Value, String> {
+    // 1ターンが大きいこともあるので、少しずつ読んで上限で止める。
+    const CHUNK: usize = 10;
     let id = ThreadId(args.thread_id);
     let info = live_thread(supervisor, &id);
-    let ThreadHistory { mut session, pending } = session(supervisor, home, &id, info.as_ref())?;
+    let mut pages = ThreadPages::open(supervisor, home, &id, info.as_ref(), sidebar)?;
+    let limit = args.limit.unwrap_or(20).clamp(1, 200);
+    let (mut session, total) = pages.read(args.offset.map(|offset| offset.saturating_add(limit.min(CHUNK))), limit.min(CHUNK))?;
     ensure_visible(home, &session)?;
+    let mut turns = std::collections::VecDeque::new();
+    let mut bytes = 0;
+    let (mut offset, mut end) = args.offset.map_or((total, total), |offset| (offset.min(total), offset.min(total)));
+    let mut page = std::mem::take(&mut session.turns);
+    loop {
+        let mut full = page.is_empty();
+        if args.offset.is_some() {
+            page.retain(|turn| turn.index as usize >= end);
+        } else {
+            page.reverse();
+        }
+        for turn in page {
+            let (turn, size) = read_turn(turn);
+            if turns.len() == limit || (!turns.is_empty() && bytes + size > PAGE_BYTES) {
+                full = true;
+                break;
+            }
+            bytes += size;
+            if args.offset.is_some() {
+                turns.push_back(turn);
+                end += 1;
+            } else {
+                turns.push_front(turn);
+                offset -= 1;
+            }
+        }
+        if full || turns.len() == limit || if args.offset.is_some() { end == total } else { offset == 0 } {
+            break;
+        }
+        let count = (limit - turns.len()).min(CHUNK);
+        page = pages.read(Some(if args.offset.is_some() { end + count } else { offset }), count)?.0.turns;
+    }
     let key = ThreadKey::with_id(&session, &id.0);
     let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
     let saved = store.threads.get(&key);
@@ -1611,17 +1709,10 @@ fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, Strin
     let archived = hisyocode_core::threads::is_archived(saved);
     let title = event_replay::presented_title(home, &id.0, &mut session, saved)
         .or(session.title.clone());
-    let total = session.turns.len();
-    let limit = args.limit.unwrap_or(20).clamp(1, 200);
-    let offset = args
-        .offset
-        .unwrap_or_else(|| total.saturating_sub(limit))
-        .min(total);
-    let end = (offset + limit).min(total);
     let status = info
         .as_ref()
         .map_or(SessionStatus::Exited { code: None }, display_status);
-    let last_error = last_error(supervisor, home, &id.0, info.as_ref());
+    let last_error = hisyocode_core::events::last_turn_error(home, &id.0);
     let settings = info.as_ref().and_then(|info| live_meta(supervisor, info))
         .or_else(|| event_replay::load_meta(home, &id.0))
         .map(|meta| thread_settings(supervisor, home, &meta, saved));
@@ -1634,8 +1725,8 @@ fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, Strin
         "account":settings.as_ref().and_then(|settings| settings.account.as_ref()),
         "account_name":settings.as_ref().and_then(|settings| settings.account_name.as_ref()),
         "pinned":pinned,"archived":archived,
-        "status":status,"state":state_with_error(status, last_error.is_some()),"last_error":last_error,"pending_approvals":pending,
-        "turns":&session.turns[offset..end],"offset":offset,"total":total,"next_offset":(end < total).then_some(end)
+        "status":status,"state":state_with_error(status, last_error.is_some()),"last_error":last_error,"pending_approvals":supervisor.pending_requests(&id),
+        "turns":turns,"offset":offset,"total":total,"next_offset":(end < total).then_some(end)
     }))
 }
 
@@ -1647,26 +1738,72 @@ fn state_with_error(status: SessionStatus, has_error: bool) -> State {
     }
 }
 
-fn last_error(supervisor: &Supervisor, home: &Path, id: &str, info: Option<&ThreadInfo>) -> Option<String> {
-    let Some(info) = info else {
-        return hisyocode_core::events::last_turn_error(home, id);
-    };
-    let events = supervisor.events_since(&info.thread_id, 0).ok()?.events;
-    let outcome = events.iter().rev().find_map(|entry| match &entry.event {
-        AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
-        _ => None,
-    })?;
-    match outcome {
-        TurnOutcome::Failed { message } => Some(message.clone()),
-        TurnOutcome::Completed | TurnOutcome::Interrupted => None,
+/// 会話を読むための形にしたターンと、その大きさ。画面用の付随情報は載せない。
+fn read_turn(mut turn: Turn) -> (Value, usize) {
+    use hisyocode_core::agent::HookStatus;
+
+    turn.item_times.clear();
+    turn.tool_updates.clear();
+    turn.event_ids = Default::default();
+    turn.reported_usage.clear();
+    turn.items.retain(|item| match item {
+        TurnItem::Hook(hook) => !matches!(hook.status, HookStatus::Running | HookStatus::Succeeded),
+        TurnItem::HookContext(_) => false,
+        _ => true,
+    });
+    for item in &mut turn.items {
+        if let TurnItem::Command { output: Some(output), .. } = item {
+            shorten_output(output);
+        }
+    }
+    let mut sizes: Vec<_> = turn.items.iter().map(|item| json!(item).to_string().len()).collect();
+    let mut size: usize = sizes.iter().sum();
+    let count = turn.items.len();
+    let request = turn.items.iter().position(|item| matches!(item, TurnItem::UserMessage { .. }));
+    // 1ターンだけで上限を超えるときは、古い道具の記録、古い発言の順に省く。
+    for messages in [false, true] {
+        for (index, item) in turn.items.iter().enumerate() {
+            let message = matches!(item, TurnItem::UserMessage { .. } | TurnItem::AssistantMessage { .. });
+            if size > PAGE_BYTES && message == messages && Some(index) != request && index + 1 != count {
+                size -= std::mem::take(&mut sizes[index]);
+            }
+        }
+    }
+    let mut kept = sizes.iter().map(|size| *size > 0);
+    turn.items.retain(|_| kept.next().unwrap());
+    let omitted = count - turn.items.len();
+    let mut value = json!(turn);
+    if omitted > 0 {
+        value["omitted_items"] = json!(omitted);
+    }
+    (value, size)
+}
+
+fn shorten_output(output: &mut String) {
+    let head = output.floor_char_boundary(OUTPUT_EDGE);
+    let tail = output.ceil_char_boundary(output.len().saturating_sub(OUTPUT_EDGE));
+    if tail > head {
+        output.replace_range(head..tail, &format!("\n…（{} バイトを省略）…\n", tail - head));
     }
 }
 
+/// 毎回確認のスレッドと、呼び出し元と同じかそれより確認の多い承認方法は使える。
+fn permitted(scope: Scope, mode: &PermissionMode, caller_mode: Option<&PermissionMode>) -> bool {
+    scope == Scope::Full || *mode == PermissionMode::Supervised || caller_mode.is_some_and(|caller| caller >= mode)
+}
+
+fn mode_name(mode: &PermissionMode) -> &'static str {
+    hisyocode_core::settings_catalog::provider_permission_text(None, mode).0
+}
+
 fn check_permission_scope(scope: Scope, mode: &PermissionMode, caller_mode: Option<&PermissionMode>) -> Result<(), String> {
-    if scope < Scope::Full && *mode != PermissionMode::Supervised && caller_mode != Some(mode) {
-        return Err("この承認方法には「すべて許可」権限が必要です".into());
+    if permitted(scope, mode, caller_mode) {
+        return Ok(());
     }
-    Ok(())
+    Err(match caller_mode {
+        Some(caller) => format!("この承認方法（{}）は、このスレッド（{}）より広いため使えません", mode_name(mode), mode_name(caller)),
+        None => "この承認方法には「すべて許可」権限が必要です".into(),
+    })
 }
 
 fn set_thread_permission(
@@ -1776,15 +1913,15 @@ fn resolve_launch(
         check_permission_scope(scope, mode, caller_mode)?;
     }
     let (cwd, location, additional_folders) = match (args.workspace, args.folder.as_ref()) {
-        (Some(id), None) => {
+        (Some(id), folder) => {
             let workspaces = Workspaces::load(home)?;
             let ws = workspaces.get(id).ok_or("ワークスペースが見つかりません")?;
             if ws.remote.is_some() {
                 return Err("そのワークスペースがある PC の MCP に接続が必要".into());
             }
             (
-                PathBuf::from(&ws.folder),
-                ws.location.clone(),
+                folder.cloned().unwrap_or_else(|| PathBuf::from(&ws.folder)),
+                args.location.clone().unwrap_or_else(|| ws.location.clone()),
                 ws.additional_folders.clone(),
             )
         }
@@ -1793,7 +1930,7 @@ fn resolve_launch(
             args.location.clone().unwrap_or_default(),
             args.additional_folders.clone(),
         ),
-        _ => return Err("workspace か folder を指定".into()),
+        (None, None) => return Err("workspace か folder のどちらかを指定してください".into()),
     };
     if cwd.as_os_str().is_empty() || args.prompt.trim().is_empty() {
         return Err("フォルダとメッセージを入力".into());
@@ -1834,11 +1971,6 @@ fn resolve_launch(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn thread_session(supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>) -> Result<Session, String> {
-    session(supervisor, home, id, info).map(|history| history.session)
-}
-
 fn send_to_thread(
     supervisor: &Supervisor,
     home: &Path,
@@ -1854,15 +1986,15 @@ fn send_to_thread(
     let prompt = with_sender(prompt.to_owned(), from);
     let info = live_thread(supervisor, thread_id);
     let meta = supervisor.start_meta_current(thread_id).map_err(|error| error.to_string())?;
-    if supervisor.status_current(thread_id).map_err(|error| error.to_string())?.is_none_or(|status| status.is_exited()) {
-        let saved = session(supervisor, home, thread_id, info.as_ref())?.session;
+    let saved = thread_header(supervisor, home, thread_id, info.as_ref()).ok_or(NOT_FOUND)?;
+    let saved_mode = visible_thread_permission(home, &saved, Some(thread_id))?;
+    let (provider, target_mode, live_mode) = if supervisor.status_current(thread_id).map_err(|error| error.to_string())?.is_none_or(|status| status.is_exited()) {
         let provider = event_replay::load_meta(home, thread_id.as_str())
             .map(|meta| ProviderId(meta.agent))
             .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
             .ok_or("プロバイダーが見つかりません")?;
-        let saved_mode = visible_thread_permission(home, &saved, Some(thread_id))?;
-        check_send_permission(scope, saved_mode.as_ref(), caller_mode)?;
-        let permission = resumed_permission(scope, saved_mode, caller_mode);
+        let permission = saved_mode.unwrap_or(PermissionMode::Supervised);
+        check_send_permission(scope, &permission, caller_mode)?;
         if permission == PermissionMode::Supervised { require_approvals(supervisor, &provider)?; }
         hisyocode_core::dlog::kv("mcp.send_resume", &[
             ("thread", thread_id.as_str()),
@@ -1873,69 +2005,49 @@ fn send_to_thread(
             home,
             thread_id,
             &saved,
-            permission,
+            permission.clone(),
             &Default::default(),
             true,
         )?;
         supervisor
             .resume_owned(&provider, params, thread_id.clone(), seq)
             .map_err(|e| e.to_string())?;
-    } else if let Some((provider, params, _)) = meta {
-        let target_mode = current_permission(supervisor, home, thread_id, info.as_ref())?
-            .unwrap_or(params.permission_mode);
-        check_send_permission(scope, Some(&target_mode), caller_mode)?;
+        (provider, permission.clone(), permission)
+    } else {
+        let (provider, params, _) = meta.ok_or(NOT_FOUND)?;
+        let target_mode = saved_mode.unwrap_or_else(|| params.permission_mode.clone());
+        check_send_permission(scope, &target_mode, caller_mode)?;
         if target_mode == PermissionMode::Supervised {
             require_approvals(supervisor, &provider)?;
         }
-    }
-    let after = supervisor
-        .events_since(thread_id, 0)
-        .map_err(|e| e.to_string())?
-        .events
-        .last()
-        .map_or(0, |event| event.seq);
-    send_prompt(supervisor, home, thread_id, scope, &prompt, caller_mode)?;
-    Ok(after)
-}
-
-fn send_prompt(
-    supervisor: &Supervisor,
-    home: &Path,
-    thread: &ThreadId,
-    scope: Scope,
-    prompt: &str,
-    caller_mode: Option<&PermissionMode>,
-) -> Result<(), String> {
-    let meta = supervisor.start_meta_current(thread).map_err(|error| error.to_string())?;
-    let target_mode = current_permission(supervisor, home, thread, live_thread(supervisor, thread).as_ref())?;
-    if let Some((_, params, _)) = &meta {
-        if let Some(mode) = restore_permission_on_send(scope, &params.permission_mode, target_mode.as_ref(), caller_mode) {
-            supervisor.set_permission_mode(thread, mode).map_err(|error| error.to_string())?;
-            hisyocode_core::dlog::kv("mcp.send_restore", &[
-                ("thread", &thread.0),
-                ("scope", scope.as_str()),
-                ("previous_mode", &format!("{:?}", params.permission_mode)),
-                ("mode", &format!("{mode:?}")),
-            ]);
-            return supervisor.send(thread, prompt).map_err(|error| error.to_string());
-        }
-    }
-    let explicit_mode = scope == Scope::Supervised
-        && meta.as_ref().is_some_and(|(provider, _, _)| matches!(provider.as_str(), "claude" | "codex"))
-        && target_mode.as_ref() != caller_mode;
-    if explicit_mode {
+        (provider, target_mode, params.permission_mode)
+    };
+    let after = supervisor.last_event_seq(thread_id).map_err(|error| error.to_string())?.unwrap_or(0);
+    if live_mode != target_mode {
+        supervisor.set_permission_mode(thread_id, &target_mode).map_err(|error| error.to_string())?;
+        hisyocode_core::dlog::kv("mcp.send_restore", &[
+            ("thread", &thread_id.0),
+            ("scope", scope.as_str()),
+            ("previous_mode", &format!("{live_mode:?}")),
+            ("mode", &format!("{target_mode:?}")),
+        ]);
+        supervisor.send(thread_id, &prompt)
+    } else if scope == Scope::Supervised && matches!(provider.as_str(), "claude" | "codex")
+        && target_mode == PermissionMode::Supervised && caller_mode != Some(&target_mode)
+    {
         supervisor.send_prompt_with_options(
-            thread,
-            &[hisyocode_core::agent::PromptPart::Text(prompt.into())],
+            thread_id,
+            &[hisyocode_core::agent::PromptPart::Text(prompt)],
             &hisyocode_core::agent::TurnOptions {
                 permission_mode: Some(PermissionMode::Supervised),
                 ..Default::default()
             },
         )
     } else {
-        supervisor.send(thread, prompt)
+        supervisor.send(thread_id, &prompt)
     }
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    Ok(after)
 }
 
 fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(), String> {
@@ -1965,20 +2077,10 @@ fn caller_permission(
     })
 }
 
-fn current_permission(
-    supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>,
-) -> Result<Option<PermissionMode>, String> {
-    if let Some(permission) = saved_permission(supervisor, home, id, info)? {
-        return Ok(Some(permission));
-    }
-    supervisor.start_meta_current(id).map(|meta| meta.map(|(_, params, _)| params.permission_mode))
-        .map_err(|error| error.to_string())
-}
-
 fn saved_permission(
     supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>,
 ) -> Result<Option<PermissionMode>, String> {
-    let Some((session, _)) = session_events(supervisor, home, id, info)? else { return Ok(None) };
+    let Some(session) = thread_header(supervisor, home, id, info) else { return Ok(None) };
     visible_thread_permission(home, &session, Some(id))
 }
 
@@ -1992,7 +2094,7 @@ fn visible_thread_permission(
         store.threads.get(&ThreadKey::with_id(session, &thread.0))
     });
     if hisyocode_core::threads::is_deleted(owned) || hisyocode_core::threads::is_deleted(native) {
-        return Err("スレッドが見つかりません".into());
+        return Err(NOT_FOUND.into());
     }
     Ok(owned.and_then(|meta| meta.permission_mode.clone())
         .or_else(|| native.and_then(|meta| meta.permission_mode.clone())))
@@ -2002,30 +2104,14 @@ fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
     visible_thread_permission(home, session, None).map(|_| ())
 }
 
-fn resumed_permission(scope: Scope, saved: Option<PermissionMode>, caller: Option<&PermissionMode>) -> PermissionMode {
-    match saved {
-        Some(mode) if scope == Scope::Full || Some(&mode) == caller => mode,
-        _ => PermissionMode::Supervised,
+fn check_send_permission(scope: Scope, target: &PermissionMode, caller_mode: Option<&PermissionMode>) -> Result<(), String> {
+    if permitted(scope, target, caller_mode) {
+        return Ok(());
     }
-}
-
-fn check_send_permission(scope: Scope, saved: Option<&PermissionMode>, caller: Option<&PermissionMode>) -> Result<(), String> {
-    if scope == Scope::Supervised && saved.is_some_and(|mode| mode != &PermissionMode::Supervised && Some(mode) != caller) {
-        return Err("「操作（承認は手動）」権限では承認ありのスレッドにしか送れません".into());
-    }
-    Ok(())
-}
-
-fn restore_permission_on_send<'a>(
-    scope: Scope,
-    live: &PermissionMode,
-    saved: Option<&'a PermissionMode>,
-    caller: Option<&PermissionMode>,
-) -> Option<&'a PermissionMode> {
-    saved.filter(|mode| *mode != live && match scope {
-        Scope::Full => true,
-        Scope::Supervised => **mode == PermissionMode::Supervised || Some(*mode) == caller,
-        Scope::Read => false,
+    let target = mode_name(target);
+    Err(match caller_mode {
+        Some(caller) => format!("送り先の承認方法（{target}）が、このスレッド（{}）より広いため送れません", mode_name(caller)),
+        None => format!("「操作（承認は手動）」権限では「{}」のスレッドにしか送れません（送り先は「{target}」）", mode_name(&PermissionMode::Supervised)),
     })
 }
 
@@ -2598,11 +2684,12 @@ mod resume_permissions_tests {
 
     #[test]
     fn cold_send_checks_saved_auto_before_starting_a_manual_process() {
-        let auto = Some(&PermissionMode::Auto);
+        let auto = &PermissionMode::Auto;
         assert!(check_send_permission(Scope::Supervised, auto, None).is_err());
         assert!(check_send_permission(Scope::Supervised, auto, Some(&PermissionMode::AutoReview)).is_err());
-        assert!(check_send_permission(Scope::Supervised, auto, auto).is_ok());
-        assert!(check_send_permission(Scope::Supervised, Some(&PermissionMode::Supervised), None).is_ok());
+        assert!(check_send_permission(Scope::Supervised, auto, Some(auto)).is_ok());
+        assert!(check_send_permission(Scope::Supervised, auto, Some(&PermissionMode::FullAccess)).is_ok());
+        assert!(check_send_permission(Scope::Supervised, &PermissionMode::Supervised, None).is_ok());
         assert!(check_send_permission(Scope::Full, auto, None).is_ok());
     }
 
@@ -2645,19 +2732,6 @@ mod resume_permissions_tests {
         assert!(after.list().is_empty(), "the denied send must not start a manual process");
         call(&after, home.path(), Scope::Full, "thread_send", args, || true, None).unwrap();
         assert_eq!(after.start_meta(&id).unwrap().1.permission_mode, mode);
-    }
-
-    #[test]
-    fn full_send_repairs_a_live_runtime_that_lost_its_saved_mode() {
-        let manual = &PermissionMode::Supervised;
-        for mode in [PermissionMode::AutoEdits, PermissionMode::Auto, PermissionMode::AutoReview, PermissionMode::FullAccess] {
-            assert_eq!(restore_permission_on_send(Scope::Full, manual, Some(&mode), None), Some(&mode));
-            assert_eq!(restore_permission_on_send(Scope::Full, &mode, Some(&mode), None), None);
-            assert_eq!(restore_permission_on_send(Scope::Supervised, manual, Some(&mode), None), None);
-            assert_eq!(restore_permission_on_send(Scope::Read, manual, Some(&mode), None), None);
-        }
-        assert_eq!(restore_permission_on_send(Scope::Full, &PermissionMode::FullAccess, Some(manual), None), Some(manual));
-        assert_eq!(restore_permission_on_send(Scope::Full, manual, None, None), None);
     }
 
     #[test]
@@ -2737,7 +2811,7 @@ mod resume_permissions_tests {
 
         let supervisor = make_supervisor("caller-native");
         let saved_mode = || {
-            let saved = thread_session(&supervisor, home.path(), &target, None).unwrap();
+            let saved = event_replay::replay_with_supervisor(home.path(), &target.0, Some(&supervisor)).unwrap();
             visible_thread_permission(home.path(), &saved, Some(&target)).unwrap()
         };
         assert_eq!(saved_mode(), Some(PermissionMode::FullAccess));
@@ -2764,7 +2838,7 @@ mod resume_permissions_tests {
 
         // Recreate a process left in manual mode with a still-saved full-access selection.
         stop(&supervisor, &target);
-        let saved = thread_session(&supervisor, home.path(), &target, None).unwrap();
+        let saved = event_replay::replay_with_supervisor(home.path(), &target.0, Some(&supervisor)).unwrap();
         let (params, seq) = event_replay::owned_start_params(
             home.path(), &target, &saved, PermissionMode::Supervised, &Default::default(), true,
         ).unwrap();
@@ -2894,7 +2968,7 @@ mod resume_permissions_tests {
         assert_eq!(launch_with(&claude, Scope::Full, args(&folder), None).1, PermissionMode::FullAccess,
             "an old thread that exits later stays older");
         // 古いスレッドを開き直しただけでは、会話が動いたことにならない。
-        let saved = thread_session(&claude, home.path(), &oldest, None).unwrap();
+        let saved = event_replay::replay_with_supervisor(home.path(), &oldest.0, Some(&claude)).unwrap();
         let (params, seq) = event_replay::owned_start_params(
             home.path(), &oldest, &saved, PermissionMode::Auto, &Default::default(), true,
         ).unwrap();
@@ -2959,20 +3033,6 @@ mod resume_permissions_tests {
         let codex = make_supervisor("codex");
         let codex_args = json!({"folder":folder, "provider":"codex", "prompt":"hello"});
         assert_eq!(launch_with(&codex, Scope::Full, codex_args, None).1, PermissionMode::Supervised);
-    }
-
-    #[test]
-    fn full_connector_resumes_the_saved_mode() {
-        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::AutoEdits), None), PermissionMode::AutoEdits);
-        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::Auto), None), PermissionMode::Auto);
-        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::AutoReview), None), PermissionMode::AutoReview);
-        for scope in [Scope::Read, Scope::Supervised] {
-            assert_eq!(resumed_permission(scope, Some(PermissionMode::AutoReview), None), PermissionMode::Supervised);
-            assert_eq!(resumed_permission(scope, Some(PermissionMode::Auto), None), PermissionMode::Supervised);
-        }
-        for saved in [None, Some(PermissionMode::Supervised)] {
-            assert_eq!(resumed_permission(Scope::Full, saved, None), PermissionMode::Supervised);
-        }
     }
 }
 
@@ -3325,6 +3385,23 @@ mod thread_rename_tests {
     }
 
     #[test]
+    fn full_send_repairs_a_live_runtime_that_lost_its_saved_mode() {
+        let (home, supervisor) = fixture();
+        let id = ThreadId(launch_thread(&supervisor, home.path(), None));
+        call(&supervisor, home.path(), Scope::Full, "thread_set_permission",
+            json!({"thread_id":id,"permission_mode":"auto_review"}), || true, None).unwrap();
+        supervisor.set_permission_mode(&id, &PermissionMode::Supervised).unwrap();
+        let mode = || supervisor.start_meta(&id).unwrap().1.permission_mode;
+        assert_eq!(mode(), PermissionMode::Supervised);
+        let send = |scope| call(&supervisor, home.path(), scope, "thread_send", json!({"thread_id":id,"prompt":"続き"}), || true, None);
+        assert!(send(Scope::Supervised).is_err());
+        assert_eq!(mode(), PermissionMode::Supervised);
+        send(Scope::Full).unwrap();
+        assert_eq!(mode(), PermissionMode::AutoReview);
+        supervisor.shutdown();
+    }
+
+    #[test]
     fn mcp_thread_set_permission_is_registered_and_checks_scope_and_arguments() {
         assert_eq!(TOOLS.iter().find(|tool| tool.name == "thread_set_permission").unwrap().scope, Scope::Supervised);
         assert_eq!(schema("thread_set_permission")["required"], json!(["thread_id", "permission_mode"]));
@@ -3332,7 +3409,7 @@ mod thread_rename_tests {
         let id = launch_thread(&supervisor, home.path(), None);
         let args = json!({"thread_id":id,"permission_mode":"supervised"});
         assert_eq!(call_linked(&supervisor, home.path(), json!({"scope":"read","tool":"thread_set_permission","arguments":args.clone()}), || true, None).unwrap_err(), "権限がありません");
-        assert_eq!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", json!({"thread_id":id}), || true, None).unwrap_err(), "引数を確認");
+        assert_eq!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", json!({"thread_id":id}), || true, None).unwrap_err(), "引数を確認してください: missing field `permission_mode`");
         let result = call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", args, || true, None).unwrap();
         assert_eq!(result["permission_mode"], "supervised");
         supervisor.shutdown();
@@ -3414,7 +3491,7 @@ mod thread_rename_tests {
         let full = json!({"thread_id":target,"permission_mode":"full_access"});
         assert_eq!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", full.clone(), || true, None).unwrap_err(), "この承認方法には「すべて許可」権限が必要です");
         assert_eq!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads[&target_key].permission_mode, Some(PermissionMode::Supervised));
-        assert_eq!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", full.clone(), || true, Some(&caller_key)).unwrap_err(), "この承認方法には「すべて許可」権限が必要です");
+        assert_eq!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", full.clone(), || true, Some(&caller_key)).unwrap_err(), "この承認方法（確認なし）は、このスレッド（毎回確認）より広いため使えません");
         let same = json!({"thread_id":target,"permission_mode":"supervised"});
         assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", same, || true, Some(&caller_key)).is_ok());
         let mut claude_script = hisyocode_core::agent::FakeScript::new("native");
@@ -3449,7 +3526,7 @@ mod thread_rename_tests {
         let denied = call(&supervisor, home.path(), Scope::Supervised, "thread_set_permission", json!({
             "thread_id":target,"permission_mode":"full_access"
         }), || true, Some(&caller_key)).unwrap_err();
-        assert_eq!(denied, "この承認方法には「すべて許可」権限が必要です");
+        assert_eq!(denied, "この承認方法（確認なし）は、このスレッド（自動判定）より広いため使えません");
         assert_eq!(hisyocode_core::threads::MetaStore::load(home.path()).unwrap().threads[&ThreadKey(format!("claude/{target}"))].permission_mode, Some(PermissionMode::Auto));
         supervisor.shutdown();
     }
@@ -3516,7 +3593,7 @@ fn wait(
         }
         let expired = Instant::now() >= deadline;
         let Some(info) = live_thread(supervisor, &id) else {
-            session(supervisor, home, &id, None)?;
+            thread_header(supervisor, home, &id, None).ok_or(NOT_FOUND)?;
             return Ok(
                 json!({"reason":"exited","events":[],"next_seq":args.after_seq.unwrap_or(0)}),
             );
@@ -3529,7 +3606,7 @@ fn wait(
         let reason = if info.status.is_exited() {
             Some("exited")
         } else if info.pending_approvals_count > 0 {
-            let pending = session(supervisor, home, &id, Some(&info))?.pending;
+            let pending = supervisor.pending_requests(&id);
             Some(
                 if pending
                     .iter()
@@ -3553,20 +3630,19 @@ fn wait(
             None
         };
         if let Some(reason) = reason {
-            let page = &events[..events.len().min(200)];
-            let outcome = page.iter().rev().find_map(|event| match &event.event {
+            let last_error = events.iter().rev().find_map(|event| match &event.event {
                 AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
                 _ => None,
-            });
-            let last_error = outcome.and_then(|outcome| match outcome {
+            }).and_then(|outcome| match outcome {
                 TurnOutcome::Failed { message } => Some(message.clone()),
                 TurnOutcome::Completed | TurnOutcome::Interrupted => None,
             });
+            let (page, next_seq, truncated) = wait_page(events, args.after_seq);
             return Ok(
                 json!({"reason":reason, "status":display_status(&info), "events":page,
-                "last_error":last_error,
-                "next_seq":page.last().map_or(after, |event| event.seq),
-                "has_more":page.len() < events.len(), "truncated":window.truncated}),
+                "last_error":last_error, "next_seq":next_seq,
+                "has_more":events.last().is_some_and(|event| event.seq > next_seq),
+                "truncated":window.truncated || truncated}),
             );
         }
         let _ = receiver.recv_timeout(
@@ -3577,4 +3653,316 @@ fn wait(
     })();
     supervisor.unsubscribe(subscription);
     result
+}
+
+/// 返すイベントと、次に渡す `after_seq`、省いた分があるか。`after` がなければ直近のターンの新しい側を返す。
+fn wait_page(events: &[ThreadEvent], after: Option<u64>) -> (Vec<&ThreadEvent>, u64, bool) {
+    const COUNT: usize = 200;
+    let shown = |event: &&ThreadEvent| !matches!(event.event,
+        AgentEvent::AvailableCommands { .. } | AgentEvent::Delta { .. } | AgentEvent::ContextWindow { .. }
+            | AgentEvent::RateLimits { .. } | AgentEvent::Usage { .. } | AgentEvent::ReportedUsage { .. });
+    let mut bytes = 0;
+    let mut fits = |count: usize, event: &ThreadEvent| {
+        bytes += json!(event).to_string().len();
+        count == 0 || (count < COUNT && bytes <= PAGE_BYTES)
+    };
+    let newest = events.last().map_or(after.unwrap_or(0), |event| event.seq);
+    let mut page = Vec::new();
+    if after.is_none() {
+        let start = events.iter().rposition(|event| matches!(event.event, AgentEvent::TurnStarted { .. })).unwrap_or(0);
+        for event in events[start..].iter().rev().filter(shown) {
+            if !fits(page.len(), event) {
+                page.reverse();
+                return (page, newest, true);
+            }
+            page.push(event);
+        }
+        page.reverse();
+        return (page, newest, false);
+    }
+    for event in events.iter().filter(shown) {
+        if !fits(page.len(), event) {
+            let next = page.last().map_or(newest, |event: &&ThreadEvent| event.seq);
+            return (page, next, false);
+        }
+        page.push(event);
+    }
+    (page, newest, false)
+}
+
+#[cfg(test)]
+mod thread_access_tests {
+    use super::*;
+    use hisyocode_core::agent::{FakeAdapter, FakeRule, FakeScript, ItemKind, ItemPhase, ProjectLaunch};
+
+    fn item(turn: &str, id: &str, kind: ItemKind, text: String) -> AgentEvent {
+        AgentEvent::Item {
+            turn_id: turn.into(), item_id: id.into(), kind, phase: ItemPhase::Completed, text,
+            exit_code: None, outcome: None,
+        }
+    }
+
+    fn turn(prompt: &str, items: Vec<AgentEvent>, outcome: TurnOutcome) -> FakeRule {
+        let mut events = vec![
+            AgentEvent::TurnStarted { turn_id: prompt.into() },
+            item(prompt, &format!("{prompt}-request"), ItemKind::UserMessage, prompt.into()),
+        ];
+        events.extend(items);
+        events.push(AgentEvent::TurnCompleted { turn_id: prompt.into(), outcome });
+        events.push(AgentEvent::Status { status: hisyocode_core::agent::RunStatus::Idle });
+        FakeRule { text: prompt.into(), events }
+    }
+
+    fn fixture(provider: &str, rules: Vec<FakeRule>) -> (tempfile::TempDir, Supervisor) {
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some(provider.into());
+        script.rules = rules;
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        (home, supervisor)
+    }
+
+    fn start(supervisor: &Supervisor, home: &Path, provider: &str, mode: &str, prompt: &str) -> String {
+        call(supervisor, home, Scope::Full, "thread_launch", json!({
+            "folder":home, "provider":provider, "permission_mode":mode, "prompt":prompt
+        }), || true, None).unwrap()["thread_id"].as_str().unwrap().to_owned()
+    }
+
+    fn settled(home: &Path, id: &str, turns: usize) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !event_replay::replay(home, id).is_ok_and(|session| {
+            session.turns.iter().filter(|turn| turn.completed_at.is_some()).count() == turns
+        }) {
+            assert!(Instant::now() < deadline, "turn {turns} was not persisted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn request(supervisor: &Supervisor, home: &Path, caller: Option<&str>, method: &str, params: Value) -> Value {
+        let auth = crate::mcp_auth::Authorization::memory();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let context = crate::mcp_settings::Context { auth: &auth, sidebar: None, now: std::time::SystemTime::now() };
+        rpc(Some(supervisor), home, Scope::Full, body.as_bytes(), None, context, None, || true, caller).unwrap().1["result"].clone()
+    }
+
+    #[test]
+    fn reading_a_large_thread_is_split_into_pages_that_reach_every_turn() {
+        let rules = (0..12).map(|index| {
+            let prompt = format!("turn-{index}");
+            let mut items: Vec<_> = (0..if index == 5 { 400 } else { 40 }).map(|command| {
+                item(&prompt, &format!("command-{command}"), ItemKind::Command, "x".repeat(16_000))
+            }).collect();
+            items.push(item(&prompt, "reply", ItemKind::AgentMessage, format!("reply-{index}")));
+            turn(&prompt, items, TurnOutcome::Completed)
+        }).collect();
+        let (home, supervisor) = fixture("codex", rules);
+        let id = start(&supervisor, home.path(), "codex", "supervised", "turn-0");
+        for index in 0..12 {
+            if index > 0 { supervisor.send(&ThreadId(id.clone()), &format!("turn-{index}")).unwrap(); }
+            settled(home.path(), &id, index + 1);
+        }
+        let read = |args: Value| {
+            let result = request(&supervisor, home.path(), None, "tools/call", json!({"name":"hisyocode_thread_read","arguments":args}));
+            assert_eq!(result["isError"], false, "{}", result["content"][0]["text"]);
+            assert!(result.to_string().len() < 600_000, "{}", result.to_string().len());
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let latest = read(json!({"thread_id":id}));
+        // 最初の送信は、ターンが始まる前の1件に入る。
+        assert_eq!(latest["total"], 13);
+        assert!(latest["turns"].as_array().unwrap().last().unwrap().to_string().contains("reply-11"));
+        assert_eq!(latest["offset"].as_u64().unwrap() + latest["turns"].as_array().unwrap().len() as u64, 13);
+
+        let (mut offset, mut seen) = (0, Vec::new());
+        loop {
+            let page = read(json!({"thread_id":id,"offset":offset}));
+            assert_eq!(page["offset"], offset);
+            for turn in page["turns"].as_array().unwrap() {
+                let text = turn.to_string();
+                let index = turn["index"].as_u64().unwrap();
+                seen.push(index);
+                if index > 0 {
+                    assert!(text.contains(&format!("reply-{}", index - 1)) && text.contains(&format!("\"turn-{}\"", index - 1)));
+                }
+            }
+            let Some(next) = page["next_offset"].as_u64() else { break };
+            offset = next;
+        }
+        assert_eq!(seen, (0..13).collect::<Vec<_>>());
+        supervisor.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_and_sending_do_not_load_the_whole_log() {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::phone_sidebar::{PhoneSidebar, SidebarSnapshot};
+
+        let (home, supervisor) = fixture("codex", vec![turn("one", vec![], TurnOutcome::Completed)]);
+        let id = start(&supervisor, home.path(), "codex", "supervised", "one");
+        settled(home.path(), &id, 1);
+        let page = event_replay::replay(home.path(), &id).unwrap();
+        let limits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sidebar = PhoneSidebar::default();
+        sidebar.publish(SidebarSnapshot {
+            sections: Vec::new(), collapsed_sections: Default::default(), host_pins: false, groups: Vec::new(),
+            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: Default::default(), project_boards: Default::default(),
+            history: Some(Arc::new({
+                let limits = limits.clone();
+                move |_: &str, _, limit| { limits.lock().unwrap().push(limit); Some((page.clone(), 1)) }
+            })),
+        });
+        // ログを読めば失敗する。
+        let log = hisyocode_core::events::log_path(home.path(), &id).unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let run = |tool: &str, args: Value| {
+            call_external(&supervisor, home.path(), Scope::Full, tool, args, None, || true, None, Some(&sidebar))
+                .unwrap_or_else(|error| panic!("{tool}: {error}"))
+        };
+        assert_eq!(run("thread_read", json!({"thread_id":id,"limit":1}))["total"], 1);
+        assert_eq!(*limits.lock().unwrap(), [1]);
+        run("thread_pin", json!({"thread_id":id}));
+        run("thread_rename", json!({"thread_id":id,"title":"題"}));
+        run("thread_send", json!({"thread_id":id,"prompt":"続き"}));
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn a_wider_caller_sends_without_lowering_the_target() {
+        let (home, supervisor) = fixture("claude", Vec::new());
+        let caller = start(&supervisor, home.path(), "claude", "full_access", "hello");
+        let auto = ThreadId(start(&supervisor, home.path(), "claude", "auto", "hello"));
+        let key = |id: &str| supervisor.mcp_caller(&ThreadId(id.into())).unwrap();
+        let send = |target: &str, caller: &str| call(&supervisor, home.path(), Scope::Supervised, "thread_send",
+            json!({"thread_id":target,"prompt":"続き"}), || true, Some(&key(caller)));
+        send(&auto.0, &caller).unwrap();
+        assert_eq!(supervisor.start_meta(&auto).unwrap().1.permission_mode, PermissionMode::Auto);
+        let error = send(&caller, &auto.0).unwrap_err();
+        assert!(error.contains("確認なし") && error.contains("自動判定"), "{error}");
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn a_folder_can_be_chosen_inside_a_workspace() {
+        let (home, supervisor) = fixture("codex", Vec::new());
+        let workspace = home.path().join("workspace");
+        let mut workspaces = Workspaces::default();
+        workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: workspace.to_string_lossy().into_owned(), additional_folders: vec!["/extra".into()], ..Default::default()
+        });
+        workspaces.save(home.path()).unwrap();
+        let launch = |args| call_external(&supervisor, home.path(), Scope::Full, "thread_launch", args, None, || true, None, None);
+        let started = launch(json!({
+            "workspace":1, "folder":workspace.join("inner"), "provider":"codex", "prompt":"hello"
+        })).unwrap();
+        let (_, params, _) = supervisor.start_meta(&ThreadId(started["thread_id"].as_str().unwrap().into())).unwrap();
+        assert_eq!(params.cwd, workspace.join("inner"));
+        assert_eq!(params.location, Location::Native);
+        assert_eq!(params.additional_folders, ["/extra"]);
+        assert!(launch(json!({"provider":"codex","prompt":"hello"})).unwrap_err().contains("どちらか"));
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn ids_with_an_agent_name_reach_the_same_thread() {
+        let (home, supervisor) = fixture("codex", vec![turn("one", vec![], TurnOutcome::Completed)]);
+        let id = start(&supervisor, home.path(), "codex", "supervised", "one");
+        settled(home.path(), &id, 1);
+        for tool in ["thread_read", "thread_pin", "thread_wait"] {
+            let result = call_external(&supervisor, home.path(), Scope::Full, tool,
+                json!({"thread_id":format!("codex/{id}"),"timeout_ms":0}), None, || true, None, None)
+                .unwrap_or_else(|error| panic!("{tool}: {error}"));
+            if tool == "thread_read" { assert_eq!(result["thread_id"], id); }
+        }
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn stopped_threads_are_listed_from_the_latest() {
+        let (home, supervisor) = fixture("codex", vec![turn("one", vec![], TurnOutcome::Completed)]);
+        let mut ids: Vec<_> = (0..3).map(|_| start(&supervisor, home.path(), "codex", "supervised", "one")).collect();
+        for id in &ids { settled(home.path(), id, 1); }
+        supervisor.shutdown();
+        ids.sort();
+        for (age, id) in ids.iter().rev().enumerate() {
+            let log = std::fs::File::options().append(true)
+                .open(hisyocode_core::events::log_path(home.path(), id).unwrap()).unwrap();
+            log.set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * (age as u64 + 1))).unwrap();
+        }
+        let after = Supervisor::new(Vec::new());
+        let rows = call(&after, home.path(), Scope::Read, "thread_list", json!({"limit":1}), || true, None).unwrap();
+        assert_eq!(rows["threads"][0]["thread_id"], ids[2]);
+    }
+
+    #[test]
+    fn waiting_reports_the_latest_turn_and_its_failure() {
+        let noise = AgentEvent::AvailableCommands { commands: Vec::new() };
+        let mut items: Vec<_> = (0..260).map(|index| item("many", &index.to_string(), ItemKind::AgentMessage, "text".into())).collect();
+        items.push(noise);
+        let (home, supervisor) = fixture("codex", vec![
+            turn("one", vec![item("one", "reply", ItemKind::AgentMessage, "前の返答".into())], TurnOutcome::Completed),
+            turn("many", items, TurnOutcome::Failed { message: "上限です".into() }),
+        ]);
+        let id = start(&supervisor, home.path(), "codex", "supervised", "one");
+        settled(home.path(), &id, 1);
+        supervisor.send(&ThreadId(id.clone()), "many").unwrap();
+        settled(home.path(), &id, 2);
+        let wait = |args: Value| call(&supervisor, home.path(), Scope::Read, "thread_wait", args, || true, None).unwrap();
+        let first = wait(json!({"thread_id":id,"after_seq":0,"timeout_ms":2000}));
+        assert_eq!(first["last_error"], "上限です");
+        assert_eq!(first["has_more"], true);
+        let rest = wait(json!({"thread_id":id,"after_seq":first["next_seq"],"timeout_ms":2000}));
+        assert_eq!(rest["has_more"], false);
+
+        let latest = wait(json!({"thread_id":id,"timeout_ms":2000}));
+        assert_eq!(latest["next_seq"], rest["next_seq"]);
+        assert_eq!(latest["last_error"], "上限です");
+        let text = latest["events"].to_string();
+        assert!(!text.contains("前の返答") && !text.contains("available_commands"), "{text}");
+        assert!(text.contains("上限です"));
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn coordinator_tools_are_listed_only_for_the_coordinator() {
+        let (home, supervisor) = fixture("codex", Vec::new());
+        let project = agent_projects::create(home.path(), "課題".into(), String::new(), String::new(), vec![]).unwrap();
+        let member = |coordinator| {
+            let id = supervisor.start(&ProviderId("codex".into()), StartParams {
+                project: Some(ProjectLaunch { id: project.id.to_string(), instructions: None, coordinator }),
+                side_session: false, account_profile: None, cwd: home.path().to_owned(), location: Location::Native,
+                additional_folders: Vec::new(), model: None, effort: None, permission_mode: PermissionMode::Supervised,
+                initial_prompt: None, resume_native_id: None, service_tier: None, fork_from_native_id: None,
+            }).unwrap();
+            supervisor.mcp_caller(&id).unwrap()
+        };
+        let (coordinator, worker) = (member(true), member(false));
+        let listed = |caller: Option<&str>| {
+            let names = request(&supervisor, home.path(), caller, "tools/list", json!({}))["tools"].as_array().unwrap().iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            assert!(names.iter().any(|name| name == "hisyocode_project_memory_read"));
+            names.iter().any(|name| name == "hisyocode_project_status")
+        };
+        assert!(listed(Some(&coordinator)));
+        assert!(!listed(Some(&worker)));
+        assert!(!listed(None));
+        // 起動直後で、まだ引けないキー。
+        assert!(listed(Some("starting")));
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn argument_errors_name_the_problem() {
+        let (home, supervisor) = fixture("codex", Vec::new());
+        for (tool, args, expected) in [
+            ("thread_list", json!({"limit":"40"}), "invalid type: string \"40\""),
+            ("thread_list", json!({"state":"running"}), "unknown variant `running`"),
+            ("thread_launch", json!({"prompt":"hello"}), "missing field `provider`"),
+        ] {
+            let error = call(&supervisor, home.path(), Scope::Full, tool, args, || true, None).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 }

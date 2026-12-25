@@ -1121,14 +1121,14 @@ impl RootView {
         let histories = self.refresh.owned_watcher.as_ref()?.histories.clone();
         let home = self.refresh.home.clone()?;
         let supervisor = self.live.supervisor_handle();
-        Some(Arc::new(move |id, before| {
+        Some(Arc::new(move |id, before, limit| {
             let cached = histories.try_lock().ok().and_then(|cache| {
                 let history = cache.entries.get(id)?.history.as_ref()?;
-                history.is_loaded().then(|| history.snapshot_page(supervisor.as_ref(), before, 25))
+                history.is_loaded().then(|| history.snapshot_page(supervisor.as_ref(), before, limit))
             });
             let result = cached.unwrap_or_else(|| {
                 let mut history = History::new(&home, id);
-                history.refresh().and_then(|_| history.snapshot_page(supervisor.as_ref(), before, 25))
+                history.refresh().and_then(|_| history.snapshot_page(supervisor.as_ref(), before, limit))
             });
             hisyocode_core::dlog::ok_err("phone.history.page", &result);
             result.ok()
@@ -5612,13 +5612,13 @@ mod owned_watch_tests {
         watcher.histories.lock().unwrap().entries.get_mut(id).unwrap().history = Some(History::new(home.path(), id));
 
         let read = root.phone_history().unwrap();
-        let (session, count) = read(id, None).unwrap();
+        let (session, count) = read(id, None, 25).unwrap();
         assert_eq!(count, 2);
         assert_eq!(session.turns.len(), count);
 
         let mut cache = watcher.histories.lock().unwrap();
         cache.entries.get_mut(id).unwrap().history.as_mut().unwrap().refresh().unwrap();
-        let (session, count) = read(id, None).unwrap();
+        let (session, count) = read(id, None, 25).unwrap();
         assert_eq!(count, 2);
         assert_eq!(session.turns.len(), count);
     }
@@ -7219,7 +7219,7 @@ mod owned_watch_tests {
         let (id, _) = cache.entries.iter().find(|(_, entry)| entry.history.is_none()).unwrap();
         let id = id.clone();
         drop(cache);
-        let (session, count) = root.phone_history().unwrap()(&id, None).unwrap();
+        let (session, count) = root.phone_history().unwrap()(&id, None, 25).unwrap();
         assert_eq!(count, 1);
         assert!(session.turns[0].items.iter().any(|item| matches!(
             item, TurnItem::UserMessage { text } if text == &id

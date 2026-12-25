@@ -1545,8 +1545,8 @@ mod phone_tests {
         let history = snapshot.history.take().unwrap();
         snapshot.history = Some(Arc::new({
             let reads = reads.clone();
-            move |id, before| {
-                let page = history(id, before)?;
+            move |id, before, limit| {
+                let page = history(id, before, limit)?;
                 reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Some(page)
             }

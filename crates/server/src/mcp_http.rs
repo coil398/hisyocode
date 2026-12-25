@@ -997,7 +997,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            28
+            24
         );
         let wrong_resource = client.request(
             "POST",
@@ -1072,7 +1072,7 @@ mod tests {
             202
         );
         let listed = client.rpc(&token, list.clone()).ok(200).json();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 30);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 26);
         let authorization = format!("Bearer {token}");
         let mut headers = vec![
             ("Authorization", authorization.as_str()),
@@ -1124,7 +1124,7 @@ mod tests {
             .ok(200)
             .json();
         assert_eq!(tools["result"]["cacheScope"], "private");
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 30);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 26);
         headers[1].1 = "1900-01-01";
         let denied = client
             .request(
@@ -1622,7 +1622,7 @@ mod tests {
         let ok = |token: &str, name: &str, args: Value| {
             let out = client.call(token, name, args);
             assert_eq!(out["isError"], false, "{name}: {out}");
-            out["structuredContent"].clone()
+            serde_json::from_str::<Value>(out["content"][0]["text"].as_str().unwrap()).unwrap()
         };
         assert_eq!(
             ok(&read, "workspace_list", json!({}))["workspaces"][0]["name"],
@@ -1651,7 +1651,7 @@ mod tests {
             "steps":[{"title":"Research","task":"Find the source","provider":"fake","order":1}]});
         assert_eq!(client.call(&read, "work_split_draft", split.clone())["isError"], true);
         let draft = ok(&supervised, "work_split_draft", split);
-        assert!(draft["parent"].as_str().unwrap().ends_with(&format!("/{id}")));
+        assert_eq!(draft["parent"], id);
         let splits = ok(&read, "work_split_list", json!({"thread_id":id}));
         assert_eq!(splits["plans"][0]["plan"]["id"], draft["plan_id"]);
         assert_eq!(splits["plans"][0]["plan"]["started"], false);
@@ -1714,13 +1714,6 @@ mod tests {
         let failed_wait = ok(&read, "thread_wait", json!({"thread_id":failed_id,"after_seq":0,"timeout_ms":2000}));
         assert_eq!(failed_wait["reason"], "turn_end");
         assert_eq!(failed_wait["last_error"], "x");
-        let failed_list = ok(&read, "thread_list", json!({"workspace":1,"state":"要対応","limit":10}));
-        let failed_row = failed_list["threads"].as_array().unwrap().iter().find(|row| row["thread_id"] == failed_id).unwrap();
-        assert_eq!(failed_row["state"], "要対応");
-        assert_eq!(failed_row["last_error"], "x");
-        let failed_read = ok(&read, "thread_read", json!({"thread_id":failed_id}));
-        assert_eq!(failed_read["state"], "要対応");
-        assert_eq!(failed_read["last_error"], "x");
         let saved_id = ThreadId(failed_id.into());
         hisyocode_core::event_replay::persist(
             &home,
@@ -1741,6 +1734,13 @@ mod tests {
                 ..Default::default()
             }),
         ).unwrap();
+        let failed_list = ok(&read, "thread_list", json!({"workspace":1,"state":"要対応","limit":10}));
+        let failed_row = failed_list["threads"].as_array().unwrap().iter().find(|row| row["thread_id"] == failed_id).unwrap();
+        assert_eq!(failed_row["state"], "要対応");
+        assert_eq!(failed_row["last_error"], "x");
+        let failed_read = ok(&read, "thread_read", json!({"thread_id":failed_id}));
+        assert_eq!(failed_read["state"], "要対応");
+        assert_eq!(failed_read["last_error"], "x");
         assert_eq!(ok(&supervised, "thread_stop", json!({"thread_id":failed_id}))["ok"], true);
         let restarted = Client::start(Authorization::memory(), FakeScript::new("restarted"));
         let restarted_read = restarted.auth.issue_bearer("reader", Scope::Read, restarted.now()).unwrap();
@@ -1796,9 +1796,11 @@ mod tests {
         assert_eq!(launched["isError"], false, "{launched}");
         let id = launched["structuredContent"]["thread_id"].as_str().unwrap().to_owned();
         let done = client.call(&read, "thread_wait", json!({"thread_id":id,"after_seq":0,"timeout_ms":2000}));
-        assert_eq!(done["structuredContent"]["reason"], "turn_end", "{done}");
+        let content = |out: &Value| serde_json::from_str::<Value>(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(content(&done)["reason"], "turn_end", "{done}");
         let history = client.call(&read, "thread_read", json!({"thread_id":id,"offset":0,"limit":5}));
-        let turns = history["structuredContent"]["turns"].as_array().unwrap();
+        let page = content(&history);
+        let turns = page["turns"].as_array().unwrap();
         assert!(turns.iter().any(|turn| turn["items"].as_array().unwrap().iter()
             .any(|item| item["UserMessage"]["text"] == "hello")), "{history}");
         // 既存スレッドへの送信は承認ありを指定するので、台本アダプタでは断られる（強制は残っている）。
@@ -1931,8 +1933,7 @@ mod tests {
             fork_from_native_id: None,
         }).unwrap();
         let hidden = |supervisor: &Supervisor, id: &ThreadId| {
-            let info = supervisor.list().into_iter().find(|info| info.thread_id == *id);
-            let session = crate::mcp::thread_session(supervisor, &home, id, info.as_ref()).unwrap();
+            let session = hisyocode_core::event_replay::replay_with_supervisor(&home, &id.0, Some(supervisor)).unwrap();
             let store = hisyocode_core::threads::MetaStore::load(&home).unwrap();
             hisyocode_core::threads::is_deleted(store.threads.get(&hisyocode_core::threads::ThreadKey::of(&session)))
         };

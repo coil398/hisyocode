@@ -653,22 +653,36 @@ impl History {
         before: Option<u64>,
         limit: usize,
     ) -> Result<(Session, usize), String> {
-        let turns = &self.replay.session.turns;
+        let thread = crate::agent::ThreadId(self.id.clone());
+        let live = supervisor.map_or(Ok(None), |supervisor| supervisor.history_state(&thread));
+        let tail = match (&live, supervisor) {
+            (Ok(Some(_)), Some(supervisor)) => supervisor.events_since(&thread, self.seq.unwrap_or(0)).ok()
+                .filter(|window| !window.truncated).map(|window| window.events).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let caught_up;
+        let (replay, evicted) = if tail.is_empty() {
+            (&self.replay, self.stubs.keys().copied().collect())
+        } else {
+            caught_up = self.catch_up(&tail)?;
+            (&caught_up.0, caught_up.1)
+        };
+        let turns = &replay.session.turns;
         let end = before.map_or(turns.len(), |before| {
             turns.partition_point(|turn| u64::from(turn.index) < before)
         });
         let page = end.saturating_sub(limit)..end;
         let legacy_end = self.legacy_prompt_end();
-        if self.replay.session.id.0 != self.id && page.start < legacy_end {
+        if replay.session.id.0 != self.id && page.start < legacy_end {
             let mut session = replay_with_supervisor(&self.base, &self.id, supervisor)?;
             let total = session.turns.len();
             session.turns = session.turns.into_iter().skip(page.start).take(page.len()).collect();
             return Ok((session, total));
         }
-        let mut session = self.replay.header();
-        let mut file = self.stubs.range(page.clone()).next().map(|_| self.open_indexed()).transpose()?;
+        let mut session = replay.header();
+        let mut file = evicted.range(page.clone()).next().map(|_| self.open_indexed()).transpose()?;
         for pos in page {
-            let turn = if self.stubs.contains_key(&pos) {
+            let turn = if evicted.contains(&pos) {
                 self.body.restore(pos, file.as_mut().unwrap(), &turns[pos]).map_err(|error| error.to_string())?
             } else {
                 turns[pos].clone()
@@ -683,11 +697,32 @@ impl History {
                 restore_codex_images(&mut session, &path, &mut self.codex_images.lock().unwrap_or_else(|e| e.into_inner()));
             }
         }
-        let live = supervisor.map_or(Ok(None), |supervisor| {
-            supervisor.history_state(&crate::agent::ThreadId(self.id.clone()))
-        });
-        finish_status(live, &mut session, self.replay.process_started_seq);
+        finish_status(live, &mut session, replay.process_started_seq);
         Ok((session, turns.len()))
+    }
+
+    /// Apply events that the running process has reported but this index has not read yet.
+    /// Returns the positions whose bodies are still only in the journal.
+    fn catch_up(&self, tail: &[ThreadEvent]) -> Result<(ReplayState, std::collections::BTreeSet<usize>), String> {
+        let mut replay = self.replay.clone();
+        let mut evicted: std::collections::BTreeSet<usize> = self.stubs.keys().copied().collect();
+        for event in tail {
+            let event = crate::events::cap_thread_event(event);
+            let mut targets: Vec<_> = replay.content_target(&event.event).into_iter().flatten().collect();
+            if matches!(event.event, AgentEvent::Exited { .. }) {
+                targets.extend(replay.hook_runs.values().flatten().map(|run| run.turn));
+            }
+            for pos in targets {
+                if evicted.remove(&pos) {
+                    let turn = self.body.restore(pos, &mut self.open_indexed()?, &replay.session.turns[pos])
+                        .map_err(|error| error.to_string())?;
+                    replay.session.turns[pos] = turn;
+                }
+            }
+            replay.apply(&event, None, None);
+            evicted.split_off(&replay.session.turns.len());
+        }
+        Ok((replay, evicted))
     }
 
     fn legacy_prompt_end(&self) -> usize {
@@ -1206,6 +1241,54 @@ mod tests {
         fs::rename(rotated, &path).unwrap();
         assert!(history.refresh().unwrap());
         assert_eq!(expanded(&history, &path), replay(home.path(), ID).unwrap());
+    }
+
+    #[test]
+    fn pages_include_events_the_journal_index_has_not_read() {
+        use crate::agent::{FakeAdapter, FakeRule, FakeScript, ProviderId, StartParams, Supervisor, TurnOutcome};
+
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.rules = (0..7).map(|index| {
+            let turn_id = format!("turn-{index}");
+            FakeRule { text: format!("prompt {index}"), events: vec![
+                AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+                AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed },
+            ] }
+        }).collect();
+        let supervisor = Supervisor::new(vec![std::sync::Arc::new(FakeAdapter::new(script))]);
+        persist_supervised(home.path().to_owned(), &supervisor);
+        let id = supervisor.start(&ProviderId("fake".into()), StartParams {
+            project: None, side_session: false, account_profile: None, cwd: home.path().to_owned(),
+            additional_folders: Vec::new(), model: None, permission_mode: crate::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, service_tier: None, fork_from_native_id: None,
+            effort: None, location: Location::Native,
+        }).unwrap();
+        let settled = |count: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while replay(home.path(), &id.0).map_or(0, |session| {
+                session.turns.iter().filter(|turn| turn.completed_at.is_some()).count()
+            }) < count {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for index in 0..6 {
+            supervisor.send(&id, &format!("prompt {index}")).unwrap();
+            settled(index + 1);
+        }
+        let mut history = History::new(home.path(), &id.0);
+        history.refresh().unwrap();
+        let before = history.snapshot_page(Some(&supervisor), None, 2).unwrap();
+        supervisor.send(&id, "prompt 6").unwrap();
+        settled(7);
+
+        let (page, total) = history.snapshot_page(Some(&supervisor), None, 2).unwrap();
+        assert_eq!(total, before.1 + 1);
+        let mut fresh = History::new(home.path(), &id.0);
+        fresh.refresh().unwrap();
+        assert_eq!(page.turns, fresh.snapshot_page(Some(&supervisor), None, 2).unwrap().0.turns);
+        supervisor.shutdown();
     }
 
     #[test]

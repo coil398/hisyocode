@@ -182,7 +182,7 @@ pub(crate) fn call(
     if !active() || (name == "settings_set" && scope < Scope::Full) {
         return Err("権限がありません".into());
     }
-    let invalid = |_| "引数を確認".to_owned();
+    let invalid = |error: serde_json::Error| format!("引数を確認してください: {error}");
     let (query, change) = if name == "settings_list" {
         (
             serde_json::from_value::<Query>(args).map_err(invalid)?,

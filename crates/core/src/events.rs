@@ -350,7 +350,7 @@ fn relative_log(thread_id: &str) -> Result<PathBuf, &'static str> {
     Ok(path)
 }
 
-fn cap_thread_event(event: &ThreadEvent) -> ThreadEvent {
+pub(crate) fn cap_thread_event(event: &ThreadEvent) -> ThreadEvent {
     ThreadEvent {
         thread_id: event.thread_id.clone(),
         seq: event.seq,
