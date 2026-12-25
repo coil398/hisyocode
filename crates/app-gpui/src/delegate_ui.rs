@@ -2190,7 +2190,7 @@ mod tests {
 
         assert!(tailnet_peer.finish().iter().any(|method| method == "agent.list"));
         poll(&mut root, 2_002);
-        assert!(root.remotes[0].connected_route().is_none());
+        assert_eq!(root.remotes[0].connected_route(), Some(&tailnet));
         poll(&mut root, 2_003);
         poll(&mut root, 2_004);
         assert_eq!(root.remotes[0].connected_route(), Some(&lan));

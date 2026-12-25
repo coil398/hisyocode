@@ -6663,13 +6663,15 @@ impl RootView {
                                 root.last_error = update_error;
                             }
                             if finished {
-                                let disconnected = connected.is_some() && !panel.connected()
+                                let disconnected = connected.is_some() && panel.connected_route() != connected.as_ref()
                                     && panel.remote.routes().iter().any(|route| Some(route) != connected.as_ref()
                                         || matches!(route, links::Route::Ssh { .. }));
+                            let shown = (panel.sidebar_revision, root.unread.revision);
                                 if disconnected {
                                     root.cancel_watches_for_remote(&id);
                                 }
-                                root.apply_resolved_exit_plans();
+                                changed |= root.apply_resolved_exit_plans();
+                            let mut changed = update_error.is_some() || !notices.is_empty() || panel.sidebar_revision != shown.0;
                                 root.observe_thread_activity(activity, initial, cx);
                                 if sidebar_fetched {
                                     root.sync_remote_sidebar_reads(&id);
@@ -6681,7 +6683,9 @@ impl RootView {
                                 root.sync_turn_announcements(notices);
                                 root.reconcile_background_prompts();
                                 root.resolve_pending_deep_link(cx);
-                                cx.notify();
+                                if changed || root.unread.revision != shown.1 {
+                                    cx.notify();
+                                }
                             }
                         }
                     });

@@ -1028,7 +1028,7 @@ impl RootView {
                 if let Some(panel) = self.remotes.iter().find(|panel| panel.remote.id == id && panel.connected()) {
                     if let Ok(job) = remote_stop_job(panel.agent(), thread) {
                         self.child_controls.pending_remote_stops.insert(key, PendingRemoteStop {
-                            parent, job: Some(job), last_attempt: Some(panel.sidebar_revision),
+                            parent, job: Some(job), last_attempt: Some(panel.polls_finished),
                         });
                         return;
                     }
@@ -1065,7 +1065,7 @@ impl RootView {
                 self.child_controls.pending_remote_stops.insert(key, PendingRemoteStop {
                     parent,
                     job: Some(job),
-                    last_attempt: Some(panel.sidebar_revision),
+                    last_attempt: Some(panel.polls_finished),
                 });
             }
             self.mark_work_split_child_stopping(target.remote_id.as_deref(), &target.thread);
@@ -1203,7 +1203,7 @@ impl RootView {
                 }
             }
             let Some(panel) = panel else { return true };
-            if pending.last_attempt == Some(panel.sidebar_revision) {
+            if pending.last_attempt == Some(panel.polls_finished) {
                 return true;
             }
             let id = ThreadId(thread.clone());
@@ -1213,7 +1213,7 @@ impl RootView {
             }
             match remote_stop_job(panel.agent(), id) {
                 Ok(job) => {
-                    pending.last_attempt = Some(panel.sidebar_revision);
+                    pending.last_attempt = Some(panel.polls_finished);
                     pending.job = Some(job);
                 }
 

@@ -1287,6 +1287,78 @@ mod tests {
         }
     }
 
+    fn poll_snapshot(history: RemoteHistoryDiff) -> RemoteSnapshot {
+        RemoteSnapshot { agent: None, app_version: None, catalog: None, models: None, usage: None, history }
+    }
+
+    fn empty_snapshot() -> RemoteSnapshot {
+        poll_snapshot(RemoteHistoryWorker::default().apply("pc", Vec::new()))
+    }
+
+    fn poll_panel(routes: Vec<Route>) -> RemotePanel {
+        let mut panel = RemotePanel::new(Remote {
+            id: "pc".into(), name: "PC".into(), origin: "http://localhost:1".into(), token: "token".into(), routes,
+        });
+        panel.state = RemoteState::Connected;
+        panel
+    }
+
+    #[test]
+    fn an_unchanged_poll_does_not_invalidate_the_sidebar() {
+        let mut panel = poll_panel(Vec::new());
+        let mut worker = RemoteHistoryWorker::default();
+        let first = worker.apply("pc", vec![window("a", 0, false, vec![(1, turn("turn"))])]);
+        assert!(panel.finish_poll(panel.generation, Ok(poll_snapshot(first)), 0, false));
+        let revision = panel.sidebar_revision;
+        let same = worker.apply("pc", vec![window("a", 0, false, Vec::new())]);
+        panel.finish_poll(panel.generation, Ok(poll_snapshot(same)), 1_000, false);
+        assert_eq!(panel.sidebar_revision, revision);
+        let mut running = window("a", 0, false, Vec::new());
+        running.0.status = SessionStatus::Running;
+        let running = worker.apply("pc", vec![running]);
+        panel.finish_poll(panel.generation, Ok(poll_snapshot(running)), 2_000, false);
+        assert_ne!(panel.sidebar_revision, revision);
+    }
+
+    #[test]
+    fn a_failed_model_read_keeps_the_previous_catalog() {
+        let mut panel = poll_panel(Vec::new());
+        panel.models.revision = 3;
+        panel.models.refreshing = false;
+        let models = panel.models.clone();
+        let mut snapshot = empty_snapshot();
+        snapshot.models = Some(Err("一時的な失敗".into()));
+        panel.finish_poll(panel.generation, Ok(snapshot), 0, false);
+        assert_eq!(panel.models, models);
+    }
+
+    #[test]
+    fn a_pc_is_disconnected_only_after_every_route_failed() {
+        let route = |port: u16| Route::Url { kind: hisyocode_core::links::UrlRouteKind::Lan, origin: format!("http://127.0.0.1:{port}") };
+        let mut panel = poll_panel(vec![route(1), route(2)]);
+        let revision = panel.sidebar_revision;
+        let first = panel.begin_poll(0, false).unwrap();
+        assert!(first.route == route(1));
+        panel.finish_poll(panel.generation, Err("切断".into()), 0, false);
+        assert!(panel.connected());
+        assert_eq!(panel.sidebar_revision, revision);
+        assert!(panel.connected_route() == Some(&route(1)));
+
+        let second = panel.begin_poll(0, false).expect("次の経路をすぐ試す");
+        assert!(second.route == route(2) && second.reconnect);
+        panel.finish_poll(panel.generation, Err("切断".into()), 0, false);
+        assert!(!panel.connected());
+        assert_ne!(panel.sidebar_revision, revision);
+
+        let mut panel = poll_panel(vec![route(1), route(2)]);
+        panel.begin_poll(0, false).unwrap();
+        panel.finish_poll(panel.generation, Err("切断".into()), 0, false);
+        panel.begin_poll(0, false).unwrap();
+        panel.finish_poll(panel.generation, Ok(empty_snapshot()), 0, false);
+        assert!(panel.connected() && panel.uses_route(&route(2)));
+        assert!(!panel.begin_poll(1_000, false).unwrap().reconnect);
+    }
+
     #[test]
     fn announce_remote_turns_and_confirmation_ids_after_reconnect() {
         use hisyocode_core::agent::TurnOutcome;
@@ -2709,6 +2781,8 @@ pub(crate) struct RemotePanel {
     route: Route,
     requested_route: Option<Route>,
     route_failures: usize,
+    /// つながったまま、今の経路の代わりに試している経路。
+    trying: Option<Route>,
     agent: RemoteAgent,
     pub panel: LivePanel,
     pub models: ModelCatalog,
@@ -2718,7 +2792,9 @@ pub(crate) struct RemotePanel {
     sending_sidebar_changes: Vec<(ThreadId, SidebarChange)>,
     saved_pin_changes: Vec<(ThreadId, SidebarChange)>,
     pub state: RemoteState,
+    /// 一覧に出る内容が変わると増える。
     pub(super) sidebar_revision: u64,
+    pub(super) polls_finished: u64,
     pub(super) has_history: bool,
     displays: HashMap<ThreadId, Arc<RemoteThreadDisplay>>,
     // 履歴を読むのはバックグラウンドの RemotePoll だけ。
@@ -3178,6 +3254,7 @@ impl RemotePanel {
             route,
             requested_route: None,
             route_failures: 0,
+            trying: None,
             agent,
             panel,
             models: ModelCatalog { refreshing: true, ..ModelCatalog::default() },
@@ -3188,6 +3265,7 @@ impl RemotePanel {
             saved_pin_changes: Vec::new(),
             state: RemoteState::Unreachable { backoff: Backoff::default(), next_try_ms: 0 },
             sidebar_revision: 0,
+            polls_finished: 0,
             has_history: false,
             displays: HashMap::new(),
             history_worker: Arc::default(),
@@ -3236,7 +3314,7 @@ impl RemotePanel {
         let requires_verification = self.remote.routes.is_empty() && !remote.routes.is_empty();
         self.remote = remote;
         self.route_failures = 0;
-        let wanted = self.requested_route.as_ref().unwrap_or(&self.route);
+        let wanted = self.requested_route.as_ref().or(self.trying.as_ref()).unwrap_or(&self.route);
         if requires_verification {
             let route = routes.iter().find(|route| *route == wanted).unwrap_or(&routes[0]).clone();
             // Retire the legacy client now and discard any legacy connection returned by a running poll.
@@ -3271,6 +3349,7 @@ impl RemotePanel {
         }
         self.set_agent(Self::disconnected_agent(&route, &self.remote));
         self.route = route;
+        self.trying = None;
         self.state = RemoteState::Unreachable { backoff, next_try_ms };
         self.sidebar_revision += 1;
     }
@@ -3512,7 +3591,8 @@ impl RemotePanel {
         self.refreshing = true;
         self.poll_revision += 1;
         self.next_poll_ms = now + 1_000;
-        let catalog = self.panel.locations.is_empty() || !self.connected();
+        let reconnect = !self.connected() || self.trying.is_some();
+        let catalog = self.panel.locations.is_empty() || reconnect;
         let version = catalog || self.is_updating() || now >= self.next_version_ms;
         if version {
             self.next_version_ms = now + 120_000;
@@ -3522,10 +3602,10 @@ impl RemotePanel {
         self.sending_sidebar_changes.clone_from(&sidebar_changes);
         Some(RemotePoll {
             agent: self.agent(),
-            route: self.route.clone(),
+            route: self.trying.as_ref().unwrap_or(&self.route).clone(),
             catalog,
             version,
-            reconnect: !self.connected(),
+            reconnect,
             verify: !self.remote.routes.is_empty(),
             token: self.remote.token.clone(),
             models: (models_needed || refresh).then_some((
@@ -3553,7 +3633,8 @@ impl RemotePanel {
 
     fn route_after_failure(&mut self, routes: &[Route]) -> Route {
         self.route_failures += 1;
-        let next = routes.iter().position(|route| *route == self.route)
+        let failed = self.trying.take().unwrap_or_else(|| self.route.clone());
+        let next = routes.iter().position(|route| *route == failed)
             .map_or(0, |index| (index + 1) % routes.len());
         routes[next].clone()
     }
@@ -3568,8 +3649,10 @@ impl RemotePanel {
         if generation != self.generation {
             return false;
         }
-        self.sidebar_revision += 1;
+        self.polls_finished += 1;
         self.refreshing = false;
+        let mut changed = !self.connected() || !self.has_history || self.panel.last_error.is_some()
+            || !self.sending_sidebar_changes.is_empty() || !self.saved_pin_changes.is_empty();
         self.sending_sidebar_changes.clear();
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
@@ -3580,6 +3663,12 @@ impl RemotePanel {
                 };
                 let routes = self.remote.routes();
                 let next = self.route_after_failure(&routes);
+                // 別の経路がすべて失敗するまでは、つながっている表示のまま試す。
+                if self.connected() && self.requested_route.is_none() && self.route_failures < routes.len() {
+                    self.trying = Some(next);
+                    self.next_poll_ms = now;
+                    return true;
+                }
                 let next_try_ms = if self.route_failures >= routes.len() {
                     self.route_failures = 0;
                     let next_try_ms = now + backoff.delay_ms(0);
@@ -3602,6 +3691,14 @@ impl RemotePanel {
                 return true;
             }
         };
+        if let Some(route) = self.trying.take() {
+            self.port_forwards = Arc::default();
+            if let Some(tunnel) = &self.agent.tunnel {
+                tunnel.close();
+            }
+            self.route = route;
+            changed = true;
+        }
         if let Some(agent) = snapshot.agent {
             self.set_agent(agent);
         }
@@ -3611,15 +3708,23 @@ impl RemotePanel {
         self.has_history = true;
         self.panel.last_error = None;
         match snapshot.models {
-            Some(Ok(Some(models))) => self.models = models,
-            Some(Err(_)) => self.models = ModelCatalog::default(),
+            Some(Ok(Some(models))) => {
+                changed |= self.models != models;
+                self.models = models;
+            }
+            Some(Err(error)) => {
+                hisyocode_core::dlog::err("remote.models", &error);
+                changed |= std::mem::take(&mut self.models.refreshing);
+            }
             _ => {}
         }
         if let Some((providers, locations)) = snapshot.catalog {
+            changed |= self.panel.providers != providers || self.panel.locations != locations;
             self.panel.providers = providers;
             self.panel.locations = locations;
         }
         if let Some(usage) = snapshot.usage {
+            changed |= self.panel.usage != usage;
             self.panel.usage = usage;
         }
         if let Some((version, updatable, error)) = snapshot.app_version {
@@ -3628,23 +3733,31 @@ impl RemotePanel {
                 if !unchanged || error.is_some() {
                     self.updating = None;
                     self.update_error = error;
+                    changed = true;
                 }
             }
-            self.app_version = Some((version, updatable));
+            let version = Some((version, updatable));
+            changed |= self.app_version != version;
+            self.app_version = version;
         }
         if !snapshot.history.removed.is_empty() {
             self.port_forwards.lock().unwrap().retain(|(thread, _), _| !snapshot.history.removed.contains(thread));
         }
+        changed |= !snapshot.history.removed.is_empty() || !snapshot.history.changed.is_empty()
+            || self.panel.threads != snapshot.history.threads || self.panel.pending != snapshot.history.pending;
         for id in snapshot.history.removed {
             self.displays.remove(&id);
         }
         self.displays.extend(snapshot.history.changed.into_iter().map(|(id, display)| (id, Arc::new(display))));
         self.panel.threads = snapshot.history.threads;
+        let waiting = self.child_queue_waiting.len();
         self.child_queue_waiting.retain(|_, revision| *revision >= self.poll_revision);
+        changed |= self.child_queue_waiting.len() != waiting;
         self.panel.pending = snapshot.history.pending;
         self.panel.record_resolved_exit_plans(snapshot.history.resolved_exit_plans);
         self.panel.enable_notify(notify);
         self.panel.emit_notices(&format!("{}: ", self.remote.name));
+        self.sidebar_revision += u64::from(changed);
         if let Some(route) = self.requested_route.take() {
             self.try_route(route, Backoff::default(), 0);
         }
