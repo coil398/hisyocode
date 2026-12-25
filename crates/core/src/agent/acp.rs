@@ -234,12 +234,7 @@ impl AcpAdapter {
         } else {
             (self.profile.program.into(), args)
         };
-        let env = match &params.location {
-            Location::Wsl { distro } => location::wsl_login_path(distro)
-                .map(|path| vec![("PATH".to_string(), path)])
-                .unwrap_or_default(),
-            Location::Native => Vec::new(),
-        };
+        let env = location::agent_env(&params.location);
         build_launch(
             &params.location,
             &CommandSpec {

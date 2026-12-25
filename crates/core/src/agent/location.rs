@@ -701,6 +701,18 @@ pub fn which_launch(distro: &str, program: &str, login_path: Option<&str>) -> Re
     })
 }
 
+/// 起動するエージェントに足す環境変数。端末と同じ PATH と、呼び出し元のキー。
+pub(crate) fn agent_env(location: &Location) -> Vec<(String, String)> {
+    let path = match location {
+        Location::Wsl { distro } => wsl_login_path(distro),
+        Location::Native => crate::sys::agent_path(),
+    };
+    let caller = crate::mcp_selection::mcp_caller();
+    path.map(|path| ("PATH".to_owned(), path)).into_iter()
+        .chain(caller.map(|key| (crate::mcp_selection::CALLER_ENV.to_owned(), key)))
+        .collect()
+}
+
 /// Windows ではログイン PATH と探索済みの補完パスを返す。
 pub fn wsl_login_path(distro: &str) -> Option<String> {
     #[cfg(windows)]

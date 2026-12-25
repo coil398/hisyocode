@@ -105,6 +105,8 @@ fn start_session(
         events,
     };
     let native_session_id = id.clone();
+    // プロセスは送信のたびに起動するので、呼び出し元のキーを持ち回る。
+    let caller = crate::mcp_selection::mcp_caller();
     let thread = thread::Builder::new()
         .name("sakana-session".into())
         .spawn(move || {
@@ -112,7 +114,10 @@ fn start_session(
                 native_session_id,
                 model,
             });
-            worker.run(commands);
+            match caller {
+                Some(key) => crate::mcp_selection::with_mcp_caller(&key, || worker.run(commands)),
+                None => worker.run(commands),
+            }
         })
         .map_err(|error| AgentError::Io {
             message: error.to_string(),
@@ -438,12 +443,7 @@ fn launch(
     {
         args.extend(["--effort".into(), effort.into()]);
     }
-    let env = match &params.location {
-        Location::Wsl { distro } => location::wsl_login_path(distro)
-            .map(|path| vec![("PATH".into(), path)])
-            .unwrap_or_default(),
-        Location::Native => Vec::new(),
-    };
+    let env = location::agent_env(&params.location);
     location::build_launch(
         &params.location,
         &CommandSpec {

@@ -36,6 +36,8 @@ pub(crate) fn is_preapproved_hisyocode_tool(server: &str, tool: &str) -> bool {
     )
 }
 pub(crate) const HISYOCODE_TOKEN_ENV: &str = "HISYOCODE_MCP_TOKEN";
+/// 起動したエージェントのキー。端末で使う `hisyocode` コマンドが、MCP と同じ呼び出し元を名乗るために読む。
+pub(crate) const CALLER_ENV: &str = "HISYOCODE_MCP_CALLER";
 
 /// hisyocode's own MCP endpoint, reachable from agents on this machine.
 #[derive(Clone, Serialize, Deserialize)]
@@ -116,6 +118,10 @@ pub(crate) fn with_mcp_caller<T>(key: &str, f: impl FnOnce() -> T) -> T {
     })
 }
 
+pub(crate) fn mcp_caller() -> Option<String> {
+    MCP_CALLER.with(|caller| caller.borrow().clone())
+}
+
 pub(crate) fn agent_endpoint(params: &StartParams) -> Option<LaunchEndpoint> {
     let endpoint = hisyocode_endpoint(&params.location)?;
     let token = if params.side_session && params.permission_mode != PermissionMode::Supervised {
@@ -123,9 +129,10 @@ pub(crate) fn agent_endpoint(params: &StartParams) -> Option<LaunchEndpoint> {
     } else {
         endpoint.supervised_token
     };
-    let token = MCP_CALLER.with(|caller| {
-        caller.borrow().as_ref().map_or(token.clone(), |key| format!("{token}.{key}"))
-    });
+    let token = match mcp_caller() {
+        Some(key) => format!("{token}.{key}"),
+        None => token,
+    };
     Some(LaunchEndpoint { url: endpoint.url, token })
 }
 
@@ -1428,6 +1435,10 @@ mod tests {
         };
         assert_eq!(with_mcp_caller("k1", || agent_endpoint(&params).unwrap().token), "hym_fixture.k1");
         assert_eq!(agent_endpoint(&params).unwrap().token, "hym_fixture");
+        let caller = || crate::agent::location::agent_env(&Location::Native).into_iter()
+            .find(|(key, _)| key == CALLER_ENV).map(|(_, value)| value);
+        assert_eq!(with_mcp_caller("k1", caller).as_deref(), Some("k1"));
+        assert_eq!(caller(), None);
         set_hisyocode_endpoint(None);
     }
 

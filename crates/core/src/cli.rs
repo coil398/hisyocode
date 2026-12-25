@@ -52,7 +52,8 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::sys::home_dir().join(".hisyocode"));
     let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
-    Some(run(args, &dir, &mut stdout.lock(), &mut stderr.lock()))
+    let caller = std::env::var(crate::mcp_selection::CALLER_ENV).ok();
+    Some(run(args, &dir, caller.as_deref(), &mut stdout.lock(), &mut stderr.lock()))
 }
 
 /// デスクトップでは明示された起動引数だけを GUI に渡す。未知の CLI は起動しない。
@@ -109,12 +110,12 @@ fn gui_launch_args(args: &[String]) -> bool {
     true
 }
 
-/// `dir` の `mcp-endpoint.json` で接続先を決める。成功は 0、失敗・許可の要求・時間切れは 2 か 1。
-pub fn run(args: &[String], dir: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+/// `dir` の `mcp-endpoint.json` で接続先を決める。`caller` は、このコマンドを実行したエージェントのキー。成功は 0、失敗・許可の要求・時間切れは 2 か 1。
+pub fn run(args: &[String], dir: &Path, caller: Option<&str>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let Some(help) = help_text(args) {
         return if writeln!(out, "{help}").is_ok() { 0 } else { 1 };
     }
-    match command(args, dir, out, err) {
+    match command(args, dir, caller, out, err) {
         Ok(code) => code,
         Err(message) => {
             let _ = writeln!(err, "{message}");
@@ -165,7 +166,9 @@ impl Options {
     }
 }
 
-fn command(args: &[String], dir: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, String> {
+fn command(
+    args: &[String], dir: &Path, caller: Option<&str>, out: &mut dyn Write, err: &mut dyn Write,
+) -> Result<i32, String> {
     let rest = &args[1..];
     match args[0].as_str() {
         "run" => {
@@ -188,7 +191,7 @@ fn command(args: &[String], dir: &Path, out: &mut dyn Write, err: &mut dyn Write
                     launch[key] = json!(value);
                 }
             }
-            let client = Client::connect(dir)?;
+            let client = Client::connect(dir, caller)?;
             let started = client.call("thread_launch", launch)?;
             finish(&client, &started, None, &options, timeout, out, err)
         }
@@ -199,7 +202,7 @@ fn command(args: &[String], dir: &Path, out: &mut dyn Write, err: &mut dyn Write
                 return Err(USAGE_SAY.into());
             }
             let timeout = options.timeout()?;
-            let client = Client::connect(dir)?;
+            let client = Client::connect(dir, caller)?;
             let sent = client.call("thread_send", json!({
                 "thread_id": thread, "prompt": prompt.join(" "), "from": "端末のコマンド",
             }))?;
@@ -209,7 +212,7 @@ fn command(args: &[String], dir: &Path, out: &mut dyn Write, err: &mut dyn Write
             let options = Options::parse(rest, &[("--timeout", "timeout")]);
             let [thread] = options.rest.as_slice() else { return Err(USAGE_WAIT.into()) };
             let timeout = options.timeout()?;
-            let client = Client::connect(dir)?;
+            let client = Client::connect(dir, caller)?;
             wait(&client, thread, None, options.json, timeout, out, err)
         }
     }
@@ -322,7 +325,7 @@ struct Client {
 }
 
 impl Client {
-    fn connect(dir: &Path) -> Result<Self, String> {
+    fn connect(dir: &Path, caller: Option<&str>) -> Result<Self, String> {
         let text = std::fs::read_to_string(dir.join("mcp-endpoint.json"))
             .map_err(|_| "hisyocode が起動していません。アプリでサーバーを開始してください".to_owned())?;
         let endpoint: Value = serde_json::from_str(&text).map_err(|_| "接続先を読めませんでした".to_owned())?;
@@ -331,7 +334,11 @@ impl Client {
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|error| error.to_string())?;
-        Ok(Self { url: field("url")?, token: field("token")?, http })
+        let mut token = field("token")?;
+        if let Some(caller) = caller {
+            token = format!("{token}.{caller}");
+        }
+        Ok(Self { url: field("url")?, token, http })
     }
 
     fn call(&self, tool: &str, arguments: Value) -> Result<Value, String> {
@@ -400,6 +407,13 @@ mod tests {
         dir: &Path,
         respond: impl Fn(&str, &Value) -> Result<Value, String> + Send + 'static,
     ) -> Arc<Mutex<Vec<(String, Value)>>> {
+        server_for(dir, "secret", respond)
+    }
+
+    fn server_for(
+        dir: &Path, bearer: &'static str,
+        respond: impl Fn(&str, &Value) -> Result<Value, String> + Send + 'static,
+    ) -> Arc<Mutex<Vec<(String, Value)>>> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         std::fs::write(dir.join("mcp-endpoint.json"), json!({"url": url, "token": "secret"}).to_string()).unwrap();
@@ -415,7 +429,7 @@ mod tests {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     let lower = line.to_ascii_lowercase();
-                    authorized |= lower.trim_end() == "authorization: bearer secret";
+                    authorized |= lower.trim_end() == format!("authorization: bearer {bearer}");
                     if let Some(value) = lower.strip_prefix("content-length:") {
                         length = value.trim().parse().unwrap();
                     }
@@ -446,8 +460,12 @@ mod tests {
     }
 
     fn execute(args: &[&str], dir: &Path) -> (i32, String, String) {
+        execute_as(None, args, dir)
+    }
+
+    fn execute_as(caller: Option<&str>, args: &[&str], dir: &Path) -> (i32, String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&strings(args), dir, &mut out, &mut err);
+        let code = run(&strings(args), dir, caller, &mut out, &mut err);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
@@ -465,6 +483,14 @@ mod tests {
             }
             other => return Err(format!("想定外: {other}")),
         })
+    }
+
+    #[test]
+    fn commands_of_an_agent_carry_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        server_for(dir.path(), "secret.h-1", finished);
+        let (code, _, error) = execute_as(Some("h-1"), &["say", "--no-wait", "t-1", "依頼"], dir.path());
+        assert_eq!(code, 0, "{error}");
     }
 
     #[test]

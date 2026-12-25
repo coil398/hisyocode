@@ -1247,12 +1247,7 @@ fn launch_spec(
         .map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
-    let mut env = match &params.location {
-        Location::Wsl { distro } => super::location::wsl_login_path(distro)
-            .map(|path| vec![("PATH".to_string(), path)])
-            .unwrap_or_default(),
-        Location::Native => Vec::new(),
-    };
+    let mut env = super::location::agent_env(&params.location);
     env.extend(mcp.env.iter().cloned());
     let (program, args) = if matches!(params.location, Location::Native) {
         native_claude_command(args)
@@ -2700,12 +2695,7 @@ pub(super) fn probe_rate_limits(
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--no-session-persistence", "--setting-sources=", "--strict-mcp-config",
     ].map(String::from).into();
-    let env = match location {
-        Location::Wsl { distro } => super::location::wsl_login_path(distro)
-            .map(|path| vec![("PATH".to_string(), path)])
-            .unwrap_or_default(),
-        Location::Native => Vec::new(),
-    };
+    let env = super::location::agent_env(location);
     let (program, args) = if matches!(location, Location::Native) {
         native_claude_command(args)
     } else {

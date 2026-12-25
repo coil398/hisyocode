@@ -607,12 +607,7 @@ fn app_server_launch(
     profile: Option<&crate::account_profiles::ProfilePaths>,
     mcp_env: Vec<(String, String)>,
 ) -> Result<LaunchSpec, AgentError> {
-    let mut env = match location {
-        Location::Wsl { distro } => super::location::wsl_login_path(distro)
-            .map(|path| vec![("PATH".to_string(), path)])
-            .unwrap_or_default(),
-        Location::Native => Vec::new(),
-    };
+    let mut env = super::location::agent_env(location);
     env.extend(mcp_env);
     let mut args = vec!["app-server".into()];
     args.extend(SPEED_FEATURE_ARGS.iter().map(|arg| (*arg).to_owned()));
