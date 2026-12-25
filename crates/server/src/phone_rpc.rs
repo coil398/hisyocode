@@ -216,6 +216,8 @@ fn progress(session: &Session, row: &Summary, live: Option<&ThreadInfo>) -> Prog
 struct Detail {
     thread: Summary,
     progress: Progress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sleeping: Option<String>,
     limits: Vec<PhoneLimit>,
     observed: Option<(u64, u64)>,
     turns: Vec<PhoneTurn>,
@@ -238,9 +240,74 @@ struct Detail {
     archived: bool,
 }
 
+/// Items in one part of a turn.
+const PART_ITEMS: usize = 100;
+/// A phone on a mobile network must receive a page well within its 3.5-second socket limit.
+const PAGE_BYTES: usize = 200_000;
+/// Longer tool output keeps its beginning and end.
+const OUTPUT_BYTES: usize = 8_000;
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn clip_output(text: String) -> String {
+    if text.len() <= OUTPUT_BYTES {
+        return text;
+    }
+    let half = OUTPUT_BYTES / 2;
+    let head = text.char_indices().map(|(at, _)| at).take_while(|&at| at <= half).last().unwrap_or(0);
+    let tail = text.char_indices().map(|(at, _)| at).find(|&at| at >= text.len() - half).unwrap_or(text.len());
+    format!("{}\n…\n{}", &text[..head], &text[tail..])
+}
+
+/// The newest parts before the cursor that fit in one page, in display order.
+fn page_turns(
+    turns: &[hisyocode_core::session::Turn],
+    before: Option<u64>,
+    before_part: usize,
+    web: bool,
+    project: impl Fn(&hisyocode_core::session::Turn, usize) -> PhoneTurn,
+) -> Vec<PhoneTurn> {
+    let mut page: Vec<PhoneTurn> = Vec::new();
+    let mut bytes = 0;
+    let at_cursor = |row: &hisyocode_core::session::Turn| before_part > 0 && before == Some(u64::from(row.index));
+    'turns: for row in turns.iter().rev()
+        .filter(|row| before.is_none_or(|before| u64::from(row.index) < before) || at_cursor(row))
+        .take(25)
+    {
+        let count = row.items.len().div_ceil(PART_ITEMS).max(1);
+        let end = if at_cursor(row) { before_part.min(count) } else { count };
+        for part in (0..end).rev() {
+            let mut projected = project(row, part);
+            let size = serde_json::to_vec(&projected).map_or(0, |json| json.len());
+            if !page.is_empty() && bytes + size > PAGE_BYTES {
+                break 'turns;
+            }
+            bytes += size;
+            // The native apps read one entry per turn.
+            match page.last_mut().filter(|last| !web && last.index == projected.index) {
+                Some(last) => {
+                    projected.items.append(&mut last.items);
+                    projected.continues = last.continues;
+                    *last = projected;
+                }
+                None => page.push(projected),
+            }
+        }
+    }
+    page.reverse();
+    page
+}
+
 #[derive(Serialize)]
 struct PhoneTurn {
     index: u32,
+    // A long turn is sent in fixed parts so its boundaries stay put while it grows.
+    #[serde(skip_serializing_if = "is_zero")]
+    part: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    continues: bool,
     items: Vec<Item>,
     #[serde(rename = "startedAt", skip_serializing_if = "Option::is_none")]
     started_at: Option<u64>,
@@ -973,7 +1040,9 @@ impl Phone {
         if let Some(summary) = &session {
             if let Some(snapshot) = backend.phone_sidebar().and_then(|source| source.snapshot()) {
                 if matches!(method, "phone.detail" | "phone.turnDiff") {
-                    let before = decode(body.get("before").cloned().unwrap_or(Value::Null))?;
+                    let before: Option<u64> = decode(body.get("before").cloned().unwrap_or(Value::Null))?;
+                    // The cursor can point into a turn, which then belongs to the page itself.
+                    let before = before.map(|before| before + u64::from(before_part(&body) > 0));
                     let cached = (method == "phone.detail").then(|| snapshot.history.as_ref()?.as_ref()(&summary.id.0, before, 25)).flatten();
                     if let Some((mut detail, count)) = cached {
                         detail.id.0.clone_from(&summary.id.0);
@@ -1050,17 +1119,8 @@ impl Phone {
                 let before = body.get("before").and_then(Value::as_u64);
                 let web = web_device || body.get("web").and_then(Value::as_bool) == Some(true);
                 let image_context = hisyocode_core::conversation_image::ImageContext::from(&session);
-                let mut turns = session
-                    .turns
-                    .iter()
-                    .rev()
-                    .filter(|turn| before.is_none_or(|before| u64::from(turn.index) < before))
-                    .take(25)
-                    .map(|row| turn(row, session.compacting_since, web, &key.0, &image_context, &self.images))
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>();
+                let mut turns = page_turns(&session.turns, before, before_part(&body), web, |row, part|
+                    turn(row, part, session.compacting_since, web, &key.0, &image_context, &self.images));
                 if web && before.is_none() && session.compacting_since.is_some() {
                     if let Some(turn) = turns.last_mut() {
                         turn.activity = Some(tool_view::compaction_activity());
@@ -1083,6 +1143,9 @@ impl Phone {
                     && live.is_some_and(|row| row.status == SessionStatus::Running);
                 let detail = Detail {
                     progress: progress(&session, &thread, live),
+                    sleeping: session.turns.last().filter(|_| thread.status == "running")
+                        .and_then(tool_view::sleeping_since)
+                        .map(|since| tool_view::sleeping_text(since, backend.now_ms())),
                     limits: phone_limits(home, backend.supervisor(), &thread, live, account.as_deref(), backend.now_ms()),
                     thread,
                     observed: reads.0.get(&key).and_then(|read| read.observed),
@@ -1966,8 +2029,13 @@ fn summary(
     }
 }
 
+fn before_part(body: &Value) -> usize {
+    body.get("beforePart").and_then(Value::as_u64).map_or(0, |part| usize::try_from(part).unwrap_or(usize::MAX))
+}
+
 fn turn(
     turn: &hisyocode_core::session::Turn,
+    part: usize,
     compacting_since: Option<hisyocode_core::session::Timestamp>,
     web: bool,
     thread: &str,
@@ -1981,7 +2049,9 @@ fn turn(
     };
     let mut raw_indices = Vec::new();
     let mut items = Vec::new();
-    for (index, item) in turn.items.iter().enumerate() {
+    let part_end = turn.items.len().min((part + 1) * PART_ITEMS);
+    let continues = part_end < turn.items.len();
+    for (index, item) in turn.items.iter().enumerate().take(part_end).skip(part * PART_ITEMS) {
         let mut images = Vec::new();
         let (kind, text, detail) = match item {
             TurnItem::UserMessage { text } => ("user", text.clone(), None),
@@ -2069,6 +2139,7 @@ fn turn(
             (text, None)
         };
         raw_indices.push(index);
+        let (detail, arguments) = (detail.map(clip_output), arguments.map(clip_output));
         items.push(Item { kind, text, detail, tool, arguments, images });
     }
     let mut work_logs = BTreeMap::new();
@@ -2090,7 +2161,10 @@ fn turn(
                     let (elapsed, started_at) = match tool_view::work_log_timing(turn, work_start..work_end + 1) {
                         tool_view::WorkLogTiming::None => (None, None),
                         tool_view::WorkLogTiming::Elapsed(text) => (Some(text), None),
-                        tool_view::WorkLogTiming::RunningSince(at) => (None, Some(at)),
+                        tool_view::WorkLogTiming::RunningSince(at) => match tool_view::sleeping_since(turn) {
+                            Some(since) => (Some(tool_view::elapsed_text(at, since)), None),
+                            None => (None, Some(at)),
+                        },
                     };
                     if elapsed.is_some() || started_at.is_some() {
                         work_log_times.insert(start, WorkLogTime { elapsed, started_at });
@@ -2100,9 +2174,11 @@ fn turn(
             start = end + 1;
         }
     }
-    let active = web && turn.status.is_active();
+    let active = web && !continues && turn.status.is_active();
     PhoneTurn {
         index: turn.index,
+        part,
+        continues,
         started_at: turn.started_at.filter(|_| web),
         activity: active.then(|| tool_view::turn_activity(turn)),
         elapsed: turn.started_at.zip(turn.completed_at).filter(|_| web)
@@ -2584,9 +2660,45 @@ mod tests {
             (4, hisyocode_core::session::ItemTime { started_at: 25_000, updated_at: 25_000 }),
             (5, hisyocode_core::session::ItemTime { started_at: 30_000, updated_at: 31_000 }),
         ]);
-        let projection = turn(current, None, true, "thread", &context, &crate::phone_images::PhoneImages::default());
+        let projection = turn(current, 0, None, true, "thread", &context, &crate::phone_images::PhoneImages::default());
         assert_eq!(projection.work_log_times[&2].elapsed.as_deref(), Some("0:15"));
         assert_eq!(projection.work_log_times[&5].started_at, Some(30_000));
+    }
+
+    #[test]
+    fn huge_turn_is_paged_in_stable_parts_without_losing_items() {
+        let mut session = session();
+        let context = hisyocode_core::conversation_image::ImageContext::from(&session);
+        let images = crate::phone_images::PhoneImages::default();
+        let index = session.turns[0].index;
+        let row = &mut session.turns[0];
+        row.items = (0..2_050).map(|n| TurnItem::AssistantMessage { text: format!("{n:05}{}", "あ".repeat(400)) }).collect();
+        row.items.push(TurnItem::Command {
+            command: "cat log".into(), context: Default::default(), exit_code: Some(0), end: Default::default(),
+            output: Some("出力".repeat(1_000_000)),
+        });
+        let project = |row: &hisyocode_core::session::Turn, part| turn(row, part, None, true, "thread", &context, &images);
+        let newest = page_turns(&session.turns, None, 0, true, project);
+        assert!(serde_json::to_vec(&newest).unwrap().len() <= PAGE_BYTES + 1_000);
+        let last = newest.last().unwrap();
+        assert!(!last.continues && last.part == 20);
+        let output = last.items.last().unwrap().detail.as_ref().unwrap();
+        assert!(output.len() < OUTPUT_BYTES + 100 && output.contains("\n…\n"));
+
+        let mut seen = Vec::new();
+        let mut page = newest;
+        loop {
+            let first = (page[0].index, page[0].part);
+            seen.splice(0..0, page.iter().flat_map(|row| &row.items).map(|item| item.text.chars().take(5).collect::<String>()));
+            if first == (index, 0) { break; }
+            page = page_turns(&session.turns, Some(first.0.into()), first.1, true, project);
+        }
+        assert_eq!(seen.len(), 2_051);
+        assert!(seen[..2_050].iter().enumerate().all(|(n, text)| *text == format!("{n:05}")));
+
+        let app = page_turns(&session.turns, None, 0, false, |row, part| turn(row, part, None, false, "thread", &context, &images));
+        assert_eq!(app.len(), 1, "native apps receive one entry per turn");
+        assert!(app[0].items.len() > PART_ITEMS / 2);
     }
 
     #[test]
@@ -2597,7 +2709,7 @@ mod tests {
         current.items = vec![TurnItem::Attachment { path: PathBuf::from("image.png") }];
         current.item_times.clear();
         current.item_times.insert(0, hisyocode_core::session::ItemTime { started_at: 10_000, updated_at: 10_000 });
-        let projection = turn(current, None, true, "thread", &context, &crate::phone_images::PhoneImages::default());
+        let projection = turn(current, 0, None, true, "thread", &context, &crate::phone_images::PhoneImages::default());
         assert!(projection.work_log_times.is_empty());
     }
 

@@ -1,6 +1,7 @@
-import { $, errorMessage, show, statusLabel } from "./dom.js";
+import { $, element, errorMessage, show, statusLabel } from "./dom.js";
 import { state } from "./session.js";
 import { showPair } from "./app.js";
+import { restartRefresh } from "./route.js";
 
 export const pairingFailed = "PC につながりません。共有 URL と PC の接続サーバーを確認してください";
 export const revoked = new Error("接続が解除されました");
@@ -18,12 +19,22 @@ let noticeTimer;
 function connectionNotice(kind, text) {
   $("connection").dataset.kind = kind;
   statusLabel($("connection-label"), text, kind === "waiting");
+  show("reconnect", kind === "lost");
   show("connection", true);
+}
+
+// The page keeps retrying. This only says why the conversation is still empty.
+export function drawUnread(text, loading = false) {
+  if (!state.target || state.detail || $("turns").textContent === text) return;
+  $("turns").replaceChildren(element("p", text, loading ? "loading muted shimmer" : "empty-page"));
 }
 
 function updateWaiting() {
   const elapsed = Date.now() - state.connectionSince;
-  if (elapsed >= lostDelay) return connectionNotice("lost", "PC と切断中");
+  if (elapsed >= lostDelay) {
+    drawUnread("PC と切断中のため、会話を表示できません");
+    return connectionNotice("lost", "PC と切断中");
+  }
   if (elapsed >= waitingDelay) connectionNotice("waiting", "接続中");
   noticeTimer = setTimeout(updateWaiting, (elapsed < waitingDelay ? waitingDelay : lostDelay) - elapsed);
 }
@@ -62,6 +73,7 @@ export function resetConnection() {
 export function handleError(error, id) {
   if (error === revoked) showPair();
   if (error === unreachable && state.connected) { setOnline(false); return; }
+  if (error instanceof RpcRejection) drawUnread("会話を読み込めませんでした");
   errorMessage(error, error === revoked ? "error" : id);
 }
 
@@ -182,3 +194,11 @@ export async function liveRead(method, body) {
   }
   return rpc(method, body);
 }
+
+$("reconnect").addEventListener("click", () => {
+  state.connectionSince = Date.now() - waitingDelay;
+  socketRetryAt = 0;
+  drawUnread("読み込み中", true);
+  setOnline(false);
+  restartRefresh();
+});

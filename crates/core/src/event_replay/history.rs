@@ -596,6 +596,7 @@ impl History {
             let stub = self.stubs.get(&(self.replay.session.turns.len() - 1));
             let mut items = Vec::new();
             let mut tool_updates = BTreeMap::new();
+            let mut item_times = BTreeMap::new();
             let mut event_ids = TurnEventIds { turn: turn.event_ids.turn, ..Default::default() };
             if stub.is_some_and(|stub| stub.user_message)
                 || turn
@@ -638,6 +639,9 @@ impl History {
                 if let Some(id) = turn.event_ids.work_items.get(&index) {
                     event_ids.work_items.insert(items.len(), *id);
                 }
+                if let Some(time) = turn.item_times.get(&index) {
+                    item_times.insert(items.len(), *time);
+                }
                 items.push(tool_preview(&turn.items[index]));
             }
             if let Some(preview) = stub
@@ -664,7 +668,7 @@ impl History {
                 tool_updates,
                 event_ids,
                 reported_usage: Vec::new(),
-                item_times: Default::default(),
+                item_times,
                 checkpoint: None,
             });
         }

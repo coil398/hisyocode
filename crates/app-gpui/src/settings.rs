@@ -764,11 +764,17 @@ impl Settings {
                     if Arc::ptr_eq(&server.serve, &serve) && !server.stop.load(Ordering::SeqCst) {
                         server.late_serve_starting = false;
                         server.https_origin = outcome.ok();
+                        root.settings.publish_https_origin();
                         cx.notify();
                     }
                 }
             });
         }).detach();
+    }
+
+    /// Phones opened over HTTP move to this address.
+    fn publish_https_origin(&self) {
+        self.phone_sidebar.set_https_origin(self.server.as_ref().and_then(|server| server.https_origin.clone()));
     }
 
     fn apply_started(&mut self, started: StartedServer) {
@@ -783,6 +789,7 @@ impl Settings {
         self.addr = Some(started.addr);
         self.status = "起動中".into();
         self.server = Some(started.server);
+        self.publish_https_origin();
     }
 
     pub(crate) fn connection_revision(&self) -> (u64, u64) {
@@ -907,6 +914,7 @@ impl Settings {
                 if server.https_origin.is_some() && !server.serve.running() {
                     server.https_origin = None;
                     server.late_serve_attempt = None;
+                    self.phone_sidebar.set_https_origin(None);
                     if self.lan_ips.get(self.selected_lan).is_some_and(|ip| is_tailscale_ip(ip)) {
                         self.link_url = None;
                     }
@@ -996,7 +1004,9 @@ impl Settings {
         use hisyocode_core::mcp_selection::Endpoint;
 
         let home = hisyocode_core::sys::home_dir();
-        match Self::own_mcp_tokens(&home, auth, std::time::SystemTime::now()) {
+        // 一覧を読めないときは、使っている側を止めないよう動作中とみなす。
+        let in_use = supervisor.list_current().map_or(true, |threads| threads.iter().any(|thread| !thread.status.is_exited()));
+        match Self::own_mcp_tokens(&home, auth, in_use, std::time::SystemTime::now()) {
             Ok((supervised_token, full_token)) => {
                 let endpoint = Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), supervised_token, full_token };
                 if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&home, Some(&endpoint)) {
@@ -1012,9 +1022,10 @@ impl Settings {
     }
 
     /// 動いているエージェントは起動時のトークンを持ち続けるので、アプリを開き直しても同じものを使う。
+    /// 前の版が渡した別のトークンは、使うエージェントがいなくなってから消す。
     /// 「確認あり」用と「すべて許可」用の順に返す。
     fn own_mcp_tokens(
-        home: &Path, auth: &hisyocode_server::mcp_auth::Authorization, now: std::time::SystemTime,
+        home: &Path, auth: &hisyocode_server::mcp_auth::Authorization, in_use: bool, now: std::time::SystemTime,
     ) -> Result<(String, String), &'static str> {
         use hisyocode_server::mcp_auth::Scope;
 
@@ -1023,13 +1034,14 @@ impl Settings {
         let path = dir.join("mcp-agent-tokens.json");
         let saved = fs::read(&path).ok()
             .and_then(|bytes| serde_json::from_slice::<(String, String)>(&bytes).ok());
-        if let Some(tokens) = saved {
+        let issued: Vec<_> = auth.grants(now)?.into_iter().filter(|grant| grant.client_name == NAME && !grant.oauth).collect();
+        if let Some(tokens) = saved.filter(|_| in_use || issued.len() <= 2) {
             if auth.renew_bearer(&tokens.0, Scope::Supervised, now)? && auth.renew_bearer(&tokens.1, Scope::Full, now)? {
                 return Ok(tokens);
             }
         }
-        for grant in auth.grants(now)? {
-            if grant.client_name == NAME && !grant.oauth {
+        if !in_use {
+            for grant in &issued {
                 auth.revoke(&grant.id)?;
             }
         }
@@ -1043,6 +1055,7 @@ impl Settings {
 
     fn clear_share(&mut self) {
         self.mcp.auth.set_https_origin(None);
+        self.phone_sidebar.set_https_origin(None);
         self.mcp.pending = None;
         self.mcp.issued = None;
         self.phone_invite = None;
@@ -1166,7 +1179,11 @@ fn is_tailscale_ip(ip: &str) -> bool {
 }
 
 #[derive(Default)]
-struct ServeProcess(Mutex<Option<Child>>);
+struct ServeProcess {
+    child: Mutex<Option<Child>>,
+    // Serve が既にこの待ち受けへ転送している。終了時も止めない。
+    existing: AtomicBool,
+}
 
 impl ServeProcess {
     fn start(&self, ip: &str, expected_origin: Option<&str>, port: u16, stop: &AtomicBool) -> Result<String, String> {
@@ -1182,12 +1199,16 @@ impl ServeProcess {
         let config: serde_json::Value = serde_json::from_slice(&status.stdout)
             .ok().filter(|_| status.status.success()).ok_or("Tailscale Serve の状態を確認できません")?;
         let host = tailnet.origin.trim_start_matches("https://");
+        if serve_forwards_to(&config, &format!("{host}:443"), port) {
+            self.existing.store(true, Ordering::SeqCst);
+            return Ok(tailnet.origin);
+        }
         if serve_port_in_use(&config, &format!("{host}:443")) {
             return Err("Tailscale Serve のポート 443 は使用中です".into());
         }
 
         let stdout = {
-            let mut process = self.0.lock().unwrap();
+            let mut process = self.child.lock().unwrap();
             if stop.load(Ordering::SeqCst) {
                 return Err("接続サーバーを停止しました".into());
             }
@@ -1218,8 +1239,8 @@ impl ServeProcess {
     }
 
     fn running(&self) -> bool {
-        let mut process = self.0.lock().unwrap();
-        let Some(child) = process.as_mut() else { return false };
+        let mut process = self.child.lock().unwrap();
+        let Some(child) = process.as_mut() else { return self.existing.load(Ordering::SeqCst) };
         match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
@@ -1235,11 +1256,22 @@ impl ServeProcess {
     }
 
     fn stop(&self) {
-        if let Some(mut child) = self.0.lock().unwrap().take() {
+        self.existing.store(false, Ordering::SeqCst);
+        if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = child.kill();
             hisyocode_core::dlog::ok_err("phone.serve.stop", &child.wait().map_err(|error| error.to_string()));
         }
     }
+}
+
+/// アプリが強制終了すると Serve だけが残る。次の起動ではその転送をそのまま使う。
+fn serve_forwards_to(config: &serde_json::Value, host_port: &str, port: u16) -> bool {
+    let sessions = || std::iter::once(config)
+        .chain(config["Foreground"].as_object().into_iter().flat_map(|sessions| sessions.values()));
+    sessions().all(|session| session["AllowFunnel"][host_port] != true)
+        && sessions().any(|session| {
+            session["Web"][host_port]["Handlers"]["/"]["Proxy"] == format!("http://127.0.0.1:{port}")
+        })
 }
 
 fn serve_port_in_use(config: &serde_json::Value, host_port: &str) -> bool {
@@ -6087,17 +6119,30 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let now = std::time::SystemTime::now();
-        let first = Settings::own_mcp_tokens(home.path(), &Authorization::persisted(home.path()), now).unwrap();
+        let tokens = |auth: &Authorization, in_use| Settings::own_mcp_tokens(home.path(), auth, in_use, now).unwrap();
+        let first = tokens(&Authorization::persisted(home.path()), false);
         // アプリを開き直しても、動いているエージェントが持つトークンを使い続ける。
         let auth = Authorization::persisted(home.path());
-        assert_eq!(Settings::own_mcp_tokens(home.path(), &auth, now).unwrap(), first);
+        for in_use in [true, false] {
+            assert_eq!(tokens(&auth, in_use), first);
+        }
         assert!(auth.renew_bearer(&first.0, Scope::Supervised, now).unwrap());
         assert!(auth.renew_bearer(&first.1, Scope::Full, now).unwrap());
 
+        // トークンを控えていない前の版から更新しても、動作中のものは消さない。
+        std::fs::remove_file(home.path().join(".hisyocode/mcp-agent-tokens.json")).unwrap();
+        let updated = tokens(&auth, true);
+        assert_ne!(updated, first);
+        assert!(auth.renew_bearer(&first.1, Scope::Full, now).unwrap());
+        assert_eq!(auth.grants(now).unwrap().len(), 4);
+        assert_eq!(tokens(&auth, true), updated);
+        let idle = tokens(&auth, false);
+        assert_eq!(auth.grants(now).unwrap().len(), 2, "tokens go away once nothing runs with them");
+
         let revoked = auth.grants(now).unwrap().into_iter().find(|grant| grant.scope == Scope::Full).unwrap();
         auth.revoke(&revoked.id).unwrap();
-        let next = Settings::own_mcp_tokens(home.path(), &auth, now).unwrap();
-        assert_ne!(next.1, first.1);
+        let next = tokens(&auth, false);
+        assert_ne!(next.1, idle.1);
         assert!(auth.renew_bearer(&next.1, Scope::Full, now).unwrap());
         assert_eq!(auth.grants(now).unwrap().len(), 2);
     }
@@ -6194,6 +6239,54 @@ mod tests {
         assert!(disabled.server_transition.is_none());
         assert!(disabled.lan);
         assert_eq!(disabled.connection.address.as_deref(), Some(address.as_str()));
+    }
+
+    #[test]
+    fn running_agents_keep_their_mcp_tokens_when_the_app_restarts() {
+        use hisyocode_core::agent::{location::Location, FakeAdapter, FakeScript, ProviderId, StartParams};
+        use hisyocode_core::session::PermissionMode;
+        let home = tempfile::tempdir().unwrap();
+        let auth = hisyocode_server::mcp_auth::Authorization::persisted(home.path());
+        let ids = || auth.grants(std::time::SystemTime::now()).unwrap().into_iter().map(|grant| grant.id).collect::<Vec<_>>();
+        let idle = Supervisor::new(vec![]);
+        Settings::offer_own_mcp(&auth, &idle, 1).unwrap();
+        let first = ids();
+        assert_eq!(first.len(), 2);
+
+        let running = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("own-mcp")))]);
+        running.start(&ProviderId("fake".into()), StartParams {
+            project: None, cwd: home.path().into(), additional_folders: Vec::new(), model: None,
+            permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, effort: None, location: Location::Native, side_session: false,
+            account_profile: None, service_tier: None,
+        }).unwrap();
+        Settings::offer_own_mcp(&auth, &running, 1).unwrap();
+        let kept = ids();
+        assert!(first.iter().all(|id| kept.contains(id)));
+    }
+
+    #[test]
+    fn https_reuses_a_serve_left_by_the_previous_app() {
+        let host = "pc.example.ts.net:443";
+        let web = |proxy: &str| serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}}, "Web": {(host): {"Handlers": {"/": {"Proxy": proxy}}}},
+        });
+        let left = |proxy: &str| serde_json::json!({"Foreground": {"session": web(proxy)}});
+        assert!(serve_forwards_to(&left("http://127.0.0.1:17475"), host, 17475));
+        assert!(serve_forwards_to(&web("http://127.0.0.1:17475"), host, 17475));
+        assert!(!serve_forwards_to(&left("http://127.0.0.1:3000"), host, 17475));
+        assert!(!serve_forwards_to(&left("http://127.0.0.1:17475"), "other.example.ts.net:443", 17475));
+        assert!(!serve_forwards_to(&serde_json::json!({}), host, 17475));
+        let mut public = left("http://127.0.0.1:17475");
+        public["AllowFunnel"] = serde_json::json!({(host): true});
+        assert!(!serve_forwards_to(&public, host, 17475), "a public address is never offered to phones");
+
+        let serve = ServeProcess::default();
+        assert!(!serve.running());
+        serve.existing.store(true, Ordering::SeqCst);
+        assert!(serve.running());
+        serve.stop();
+        assert!(!serve.running());
     }
 
     #[test]

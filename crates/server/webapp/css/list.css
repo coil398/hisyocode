@@ -76,6 +76,7 @@ body[data-list-scrolled]:has(#thread-list:not([hidden])) .topbar { box-shadow: 0
 #thread-list:has(#empty-list:not([hidden])) { display: grid; place-items: center; }
 #thread-list:has(#empty-list:not([hidden])) > #list { display: none; }
 .empty-page { display: grid; justify-items: center; gap: var(--sp-2); color: var(--fg-secondary); font-size: var(--text-base); }
+#turns > .empty-page { padding-block: calc(var(--touch-target) * 2); text-align: center; }
 .empty-page .icon { width: var(--sp-8); height: var(--sp-8); color: var(--fg-muted); }
 .empty-page button { margin-block-start: var(--sp-2); }
 

@@ -1597,6 +1597,10 @@ pub(crate) fn active_turn_start(session: &Session) -> Option<u64> {
     session.turns.last().filter(|turn| turn.status.is_active())?.started_at
 }
 
+pub(crate) fn sleeping_since(session: &Session) -> Option<u64> {
+    session.turns.last().and_then(hisyocode_core::tool_view::sleeping_since)
+}
+
 pub(crate) fn sidebar_completed_at(session: &Session) -> Option<u64> {
     session.turns.last().and_then(|turn| turn.completed_at).or(session.updated_at)
 }

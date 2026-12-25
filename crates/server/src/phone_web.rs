@@ -2,7 +2,7 @@ use std::net::TcpStream;
 
 use crate::http;
 
-pub(crate) fn serve(stream: &mut TcpStream, path: &str, gzip: bool) -> bool {
+pub(crate) fn serve(stream: &mut TcpStream, path: &str, gzip: bool, https_origin: Option<&str>) -> bool {
     let (content_type, body): (&str, &[u8]) = match path {
         "/" => (
             "text/html; charset=utf-8",
@@ -61,13 +61,16 @@ pub(crate) fn serve(stream: &mut TcpStream, path: &str, gzip: bool) -> bool {
         }
         _ => return false,
     };
+    // A page opened over HTTP checks that it can reach the HTTPS address before moving there.
+    let policy = format!("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self' ws: wss: {}; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
+        https_origin.unwrap_or_default());
     let _ = http::write_text_response(
         stream, gzip && content_type != "image/png", 200, "ok", content_type,
         &[
             ("Cache-Control", "no-cache"),
             ("X-Content-Type-Options", "nosniff"),
             ("Referrer-Policy", "no-referrer"),
-            ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"),
+            ("Content-Security-Policy", &policy),
         ],
         body,
     );

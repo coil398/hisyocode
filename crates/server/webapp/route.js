@@ -1,7 +1,7 @@
 import { $, element, errorMessage, setText, show } from "./dom.js";
 import { cache, isActive, state, target, wide } from "./session.js";
 import { closeImage } from "./images.js";
-import { handleError, liveRead, listLoading, readChanges, rpc, setOnline, unreachable } from "./connection.js";
+import { drawUnread, handleError, liveRead, listLoading, readChanges, rpc, setOnline, unreachable } from "./connection.js";
 import { fetchSidebar, flushSidebarEdits, markCurrent, sidebarThreads, updateListActions } from "./list.js";
 import { agentProjectId } from "./project.js";
 import { applyDetail, followTranscript } from "./conversation.js";
@@ -93,7 +93,7 @@ export function routeToLocation({ freshList = false } = {}) {
   const saved = state.target && cache.details.find(row =>
     (threadId && row.thread.threadId === threadId) || (key && row.thread.key === key));
   if (saved) applyDetail(saved, false);
-  else if (state.target) $("turns").append(element("p", "読み込み中", "loading muted shimmer"));
+  else drawUnread("読み込み中", true);
   if (freshList && !state.target && !project) {
     // connect already fetched the list. Keep queued edits immediate.
     clearTimeout(state.timer);

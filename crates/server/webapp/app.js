@@ -8,6 +8,7 @@ import { setPromptText } from "./composer.js";
 import { followTranscript } from "./conversation.js";
 import { turnOptions } from "./launch.js";
 import { heading, restartRefresh, routeToLocation } from "./route.js";
+import { moveToHttps } from "./secure.js";
 import "./sheet.js";
 import "./thread-menu.js";
 
@@ -56,7 +57,11 @@ async function pair(code) {
   if (status === 429) throw new Error("接続できませんでした。少し待ってから再試行してください");
   if (status !== 200 || !data?.deviceId) throw new Error("接続できませんでした。PC で新しい QR を出してください");
   $("pair-link").value = "";
-  if (new URLSearchParams(location.hash.slice(1)).has("k")) history.replaceState(null, "", "/");
+  const route = new URLSearchParams(location.hash.slice(1));
+  if (route.has("k")) {
+    route.delete("k");
+    history.replaceState(null, "", String(route) ? "/#" + route : "/");
+  }
   await connect();
 }
 
@@ -126,6 +131,9 @@ export async function start() {
   state.connectionSince = Date.now();
   setOnline(false);
   const code = new URLSearchParams(location.hash.slice(1)).get("k");
+  const moving = moveToHttps();
+  // A pairing code works once, so use it at the address that stays.
+  if (code && await moving) return;
   try {
     if (code) await pair(code);
     else if (restoreCache()) show("startup-progress", false);

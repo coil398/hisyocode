@@ -7575,13 +7575,16 @@ impl RootView {
         let trailing = match status {
             RowStatus::Running => {
                 let shimmer = opacity == 1. && self.can_paint_over_main_view() && !crate::theme::reduce_motion(cx);
+                let sleeping = active.and_then(session_list::sleeping_since).map(|since| crate::theme::single_line(
+                    hisyocode_core::tool_view::sleeping_text(since, self.sidebar.now_ms),
+                ).text_color(rgb(theme.fg[2])));
                 let elapsed = active.and_then(session_list::active_turn_start).map(|at| {
                     live_duration::label_with_highlight(
                         self.visible_live_durations().filter(|_| opacity == 1.), at, live_duration::Format::Clock,
                         Some((theme.fg[1], theme.fg[0])),
                     )
                 });
-                let label = elapsed.unwrap_or_else(|| {
+                let label = sleeping.or(elapsed).unwrap_or_else(|| {
                     self.turn_spinner.as_ref().filter(|_| shimmer).map_or_else(
                         || crate::theme::single_line(status.label()),
                         |spinner| spinner.sidebar_shimmer(key.0.clone(), status.label(), theme.fg[1], theme.fg[0]),
@@ -12500,7 +12503,8 @@ impl RootView {
             .or_else(|| self.displayed_key().and_then(|key| self.refresh.progress_for(&key)))
             .unwrap_or_else(|| self.turn_progress_cache.get_or_init(|| TurnProgress::from_turn(turn)));
         let status = hisyocode_core::tool_view::turn_activity_status(turn);
-        Some(progress_row(turn.started_at)
+        // While the agent sleeps, the clock counts the pause named in the label.
+        Some(progress_row(hisyocode_core::tool_view::sleeping_since(turn).or(turn.started_at))
             .child(div().flex_1().min_w_0().overflow_hidden()
                 .when(*activity_monospace && status.is_none(), |label| label.font_family(crate::theme::font_mono()))
                 .child(self.shimmer_label("turn-progress-activity", status.map_or_else(|| activity.clone(), Into::into), theme)))

@@ -860,8 +860,10 @@ impl RootView {
                             RowStatus::Attention(_) => "active",
                         },
                         started_at: (status == RowStatus::Running).then(|| session_list::active_turn_start(session)).flatten(),
+                        sleeping_since: (status == RowStatus::Running).then(|| session_list::sleeping_since(session)).flatten(),
                         completed_at: (status == RowStatus::Completed).then(|| session_list::sidebar_completed_at(session)).flatten(),
                         elapsed: None,
+                        sleeping: None,
                         completed_ago: None,
                         depth, children_open, key,
                     })

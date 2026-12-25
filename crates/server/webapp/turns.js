@@ -1,4 +1,4 @@
-import { $, arrange, button, chevron, element, icon, iconButton, show } from "./dom.js";
+import { $, arrange, button, chevron, element, icon, iconButton, setText, show } from "./dom.js";
 import { isActive, state } from "./session.js";
 import { gallery, installMarkdownImages } from "./images.js";
 import { copyText, markdownMessage } from "./markdown.js";
@@ -17,11 +17,11 @@ const steps = {
 
 export function drawTurns() {
   const turns = [...state.earlier, ...state.detail.turns];
-  show("older", turns.length < state.detail.totalTurns && turns.length > 0);
+  show("older", turns.length > 0 && (turns[0].part > 0 || new Set(turns.map(turn => turn.index)).size < state.detail.totalTurns));
   const body = $("turns");
   const old = new Map(Array.from(body.children, node => [node.dataset.index, node]));
   arrange(body, turns.map(turn => {
-    const index = String(turn.index);
+    const index = `${turn.index}:${turn.part || 0}`;
     const last = turn === turns.at(-1);
     const view = {
       last,
@@ -44,6 +44,28 @@ export function drawTurns() {
 
 const messageItem = item => (item.kind === "assistant" || item.kind === "user") && item.text;
 const nodeSources = new WeakMap();
+const blockSources = new WeakMap();
+const messageTexts = new WeakMap();
+
+// A reply grows at its end. Keep the blocks before the first change, with their images and scroll positions.
+function growReply(reply, fresh) {
+  const actions = reply.querySelector(":scope > .message-actions");
+  let block = reply.firstElementChild;
+  for (const next of [...fresh.children]) {
+    const source = blockSources.get(next);
+    if (!block || source === undefined || blockSources.get(block) !== source) break;
+    block = block.nextElementSibling;
+    next.remove();
+  }
+  while (block) {
+    const next = block.nextElementSibling;
+    if (block !== actions) block.remove();
+    block = next;
+  }
+  if (actions) actions.before(...fresh.children);
+  else reply.append(...fresh.children);
+  return reply;
+}
 
 function drawTurn(block, turn, { running, active, stopped }) {
   const opened = new Set(Array.from(block.querySelectorAll("details[data-work][open]"), entry => entry.dataset.work));
@@ -53,10 +75,15 @@ function drawTurn(block, turn, { running, active, stopped }) {
     const source = nodeSources.get(node);
     if (source) drawn.set(source, [...(drawn.get(source) || []), node]);
   }
+  const replies = new Map(Array.from(block.querySelectorAll(":scope > .assistant"), node => [node.dataset.item, node]));
+  const used = new Set();
   const keep = (values, create) => {
     const source = JSON.stringify(values);
-    const node = drawn.get(source)?.shift() || create();
-    if (node) nodeSources.set(node, source);
+    const node = drawn.get(source)?.find(node => !used.has(node)) || create();
+    if (node) {
+      nodeSources.set(node, source);
+      used.add(node);
+    }
     return node;
   };
   const interrupted = stopped ? turn.items.findLastIndex(messageItem) : -1;
@@ -92,10 +119,16 @@ function drawTurn(block, turn, { running, active, stopped }) {
     if (!item.text && !item.detail && !item.tool && !item.images?.length) continue;
     if (item.kind === "user" || item.kind === "assistant") {
       const message = keep([item.kind, item.text, item.images, index === interrupted],
-        () => messageNode(item, index === interrupted));
+        () => {
+          const fresh = messageNode(item, index === interrupted);
+          const shown = item.kind === "assistant" && replies.get(String(index));
+          return shown && !used.has(shown) ? growReply(shown, fresh) : fresh;
+        });
+      message.dataset.item = index;
+      messageTexts.set(message, item.text);
       const actions = message.querySelector(":scope > .message-actions");
       if (index === footed) actions?.remove();
-      else if (!actions && item.text) message.append(messageActions(item.text));
+      else if (!actions && item.text) message.append(messageActions(() => messageTexts.get(message)));
       nodes.push(message);
     } else if (item.kind === "images") {
       addGallery(item.images || []);
@@ -112,8 +145,8 @@ function drawTurn(block, turn, { running, active, stopped }) {
     }
   }
   finishWork(true);
-  const canDiff = (!active || turn.items.some(item => item.kind === "file")) &&
-    turn.items.some(item => ["user", "file", "command"].includes(item.kind));
+  const canDiff = !turn.continues && (!active || turn.items.some(item => item.kind === "file")) &&
+    (turn.part > 0 || turn.items.some(item => ["user", "file", "command"].includes(item.kind)));
   if (canDiff || footed >= 0) {
     nodes.push(keep(["footer", canDiff, turn.items[footed]?.text], () => turnFooter(turn.index, canDiff, turn.items[footed]?.text)));
   }
@@ -127,7 +160,7 @@ function turnFooter(index, canDiff, text) {
     diff.append(icon("file-diff"), element("span", "このターンの差分"));
     footer.append(diff);
   }
-  if (text) footer.append(messageActions(text));
+  if (text) footer.append(messageActions(() => text));
   return footer;
 }
 
@@ -139,6 +172,7 @@ function messageNode(item, interrupted) {
   } else {
     message = markdownMessage(item.text, icon, openFile);
     installMarkdownImages(message, item.images);
+    for (const block of message.children) blockSources.set(block, block.outerHTML);
   }
   if (interrupted) message.append(element("span", "中断", "message-state"));
   return message;
@@ -160,16 +194,21 @@ function drawWorkHeader(group, turn, start, activity) {
   const content = JSON.stringify([turn.work_logs?.[start], timing, activity]);
   if (header.dataset.content !== content) {
     header.dataset.content = content;
-    const label = element("span", turn.work_logs?.[start] || "作業", "work-label");
-    header.replaceChildren(chevron(), label);
-    if (activity) header.append(element("span", activity, "work-label work-current shimmer"));
-    else if (activity === "") label.classList.add("shimmer");
-    if (timing?.elapsed) header.append(element("time", timing.elapsed));
-    if (timing?.startedAt != null) {
-      const time = element("time", clock(timing.startedAt));
+    // Each part stays in place while it is shown, so its animation runs on.
+    const part = (visible, selector, tag, className) => visible ? header.querySelector(selector) || element(tag, null, className) : null;
+    const label = part(true, ".work-label:not(.work-current)", "span", "work-label");
+    const current = part(activity, ".work-current", "span", "work-label work-current shimmer");
+    const elapsed = part(timing?.elapsed, "time:not([data-started])", "time");
+    const time = part(timing?.startedAt != null, "time[data-started]", "time");
+    setText(label, turn.work_logs?.[start] || "作業");
+    label.classList.toggle("shimmer", activity === "");
+    if (current) setText(current, activity);
+    if (elapsed) setText(elapsed, timing.elapsed);
+    if (time) {
       time.dataset.started = String(timing.startedAt);
-      header.append(time);
+      setText(time, clock(timing.startedAt));
     }
+    arrange(header, [header.querySelector(".chevron") || chevron(), label, current, elapsed, time].filter(Boolean));
   }
   group.classList.toggle("is-running", activity !== null);
   for (const step of group.querySelectorAll(".work-step .work-label")) {
@@ -208,20 +247,20 @@ function messageActions(text) {
   status.setAttribute("role", "status");
   const copy = iconButton("copy", "コピー", async () => {
     let copied = false;
-    try { copied = await copyText(text); } catch { /* Reported below. */ }
+    try { copied = await copyText(text()); } catch { /* Reported below. */ }
     status.textContent = copied ? "コピーしました" : "コピーできませんでした";
     copy.replaceChildren(icon(copied ? "check" : "circle-alert"));
     setTimeout(() => copy.replaceChildren(icon("copy")), 1500);
   });
   const quote = iconButton("quote", "引用", () => {
     closeActions();
-    insertPrompt(quoted(text));
+    insertPrompt(quoted(text()));
     focusPromptEnd($("prompt"));
   });
   const spawn = iconButton("message-square-plus", "新しいスレッド", () => {
     closeActions();
     const { thread, model, effort, permissionMode } = state.detail;
-    openLaunch({ source: { thread, model, effort, permissionMode }, spawnQuote: quoted(text) });
+    openLaunch({ source: { thread, model, effort, permissionMode }, spawnQuote: quoted(text()) });
   });
   actions.append(copy, quote, spawn, status);
   return actions;

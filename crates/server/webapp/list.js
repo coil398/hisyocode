@@ -398,8 +398,8 @@ function threadRow(existing, thread, entering) {
 
 function trailingStatus(link, thread) {
   const name = threadStatusName(thread);
-  const kind = thread.status === "running" ? "elapsed" : thread.status === "completed" ? "ago" : "state";
-  const text = kind === "elapsed" ? thread.elapsed || name : kind === "ago" ? thread.completedAgo : name;
+  const kind = thread.sleeping || thread.status === "completed" ? "ago" : thread.status === "running" ? "elapsed" : "state";
+  const text = kind === "elapsed" ? thread.elapsed || name : kind === "ago" ? thread.sleeping || thread.completedAgo : name;
   let label = link.querySelector(".thread-trailing");
   if (label && (!text || !label.classList.contains(kind))) {
     label.remove();

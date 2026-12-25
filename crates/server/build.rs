@@ -32,6 +32,7 @@ const SCRIPTS: &[(&str, &[&str])] = &[
             "thread-menu",
             "sheet",
             "route",
+            "secure",
             "app",
         ],
     ),

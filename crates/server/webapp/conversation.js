@@ -8,14 +8,22 @@ import { drawTurns } from "./turns.js";
 import { updateComposer } from "./composer.js";
 import { heading, restartRefresh } from "./route.js";
 
+// Long turns arrive in fixed parts, so position in the conversation is the turn and its part.
+const compareTurns = (a, b) => a.index - b.index || (a.part || 0) - (b.part || 0);
+
 export function applyDetail(detail, fresh = true) {
   const previous = state.detail;
   const changed = previous !== detail && (!previous || JSON.stringify(previous) !== JSON.stringify(detail));
-  const first = detail.turns[0]?.index;
+  const first = detail.turns[0];
   if (previous && detail.totalTurns < previous.totalTurns) state.earlier = [];
-  else if (previous && first != null) {
-    const lastEarlier = state.earlier.at(-1)?.index ?? -1;
-    state.earlier.push(...previous.turns.filter(turn => turn.index > lastEarlier && turn.index < first));
+  else if (previous && first) {
+    // Nothing in common means parts in between are missing. Older ones can be loaded again.
+    if (previous.turns.length && compareTurns(previous.turns.at(-1), first) < 0) state.earlier = [];
+    else {
+      const lastEarlier = state.earlier.at(-1);
+      state.earlier.push(...previous.turns.filter(turn =>
+        (!lastEarlier || compareTurns(turn, lastEarlier) > 0) && compareTurns(turn, first) < 0));
+    }
   }
   state.detail = detail;
   state.target = target(detail.thread);
@@ -79,10 +87,12 @@ export function showActivity(text) {
 function drawProgress(detail) {
   const progress = detail.progress;
   const limits = detail.limits || [];
-  renderValue("phone-progress", [progress, limits], bar => {
+  renderValue("phone-progress", [progress, limits, detail.sleeping], bar => {
     bar.replaceChildren();
     if (progress && isActive(progress.phase)) {
-      if (progress.startedAtMs != null) {
+      // The turn clock keeps running while the agent sleeps, so show only the pause.
+      if (detail.sleeping) bar.append(element("span", detail.sleeping));
+      else if (progress.startedAtMs != null) {
         const elapsed = element("span", clock(progress.startedAtMs));
         elapsed.dataset.started = progress.startedAtMs;
         elapsed.setAttribute("aria-label", "経過時間");
@@ -119,11 +129,11 @@ export function followTranscript() {
 
 async function olderTurns() {
   const control = $("older");
-  const before = (state.earlier[0] || state.detail.turns[0]).index;
+  const { index: before, part: beforePart } = state.earlier[0] || state.detail.turns[0];
   const route = state.route;
   control.disabled = true;
   try {
-    const page = await rpc("phone.detail", { ...state.target, before, web: true });
+    const page = await rpc("phone.detail", { ...state.target, before, beforePart, web: true });
     if (route !== state.route) return;
     const scroll = $("transcript");
     const priorHeight = scroll.scrollHeight;

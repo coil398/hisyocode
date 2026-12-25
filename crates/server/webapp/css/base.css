@@ -171,7 +171,8 @@ main > :is(#pair, #thread-list, #project-board, #conversation) { position: absol
   font-size: var(--text-xs);
   --state-dot: var(--info);
 }
-.connection[data-kind=lost] { --state-dot: var(--warn); color: var(--fg-primary); }
+.connection[data-kind=lost] { --state-dot: var(--warn); height: var(--touch-target); color: var(--fg-primary); }
+.connection > button { color: var(--fg-primary); }
 .connection[data-kind=restored] { --state-dot: var(--success); }
 body:has(#startup-progress:not([hidden])) #connection { display: none; }
 
