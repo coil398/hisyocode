@@ -216,7 +216,10 @@ fn checking_providers_again_keeps_the_known_status(cx: &mut gpui::TestAppContext
     cx.run_until_parked();
     view.read_with(cx, |root, _| {
         assert_eq!(root.settings.provider_status_loading, 0);
-        assert_eq!(known(root).as_deref(), Some("1.2.3"));
+        // Windows の wsl.exe は、無い場所を「未導入」と答える。ほかの OS では確認できず、前の値が残る。
+        if !cfg!(windows) {
+            assert_eq!(known(root).as_deref(), Some("1.2.3"));
+        }
     });
 }
 

@@ -587,8 +587,9 @@ fn phone_workspace_files_terminal_and_commit() {
     let terminal = rpc("phone.terminal", with(serde_json::json!({ "cols": 60, "rows": 24, "input": "echo shell-$((6*7))\r" }))).body.unwrap();
     assert_eq!(terminal["running"], true);
     let mut text = terminal["text"].as_str().unwrap_or_default().to_owned();
-    for _ in 0..50 {
-        if text.contains("shell-42") { break; }
+    // PowerShell can take many seconds to start on a busy runner.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !text.contains("shell-42") && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
         text = rpc("phone.terminal", place.clone()).body.unwrap()["text"].as_str().unwrap_or_default().to_owned();
     }

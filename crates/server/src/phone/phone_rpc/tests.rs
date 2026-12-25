@@ -132,6 +132,14 @@ fn call(
     )
 }
 
+/// Prompts are sent on another thread, so their events can arrive after the call that sent them returns.
+fn wait_for_event(
+    events: &std::sync::mpsc::Receiver<hisyocode_core::agent::AgentEvent>,
+    found: impl Fn(&hisyocode_core::agent::AgentEvent) -> bool,
+) {
+    while !found(&events.recv_timeout(std::time::Duration::from_secs(20)).expect("the expected event never arrived")) {}
+}
+
 fn live_fake(
     capabilities: hisyocode_core::agent::Capabilities,
 ) -> (Supervisor, ThreadId) {
@@ -800,11 +808,11 @@ fn phone_detail_and_queue_now_offer_both_actions_for_steer_and_mid_turn_provider
             assert!(Instant::now() < deadline, "fake thread did not return to idle");
             std::thread::yield_now();
         }
-        assert!(events.try_iter().any(|event| matches!(event,
-            AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })));
+        wait_for_event(&events, |event| matches!(event,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
         phone.tick(&mut backend.backend);
-        assert!(events.try_iter().any(|event| matches!(event,
-            AgentEvent::Item { text, .. } if text == "中断後の項目")));
+        wait_for_event(&events, |event| matches!(event,
+            AgentEvent::Item { text, .. } if text == "中断後の項目"));
         assert_eq!(phone.queue.front().unwrap().id, first["id"]);
     }
 }
@@ -885,11 +893,11 @@ fn phone_send_interrupt_queues_first_and_interrupt_on_idle_sends_directly() {
         assert!(Instant::now() < deadline, "fake thread did not return to idle");
         std::thread::yield_now();
     }
-    assert!(events.try_iter().any(|event| matches!(event,
-        AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })));
+    wait_for_event(&events, |event| matches!(event,
+        AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
     phone.tick(&mut backend.backend);
-    assert!(events.try_iter().any(|event| matches!(event,
-        AgentEvent::Item { text, .. } if text == "中断して送信")));
+    wait_for_event(&events, |event| matches!(event,
+        AgentEvent::Item { text, .. } if text == "中断して送信"));
     assert_eq!(phone.queue.front().unwrap().id, first["id"]);
 
     let mut idle = session();
@@ -968,8 +976,8 @@ fn phone_queue_now_can_interrupt_a_waiting_approval_but_default_still_rejects() 
         assert!(Instant::now() < deadline, "fake thread did not return to idle");
         std::thread::yield_now();
     }
-    assert!(events.try_iter().any(|event| matches!(event,
-        AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })));
+    wait_for_event(&events, |event| matches!(event,
+        AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
     phone.tick(&mut backend.backend);
     assert!(phone.queue.is_empty());
 }
