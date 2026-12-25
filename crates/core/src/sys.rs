@@ -1749,94 +1749,58 @@ pub fn pid_alive(pid: u32) -> bool {
 #[cfg(test)]
 #[test]
 fn crate_processes_use_the_shared_constructor() {
-    // Inline test modules and tests follow the same indentation as their closing brace.
-    fn production_only(source: &str) -> String {
-        let mut skip = None;
-        let mut test_attribute = false;
-        let mut result = String::new();
-        for line in source.lines() {
-            let trimmed = line.trim_start();
-            let indent = line.len() - trimmed.len();
-            if let Some(block) = skip {
-                if indent == block && trimmed.starts_with('}') {
-                    skip = None;
-                }
-                continue;
-            }
-            if trimmed == "#[test]" || trimmed == "#[cfg(test)]"
-                || (trimmed.starts_with("#[cfg(all(") && trimmed.contains("test"))
-            {
-                test_attribute = true;
-                continue;
-            }
-            if test_attribute {
-                if trimmed.starts_with("#[") || trimmed.starts_with("//") || trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed.ends_with('{') {
-                    skip = Some(indent);
-                }
-                test_attribute = false;
-                continue;
-            }
-            result.extend(line.chars().filter(|ch| !ch.is_whitespace()));
-        }
-        result
-    }
-
-    fn scan(dir: &Path, constructor: &Path, violations: &mut Vec<String>) {
-        let needle = ["Command", "::", "new("].concat();
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                scan(&path, constructor, violations);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let source = std::fs::read_to_string(&path).unwrap();
-                let compact = production_only(&source);
-                let ordinary = compact.matches(&needle).count();
-                let allowed = usize::from(path == constructor && compact.contains(&format!("letmutc={needle}prog);")));
-                if ordinary != allowed {
-                    violations.push(format!("{}: use sys::cmd", path.display()));
-                }
-                let lower = compact.to_ascii_lowercase();
-                for launcher in [
-                    "wt.exe",
-                    "powershell",
-                    "x-terminal-emulator",
-                    "gnome-terminal",
-                    "Start-Process",
-                    "launch_terminal",
-                    r#""xfce4-terminal""#,
-                    r#""konsole""#,
-                    r#""alacritty""#,
-                    r#""xterm""#,
-                    r#"tellapplication\"terminal\""#,
-                ] {
-                    if lower.contains(&launcher.to_ascii_lowercase()) {
-                        violations.push(format!("{}: {launcher}", path.display()));
-                    }
-                }
-                // The program and its arguments may be set in separate statements.
-                if lower.contains(r#""start""#)
-                    && (lower.contains(r#""cmd""#) || lower.contains(r#""cmd.exe""#)
-                        || lower.contains(r#""/c","start""#))
-                {
-                    violations.push(format!("{}: cmd /c start", path.display()));
-                }
-            }
-        }
-    }
-
+    let needle = ["Command", "::", "new("].concat();
+    let constructor = format!("letmutc={needle}prog;");
     let core = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let constructor = core.join("src/sys.rs");
+    let mut constructors = 0;
     let mut violations = Vec::new();
     for entry in std::fs::read_dir(core.parent().unwrap()).unwrap() {
         let src = entry.unwrap().path().join("src");
-        if src.is_dir() {
-            scan(&src, &constructor, &mut violations);
+        if !src.is_dir() {
+            continue;
+        }
+        for source in crate::test_sources::production(&src) {
+            let path = source.path.display();
+            let compact: String = source.text.chars().filter(|ch| !ch.is_whitespace()).collect();
+            // `sys::cmd` stays in `sys`, whichever of its files holds it.
+            let shared = if source.path.starts_with(core.join("src/sys")) || source.path == core.join("src/sys.rs") {
+                compact.matches(&constructor).count()
+            } else {
+                0
+            };
+            constructors += shared;
+            if compact.matches(&needle).count() != shared {
+                violations.push(format!("{path}: use sys::cmd"));
+            }
+            let lower = compact.to_ascii_lowercase();
+            for launcher in [
+                "wt.exe",
+                "powershell",
+                "x-terminal-emulator",
+                "gnome-terminal",
+                "start-process",
+                "launch_terminal",
+                r#""xfce4-terminal""#,
+                r#""konsole""#,
+                r#""alacritty""#,
+                r#""xterm""#,
+                r#"tellapplication\"terminal\""#,
+            ] {
+                if lower.contains(launcher) {
+                    violations.push(format!("{path}: {launcher}"));
+                }
+            }
+            // The program and its arguments may be set in separate statements.
+            if lower.contains(r#""start""#)
+                && (lower.contains(r#""cmd""#) || lower.contains(r#""cmd.exe""#)
+                    || lower.contains(r#""/c","start""#))
+            {
+                violations.push(format!("{path}: cmd /c start"));
+            }
         }
     }
     assert!(violations.is_empty(), "unsupported process launch: {}", violations.join(", "));
+    assert_eq!(constructors, 1, "sys::cmd is the only place that creates a process");
 }
 
 #[cfg(all(test, target_os = "linux"))]

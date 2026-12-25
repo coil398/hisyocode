@@ -1302,17 +1302,13 @@ mod tests {
     #[test]
     fn no_colored_side_bars_or_gradients_on_screens() {
         // 状態は小さな点か文字で示す。左端の色帯・グラデーションは使わない（利用者の指示）。
-        for (name, src) in [
-            ("root.rs", include_str!("root.rs")),
-            ("session_list.rs", include_str!("session_list.rs")),
-            ("palette.rs", include_str!("palette.rs")),
-            ("projects.rs", include_str!("projects.rs")),
-            ("composer.rs", include_str!("composer.rs")),
-            ("settings.rs", include_str!("settings.rs")),
-            ("live.rs", include_str!("live.rs")),
-        ] {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for source in crate::test_sources::production(&src) {
+            // 表の列を分ける細い罫線だけは、面と同じ無彩色の線なので残す。
+            let compact: String = source.text.split_whitespace().collect::<String>()
+                .replace(".border_l_1().border_color(rgb(theme.line))", "");
             for banned in [".border_l(", ".border_l_1(", ".border_l_2(", ".border_l_4(", "linear_gradient", ".shadow_"] {
-                assert!(!src.contains(banned), "{name} uses {banned}");
+                assert!(!compact.contains(banned), "{} uses {banned}", source.path.display());
             }
         }
     }

@@ -1,6 +1,9 @@
 #[cfg(test)]
 #[path = "../../test_home.rs"]
 mod test_home;
+#[cfg(test)]
+#[path = "../../test_sources.rs"]
+mod test_sources;
 
 #[cfg(test)]
 #[path = "../../../third_party/gpui/src/platform/windows/ime_composition.rs"]
