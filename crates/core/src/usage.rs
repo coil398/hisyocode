@@ -368,15 +368,6 @@ pub fn context_window_max(model: &str) -> Option<u64> {
     None
 }
 
-pub fn claude_auto_compact_threshold(
-    cwd: Option<&Path>,
-    model: &str,
-    max_tokens: Option<u64>,
-) -> Option<u64> {
-    let window = claude_auto_compact_window(cwd, model)?;
-    claude_threshold(window, max_tokens)
-}
-
 pub fn claude_auto_compact_window(cwd: Option<&Path>, model: &str) -> Option<u64> {
     ClaudeCompactSettings::load(cwd).window(model)
 }
@@ -693,14 +684,8 @@ pub fn kind_for_duration(minutes: Option<u32>) -> &'static str {
     }
 }
 
-pub fn pace_of(used_percent: f64, elapsed_share: f64) -> &'static str {
-    let gap = used_percent - elapsed_share.clamp(0.0, 1.0) * 100.0;
-    if gap > 5.0 { "ahead" }
-    else if gap < -5.0 { "under" }
-    else { "on" }
-}
-
-pub fn price_usage(
+#[cfg(test)]
+pub(crate) fn price_usage(
     document: Option<&Rates>,
     model: &str,
     usage: &TokenUsage,
@@ -870,7 +855,6 @@ mod tests {
         assert_eq!(kind_for_duration(Some(300)), "session");
         assert_eq!(kind_for_duration(Some(10_080)), "weekly");
         assert_eq!(kind_for_duration(Some(43_200)), "monthly");
-        assert_eq!(pace_of(80.0, 0.5), "ahead");
         let window = RateWindow { label: "5h".into(), used_percent: 40.4, window_minutes: Some(300), resets_at_ms: None };
         assert_eq!(window_summary(&window, 0), "5 時間 40.4% 使用");
         let weekly = RateWindow { label: "Weekly".into(), used_percent: 6.0, window_minutes: Some(10_080), resets_at_ms: Some(5 * 86_400_000 + 14 * 3_600_000) };

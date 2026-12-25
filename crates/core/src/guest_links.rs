@@ -229,22 +229,6 @@ fn find_link<'a>(
         .ok_or(AccessError::Unauthorized)
 }
 
-pub fn authenticate(
-    home: &Path,
-    token: &str,
-    clock: impl FnOnce() -> u64,
-) -> Result<GuestLink, AccessError> {
-    if !has_secret(token, LINK_PREFIX) {
-        return Err(AccessError::Unauthorized);
-    }
-    locked_access(home, |store| {
-        let now_ms = clock();
-        let link = find_link(store, token, now_ms)?;
-        let changed = seen(link, now_ms);
-        Ok((link.clone(), changed))
-    })
-}
-
 // Protected routes recognize guest credential formats without consulting the store.
 pub fn is_guest_credential(token: &str) -> bool {
     has_secret(token, LINK_PREFIX) | has_secret(token, COOKIE_PREFIX)
@@ -512,7 +496,6 @@ mod tests {
             assert!(matches!(lease.try_lock(), Err(fs::TryLockError::WouldBlock)));
             link.expires_at_ms
         };
-        assert!(authenticate(home, &token, expired).is_err());
         assert!(open_browser(home, &token, None, expired).is_err());
         assert!(browser_view(home, &cookie, &session, expired).is_err());
         assert!(submit_reply(home, &cookie, &session, "", "Expired", expired).is_err());
@@ -533,7 +516,7 @@ mod tests {
             102
         });
         assert_eq!(error, Err(AccessError::StorageError));
-        assert_eq!(authenticate(home, &token, || 103), Err(AccessError::StorageError));
+        assert_eq!(open_browser(home, &token, None, || 103), Err(AccessError::StorageError));
         assert_eq!(browser_view(home, &cookie, &session, || 103), Err(AccessError::StorageError));
         fs::remove_dir(&store).unwrap();
         fs::rename(&backup, &store).unwrap();
@@ -604,16 +587,15 @@ mod tests {
             32
         );
         assert!(!link.allow_replies);
-        let first = authenticate(home.path(), &token, || 110).unwrap();
-        assert_eq!(first.id, link.id);
-        assert_eq!(first.last_seen_ms, Some(110));
-        assert!(authenticate(home.path(), &token, || link.expires_at_ms).is_err());
+        assert!(open_browser(home.path(), &token, None, || link.expires_at_ms).is_err());
         let (cookie, session, _) = open_browser(home.path(), &token, None, || 120).unwrap();
         assert_eq!(
             URL_SAFE_NO_PAD.decode(cookie.strip_prefix(COOKIE_PREFIX).unwrap()).unwrap().len(),
             32
         );
-        assert_eq!(authenticate(home.path(), &cookie, || 121), Err(AccessError::Unauthorized));
+        let opened = &list(home.path()).unwrap()[0];
+        assert_eq!((&opened.id, opened.last_seen_ms), (&link.id, Some(120)));
+        assert_eq!(open_browser(home.path(), &cookie, None, || 121), Err(AccessError::Unauthorized));
         assert!(browser_view(home.path(), &token, &session, || 121).is_err());
         let saved = fs::read_to_string(home.path().join(".hisyocode").join(FILE)).unwrap();
         assert!(!saved.contains(&token) && !saved.contains(&cookie));
@@ -621,7 +603,6 @@ mod tests {
         revoke(home.path(), &link.id, 130).unwrap();
         revoke(home.path(), &link.id, 140).unwrap();
         assert_eq!(list(home.path()).unwrap()[0].revoked_at_ms, Some(130));
-        assert!(authenticate(home.path(), &token, || 130).is_err());
         assert!(browser_view(home.path(), &cookie, &session, || 130).is_err());
         assert!(open_browser(home.path(), &token, None, || 130).is_err());
     }

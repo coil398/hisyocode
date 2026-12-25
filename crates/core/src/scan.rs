@@ -1030,11 +1030,6 @@ impl ScanSnapshot {
         self.scanned.retain(|root, _| roots.contains(root));
         let selected = roots.iter().filter(|root| root.is_provider() && changed.contains(&root.path));
         let provider_scan = selected.clone().next().is_some();
-        if provider_scan {
-            if let Ok(mut warnings) = WARNINGS.lock() {
-                warnings.clear();
-            }
-        }
         for root in selected {
             self.scanned.insert(root.clone(), collect_root(root, now, &mut budget, None));
         }
@@ -1578,36 +1573,6 @@ fn merge_detail(s: &Agent) -> Option<Agent> {
 
 pub fn last_list() -> Vec<Agent> {
     cache().lock().map(|c| c.last.clone()).unwrap_or_default()
-}
-
-// 走査で見つけた健全性の警告(DB/WAL の異常肥大など)。UI がバナーで出す。
-static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-pub fn warnings() -> Vec<String> {
-    WARNINGS.lock().map(|w| w.clone()).unwrap_or_default()
-}
-
-fn warn_push(msg: String) {
-    if let Ok(mut g) = WARNINGS.lock() {
-        if !g.contains(&msg) {
-            g.push(msg);
-        }
-    }
-}
-
-// WAL が異常に育っている=チェックポイントが滞っている可能性。
-fn wal_note(db: &Path) {
-    let Ok(m) = fs::metadata(wal_path(db)) else {
-        return;
-    };
-    const WAL_WARN: u64 = 512 * 1024 * 1024;
-    if m.len() > WAL_WARN {
-        warn_push(format!(
-            "{}: WAL が {:.1}GB あります。DB 側のチェックポイントが滞っている可能性があります",
-            db.display(),
-            m.len() as f64 / 1_073_741_824.0
-        ));
-    }
 }
 
 fn slim_agent(s: &Agent) -> Agent {
@@ -2791,7 +2756,6 @@ fn scan_database_candidates(
         }
         let key = c.path.to_string_lossy().into_owned();
         seen.insert(key.clone());
-        wal_note(&c.path);
         // WAL モードでは書き込みは -wal に行き本体の mtime は checkpoint まで動かない
         let wal_mtime = fs::metadata(wal_path(&c.path))
             .and_then(|m| m.modified())
@@ -3657,7 +3621,6 @@ fn scan_devin(root: PathBuf, now: u128, seen: &mut HashSet<String>) -> Vec<Agent
     let Ok(meta) = fs::metadata(&db) else {
         return vec![];
     };
-    wal_note(&db);
     // sessions.db は message_nodes に全文が入って数GBになりうるが、
     // 読むのは sessions テーブルとインデックス済みの直近メッセージだけなのでサイズは見ない
     // WAL モードでは書き込みは -wal に行き本体は checkpoint まで変わらない。
@@ -9785,16 +9748,11 @@ mod tests {
             .set_modified(UNIX_EPOCH + Duration::from_millis(old_at + 5_000))
             .unwrap();
 
-        // An invalid fixture DB exercises scan_devin's pre-open WAL check. The sparse WAL
-        // crosses the warning threshold without allocating that amount of disk space.
+        // An unreadable DB must not hide the sessions of other providers.
         let devin_dir = home.join(".local/share/devin/cli");
         fs::create_dir_all(&devin_dir).unwrap();
         let db = devin_dir.join("sessions.db");
         fs::write(&db, b"fixture database").unwrap();
-        fs::File::create(wal_path(&db))
-            .unwrap()
-            .set_len(512 * 1024 * 1024 + 1)
-            .unwrap();
 
         let roots = [
             ScanRoot {
@@ -9809,8 +9767,6 @@ mod tests {
             },
         ];
         let changed = roots.iter().map(|root| root.path.clone()).collect();
-        // Hold the same lock as the public collection path through the warning assertion,
-        // so another test cannot clear the shared warning state in between.
         let _scan = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
         let agents = ScanSnapshot::default().collect_locked(
             &roots,
@@ -9831,10 +9787,6 @@ mod tests {
         assert!(now_ms().saturating_sub(old.last_beat_at as u128) > 86_400_000);
         assert!(newer.last_beat_at > old.last_beat_at);
         assert!(agents.windows(2).any(|w| w[0].last_beat_at > w[1].last_beat_at));
-        assert!(
-            warnings().iter().any(|warning| warning.contains("WAL")),
-            "oversized fixture WAL did not produce a scan warning"
-        );
         for w in agents.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             assert!(

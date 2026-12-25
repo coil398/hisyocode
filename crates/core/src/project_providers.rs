@@ -45,13 +45,6 @@ impl ProjectProviders {
             .or_default()
             .insert(provider.to_string(), on);
     }
-
-    pub fn enabled<'a>(&self, project: &str, ids: &'a [String]) -> Vec<&'a str> {
-        ids.iter()
-            .filter(|id| self.is_enabled(project, id))
-            .map(|id| id.as_str())
-            .collect()
-    }
 }
 
 fn path(base: &Path) -> PathBuf {
@@ -76,8 +69,6 @@ mod tests {
         assert!(!loaded.is_enabled("docs", "claude"));
         assert!(loaded.is_enabled("docs", "codex"));
         assert!(loaded.is_enabled("other", "claude"));
-        let ids = vec!["claude".into(), "codex".into(), "agy".into()];
-        assert_eq!(loaded.enabled("docs", &ids), vec!["codex", "agy"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

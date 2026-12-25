@@ -8,15 +8,6 @@ use crate::project_git::{git, project_output};
 use crate::terminal::ProjectDirectory;
 use std::process::Output;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PrView {
-    pub number: u64,
-    pub title: String,
-    pub base: String,
-    pub head: String,
-    pub url: String,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckState { Passed, Pending, Failed, Skipped }
 
@@ -48,15 +39,6 @@ fn review_label(value: &str) -> Option<&'static str> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewThread { pub id: String, pub path: String, pub line: Option<u64>, pub comments: Vec<(String, String)> }
-
-impl PrView {
-    pub fn confirm_merge_text(&self) -> String {
-        format!(
-            "PR #{}「{}」を {} へマージする？",
-            self.number, self.title, self.base
-        )
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewAction {
@@ -107,11 +89,6 @@ impl MergeMethod {
 pub struct CreateOptions {
     pub base: Option<String>,
     pub draft: bool,
-}
-
-pub fn create(cwd: &Path, title: &str, body: &str) -> Result<String, String> {
-    let project = crate::terminal::ProjectDirectory::new(cwd, Default::default())?;
-    create_in(&project, title, body, &CreateOptions::default())
 }
 
 pub fn create_in(
@@ -200,58 +177,6 @@ pub fn draft_context(
     Ok(DraftContext { branch, base: base.to_owned(), log, diff, template, conversation: String::new() })
 }
 
-pub fn view(cwd: &Path) -> Result<PrView, String> {
-    if !cwd.is_dir() {
-        return Err("フォルダがありません".into());
-    }
-    let out = run(
-        cwd,
-        &[
-            "pr",
-            "view",
-            "--json",
-            "number,title,baseRefName,headRefName,url",
-        ],
-    )?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "PR がありません".into() } else { err });
-    }
-    parse_view(&String::from_utf8_lossy(&out.stdout))
-}
-
-pub fn parse_view(raw: &str) -> Result<PrView, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めません".to_string())?;
-    let number = value
-        .get("number")
-        .and_then(|item| item.as_u64())
-        .ok_or_else(|| "PR の情報が読めません".to_string())?;
-    Ok(PrView {
-        number,
-        title: value
-            .get("title")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_string(),
-        base: value
-            .get("baseRefName")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_string(),
-        head: value
-            .get("headRefName")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_string(),
-        url: value
-            .get("url")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_string(),
-    })
-}
-
 pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, String> {
     review_inner(cwd, None, action, body)
 }
@@ -329,12 +254,6 @@ fn pr_commits(raw: &str) -> Result<Vec<(String, String)>, String> {
     }).collect())
 }
 
-/// 確認済みのときだけ呼ぶ。`--auto` は付けない。
-/// `strip_ai` のスカッシュでは、コミットメッセージから AI の共著者行を外した本文で確定する。
-pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
-    merge_in(&crate::terminal::ProjectDirectory::new(cwd, Default::default())?, method, expected_head, strip_ai)
-}
-
 pub fn merge_in(project: &crate::terminal::ProjectDirectory, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
     merge_inner(project, None, method, expected_head, strip_ai, None)
 }
@@ -345,14 +264,6 @@ pub fn merge_number(cwd: &Path, number: u64, method: MergeMethod, expected_head:
 
 pub fn merge_number_in(project: &ProjectDirectory, number: u64, method: MergeMethod, expected_head: &str, strip_ai: bool, repo: Option<&str>) -> Result<String, String> {
     merge_inner(project, Some(number), method, expected_head, strip_ai, repo)
-}
-
-pub fn enable_auto_merge_in(project: &crate::terminal::ProjectDirectory, number: u64, method: MergeMethod) -> Result<String, String> {
-    change_auto_merge_in(project, number, Some(method), None)
-}
-
-pub fn disable_auto_merge_in(project: &crate::terminal::ProjectDirectory, number: u64) -> Result<String, String> {
-    change_auto_merge_in(project, number, None, None)
 }
 
 pub(crate) fn change_auto_merge_in(
@@ -1014,10 +925,6 @@ pub fn merge_stack_in(
         }
         result
     })
-}
-
-pub fn list_stack(cwd: &Path) -> Result<Vec<Vec<StackPr>>, String> {
-    list_stack_in(&crate::terminal::ProjectDirectory::new(cwd, Default::default())?)
 }
 
 pub fn list_stack_in(project: &crate::terminal::ProjectDirectory) -> Result<Vec<Vec<StackPr>>, String> {
@@ -1720,13 +1627,10 @@ printf '{"number":%s,"title":"PR","url":"","state":"%s","headRefOid":"%s","headR
     }
 
     #[test]
-    fn empty_title_or_missing_dir_is_refused() {
+    fn empty_title_is_refused() {
         let dir = tmp();
-        assert_eq!(create(&dir, "", "body").unwrap_err(), "タイトルを入力してください");
-        assert_eq!(
-            create(Path::new("/tmp/example-missing-hisyocode-pr"), "t", "").unwrap_err(),
-            "フォルダがありません"
-        );
+        let project = crate::terminal::ProjectDirectory::new(&dir, Default::default()).unwrap();
+        assert_eq!(create_in(&project, "", "body", &CreateOptions::default()).unwrap_err(), "タイトルを入力してください");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1737,25 +1641,7 @@ printf '{"number":%s,"title":"PR","url":"","state":"%s","headRefOid":"%s","headR
             review(missing, ReviewAction::Approve, "").unwrap_err(),
             "フォルダがありません"
         );
-        assert_eq!(
-            merge(missing, MergeMethod::Merge, "sha", false).unwrap_err(),
-            "フォルダがありません"
-        );
         assert_eq!(ReviewAction::parse("不明").unwrap_err(), "レビュー操作がありません");
-    }
-
-    #[test]
-    fn view_text_names_the_base_branch() {
-        let view = parse_view(
-            r#"{"number":12,"title":"fix typo","baseRefName":"main","headRefName":"feat/x","url":"https://example.invalid/pr/12"}"#,
-        )
-        .unwrap();
-        assert_eq!(view.number, 12);
-        assert_eq!(view.base, "main");
-        let text = view.confirm_merge_text();
-        assert!(text.contains("main"), "{text}");
-        assert!(text.contains("#12"), "{text}");
-        assert!(text.contains("マージする"));
     }
 
     #[test]
@@ -1776,13 +1662,13 @@ printf '{"number":%s,"title":"PR","url":"","state":"%s","headRefOid":"%s","headR
         if let Some(cwd) = std::env::var_os(CHILD) {
             let project = crate::terminal::ProjectDirectory::new(Path::new(&cwd), Default::default()).unwrap();
             for method in [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase] {
-                assert_eq!(enable_auto_merge_in(&project, 42, method).unwrap(), format!("enabled {}", method.flag()));
+                assert_eq!(change_auto_merge_in(&project, 42, Some(method), None).unwrap(), format!("enabled {}", method.flag()));
             }
-            assert_eq!(disable_auto_merge_in(&project, 42).unwrap(), "自動マージを解除しました");
+            assert_eq!(change_auto_merge_in(&project, 42, None, None).unwrap(), "自動マージを解除しました");
             assert_eq!(change_auto_merge_in(&project, 42, Some(MergeMethod::Merge), Some("github.com/o/r")).unwrap(), "enabled --merge");
             assert_eq!(change_auto_merge_in(&project, 42, None, Some("github.com/o/r")).unwrap(), "自動マージを解除しました");
-            assert_eq!(enable_auto_merge_in(&project, 43, MergeMethod::Merge).unwrap_err(), "permission denied");
-            assert_eq!(disable_auto_merge_in(&project, 43).unwrap_err(), "自動マージを解除できませんでした");
+            assert_eq!(change_auto_merge_in(&project, 43, Some(MergeMethod::Merge), None).unwrap_err(), "permission denied");
+            assert_eq!(change_auto_merge_in(&project, 43, None, None).unwrap_err(), "自動マージを解除できませんでした");
             return;
         }
         let dir = tmp();
@@ -1836,7 +1722,6 @@ esac
         assert!(text.contains("#12 base change → main"));
         assert!(text.contains("#15 mid → feat/a"));
         assert!(text.contains("#3 other → main"));
-        assert_eq!(list_stack(Path::new("/tmp/example-missing-hisyocode-pr-stack")).unwrap_err(), "フォルダがありません");
     }
 
     #[test]

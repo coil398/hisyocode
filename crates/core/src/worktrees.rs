@@ -630,18 +630,6 @@ pub fn select_worktrees_to_archive(candidates: &[WorktreeCandidate], prefs: Work
     }).collect()
 }
 
-pub fn prune_worktrees(home: &Path, candidates: &[WorktreeCandidate], prefs: WorktreeCleanupPrefs, now_ms: u64) -> Vec<Result<ArchivedWorktree, String>> {
-    let base = home.join(".hisyocode");
-    select_worktrees_to_archive(candidates, prefs, now_ms, &base).into_iter().filter_map(|candidate| {
-        let path = normalized_path(&candidate.worktree_path);
-        let shared: std::collections::BTreeSet<_> = candidates.iter().filter(|other| {
-                other.thread_id != candidate.thread_id
-                    && managed_worktree_root(&base, &other.worktree_path, &other.location).as_ref() == Some(&path)
-            }).map(|other| other.thread_id.clone()).collect();
-        archive_worktree_for_threads_if(home, &candidate.thread_id, &path, &candidate.location, now_ms, shared.into_iter().collect(), || true).transpose()
-    }).collect()
-}
-
 pub fn archived_worktree_diff_path(home: &Path, thread_id: &str) -> PathBuf {
     archive_dir(home).join(format!("{}.diff", archive_key(thread_id)))
 }

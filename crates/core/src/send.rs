@@ -329,13 +329,6 @@ pub fn list() -> Vec<Pending> {
     load_outbox()
 }
 
-pub fn cancel(id: &str) -> Result<Vec<Pending>, String> {
-    let _g = outbox_lock();
-    let items: Vec<Pending> = load_outbox().into_iter().filter(|p| p.id != id).collect();
-    save_outbox(&items)?;
-    Ok(items)
-}
-
 pub fn flush() {
     let _g = outbox_lock();
     let items = load_outbox();
@@ -897,27 +890,6 @@ mod tests {
         let rs = results();
         let r = rs.iter().find(|r| r.id == id).expect("entry");
         assert_eq!(r.state, "err", "waiter を外したら墓標化されるべき");
-    }
-
-    // enqueue → cancel でキューから消えること(実ファイル経由)
-    #[test]
-    fn enqueue_then_cancel_removes_pending() {
-        let req = SendReq {
-            runtime: "codex".into(),
-            session_id: format!("qa-cancel-{}", std::process::id()),
-            cwd: "/tmp".into(),
-            mode: "queue".into(),
-            client_id: format!("msg-qa-{}", std::process::id()),
-            ..Default::default()
-        };
-        enqueue(&req, "cancel probe").unwrap();
-        let hit = list()
-            .into_iter()
-            .find(|p| p.session_id == req.session_id)
-            .expect("queued");
-        assert_eq!(hit.client_id, req.client_id);
-        let left = cancel(&hit.id).unwrap();
-        assert!(!left.iter().any(|p| p.id == hit.id), "cancel で残った");
     }
 
     // record() は複数スレッドから同時に来る。書き込みが消えないこと

@@ -100,11 +100,12 @@ mod tests {
             )
             .unwrap();
         let original = crate::extra::get();
-        crate::extra::save(crate::extra::Features {
+        let user_home = crate::sys::home_dir();
+        let features = crate::extra::Features {
             secretary: false,
             ..original.clone()
-        })
-        .unwrap();
+        };
+        crate::extra::save_in(&user_home, features).unwrap();
 
         // 秘書ホームの CLI と同じ形で受付箱に書く。
         let enqueue = |ops: &[serde_json::Value]| {
@@ -119,7 +120,7 @@ mod tests {
         assert!(supervisor.pending_requests(&thread).is_empty());
         assert!(home.join("inbox.jsonl").is_file());
 
-        crate::extra::save(original).unwrap();
+        crate::extra::save_in(&user_home, original).unwrap();
         secretary_queue_tick(&supervisor);
         let deadline = Instant::now() + Duration::from_secs(3);
         while !matches!(
@@ -156,7 +157,7 @@ mod tests {
         assert!(approved);
         let fleet = std::fs::read_to_string(home.join("state/fleet.json")).unwrap();
         assert!(fleet.contains(&thread.0));
-        let log = crate::dlog::tail(100);
+        let log = crate::dlog::tail_where(100, |_| true);
         assert!(log
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

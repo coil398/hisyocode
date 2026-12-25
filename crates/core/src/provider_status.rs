@@ -1,7 +1,7 @@
 //! プロバイダーの状態は公式 CLI の出力だけで判定する。
 
 use crate::account_profiles::ProfilePaths;
-use crate::agent::location::{self, HostOs, Location};
+use crate::agent::location::{self, Location};
 use crate::provider_login::{self, AccountAction, AccountCommand, ProviderLogin};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -93,18 +93,6 @@ const PROVIDERS: &[ProviderProbe] = &[
 
 pub fn providers() -> impl Iterator<Item = (&'static str, ProviderLogin)> {
     PROVIDERS.iter().map(|item| (item.name, item.kind))
-}
-
-pub fn probe_all() -> Vec<ProviderStatus> {
-    let locations = location::list_location_choices(HostOs::current());
-    locations
-        .iter()
-        .flat_map(|location| {
-            PROVIDERS
-                .iter()
-                .map(move |provider| probe_provider(provider, location))
-        })
-        .collect()
 }
 
 pub fn probe(kind: ProviderLogin, location: &Location) -> ProviderStatus {

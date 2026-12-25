@@ -8,16 +8,8 @@ pub fn sent() -> String {
     "送信しました".into()
 }
 
-pub fn approval_needed() -> String {
-    "要対応".into()
-}
-
 pub fn error(text: &str) -> String {
     format!("エラー: {text}")
-}
-
-pub fn limit_reached() -> String {
-    "上限に達しました".into()
 }
 
 pub fn resumed() -> String {
@@ -102,9 +94,7 @@ mod tests {
     fn phrases_are_short_and_japanese() {
         assert!(thread_selected("議事").contains("議事"));
         assert_eq!(sent(), "送信しました");
-        assert_eq!(approval_needed(), "要対応");
         assert_eq!(error("ない"), "エラー: ない");
-        assert_eq!(limit_reached(), "上限に達しました");
         assert_eq!(resumed(), "再開しました");
     }
 }

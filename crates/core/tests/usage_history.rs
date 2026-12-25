@@ -6,11 +6,18 @@ use hisyocode_core::session::TokenUsage;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{quote_usage, PriceSource, Rates};
 use hisyocode_core::usage_history::{
-    day_label, from_events, inherited_prefix, limit_display, merge_limit, AgyCache, LimitCache, ModelSummary,
-    Project, ThreadUsage, UsageReport, UsageThread,
+    collect_reports, day_label, from_events, inherited_prefix, limit_display, AgyCache, LimitCache, Project,
+    ThreadUsage, UsageReport, UsageThread,
 };
 
 const NOW: u64 = 1_795_953_600_000;
+
+fn week_report<'a>(
+    threads: impl IntoIterator<Item = UsageThread<'a>>, now: u64, utc_offset: i32, prefs: &ModelPrefs, rates: Option<&Rates>,
+) -> UsageReport {
+    let [week, _] = collect_reports(threads, now, |_| Some(utc_offset), prefs, rates).1.unwrap();
+    week
+}
 
 #[test]
 fn limit_cache_loads_rows_without_an_account_as_default() {
@@ -88,11 +95,11 @@ fn antigravity_parent_and_subagent_count_by_thread_day_and_model() {
         limits: None,
     };
     let usage = read(&mut cache);
-    let report = UsageReport::collect(
-        [source(&key, "agy", &project, &usage)], 2, NOW, |_| Some(0), &prefs, Some(&table),
-    ).unwrap();
-    assert_eq!(report.days[0].providers["agy"].tokens.input, 1200);
-    assert_eq!(report.days[1].providers["agy"].tokens.input, 12700);
+    let (summary, reports, _) =
+        collect_reports([source(&key, "agy", &project, &usage)], NOW, |_| Some(0), &prefs, Some(&table));
+    let [report, _] = reports.unwrap();
+    assert_eq!(report.days[5].providers["agy"].tokens.input, 1200);
+    assert_eq!(report.days[6].providers["agy"].tokens.input, 12700);
     assert_eq!(report.models.len(), 3);
     assert_eq!(report.models[&("agy".into(), "gemini-fixture".into())].cached(), 3480);
     assert_eq!(report.models[&("agy".into(), "agy-unpriced".into())].cost, None);
@@ -100,9 +107,6 @@ fn antigravity_parent_and_subagent_count_by_thread_day_and_model() {
     assert_eq!(report.threads[&key].1.tokens.output, 93);
     assert_cost(report.total.cost, 0.2408);
 
-    let totals = usage.totals("agy", None, &prefs, Some(&table));
-    let summary = ModelSummary::collect([source(&key, "agy", &project, &usage)], &prefs, Some(&table));
-    assert_eq!(totals.tokens, report.total.tokens);
     assert_eq!(summary.total.tokens, report.total.tokens);
     assert_eq!(summary.total.cost, report.total.cost);
     assert_eq!(read(&mut cache).records.len(), 4);
@@ -110,7 +114,7 @@ fn antigravity_parent_and_subagent_count_by_thread_day_and_model() {
     use std::io::Write;
     let mut child = std::fs::OpenOptions::new().append(true).open(path(CHILD)).unwrap();
     writeln!(child, r#"3,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T00:06:00Z","model":"gemini-fixture","output_tokens":8}}"#).unwrap();
-    assert_eq!(read(&mut cache).totals("agy", None, &prefs, Some(&table)).tokens.output, 101);
+    assert_eq!(read(&mut cache).breakdown("agy", None, &prefs, Some(&table)).total.tokens.output, 101);
 }
 
 fn load_fixture(name: &str) -> (ThreadMeta, Vec<ThreadEvent>) {
@@ -180,7 +184,7 @@ fn aggregates_replayed_usage_by_day_provider_model_and_workspace() {
     };
     let table = rates();
     let prefs = ModelPrefs::default();
-    let week = UsageReport::collect(threads(), 7, NOW, |_| Some(0), &prefs, Some(&table)).unwrap();
+    let [week, month] = collect_reports(threads(), NOW, |_| Some(0), &prefs, Some(&table)).1.unwrap();
     assert_eq!(week.days.len(), 7);
     assert_eq!(day_label(week.days[0].index), "11/23");
     assert_eq!(day_label(week.days[6].index), "11/29");
@@ -214,7 +218,6 @@ fn aggregates_replayed_usage_by_day_provider_model_and_workspace() {
     assert_eq!(week.providers["opencode"].cost, None);
     assert!(!week.providers["opencode"].estimated);
 
-    let month = UsageReport::collect(threads(), 30, NOW, |_| Some(0), &prefs, Some(&table)).unwrap();
     assert_eq!(month.days.len(), 30);
     assert_eq!(month.days[18].providers["codex"].tokens.input, 700_000);
     assert_eq!(month.providers["codex"].tokens.input, 1_100_000);
@@ -229,7 +232,7 @@ fn marks_estimates_and_keeps_reported_cost_when_the_remainder_is_unpriced() {
     let project = project("workspace:1", "Northwind");
     let mut prefs = ModelPrefs::default();
     let thread = || source(&key, "claude", &project, &usage);
-    let reported = UsageReport::collect([thread()], 7, NOW, |_| Some(0), &prefs, None).unwrap();
+    let reported = week_report([thread()], NOW, 0, &prefs, None);
     assert_cost(reported.total.cost, 2.1);
     assert!(!reported.total.estimated);
     assert!(reported.total.unpriced);
@@ -244,7 +247,7 @@ fn marks_estimates_and_keeps_reported_cost_when_the_remainder_is_unpriced() {
         },
     );
     let table = rates();
-    let custom = UsageReport::collect([thread()], 7, NOW, |_| Some(0), &prefs, Some(&table)).unwrap();
+    let custom = week_report([thread()], NOW, 0, &prefs, Some(&table));
     assert_cost(custom.total.cost, 0.957);
     assert!(custom.total.estimated);
     assert!(!custom.total.unpriced);
@@ -273,9 +276,10 @@ fn marks_estimates_and_keeps_reported_cost_when_the_remainder_is_unpriced() {
 fn uses_latest_limits_and_calculates_reset_with_an_injected_clock() {
     let (meta, events) = load_fixture("h-usage-codex");
     let (_, usage) = from_events(&meta.thread_id, Some(&meta), &events, 0);
-    let mut state = UsageState::Unknown;
-    merge_limit(&mut state, usage.limits.as_ref().unwrap());
-    merge_limit(&mut state, &UsageState::Unknown);
+    let mut cache = LimitCache::default();
+    assert!(cache.merge(None, &Location::Native, "codex", None, usage.limits.as_ref().unwrap()));
+    assert!(!cache.merge(None, &Location::Native, "codex", None, &UsageState::Unknown));
+    let state = cache.local[0].state.clone();
     let UsageState::Known { snapshot, at_ms } = &state else {
         panic!("missing limits")
     };
@@ -305,9 +309,8 @@ fn uses_latest_limits_and_calculates_reset_with_an_injected_clock() {
         snapshot: snapshot.clone(),
         at_ms: at_ms - 1,
     };
-    let latest = state.clone();
-    merge_limit(&mut state, &older);
-    assert_eq!(state, latest);
+    assert!(!cache.merge(None, &Location::Native, "codex", None, &older));
+    assert_eq!(cache.local[0].state, state);
 
     let (meta, events) = load_fixture("h-usage-claude");
     let (_, usage) = from_events(&meta.thread_id, Some(&meta), &events, 0);
@@ -342,15 +345,7 @@ fn leaves_inherited_usage_out_of_the_fork_and_replays_a_revert() {
     let (_, reverted) = from_events("fork", Some(&meta), &fork, 0);
     let key = ThreadKey("fork".into());
     let project = project("workspace:1", "Northwind");
-    let report = UsageReport::collect(
-        [source(&key, "codex", &project, &reverted)],
-        7,
-        NOW,
-        |_| Some(0),
-        &ModelPrefs::default(),
-        None,
-    )
-    .unwrap();
+    let report = week_report([source(&key, "codex", &project, &reverted)], NOW, 0, &ModelPrefs::default(), None);
     assert_eq!(report.total.tokens.input, 100_000);
     assert!(!report
         .models
@@ -368,15 +363,8 @@ fn conflicting_request_counts_keep_the_turn_total_and_use_reported_cost() {
     let (session, usage) = from_events(&meta.thread_id, Some(&meta), &events, 0);
     let key = ThreadKey(meta.thread_id.clone());
     let project = project("workspace:1", "Northwind");
-    let report = UsageReport::collect(
-        [source(&key, "claude", &project, &usage)],
-        7,
-        NOW,
-        |_| Some(0),
-        &ModelPrefs::default(),
-        Some(&rates()),
-    )
-    .unwrap();
+    let report =
+        week_report([source(&key, "claude", &project, &usage)], NOW, 0, &ModelPrefs::default(), Some(&rates()));
     assert_eq!(report.total.tokens, session.usage);
     assert_cost(report.total.cost, 2.223);
     assert!(report.total.estimated);
@@ -398,27 +386,18 @@ fn aggregates_and_labels_days_at_local_midnight() {
     let (_, usage) = from_events(&meta.thread_id, Some(&meta), &events, 0);
     let key = ThreadKey(meta.thread_id.clone());
     let project = project("workspace:1", "Northwind");
-    let collect = |now| {
-        UsageReport::collect(
-            [source(&key, "codex", &project, &usage)],
-            2,
-            now,
-            |_| Some(9 * 3_600),
-            &ModelPrefs::default(),
-            None,
-        )
-        .unwrap()
-    };
+    let collect =
+        |now| week_report([source(&key, "codex", &project, &usage)], now, 9 * 3_600, &ModelPrefs::default(), None);
 
     let before = collect(midnight_jst - 1);
-    assert_eq!(day_label(before.days[1].index), "11/28");
-    assert_eq!(before.days[1].total.tokens.input, 100_000);
+    assert_eq!(day_label(before.days[6].index), "11/28");
+    assert_eq!(before.days[6].total.tokens.input, 100_000);
     assert_eq!(before.total.tokens.input, 800_000);
 
     let after = collect(midnight_jst);
-    assert_eq!(day_label(after.days[0].index), "11/28");
-    assert_eq!(day_label(after.days[1].index), "11/29");
-    assert_eq!(after.days[0].total.tokens.input, 100_000);
-    assert_eq!(after.days[1].total.tokens.input, 300_000);
-    assert_eq!(after.total.tokens.input, 400_000);
+    assert_eq!(day_label(after.days[5].index), "11/28");
+    assert_eq!(day_label(after.days[6].index), "11/29");
+    assert_eq!(after.days[5].total.tokens.input, 100_000);
+    assert_eq!(after.days[6].total.tokens.input, 300_000);
+    assert_eq!(after.total.tokens.input, 1_100_000);
 }

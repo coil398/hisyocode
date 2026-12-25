@@ -288,7 +288,7 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
         .unwrap();
     assert!(rows.iter().find(|row| row.id == "active").unwrap().waiting);
     assert_eq!(
-        sidebar_rows(&rows)
+        sidebar_rows_slice(&rows.iter().collect::<Vec<_>>())
             .0
             .iter()
             .map(|row| row.id.as_str())

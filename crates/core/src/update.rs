@@ -95,14 +95,6 @@ fn short_sha(sha: &str) -> String {
     sha.chars().take(7).collect()
 }
 
-pub fn repo_path() -> Option<PathBuf> {
-    find_repo()
-}
-
-pub fn repo_dir() -> Option<PathBuf> {
-    find_repo()
-}
-
 fn find_repo() -> Option<PathBuf> {
     find_repo_from(std::env::current_exe().ok().as_deref(), &crate::sys::home_dir())
 }

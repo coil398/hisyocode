@@ -106,17 +106,6 @@ pub struct Installed {
     edits: Vec<Edit>,
 }
 
-impl Installed {
-    pub fn applies_to(&self, project: Option<&Path>) -> bool {
-        match &self.scope {
-            Scope::Global => true,
-            Scope::Project(path) => project.is_some_and(|project| {
-                crate::checkpoint::strip_verbatim(project.to_owned()) == *path
-            }),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Source,
@@ -1099,8 +1088,8 @@ mod tests {
         let entries = store.list().unwrap();
         assert_eq!(entries.len(), 1);
         let item = &entries[0];
-        assert!(item.enabled && item.applies_to(Some(&fs::canonicalize(project.path()).unwrap())));
-        assert!(!item.applies_to(Some(other.path())));
+        assert!(item.enabled);
+        assert_eq!(item.scope, Scope::Project(crate::checkpoint::strip_verbatim(fs::canonicalize(project.path()).unwrap())));
         assert!(!home.path().join(".claude").exists());
         assert!(!other.path().join(".claude").exists());
         assert!(!project.path().join("should-not-run").exists());

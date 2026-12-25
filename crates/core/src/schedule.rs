@@ -302,7 +302,8 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -
     }
 }
 
-pub fn save(home: &Path, project: &Path, list: &JobList) -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn save(home: &Path, project: &Path, list: &JobList) -> Result<(), String> {
     let _lease = lock_for_update(home, project, LOCK_WAIT)?;
     save_locked(project, list)
 }
@@ -677,11 +678,6 @@ pub fn add(home: &Path, project: &Path, action_id: &str, every_mins: u32, now_ms
     Ok(job)
 }
 
-/// 試験や手動実行のため、次回時刻を直接書く。
-pub fn set_next(home: &Path, project: &Path, id: &str, next_ms: u64) -> Result<Job, String> {
-    update_job(home, project, id, |job| job.next_ms = next_ms)
-}
-
 pub fn set_paused(home: &Path, project: &Path, id: &str, paused: bool, now_ms: u64) -> Result<Job, String> {
     let _lease = lock_for_update(home, project, LOCK_WAIT)?;
     let mut list: JobList = read_json(&path(project))?;
@@ -714,6 +710,7 @@ pub fn set_paused(home: &Path, project: &Path, id: &str, paused: bool, now_ms: u
     Ok(result)
 }
 
+#[cfg(test)]
 fn update_job(home: &Path, project: &Path, id: &str, update: impl FnOnce(&mut Job)) -> Result<Job, String> {
     let _lease = lock_for_update(home, project, LOCK_WAIT)?;
     let mut list: JobList = read_json(&path(project))?;
@@ -773,17 +770,6 @@ pub fn evaluate_due(job: &Job, now_ms: u64, grace_ms: u64) -> Option<Due> {
     } else {
         Due::Run
     })
-}
-
-pub fn due(list: &JobList, now_ms: u64) -> Vec<&Job> {
-    list.jobs
-        .iter()
-        .filter(|job| evaluate_due(job, now_ms, GRACE_MS).is_some())
-        .collect()
-}
-
-pub fn advance(home: &Path, project: &Path, id: &str, now_ms: u64) -> Result<Job, String> {
-    update_job(home, project, id, |job| advance_job(job, now_ms))
 }
 
 fn calendar_offset(spec: &ScheduleSpec, now_ms: u64) -> Option<i32> {
@@ -933,11 +919,11 @@ mod tests {
         let dir = temp.path().to_path_buf();
         let job = add(&dir, &dir, "a1", 10, 1_000).unwrap();
         assert_eq!(job.next_ms, 1_000 + 10 * 60_000);
-        assert!(due(&load(&dir, &dir), 1_000).is_empty());
-        set_next(&dir, &dir, &job.id, 50).unwrap();
-        assert_eq!(due(&load(&dir, &dir), 50).len(), 1);
-        let advanced = advance(&dir, &dir, &job.id, 50).unwrap();
-        assert!(advanced.next_ms > 50);
+        assert_eq!(evaluate_due(&job, 1_000, GRACE_MS), None);
+        let job = update_job(&dir, &dir, &job.id, |job| job.next_ms = 50).unwrap();
+        assert!(evaluate_due(&job, 50, GRACE_MS).is_some());
+        assert!(advance_due(&dir, &dir, &job, 50, true).unwrap().is_some());
+        assert!(load(&dir, &dir).jobs[0].next_ms > 50);
         remove(&dir, &dir, &job.id).unwrap();
         assert!(load(&dir, &dir).jobs.is_empty());
         let _ = fs::remove_dir_all(&dir);

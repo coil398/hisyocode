@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use transport::{Connection, Error, Frame, Rpc};
 use view::SlashOutput;
 
-pub use view::{filter_rows, sidebar_rows, sidebar_rows_slice, source_counts, Detail, DetailDisplay, Prompt, SessionRow};
+pub use view::{filter_rows, sidebar_rows_slice, source_counts, Detail, DetailDisplay, Prompt, SessionRow};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -211,12 +211,6 @@ pub struct Client<T = DetailDisplay> {
     updates: Receiver<Update<T>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-}
-
-impl Client {
-    pub fn start(config: Config) -> Self {
-        Self::start_with_detail(config, std::convert::identity)
-    }
 }
 
 impl<T: Send + 'static> Client<T> {

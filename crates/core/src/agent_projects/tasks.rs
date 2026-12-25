@@ -263,17 +263,6 @@ pub fn set_coordinator(home: &Path, project: &UuidString, thread: ThreadKey) -> 
     })
 }
 
-pub fn for_thread(home: &Path, thread: &ThreadKey) -> Result<Option<Task>, String> {
-    let Some(project) = super::project_of(home, thread)? else {
-        return Ok(None);
-    };
-    Ok(load(home, &project)?.tasks.into_iter().find(|task| {
-        task.thread.as_ref().is_some_and(|id| {
-            ThreadKey::for_runtime(task.launch.provider.as_str(), id.as_str()) == *thread
-        })
-    }))
-}
-
 pub fn propose(home: &Path, project: &UuidString, request: TaskRequest) -> Result<Task, String> {
     edit(home, project, |board| {
         let task = request.into_task();
@@ -603,7 +592,6 @@ mod tests {
         let member = &super::super::members(home).unwrap()[&key];
         assert_eq!(member.project.as_ref(), Some(&id));
         assert!(!member.coordinator);
-        assert_eq!(for_thread(home, &key).unwrap(), Some(task.clone()));
         assert_eq!(sup.list()[0].parent, None);
         let meta = crate::threads::MetaStore::load(home).unwrap();
         assert_eq!(meta.threads[&key].title.as_deref(), Some("仕事の題名"));
@@ -612,10 +600,6 @@ mod tests {
         let canceled = propose(home, &id, request(home, false)).unwrap();
         cancel(home, &id, &canceled.id).unwrap();
         assert_eq!(load(home, &id).unwrap().tasks.len(), 1);
-
-        let other = project(home);
-        super::super::set_project(home, &key, Some(other)).unwrap();
-        assert_eq!(for_thread(home, &key).unwrap(), None);
     }
 
     fn git(repo: &Path, args: &[&str]) -> String {

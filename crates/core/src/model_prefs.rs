@@ -71,14 +71,6 @@ impl ModelPrefs {
     ) -> bool {
         self.is_scoped_hidden(&target(&model.id), model.resolved_id.as_deref())
     }
-
-    pub fn visible<'a>(&self, models: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-        models
-            .into_iter()
-            .filter(|name| !name.is_empty() && !self.is_hidden(name))
-            .map(|name| name.to_string())
-            .collect()
-    }
 }
 
 pub fn path(home: &Path) -> PathBuf {
@@ -274,12 +266,13 @@ mod tests {
     }
 
     #[test]
-    fn hide_filters_visible_list() {
+    fn hide_and_show_change_visibility() {
         let home = temp();
         hide(&home, "hidden-model").unwrap();
         show(&home, "kept").unwrap();
         let prefs = load_from(&home);
-        assert_eq!(prefs.visible(["kept", "hidden-model", ""]), vec!["kept"]);
+        assert!(prefs.is_hidden("hidden-model"));
+        assert!(!prefs.is_hidden("kept"));
         let _ = fs::remove_dir_all(&home);
     }
 }

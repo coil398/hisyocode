@@ -2,7 +2,6 @@
 //! モデル呼び出しは差し込まない。
 
 const COMMIT_MAX: usize = 72;
-const BODY_MAX: usize = 500;
 const BRANCH_MAX: usize = 40;
 const DEFAULT_PREFIX: &str = "hisyocode/";
 const PREFIX_FILE: &str = "branch-prefix.txt";
@@ -53,11 +52,6 @@ pub fn is_provisional_branch(home: &std::path::Path, branch: &str, task: &str) -
 /// 空白を圧縮し、先頭 72 字をコミットの件名にする。
 pub fn commit_message(input: &str) -> Option<String> {
     excerpt(input, COMMIT_MAX)
-}
-
-/// 空白を圧縮し、先頭 500 字を PR 説明の候補にする。
-pub fn pr_body(input: &str) -> Option<String> {
-    excerpt(input, BODY_MAX)
 }
 
 /// PR の件名と本文を書かせる指示。1 行目が件名、空行のあとが本文。
@@ -305,10 +299,6 @@ mod tests {
         assert!(commit_message(" \n ").is_none());
         let long = "a".repeat(80);
         assert_eq!(commit_message(&long).unwrap().chars().count(), 72);
-        assert_eq!(
-            pr_body("see this change"),
-            Some("see this change".into())
-        );
         assert_eq!(
             branch_name("Fix typo in the recap!"),
             Some("fix-typo-in-the-recap".into())

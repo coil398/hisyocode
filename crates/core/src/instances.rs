@@ -105,13 +105,6 @@ impl InstanceStore {
         self.items.retain(|row| row.id != id);
         self.items.len() < before
     }
-
-    pub fn for_provider(&self, provider: &str) -> Vec<&ProviderInstance> {
-        self.items
-            .iter()
-            .filter(|row| row.provider == provider)
-            .collect()
-    }
 }
 
 #[cfg(test)]
@@ -154,14 +147,14 @@ mod tests {
                 extra_env: Vec::new(),
             })
             .unwrap();
-        assert_eq!(store.for_provider("codex").len(), 1);
+        assert_eq!(store.items.len(), 2);
         store.save(&tmp.0).unwrap();
         let loaded = InstanceStore::load(&tmp.0).unwrap();
         assert_eq!(loaded.items.len(), 2);
         let mut loaded = loaded;
         assert!(loaded.remove("codex-work"));
         assert!(!loaded.remove("missing"));
-        assert!(loaded.for_provider("codex").is_empty());
+        assert_eq!(loaded.items.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["claude-a"]);
         assert_eq!(InstanceStore::default().items.len(), 0);
     }
 }

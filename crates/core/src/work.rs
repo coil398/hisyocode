@@ -113,10 +113,6 @@ pub fn done(job_id: &str) -> Result<Job, String> {
     Ok(job)
 }
 
-pub fn open_count() -> usize {
-    list().iter().filter(|j| j.status == "open").count()
-}
-
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -133,11 +129,5 @@ mod tests {
         let j = Job::default();
         assert_eq!(j.id, "");
         assert_eq!(j.status, "");
-    }
-
-    #[test]
-    fn open_count_is_finite() {
-        let n = open_count();
-        assert!(n < 10_000);
     }
 }

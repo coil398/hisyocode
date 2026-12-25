@@ -1,5 +1,5 @@
 //! 会話の巻き戻しはプロバイダー依存。未対応なら先に拒否する。
-//! ファイル復元は `checkpoint::restore_files`（worktree スレッドのみ）。
+//! ファイル復元は `checkpoint::restore_previewed_repos`（worktree スレッドのみ）。
 
 use crate::agent::Capabilities;
 

@@ -72,13 +72,6 @@ pub fn upsert(home: &Path, preset: Preset) -> Result<Vec<Preset>, String> {
     Ok(store.presets)
 }
 
-pub fn remove(home: &Path, name: &str) -> Result<Vec<Preset>, String> {
-    let mut store = load(home);
-    store.presets.retain(|row| row.name != name);
-    save(home, &store)?;
-    Ok(store.presets)
-}
-
 pub fn recent_folders(home: &Path) -> Vec<String> {
     load(home).recent_folders
 }
@@ -139,8 +132,6 @@ mod tests {
         touch_folder(&home, "/tmp/b").unwrap();
         touch_folder(&home, "/tmp/a").unwrap();
         assert_eq!(recent_folders(&home), vec!["/tmp/a".to_string(), "/tmp/b".to_string()]);
-        remove(&home, "docs").unwrap();
-        assert!(list(&home).is_empty());
         let _ = fs::remove_dir_all(&home);
     }
 }

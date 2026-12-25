@@ -9,7 +9,6 @@ use crate::events::{ensure_dir, save_atomic};
 pub const MIN_WIDTH: u32 = 160;
 pub const MAX_WIDTH: u32 = 560;
 pub const DEFAULT_WIDTH: u32 = 260;
-pub const NARROW_WIDTH: u32 = 200;
 
 /// 一覧の並び順。手動は並べ替えた位置を先にし、残りを最後の発言順に置く。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -65,10 +64,6 @@ fn path(home: &Path) -> PathBuf {
 
 pub fn clamp_width(width: u32) -> u32 {
     width.clamp(MIN_WIDTH, MAX_WIDTH)
-}
-
-pub fn is_narrow(width: u32, collapsed: bool) -> bool {
-    collapsed || width <= NARROW_WIDTH
 }
 
 pub fn load(home: &Path) -> SidebarLayout {
@@ -137,10 +132,8 @@ mod tests {
     }
 
     #[test]
-    fn clamps_and_detects_narrow() {
+    fn clamps_width() {
         assert_eq!(clamp_width(10), MIN_WIDTH);
-        assert!(is_narrow(NARROW_WIDTH, false));
-        assert!(!is_narrow(DEFAULT_WIDTH, false));
         let home = tmp();
         save(
             &home,

@@ -717,10 +717,6 @@ impl ThreadReads {
         (Self::phone_revision(), keys)
     }
 
-    pub fn mark_from_phone(home: &Path, key: crate::threads::ThreadKey, observed: Option<Marker>) -> Result<(), String> {
-        Self::mark_from_remote(home, key, observed, false)
-    }
-
     pub fn mark_from_remote(home: &Path, key: crate::threads::ThreadKey, observed: Option<Marker>, unread: bool) -> Result<(), String> {
         let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let mut reads = Self::load(home);

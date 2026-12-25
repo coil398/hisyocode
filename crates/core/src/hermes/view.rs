@@ -128,12 +128,6 @@ pub(super) fn has_liveness(wire: &Value) -> bool {
         || wire["inflight"].is_object()
 }
 
-/// Receives the activity-ordered listing, so the newest row stays visible even when idle.
-pub fn sidebar_rows(rows: &[SessionRow]) -> (Vec<&SessionRow>, Vec<&SessionRow>) {
-    let refs: Vec<&SessionRow> = rows.iter().collect();
-    sidebar_rows_slice(&refs)
-}
-
 pub fn sidebar_rows_slice<'a>(
     rows: &[&'a SessionRow],
 ) -> (Vec<&'a SessionRow>, Vec<&'a SessionRow>) {
@@ -1166,7 +1160,7 @@ mod tests {
             read("waiting", json!([]), json!(["approval"])),
             read("queued-only", json!([{"status":"queued"}]), json!([])),
         ];
-        let (visible, collapsed) = sidebar_rows(&rows);
+        let (visible, collapsed) = sidebar_rows_slice(&rows.iter().collect::<Vec<_>>());
         let ids = |rows: Vec<&SessionRow>| {
             rows.into_iter()
                 .map(|row| row.id.clone())

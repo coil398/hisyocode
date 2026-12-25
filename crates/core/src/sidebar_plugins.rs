@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -478,22 +477,6 @@ pub fn host_label(url: &str) -> String {
             host.to_owned()
         }
     }
-}
-
-pub fn probe_url(url: &str) -> Result<u16, String> {
-    let valid = validate_web_url(url)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|_| "接続を確認できません".to_string())?;
-    let resp = match client.head(&valid).send() {
-        Ok(resp) if matches!(resp.status().as_u16(), 405 | 501) => {
-            client.get(&valid).send().map_err(|e| format!("接続できません: {e}"))?
-        }
-        Ok(resp) => resp,
-        Err(_) => client.get(&valid).send().map_err(|e| format!("接続できません: {e}"))?,
-    };
-    Ok(resp.status().as_u16())
 }
 
 #[cfg(test)]

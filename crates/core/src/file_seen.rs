@@ -67,10 +67,6 @@ pub fn unmark(home: &Path, repo: &str, rel: &str) -> Result<Vec<String>, String>
     Ok(listed)
 }
 
-pub fn is_seen(home: &Path, repo: &str, rel: &str) -> bool {
-    list(home, repo).iter().any(|row| row == rel)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,11 +81,10 @@ mod tests {
         mark(&home, "/tmp/repo", "src/a.rs").unwrap();
         mark(&home, "/tmp/repo", "src/a.rs").unwrap();
         mark(&home, "/tmp/other", "src/a.rs").unwrap();
-        assert!(is_seen(&home, "/tmp/repo", "src/a.rs"));
         assert_eq!(list(&home, "/tmp/repo"), vec!["src/a.rs".to_string()]);
         unmark(&home, "/tmp/repo", "src/a.rs").unwrap();
-        assert!(!is_seen(&home, "/tmp/repo", "src/a.rs"));
-        assert!(is_seen(&home, "/tmp/other", "src/a.rs"));
+        assert!(list(&home, "/tmp/repo").is_empty());
+        assert_eq!(list(&home, "/tmp/other"), vec!["src/a.rs".to_string()]);
         let _ = fs::remove_dir_all(&home);
     }
 }

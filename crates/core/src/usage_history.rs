@@ -96,12 +96,6 @@ pub struct ThreadUsage {
     pub limits: Option<UsageState>,
 }
 
-impl ThreadUsage {
-    pub fn next_record_after(&self, at_ms: Timestamp) -> Option<Timestamp> {
-        self.records.iter().map(|record| record.at_ms).filter(|&at| at > at_ms).min()
-    }
-}
-
 #[derive(Debug, Default, PartialEq)]
 pub struct ThreadBreakdown {
     pub models: BTreeMap<Option<String>, Totals>,
@@ -162,16 +156,6 @@ impl ThreadUsage {
             tokens.add(&record.usage);
         }
         tokens
-    }
-
-    pub fn totals(
-        &self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Rates>,
-    ) -> Totals {
-        let mut totals = Totals::default();
-        for record in &self.records {
-            totals.add(&record.usage, record.quote(provider, tier, prefs, rates));
-        }
-        totals
     }
 }
 
@@ -673,21 +657,6 @@ pub struct ModelSummary {
 }
 
 impl ModelSummary {
-    pub fn collect<'a>(
-        threads: impl IntoIterator<Item = UsageThread<'a>>,
-        prefs: &ModelPrefs,
-        rates: Option<&Rates>,
-    ) -> Self {
-        let mut summary = Self::default();
-        for thread in threads {
-            for record in &thread.usage.records {
-                let quote = record.quote(thread.provider, thread.tier, prefs, rates);
-                summary.add(record.model.as_deref(), &record.usage, quote);
-            }
-        }
-        summary
-    }
-
     pub fn add(&mut self, model: Option<&str>, tokens: &TokenUsage, quote: Option<UsageQuote>) {
         if *tokens == TokenUsage::default() && quote.is_none_or(|quote| quote.usd == 0.) {
             return;
@@ -720,32 +689,6 @@ pub struct UsageReport {
 }
 
 impl UsageReport {
-    pub fn collect<'a>(
-        threads: impl IntoIterator<Item = UsageThread<'a>>,
-        days: u64,
-        now_ms: Timestamp,
-        utc_offset: impl Fn(Timestamp) -> Option<i32>,
-        prefs: &ModelPrefs,
-        rates: Option<&Rates>,
-    ) -> Result<Self, Timestamp> {
-        let day_at = |at_ms| local_day(at_ms, utc_offset(at_ms)).ok_or(at_ms);
-        let end = day_at(now_ms)? + 1;
-        let mut report = Self::for_days(days, end);
-        for thread in threads {
-            for record in &thread.usage.records {
-                if record.at_ms > now_ms {
-                    continue;
-                }
-                let day = day_at(record.at_ms)?;
-                if let Some(index) = report.day_index(day) {
-                    let quote = record.quote(thread.provider, thread.tier, prefs, rates);
-                    report.add(index, &thread, record, quote);
-                }
-            }
-        }
-        Ok(report)
-    }
-
     fn for_days(days: u64, end: i64) -> Self {
         Self {
             days: (end.saturating_sub_unsigned(days)..end)
@@ -869,15 +812,6 @@ pub fn limit_display(window: &RateWindow, now_ms: Timestamp) -> LimitDisplay {
     }
 }
 
-/// 現在のプロセスと保存済み履歴のうち、新しい観測だけを採用する。
-pub fn merge_limit(current: &mut UsageState, next: &UsageState) {
-    if let UsageState::Known { at_ms, .. } = next {
-        if !matches!(current, UsageState::Known { at_ms: since, .. } if *since > *at_ms) {
-            *current = next.clone();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_history_combined_reports_match_the_separate_collectors() {
+    fn usage_history_combined_reports_cover_both_ranges() {
         let now = 40 * DAY_SECONDS as u64 * 1_000 + 12_000;
         let day = DAY_SECONDS as u64 * 1_000;
         let record = |at_ms, model: Option<&str>, input, reported| UsageRecord {
@@ -948,24 +882,33 @@ mod tests {
             key, provider, project: &project, title: provider, tier: Some("fast"), usage: &usage,
         });
         let prefs = ModelPrefs::default();
-        let rates = serde_json::from_value(json!({"priced": {"input_cost_per_token": 0.125}})).unwrap();
+        let rates = serde_json::from_value(json!({"priced": {
+            "input_cost_per_token": 0.125, "provider_specific_entry": {"fast": 2},
+        }})).unwrap();
         let offset = |at| Some(if at >= now - 28 * day { 0 } else { 3_600 });
         let (summary, reports, next) = collect_reports(threads(), now, offset, &prefs, Some(&rates));
-        let expected = ModelSummary::collect(threads(), &prefs, Some(&rates));
-        assert_eq!(summary.models, expected.models);
-        assert_eq!(summary.total, expected.total);
+        assert_eq!(summary.total.tokens.input, 140);
+        assert_eq!(summary.models["priced"].tokens.input, 134);
+        assert_eq!(summary.models[UNKNOWN_MODEL].tokens.input, 6);
+        assert_eq!(summary.models[UNKNOWN_MODEL].cost, None);
+        assert!((summary.total.cost.unwrap() - 25.7).abs() < 1e-9);
         assert_eq!(next, Some(now + 1));
-        for (report, days) in reports.unwrap().into_iter().zip([7, 30]) {
-            let expected = UsageReport::collect(threads(), days, now, offset, &prefs, Some(&rates)).unwrap();
-            assert_eq!(report, expected);
-            assert_eq!(report.days.last().unwrap().total.cost.map(f64::to_bits),
-                expected.days.last().unwrap().total.cost.map(f64::to_bits));
+        let [week, month] = reports.unwrap();
+        for (report, days, input, cost) in [(&week, 7, 10, 0.6), (&month, 30, 42, 1.2)] {
+            assert_eq!(report.days.len(), days);
+            assert_eq!(report.days.last().unwrap().index, 40);
+            assert_eq!(report.days.last().unwrap().total.tokens.input, 10);
+            assert_eq!(report.total.tokens.input, input);
+            assert_eq!(report.providers["claude"].tokens.input, input / 2);
+            assert!((report.total.cost.unwrap() - cost).abs() < 1e-9);
         }
+        assert_eq!(month.days[0].total.tokens.input, 22);
+        assert_eq!(month.days[22].total.tokens.input, 10);
         let bad_day = now - 31 * day;
         let offset = |at| (at != bad_day).then_some(0);
-        let (summary, reports, next) = collect_reports(threads(), now, offset, &prefs, Some(&rates));
+        let (all, reports, next) = collect_reports(threads(), now, offset, &prefs, Some(&rates));
         assert_eq!(reports.unwrap_err(), bad_day);
-        assert_eq!(summary.total, expected.total);
+        assert_eq!(all.total, summary.total);
         assert_eq!(next, Some(now + 1));
     }
 
@@ -1035,7 +978,7 @@ mod tests {
         let compact = usage.after_prefix(inherited);
         assert!(compact.as_ref() == &full_usage);
         assert_eq!(compact.tokens().input, 8);
-        assert_eq!(compact.totals("claude", None, &ModelPrefs::default(), None).cost, Some(0.25));
+        assert_eq!(compact.breakdown("claude", None, &ModelPrefs::default(), None).total.cost, Some(0.25));
     }
 
     #[test]
@@ -1096,11 +1039,11 @@ mod tests {
         let thread = || UsageThread {
             key: &key, provider: "claude", project: &project, title: "Mixed", tier: Some("fast"), usage: &replayed,
         };
-        let report = UsageReport::collect([thread()], 1, now, |_| Some(0), &prefs, Some(&rates)).unwrap();
-        let summary = ModelSummary::collect([thread()], &prefs, Some(&rates));
+        let (summary, reports, _) = collect_reports([thread()], now, |_| Some(0), &prefs, Some(&rates));
+        let [report, _] = reports.unwrap();
         let breakdown = replayed.breakdown("claude", Some("fast"), &prefs, Some(&rates));
         assert_eq!(report.total.tokens.input, 30);
-        assert_eq!(report.days[0].total, report.total);
+        assert_eq!(report.days[6].total, report.total);
         assert_eq!(report.total, summary.total);
         assert_eq!(report.total, breakdown.total);
         assert_eq!(report.total.cost, Some(6.25));

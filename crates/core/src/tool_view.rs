@@ -456,14 +456,16 @@ pub fn reasoning_preview(text: &str) -> &str {
     line[start..].trim_start()
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandView {
+pub(crate) struct CommandView {
     pub summary: String,
     pub body: String,
     pub live: bool,
 }
 
-pub fn command_view(
+#[cfg(test)]
+pub(crate) fn command_view(
     command: &str,
     exit_code: Option<i32>,
     output: &Option<String>,
@@ -573,10 +575,6 @@ pub fn full_text(command: &str, status: &CommandStatus, output: &Option<String>)
         text.push_str(output);
     }
     text
-}
-
-pub fn item_is_command(item: &TurnItem) -> bool {
-    matches!(item, TurnItem::Command { .. })
 }
 
 #[cfg(test)]

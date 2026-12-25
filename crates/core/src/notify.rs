@@ -2,7 +2,6 @@
 //! `features.notify` がオフなら送らない。試験は sink を差し込む。
 
 use crate::agent::{AgentEvent, ApprovalKind, DeltaStream, ItemKind, RunStatus, ThreadEvent, TurnOutcome};
-use crate::session::TurnStatus;
 use std::sync::Mutex;
 
 static LAST_OS_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -196,15 +195,6 @@ pub fn post(enabled: bool, sink: &mut dyn Sink, kind: Kind, body: &str) {
     sink.post(kind, body);
 }
 
-pub fn kind_from_status(status: &TurnStatus) -> Option<Kind> {
-    match status {
-        TurnStatus::Completed => Some(Kind::Completed),
-        TurnStatus::Failed(_) => Some(Kind::Failed),
-        TurnStatus::WaitingApproval => Some(Kind::Approval),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,20 +207,6 @@ mod tests {
         assert!(sink.posts.is_empty());
         post(true, &mut sink, Kind::Approval, "ls");
         assert_eq!(sink.posts, vec![(Kind::Approval, "ls".into())]);
-    }
-
-    #[test]
-    fn kind_from_status_maps_completion_failure_and_approval() {
-        assert_eq!(kind_from_status(&TurnStatus::Completed), Some(Kind::Completed));
-        assert_eq!(
-            kind_from_status(&TurnStatus::Failed(crate::session::ErrorClass::Unknown)),
-            Some(Kind::Failed)
-        );
-        assert_eq!(
-            kind_from_status(&TurnStatus::WaitingApproval),
-            Some(Kind::Approval)
-        );
-        assert_eq!(kind_from_status(&TurnStatus::Running), None);
     }
 
     #[test]

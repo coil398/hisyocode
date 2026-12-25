@@ -141,15 +141,6 @@ pub struct ThreadRef {
     pub session_id: String,
 }
 
-impl ThreadRef {
-    pub fn from_session(session: &Session) -> Self {
-        Self {
-            agent: agent_label(&session.agent).to_string(),
-            session_id: session.id.0.clone(),
-        }
-    }
-}
-
 /// Labels stored on [`ThreadRef`]. Known kinds use the scan runtime name.
 pub fn agent_label(agent: &AgentKind) -> &str {
     match agent {
@@ -212,7 +203,8 @@ struct Found {
 }
 
 /// Metadata hits and message hits for `query`. `now` is unix milliseconds.
-pub fn search(sessions: &[Session], query: &Query, recent: &Recents, now: u64) -> Results {
+#[cfg(test)]
+fn search(sessions: &[Session], query: &Query, recent: &Recents, now: u64) -> Results {
     search_in(sessions, query, recent, now, None)
 }
 
@@ -1188,8 +1180,6 @@ mod tests {
         };
         assert_eq!(recent.boost(&custom, NOW), 60);
         assert_eq!(agent_label(&AgentKind::OpenCode), "opencode");
-        assert_eq!(ThreadRef::from_session(&session).agent, "codex");
-        assert_eq!(ThreadRef::from_session(&session).session_id, "hot");
     }
 
     #[test]

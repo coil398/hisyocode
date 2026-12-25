@@ -76,10 +76,6 @@ pub fn list(home: &Path, cwd: &Path) -> Vec<DiffComment> {
         .unwrap_or_default()
 }
 
-pub fn add(home: &Path, cwd: &Path, file: &str, line: u32, body: &str) -> Result<DiffComment, String> {
-    add_range(home, cwd, file, line, None, None, None, body)
-}
-
 fn normalize_range(start: u32, end: Option<u32>) -> Result<(u32, Option<u32>), String> {
     let end = end.unwrap_or(start);
     if start == 0 || end == 0 {
@@ -224,13 +220,13 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let cwd = home.path().join("project");
         let other = home.path().join("other");
-        let late = add(home.path(), &cwd, "z.rs", 1, "最後").unwrap();
+        let late = add_range(home.path(), &cwd, "z.rs", 1, None, None, None, "最後").unwrap();
         let excerpt = format!("古い行\n{}", "字".repeat(200));
         let old = add_range(home.path(), &cwd, "a.rs", 15, Some(12), Some(CommentSide::Old), Some(&excerpt), "前").unwrap();
         let early = add_range(home.path(), &cwd, "a.rs", 9, Some(9), Some(CommentSide::New), Some("  \n "), "先").unwrap();
-        let same_line = add(home.path(), &cwd, "a.rs", 12, "単一行").unwrap();
+        let same_line = add_range(home.path(), &cwd, "a.rs", 12, None, None, None, "単一行").unwrap();
         let same_range = add_range(home.path(), &cwd, "a.rs", 12, Some(15), None, Some("1\n2\n3\n4\n5\n6\n7"), "同じ範囲").unwrap();
-        add(home.path(), &other, "b.rs", 2, "別フォルダ").unwrap();
+        add_range(home.path(), &other, "b.rs", 2, None, None, None, "別フォルダ").unwrap();
 
         assert_eq!((old.line, old.end_line), (12, Some(15)));
         assert!((398..=400).contains(&old.excerpt.as_ref().unwrap().len()));
@@ -276,12 +272,12 @@ mod tests {
         let home = temp();
         let cwd = home.join("proj");
         fs::create_dir_all(&cwd).unwrap();
-        let added = add(&home, &cwd, "src/lib.rs", 12, "ここを確認").unwrap();
+        let added = add_range(&home, &cwd, "src/lib.rs", 12, None, None, None, "ここを確認").unwrap();
         assert_eq!(added.id, "c1");
         assert_eq!(list(&home, &cwd).len(), 1);
         remove(&home, &cwd, "c1").unwrap();
         assert!(list(&home, &cwd).is_empty());
-        assert_eq!(add(&home, &cwd, "a.rs", 0, "x").unwrap_err(), "行が不正");
+        assert_eq!(add_range(&home, &cwd, "a.rs", 0, None, None, None, "x").unwrap_err(), "行が不正");
         let _ = fs::remove_dir_all(&home);
     }
 }

@@ -119,11 +119,6 @@ pub struct Stat {
     pub max_mb: u32,
 }
 
-pub fn boot() {
-    kv("boot", &[("v", env!("CARGO_PKG_VERSION"))]);
-    sweep();
-}
-
 pub fn kv(kind: &str, fields: &[(&str, &str)]) {
     let at = now_ms();
     if let Some(writer) = WRITER.get().and_then(Option::as_ref) {
@@ -179,19 +174,6 @@ pub fn ok_err(kind: &str, r: &Result<impl Sized, String>) {
     }
 }
 
-pub fn agents(n: usize, running: usize, waiting: usize, remote: usize, ms: u128) {
-    kv(
-        "scan",
-        &[
-            ("n", &n.to_string()),
-            ("running", &running.to_string()),
-            ("waiting", &waiting.to_string()),
-            ("remote", &remote.to_string()),
-            ("ms", &ms.to_string()),
-        ],
-    );
-}
-
 pub fn stat() -> Stat {
     flush();
     maybe_sweep();
@@ -224,32 +206,6 @@ pub fn stat() -> Stat {
     }
 }
 
-pub fn clear() -> Stat {
-    flush();
-    let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(rd) = fs::read_dir(dir()) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) == Some("jsonl") {
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
-    let _ = fs::write(home().join(".hisyocode/audit.jsonl"), "");
-    drop(_g);
-    stat()
-}
-
-pub fn open() -> Result<(), String> {
-    let d = dir();
-    let _ = fs::create_dir_all(&d);
-    crate::sys::open_path(&d)
-}
-
-pub fn tail(n: usize) -> String {
-    tail_where(n, |_| true)
-}
-
 pub(crate) fn feedback_tail(n: usize) -> String {
     tail_where(n, feedback_log_line)
 }
@@ -262,7 +218,7 @@ fn feedback_log_line(line: &str) -> bool {
     })
 }
 
-fn tail_where(n: usize, include: impl Fn(&str) -> bool) -> String {
+pub(crate) fn tail_where(n: usize, include: impl Fn(&str) -> bool) -> String {
     flush();
     let d = dir();
     let mut files: Vec<PathBuf> = Vec::new();

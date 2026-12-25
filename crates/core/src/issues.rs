@@ -7,16 +7,6 @@ fn gh_bin() -> String {
     std::env::var("HISYOCODE_GH").unwrap_or_else(|_| "gh".into())
 }
 
-pub fn available() -> bool {
-    crate::sys::cmd(gh_bin())
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 pub fn list(cwd: &Path) -> Result<String, String> {
     if !cwd.is_dir() {
         return Err("フォルダがありません".into());

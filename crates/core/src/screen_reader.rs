@@ -54,15 +54,6 @@ impl Speech {
         Some(Self { queue })
     }
 
-    pub fn send(&self, replace_key: Option<String>, text: String) {
-        self.enqueue(Message {
-            replace_key,
-            text,
-            language: "ja",
-            result: None,
-        });
-    }
-
     pub fn speak(&self, text: String, language: &'static str) -> mpsc::Receiver<&'static str> {
         let (sender, receiver) = mpsc::channel();
         self.enqueue(Message {

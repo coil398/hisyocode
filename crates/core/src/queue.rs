@@ -297,11 +297,6 @@ impl QueueStore {
         }
     }
 
-    pub fn take_next(&mut self, thread: &ThreadKey, state: ThreadState) -> Option<QueueItem> {
-        let next = self.next_to_send(thread, state)?;
-        self.remove(&next.id).ok()
-    }
-
     /// 送信失敗の戻し。先頭へ置き、`front` を外し、そのスレッドを held にする。
     pub fn requeue_front(&mut self, mut item: QueueItem) {
         item.front = false;
@@ -326,10 +321,6 @@ impl QueueStore {
         } else {
             self.requeue_front(latest.clone());
         }
-    }
-
-    pub fn on_user_send(&mut self, thread: &ThreadKey) {
-        self.resume(thread);
     }
 
     /// ファイルが無いときは空。壊れているときは上書きしない。
@@ -575,6 +566,11 @@ mod tests {
         });
     }
 
+    fn take_next(store: &mut QueueStore, thread: &ThreadKey, state: ThreadState) -> Option<QueueItem> {
+        let next = store.next_to_send(thread, state)?;
+        store.remove(&next.id).ok()
+    }
+
     #[test]
     fn queue_round_trips_an_image_only_prompt() {
         let key = ThreadKey("image-thread".into());
@@ -583,7 +579,7 @@ mod tests {
         let item = store.enqueue_prompt(key.clone(), "", images.clone(), 1).unwrap();
         store.edit(&item.id, "").unwrap();
         let mut restored: QueueStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
-        let prompt = restored.take_next(&key, ThreadState::Idle).unwrap();
+        let prompt = take_next(&mut restored, &key, ThreadState::Idle).unwrap();
         assert!(prompt.text.is_empty());
         assert_eq!(prompt.images, images);
     }
@@ -778,7 +774,7 @@ mod tests {
         assert_eq!(store.next_to_send(&a, ThreadState::Idle), None);
         assert_eq!(store.next_to_send(&b, ThreadState::Busy), None);
 
-        store.on_user_send(&a);
+        store.resume(&a);
         assert!(!store.threads[&a].held);
         assert!(store.threads[&b].held);
         assert!(store.next_to_send(&a, ThreadState::Idle).is_some());
@@ -822,13 +818,13 @@ mod tests {
         let second = store.enqueue(thread.clone(), "two", 2).unwrap();
         store.send_now(&first.id).unwrap();
 
-        assert!(store.take_next(&thread, ThreadState::Busy).is_some());
+        assert!(take_next(&mut store, &thread, ThreadState::Busy).is_some());
         assert_eq!(ids(&store, &thread), vec![second.id.clone()]);
 
-        let taken = store.take_next(&thread, ThreadState::Idle).unwrap();
+        let taken = take_next(&mut store, &thread, ThreadState::Idle).unwrap();
         assert_eq!(taken.id, second.id);
         assert!(store.list(&thread).is_empty());
-        assert!(store.take_next(&thread, ThreadState::Idle).is_none());
+        assert!(take_next(&mut store, &thread, ThreadState::Idle).is_none());
 
         store.requeue_front(taken.clone());
         let items = store.list(&thread);
@@ -846,7 +842,7 @@ mod tests {
         assert_eq!(store.next_id, 2);
 
         store.resume(&thread);
-        let again = store.take_next(&thread, ThreadState::Idle).unwrap();
+        let again = take_next(&mut store, &thread, ThreadState::Idle).unwrap();
         assert_eq!(again.id, first.id);
         store.requeue_front(again);
         assert_eq!(ids(&store, &thread), vec![first.id, second.id]);

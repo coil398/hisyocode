@@ -259,7 +259,8 @@ impl DeepSeekConfig {
         self.ordered_backends_with_keys(None, |id| !self.backends[id].api_key.trim().is_empty())
     }
 
-    pub fn ordered_backends_for_model(&self, model: &str) -> Vec<&str> {
+    #[cfg(test)]
+    fn ordered_backends_for_model(&self, model: &str) -> Vec<&str> {
         self.ordered_backends_with_keys(Some(model), |id| !self.backends[id].api_key.trim().is_empty())
     }
 
@@ -282,7 +283,8 @@ impl DeepSeekConfig {
         self.backends.get(id)?.price_for(model)
     }
 
-    pub fn routes_through(&self, id: &str) -> bool {
+    #[cfg(test)]
+    fn routes_through(&self, id: &str) -> bool {
         let has_key = self.backends.get(id).is_some_and(|backend| !backend.api_key.trim().is_empty());
         self.routes_through_with_key(id, has_key)
     }
@@ -294,7 +296,8 @@ impl DeepSeekConfig {
             || (has_key && backend.model_prices.values().any(|price| price.effective().is_some()))
     }
 
-    pub fn model_on<'a>(&'a self, id: &str, model: &'a str) -> Option<&'a str> {
+    #[cfg(test)]
+    fn model_on<'a>(&'a self, id: &str, model: &'a str) -> Option<&'a str> {
         self.model_on_with_nexus(id, model, self.routes_through("fireworks-nexus"))
     }
 
@@ -319,7 +322,8 @@ impl DeepSeekConfig {
         })
     }
 
-    pub fn catalog_models(&self) -> Vec<Model> {
+    #[cfg(test)]
+    fn catalog_models(&self) -> Vec<Model> {
         self.catalog_models_with_keys(|id| !self.backends[id].api_key.trim().is_empty())
     }
 
@@ -347,19 +351,6 @@ impl DeepSeekConfig {
                 ..Model::default()
             })
             .collect()
-    }
-
-    pub fn api_key_status(&self, home: &Path, location: &Location) -> ApiKeyStatus {
-        self.key_and_source(home, location)
-            .map_or(ApiKeyStatus::Missing, |(_, source)| source)
-    }
-
-    pub fn resolve_api_key(&self, home: &Path, location: &Location) -> Option<String> {
-        self.key_and_source(home, location).map(|(key, _)| key)
-    }
-
-    fn key_and_source(&self, home: &Path, location: &Location) -> Option<(String, ApiKeyStatus)> {
-        self.backend_key_and_source(&self.active_backend, home, location)
     }
 
     pub fn backend_key_and_source(
@@ -639,13 +630,8 @@ mod tests {
         // テストプロセスの環境変数に依存しない設定で実ファイルを読む。
         backend.api_key_env.clear();
         assert_eq!(
-            cfg.api_key_status(home.path(), &Location::Native),
-            ApiKeyStatus::OpenCodeAuth
-        );
-        assert_eq!(
-            cfg.resolve_api_key(home.path(), &Location::Native)
-                .as_deref(),
-            Some("fake-opencode-key")
+            cfg.backend_key_and_source("opencode-go", home.path(), &Location::Native),
+            Some(("fake-opencode-key".into(), ApiKeyStatus::OpenCodeAuth))
         );
 
         let backend = cfg.backends.get_mut("opencode-go").unwrap();

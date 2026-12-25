@@ -276,10 +276,6 @@ pub fn get_in(home: &std::path::Path) -> Features {
     crate::plugins::load_config(home).features
 }
 
-pub fn save(f: Features) -> Result<Features, String> {
-    save_in(&home(), f)
-}
-
 pub fn save_in(home: &std::path::Path, f: Features) -> Result<Features, String> {
     let mut cfg = crate::plugins::load_config(home);
     cfg.features = f.clone();
