@@ -64,7 +64,7 @@ use session::hisyocode_mcp_server;
 use stream::{emit_user_prompt, finish_turn, location_paths, pump};
 #[cfg(test)]
 use stream::{acp_exit_message, handle_update};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use stream::USAGE_READ_GATE;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);

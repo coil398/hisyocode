@@ -160,7 +160,7 @@ pub(super) mod windows_ime {
         (unsafe { SetWindowSubclass(hwnd, Some(ime_window_proc), 0, 0) } != 0).then_some(hwnd)
     }
 
-    pub(super) fn end(hwnd: HWND, kind: Option<CompositionEndKind>, reason: &str) {
+    pub(in crate::root::text_input) fn end(hwnd: HWND, kind: Option<CompositionEndKind>, reason: &str) {
         IME_DISPATCH.with(|state| {
             let Some(_guard) = ImeDispatchGuard::app_end(state) else { return };
             let mut candidates = 0;

@@ -81,10 +81,14 @@ use approval::{
     answers_response, control_cancel_id, control_response, handle_control_request, question_answers,
 };
 #[cfg(test)]
-use approval::{approval_detail, ask_user_questions, claude_preapproved_hisyocode_tool, summarize_input};
+use approval::{ask_user_questions, claude_preapproved_hisyocode_tool};
+#[cfg(all(test, unix))]
+use approval::{approval_detail, summarize_input};
 use launch::{find_in_path, permission_wire, restore_permission, user_message, user_prompt, version_of};
 #[cfg(test)]
-use launch::{last_effort, launch_spec, start_live};
+use launch::{last_effort, launch_spec};
+#[cfg(all(test, unix))]
+use launch::start_live;
 #[cfg(windows)]
 use launch::version_of_args;
 pub use launch::{cli_args, encode_project_dir, permission_flag, transcript_path};
@@ -97,9 +101,11 @@ use stream::{
     finish_queued_turns, handle_system, interrupt_request, next_control_id, pump, result_message,
     track_session, write_background_tasks, write_json, Mapped,
 };
+#[cfg(all(test, unix))]
+use stream::handle_line;
 #[cfg(test)]
 use stream::{
-    emit_hook_contexts, emit_mapped, handle_assistant, handle_command_lifecycle, handle_line,
+    emit_hook_contexts, emit_mapped, handle_assistant, handle_command_lifecycle,
     handle_result, handle_stream, map_user_tool_result,
 };
 use usage::{

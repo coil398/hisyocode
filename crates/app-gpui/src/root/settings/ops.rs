@@ -310,6 +310,7 @@ mod tests {
             sidebar: None,
             parent: None,
             delegated: false,
+            last_outcome: None,
         }
     }
 

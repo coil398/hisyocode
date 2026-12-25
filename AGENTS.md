@@ -16,7 +16,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin / Antigravity / Sakana Code �
 ## 説明書（必須）
 
 人が読む: `crates/core/secretary-agent/skills/guide/docs/usage.md`  
-秘書が読む: `crates/core/secretary-agent/skills/guide/SKILL.md`（会話には本文の先頭 1200 字しか載らない）
+秘書が読む: `crates/core/secretary-agent/skills/guide/SKILL.md`（要点だけを短く保つ）
 
 | コードの変化 | 説明書 |
 |---|---|
@@ -32,6 +32,8 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin / Antigravity / Sakana Code �
 
 - 画面: GPUI。パッチ版を `third_party/gpui` に置き、変更点は `third_party/gpui/PATCHED.md` に書く。画面のコードは `crates/app-gpui/src/`
 - 中身: `crates/core/src/`（エージェントのスキャン、秘書、設定、OS ごとの処理）。スマホ・ウェブ版の接続先は `crates/server`
+- モジュールは `foo.rs` と `foo/` で分ける。画面の機能は `crates/app-gpui/src/root/<機能>/`、core は役割ごと（`agent`・`git`・`providers`・`secretary`・`settings`・`usage` など）、server は `ws`・`rpc`・`mcp`・`phone`。新しいコードは役割の合うモジュールへ置く
+- スマホ・ウェブ版の画面: `crates/server/webapp/`。`crates/server/build.rs` がファイルをまとめて配る
 - 秘書ランタイム: Pi。ホーム `~/.hisyocode/home`。種は `crates/core/secretary-agent/`
 - 設定: `~/.hisyocode/` と sqlite
 
@@ -49,9 +51,9 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin / Antigravity / Sakana Code �
 
 ## 秘書
 
-スキルは `SKILL.md` が本文。`docs/` は人向け。ON のものだけ会話に載る（1件の本文は先頭 1200 字、全部で 4000 字まで）。使い方スキルは `hisyocode-guide`。`hisyocode help` が説明書を出す。
+スキルは `SKILL.md` が本文。`docs/` は人向け。有効なものを Pi が読む。使い方スキルは `hisyocode-guide`。`hisyocode help` が説明書を出す。
 
-内部調査は `hisyocode inspect`。バグは調べて `hisyocode bug`（画面付き Issue。送り先は `feedback.rs` の `DEFAULT_REPO`）。エージェント操作は `hisyocode fleet|send|permit|whip`。
+内部調査は `hisyocode inspect`。バグは調べて `hisyocode bug`（画面付き Issue。送り先は `crates/core/src/secretary/feedback.rs` の `DEFAULT_REPO`）。エージェント操作は `hisyocode fleet|send|permit|whip`。
 
 ## デザインシステム
 
@@ -63,7 +65,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin / Antigravity / Sakana Code �
 
 ## ネットワーク
 
-他PCは bridge。名前と IP を出す。送る・止める・許可も届く。
+他PCは接続サーバー（`crates/server`）に URL か SSH でつなぐ。操作する側は `crates/app-gpui/src/remote.rs`、中継は `crates/relay`。画面は「設定」→「スマホ・他の PC」。送る・止める・許可も届く。
 
 ## 検証
 

@@ -29,6 +29,7 @@ fn remote_composer_queues_when_requested_and_keeps_immediate_send() {
         account_profile: None, native_session_id: None, status: SessionStatus::Running,
         pending_approvals_count: 0, started_at_ms: 1, location: Location::Native,
         supports_images: false, prompt_title: None, available_commands: None, sidebar: None,
+        last_outcome: None,
     });
     root.select_remote("mac".into(), thread);
     root.composer.send_mode = "queue".into();

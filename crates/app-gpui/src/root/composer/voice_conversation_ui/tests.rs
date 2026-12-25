@@ -143,6 +143,7 @@ fn failed_remote_voice_sends_preserve_the_typed_draft_and_return_to_confirmation
             prompt_title: Some("請求".into()),
             available_commands: None,
             sidebar: None,
+            last_outcome: None,
         });
         root.select_key(&key);
         root.toggle_voice_conversation();
@@ -199,6 +200,7 @@ fn ambiguous_local_and_remote_targets_require_a_choice_and_confirmation() {
         prompt_title: Some("Billing".into()),
         available_commands: None,
         sidebar: None,
+        last_outcome: None,
     });
     root.fill.prefs.voice.conversation_auto_send = true;
     root.toggle_voice_conversation();

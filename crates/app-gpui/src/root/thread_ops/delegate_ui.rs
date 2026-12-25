@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, MouseButton, SharedString, div, prelude::*};
+use gpui::{AnyElement, Context, MouseButton, SharedString, div};
 use hisyocode_core::agent::{
     StartParams,
     delegate::{DelegateError, DelegateRequest, Delegated, RemoteDelegation, WorktreeChoice},

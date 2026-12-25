@@ -293,7 +293,7 @@ fn project_task_row(
     if let Some(thread) = &task.thread {
         let info = live.iter().find(|info| &info.thread_id == thread);
         let status = info.map_or(SessionStatus::Exited { code: None }, display_status);
-        state = Some(state_with_error(status, hisyocode_core::events::last_turn_error(home, thread.as_str()).is_some()));
+        state = Some(state_with_error(status, last_error(home, info, thread.as_str()).is_some()));
         for request in supervisor.pending_requests(thread) {
             if matches!(request.kind, ApprovalKind::UserInput { .. }) {
                 waiting_question = true;

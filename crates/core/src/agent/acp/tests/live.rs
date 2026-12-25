@@ -617,6 +617,7 @@ pub(super) fn mock_live(steer: bool) -> (Box<dyn Live>, Receiver<AgentEvent>) {
 }
 
 /// OpenCode の記録（opencode.db）は HOME の一つしかないので、これを使うテストは直列にする。
+#[cfg(unix)]
 static OPENCODE_DB_TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(unix)]

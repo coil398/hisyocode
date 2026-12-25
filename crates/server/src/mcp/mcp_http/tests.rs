@@ -1060,6 +1060,12 @@ fn every_tool_runs_with_fake_owned_threads_and_enforces_scope() {
     let failed_wait = ok(&read, "thread_wait", json!({"thread_id":failed_id,"after_seq":0,"timeout_ms":2000}));
     assert_eq!(failed_wait["reason"], "turn_end");
     assert_eq!(failed_wait["last_error"], "x");
+    // The history has not been saved yet; the running process already knows.
+    for row in ok(&read, "thread_list", json!({"state":"要対応"}))["threads"].as_array().unwrap().iter()
+        .filter(|row| row["thread_id"] == failed_id).chain([&ok(&read, "thread_read", json!({"thread_id":failed_id}))])
+    {
+        assert_eq!((&row["state"], &row["last_error"]), (&json!("要対応"), &json!("x")));
+    }
     let saved_id = ThreadId(failed_id.into());
     hisyocode_core::event_replay::persist(
         &home,

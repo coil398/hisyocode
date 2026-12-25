@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use super::grid::GridPaintStats;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,

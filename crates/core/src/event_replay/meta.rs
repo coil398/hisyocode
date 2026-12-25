@@ -194,7 +194,9 @@ pub fn touch_meta(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> 
         if hint.cwd.is_some() {
             meta.cwd = hint.cwd.clone();
         }
-        if hint.account_profile.is_some() {
+        // An account switch writes the record itself. Events the old process is still saving carry the
+        // previous account, so only a new process may change it here.
+        if hint.account_profile.is_some() && matches!(event.event, AgentEvent::Started { .. }) {
             meta.account_profile.clone_from(&hint.account_profile);
         }
         if meta.model.is_none() {

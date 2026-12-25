@@ -453,6 +453,54 @@ fn account_switch_stops_the_idle_process_and_keeps_the_new_account() {
 }
 
 #[test]
+fn an_event_saved_after_an_account_switch_keeps_the_new_account() {
+    let home = tempfile::tempdir().unwrap();
+    for target in [None, Some("work".to_owned())] {
+        let event = |seq, event| ThreadEvent { thread_id: ThreadId("h-switched".into()), seq, at_ms: seq, event };
+        let hint = |account: Option<&str>| event_replay::MetaHint {
+            agent: "claude".into(), cwd: Some("/work".into()), account_profile: account.map(str::to_owned), ..Default::default()
+        };
+        let account = || event_replay::load_meta(home.path(), "h-switched").unwrap().account_profile;
+        let started = |seq| event(seq, AgentEvent::Started { native_session_id: "native".into(), model: "opus".into() });
+        event_replay::persist(home.path(), &started(1), Some(&hint(Some("old")))).unwrap();
+        assert_eq!(account().as_deref(), Some("old"));
+
+        let mut meta = event_replay::load_meta(home.path(), "h-switched").unwrap();
+        meta.account_profile.clone_from(&target);
+        event_replay::save_meta(home.path(), &meta).unwrap();
+        event_replay::persist(home.path(), &event(2, AgentEvent::Exited { code: None }), Some(&hint(Some("old")))).unwrap();
+        assert_eq!(account(), target);
+
+        event_replay::persist(home.path(), &started(3), Some(&hint(target.as_deref()))).unwrap();
+        assert_eq!(account(), target);
+    }
+}
+
+#[test]
+fn a_running_coordinator_receives_a_newer_guide_once() {
+    let home = tempfile::tempdir().unwrap();
+    let (fake, sup) = boot(FakeScript::new("native-guide"));
+    sup.subscribe_to_history(home.path().to_owned());
+    let project = agent_projects::create(home.path(), "課題".into(), "".into(), "指示".into(), vec![]).unwrap();
+    let id = sup.start(&provider(), StartParams {
+        project: Some(super::super::super::ProjectLaunch { id: project.id.to_string(), instructions: None, coordinator: true }),
+        initial_prompt: Some("起動時の依頼".into()),
+        ..params()
+    }).unwrap();
+    let key = ThreadKey::for_runtime(provider().as_str(), &id.0);
+    sup.send(&id, "続き").unwrap();
+    assert_eq!(fake.calls().last(), Some(&FakeOp::Send("続き".into())));
+
+    // What an earlier version recorded.
+    agent_projects::update_member(home.path(), &key, |member| member.delivered.as_mut().unwrap().guide = 0).unwrap();
+    sup.send(&id, "更新後").unwrap();
+    assert!(matches!(fake.calls().last(), Some(FakeOp::Send(text)) if text.contains("# 調整役") && text.ends_with("更新後")));
+    sup.send(&id, "その次").unwrap();
+    assert_eq!(fake.calls().last(), Some(&FakeOp::Send("その次".into())));
+    sup.shutdown();
+}
+
+#[test]
 fn a_slow_history_save_does_not_hold_up_an_account_switch() {
     let home = tempfile::tempdir().unwrap();
     let (_, sup) = boot(FakeScript::new("native-account"));

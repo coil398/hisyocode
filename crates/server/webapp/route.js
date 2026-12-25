@@ -168,7 +168,9 @@ export async function act(control, method, fields) {
 
 $("back").addEventListener("click", event => { event.preventDefault(); backToList(); });
 wide.addEventListener("change", () => {
-  if (state.connected) layoutConversation();
+  if (!state.connected) return;
+  if (wide.matches && !state.target) clearConversation();
+  layoutConversation();
 });
 
 const locationChanged = () => {

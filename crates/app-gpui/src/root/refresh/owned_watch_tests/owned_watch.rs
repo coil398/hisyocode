@@ -654,7 +654,7 @@ fn auto_settle_live_thread(session: &Session, status: hisyocode_core::agent::Ses
         delegated: false, account_profile: None, provider: ProviderId("codex".into()),
         native_session_id: None, status, pending_approvals_count: 0, started_at_ms: 0,
         location: Location::Native, supports_images: false, prompt_title: None,
-        available_commands: None, sidebar: None,
+        available_commands: None, sidebar: None, last_outcome: None,
     }
 }
 

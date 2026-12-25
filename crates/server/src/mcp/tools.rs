@@ -35,7 +35,7 @@ pub(super) const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thread_list",
-        description: "所有スレッドを新しい順に一覧する。プロジェクトのスレッドから呼ぶと、同じプロジェクトのスレッドだけを返す。ほかも要るときは project に all かプロジェクト名を指定する。workspace を指定したときはそのワークスペースの全スレッドが対象。各行の project と project_name は所属するプロジェクト（所属なしは null）。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）を返す。effort が null なら指定なし。",
+        description: "所有スレッドを新しい順に一覧する。プロジェクトのスレッドから呼ぶと、同じプロジェクトのスレッドだけを返す。ほかも要るときは project に all かプロジェクト名を指定する。workspace を指定するとそのワークスペースのスレッドに絞る。各行の project と project_name は所属するプロジェクト（所属なしは null）。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）を返す。effort が null なら指定なし。",
         scope: Scope::Read,
     },
     Tool {

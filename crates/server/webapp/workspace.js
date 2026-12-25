@@ -21,6 +21,7 @@ export function installWorkspace({ rpc, element, button, chevron, icon, iconButt
   let repository;
   let scope = "working";
   let reviewRequest = 0;
+  let fileRequest = 0;
 
   const where = () => {
     const thread = state.detail?.thread;
@@ -72,9 +73,23 @@ export function installWorkspace({ rpc, element, button, chevron, icon, iconButt
     }
   }
 
+  // Only the latest read may draw: the tab, the thread, or the folder can change while one is on its way.
+  async function readFiles(method, path) {
+    const request = ++fileRequest;
+    const base = place;
+    const current = () => request === fileRequest && mode === "files" && dialog.open && base === place;
+    try {
+      const result = await rpc(method, { ...base, path });
+      return current() ? result : null;
+    } catch (error) {
+      if (current()) throw error;
+      return null;
+    }
+  }
+
   async function listFiles(path) {
-    const result = await rpc("phone.files", { ...place, path });
-    if (mode !== "files" || !dialog.open) return;
+    const result = await readFiles("phone.files", path);
+    if (!result) return;
     directory = result.path === "." ? "" : result.path;
     opened = null;
     $("workspace-title").textContent = directory ? directory.split("/").at(-1) : "ファイル";
@@ -113,8 +128,8 @@ export function installWorkspace({ rpc, element, button, chevron, icon, iconButt
   }
 
   async function showFile(path) {
-    const file = await rpc("phone.file", { ...place, path });
-    if (mode !== "files" || !dialog.open) return;
+    const file = await readFiles("phone.file", path);
+    if (!file) return;
     opened = path;
     $("workspace-title").textContent = file.name;
     $("workspace-back").replaceChildren(iconButton("arrow-left", "戻る", () => {

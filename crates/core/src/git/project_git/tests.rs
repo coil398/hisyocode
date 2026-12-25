@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use super::refresh::{
+    batch_command, batch_output, frame_output, parse_refresh, read_frame, read_patch, read_patch_data, run_batch,
+};
 
 thread_local! {
     pub(super) static COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

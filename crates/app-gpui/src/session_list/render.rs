@@ -820,7 +820,7 @@ fn render_attachments(
                     .cursor_pointer()
                     .hover(move |style| style.border_color(rgb(theme.line_strong)))
                     .tooltip(crate::theme::tooltip(format!("画像を開く · {name}")))
-                    .child(crate::transcript::image::attachment_thumbnail(&file_path, cx.weak_entity()).size_full())
+                    .child(crate::transcript::image::attachment_thumbnail(&file_path, name.clone().into(), theme, cx.weak_entity()).size_full())
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.last_error = root.load_file_view(&file_path).err();
                         cx.notify();

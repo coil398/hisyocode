@@ -26,7 +26,9 @@ mod selection;
 
 use ime::{CARET_INTERVAL, TEXT_HISTORY_LIMIT, native_ime_edit};
 #[cfg(any(windows, test))]
-use ime::{ComposerImeState, IME_DISPATCH, ImeDispatch, ImeDispatchGuard, ime_text_profile};
+use ime::{ComposerImeState, ime_text_profile};
+#[cfg(test)]
+use ime::{IME_DISPATCH, ImeDispatch, ImeDispatchGuard};
 #[cfg(windows)]
 use ime::windows_ime;
 use selection::{

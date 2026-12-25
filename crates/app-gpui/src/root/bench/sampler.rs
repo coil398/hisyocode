@@ -225,13 +225,13 @@ pub(super) mod mac {
         fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
     }
 
-    pub(super) struct Activity {
+    pub(in crate::root::bench) struct Activity {
         process: Retained<NSProcessInfo>,
         token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     }
 
     impl Activity {
-        pub(super) fn start() -> Self {
+        pub(in crate::root::bench) fn start() -> Self {
             // App Nap coalesces timers during idle UI periods. Keep the benchmark
             // workload scheduled without changing the system's sleep settings.
             let process = NSProcessInfo::processInfo();
@@ -250,14 +250,14 @@ pub(super) mod mac {
         }
     }
 
-    pub(super) fn show(window: &Window) {
+    pub(in crate::root::bench) fn show(window: &Window) {
         if let Some(window) = view(window).and_then(NSView::window) {
             window.orderFrontRegardless();
         }
         request_display(window);
     }
 
-    pub(super) fn request_display(window: &Window) {
+    pub(in crate::root::bench) fn request_display(window: &Window) {
         if let Some(view) = view(window) {
             view.setNeedsDisplay(true);
         }
@@ -274,7 +274,7 @@ pub(super) mod mac {
         Some(unsafe { &*handle.ns_view.cast::<NSView>().as_ptr() })
     }
 
-    pub(super) fn memory() -> Option<Memory> {
+    pub(in crate::root::bench) fn memory() -> Option<Memory> {
         let mut vm = VmInfo::default();
         let expected = (std::mem::size_of::<VmInfo>() / std::mem::size_of::<c_int>()) as c_uint;
         let mut count = expected;
@@ -302,7 +302,7 @@ pub(super) mod mac {
         })
     }
 
-    pub(super) fn disk_written() -> Option<u64> {
+    pub(in crate::root::bench) fn disk_written() -> Option<u64> {
         let mut usage = RUsage::default();
         // SAFETY: the buffer is exactly the size and alignment of rusage_info_v4.
         let status = unsafe {

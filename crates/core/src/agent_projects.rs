@@ -72,6 +72,22 @@ pub struct Delivered {
     pub revision: u64,
     #[serde(default)]
     pub memory: u64,
+    /// The version of the coordinator guide it was given. 0 for other threads.
+    #[serde(default)]
+    pub guide: u32,
+}
+
+/// Raise this when the coordinator guide in `instructions_for` changes, so running coordinators get it.
+const COORDINATOR_GUIDE: u32 = 1;
+
+impl Delivered {
+    pub(crate) fn current(project: &AgentProject, memory: &memory::Memory, coordinator: bool) -> Self {
+        Self {
+            memory: memory.revision,
+            guide: if coordinator { COORDINATOR_GUIDE } else { 0 },
+            ..Self::from(project)
+        }
+    }
 }
 
 impl From<&AgentProject> for Delivered {
@@ -80,6 +96,7 @@ impl From<&AgentProject> for Delivered {
             project: project.id.clone(),
             revision: project.revision,
             memory: 0,
+            guide: 0,
         }
     }
 }

@@ -959,6 +959,7 @@ fn remote_sends_allow_concurrent_threads_and_same_thread_followup_with_optimisti
         account_profile: None, native_session_id: None, status: SessionStatus::Idle,
         pending_approvals_count: 0, started_at_ms: 0, location: Location::Native,
         supports_images: false, prompt_title: Some("Remote 1".into()), available_commands: None, sidebar: None,
+        last_outcome: None,
     });
     let key1 = r1.key(&id1);
     r1.insert_test_session(id1.clone(), session(&key1.0, "Remote 1", TurnStatus::Completed));
@@ -973,6 +974,7 @@ fn remote_sends_allow_concurrent_threads_and_same_thread_followup_with_optimisti
         account_profile: None, native_session_id: None, status: SessionStatus::Idle,
         pending_approvals_count: 0, started_at_ms: 0, location: Location::Native,
         supports_images: false, prompt_title: Some("Remote 2".into()), available_commands: None, sidebar: None,
+        last_outcome: None,
     });
     let key2 = r2.key(&id2);
     r2.insert_test_session(id2.clone(), session(&key2.0, "Remote 2", TurnStatus::Completed));

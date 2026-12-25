@@ -504,6 +504,7 @@ fn reads_chunked_proxy_response() {
 #[cfg(target_os = "linux")]
 #[test]
 fn remote_dev_port_skips_conflicting_client_listener() {
+    use super::panel::RemotePortQuery;
     use hisyocode_core::agent::{FakeAdapter, FakeScript, Supervisor};
     use hisyocode_core::session::PermissionMode;
     use hisyocode_server::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
@@ -968,6 +969,7 @@ fn window(
         supports_images: false,
         prompt_title: None,
         available_commands: None, sidebar: None,
+        last_outcome: None,
     };
     let events = events
         .into_iter()

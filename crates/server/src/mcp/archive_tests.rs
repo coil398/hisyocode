@@ -202,6 +202,11 @@ fn list_stays_in_the_callers_project_even_from_an_outside_folder() {
     let project = |name: &str, folder: &str| agent_projects::create(home, name.into(), "".into(), "".into(), vec![
         agent_projects::ProjectFolder { location: Location::Native, remote: None, path: home.join(folder).display().to_string() },
     ]).unwrap();
+    let mut workspaces = hisyocode_core::project::workspaces::Workspaces::default();
+    workspaces.put(hisyocode_core::project::workspaces::Workspace {
+        folder: home.join("plan").to_string_lossy().into_owned(), ..Default::default()
+    });
+    workspaces.save(home).unwrap();
     let (mine, other) = (project("企画", "plan"), project("別件", "other"));
     // 呼び出し元はプロジェクトのフォルダの外で動き、`stray` は同じフォルダにいるが所属がない。
     let (caller, member, outsider, stray) = (start("api"), start("plan"), start("other"), start("plan"));
@@ -222,6 +227,9 @@ fn list_stays_in_the_callers_project_even_from_an_outside_folder() {
 
     assert_eq!(list(json!({}), Some(&caller)).unwrap(), in_mine);
     assert_eq!(list(json!({"project":"all"}), Some(&caller)).unwrap(), everything);
+    let (planned, unassigned) = ((&member, Some("企画")), (&stray, None));
+    assert_eq!(list(json!({"workspace":1}), Some(&caller)).unwrap(), rows(&[planned]));
+    assert_eq!(list(json!({"workspace":1,"project":"all"}), Some(&caller)).unwrap(), rows(&[planned, unassigned]));
     assert_eq!(list(json!({"project":"別件"}), Some(&caller)).unwrap(), rows(&[(&outsider, Some("別件"))]));
     assert_eq!(list(json!({"project":mine.id}), Some(&outsider)).unwrap(), in_mine);
     assert_eq!(list(json!({}), Some(&stray)).unwrap(), everything);

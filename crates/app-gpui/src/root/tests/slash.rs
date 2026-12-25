@@ -19,6 +19,7 @@ fn completion_thread(id: &str, provider: &str, commands: Vec<SlashCommand>) -> T
         supports_images: false,
         prompt_title: None,
         available_commands: Some(commands), sidebar: None,
+        last_outcome: None,
     }
 }
 

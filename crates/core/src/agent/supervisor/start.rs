@@ -368,6 +368,7 @@ impl Supervisor {
                 params: stored,
                 native_session_id,
                 status: SessionStatus::Idle,
+                last_outcome: None,
                 pending: BTreeMap::new(),
                 prompt_title,
                 local_title: None,
@@ -530,7 +531,7 @@ pub(super) fn prepare_project(
     } else if let Some(prompt) = initial_prompt {
         *prompt = agent_projects::wrap_prompt(&instructions, prompt);
     }
-    fresh.then_some(Delivered { memory: memory.revision, ..Delivered::from(&project) })
+    fresh.then_some(Delivered::current(&project, &memory, member.coordinator))
 }
 
 pub(super) fn prepare_replacement_project<'a>(

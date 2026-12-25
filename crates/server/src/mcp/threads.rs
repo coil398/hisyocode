@@ -108,6 +108,15 @@ pub(super) fn live_thread(supervisor: &Supervisor, id: &ThreadId) -> Option<Thre
         .find(|info| info.thread_id == *id)
 }
 
+/// 最後のターンの失敗。動作中は実行元の結果を使い、まだ1ターンも終えていなければ履歴から調べる。
+pub(super) fn last_error(home: &Path, info: Option<&ThreadInfo>, id: &str) -> Option<String> {
+    match info.and_then(|info| info.last_outcome.as_ref()) {
+        Some(TurnOutcome::Failed { message }) => Some(message.clone()),
+        Some(TurnOutcome::Completed | TurnOutcome::Interrupted) => None,
+        None => hisyocode_core::events::last_turn_error(home, id),
+    }
+}
+
 pub(super) struct ThreadSettings {
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
@@ -149,7 +158,6 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
         Some(name) => Some(projects.iter().find(|project| project.id.to_string() == name)
             .or_else(|| projects.iter().find(|project| project.name == name))
             .ok_or_else(|| format!("プロジェクト「{name}」が見つかりません"))?),
-        None if args.workspace.is_some() => None,
         None => lookup_caller(supervisor, caller)?
             .and_then(|(thread, _)| live_thread(supervisor, &thread))
             .and_then(|info| project_of(&ThreadKey::of_agent(&info))),
@@ -228,14 +236,14 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
         })
         .collect();
     stopped.sort();
-    for (meta, status) in live
+    for (meta, status, info) in live
         .iter()
-        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info))))
+        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info), Some(info))))
         .chain(stopped.into_iter().filter_map(|(_, id)| {
-            event_replay::load_meta(home, &id).map(|meta| (meta, SessionStatus::Exited { code: None }))
+            event_replay::load_meta(home, &id).map(|meta| (meta, SessionStatus::Exited { code: None }, None))
         }))
     {
-        let last_error = hisyocode_core::events::last_turn_error(home, &meta.thread_id);
+        let last_error = last_error(home, info, &meta.thread_id);
         if append(meta, status, last_error) {
             break;
         }
@@ -296,7 +304,7 @@ pub(super) fn read(
     let status = info
         .as_ref()
         .map_or(SessionStatus::Exited { code: None }, display_status);
-    let last_error = hisyocode_core::events::last_turn_error(home, &id.0);
+    let last_error = last_error(home, info.as_ref(), &id.0);
     let settings = info.as_ref().and_then(|info| live_meta(supervisor, info))
         .or_else(|| event_replay::load_meta(home, &id.0))
         .map(|meta| thread_settings(supervisor, home, &meta, saved));

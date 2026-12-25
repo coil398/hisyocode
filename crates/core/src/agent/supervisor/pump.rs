@@ -144,7 +144,8 @@ pub(super) fn apply(session: &mut SessionRec, event: &AgentEvent) {
         AgentEvent::ApprovalResolved { approval_id, .. } => {
             session.pending.remove(approval_id);
         }
-        AgentEvent::TurnCompleted { .. } => {
+        AgentEvent::TurnCompleted { outcome, .. } => {
+            session.last_outcome = Some(outcome.clone());
             session.pending.clear();
             if !session.status.is_exited() {
                 session.status = SessionStatus::Idle;

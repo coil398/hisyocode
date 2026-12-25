@@ -11,7 +11,6 @@ use std::{
     fs,
     io::Cursor,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};

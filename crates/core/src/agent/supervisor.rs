@@ -92,6 +92,9 @@ pub struct ThreadInfo {
     pub available_commands: Option<Vec<SlashCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar: Option<crate::threads::ThreadSidebarState>,
+    /// The last turn this process finished. `None` until it finishes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<super::TurnOutcome>,
 }
 
 /// `Supervisor` に登録したプロバイダの案内。
@@ -165,6 +168,7 @@ struct SessionRec {
     params: StartParams,
     native_session_id: Option<String>,
     status: SessionStatus,
+    last_outcome: Option<super::TurnOutcome>,
     pending: BTreeMap<String, super::ApprovalRequest>,
     prompt_title: Option<String>,
     local_title: Option<String>,
@@ -195,6 +199,7 @@ impl SessionRec {
             prompt_title: self.prompt_title.clone(),
             available_commands: self.available_commands.clone(),
             sidebar: None,
+            last_outcome: self.last_outcome.clone(),
         }
     }
 

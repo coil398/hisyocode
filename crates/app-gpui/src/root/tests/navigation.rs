@@ -105,6 +105,7 @@ fn deep_link_opens_pending_local_and_remote_threads(cx: &mut gpui::TestAppContex
             status: hisyocode_core::agent::SessionStatus::Running, pending_approvals_count: 0,
             started_at_ms: 1, location: Location::Native, supports_images: false,
             prompt_title: None, available_commands: None, sidebar: None,
+            last_outcome: None,
         });
         remote.has_history = true;
         let remote_key = remote.key(&ThreadId("h-1".into()));
@@ -370,6 +371,7 @@ fn next_attention_visits_remote_pc_waiting_for_approval() {
         status: hisyocode_core::agent::SessionStatus::WaitingApproval, pending_approvals_count: 1,
         started_at_ms: 1, location: Location::Native, supports_images: false,
         prompt_title: None, available_commands: None, sidebar: None,
+        last_outcome: None,
     });
 
     root.next_attention();
@@ -727,6 +729,7 @@ fn announce_intentional_stop_does_not_report_failure() {
         status: SessionStatus::Running, pending_approvals_count: 0,
         started_at_ms: 1, location: Location::Native, supports_images: false,
         prompt_title: None, available_commands: None, sidebar: None,
+        last_outcome: None,
     });
     root.sync_announce();
 

@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{
-    canvas, div, img, point, prelude::*, px, rgb, size, AnyElement, Bounds, ClickEvent,
+    canvas, div, img, point, prelude::*, px, rgb, size, AnyElement, Bounds, ClickEvent, SharedString,
     App, ClipboardItem, Context, Corners, Div, ElementId, Global, ImageCacheProvider,
     Img, ObjectFit, Pixels, RenderImage, StyledImage, WeakEntity, Window,
 };
@@ -69,7 +69,14 @@ pub(crate) fn file_thumbnail(path: PathBuf) -> impl IntoElement + Styled {
 }
 
 /// A sent attachment, scaled into the element. Decoded images stay in the conversation's shared cache.
-pub(crate) fn attachment_thumbnail(path: &Path, root: WeakEntity<RootView>) -> impl IntoElement + Styled {
+/// An image that cannot be drawn shows its name instead.
+pub(crate) fn attachment_thumbnail(
+    path: &Path, name: SharedString, theme: Theme, root: WeakEntity<RootView>,
+) -> impl IntoElement + Styled {
+    enum Drawn {
+        Image(Arc<RenderImage>),
+        Name(AnyElement),
+    }
     let image = ConversationImage { label: String::new(), source: ImageSource::Stored(path.to_string_lossy().into()) };
     let context = Arc::new(ImageContext { cwd: None, location: Default::default() });
     canvas(
@@ -80,14 +87,31 @@ pub(crate) fn attachment_thumbnail(path: &Path, root: WeakEntity<RootView>) -> i
             let limit = |side: Pixels| (f32::from(side) * window.scale_factor()) as u32;
             let size = DecodeSize::Thumbnail(limit(bounds.size.width), limit(bounds.size.height));
             match request_image(Request::new(image, context, size), root, window, cx) {
-                Some(State::Ready(image, _)) => Some(image),
+                Some(State::Ready(image, _)) => Some(Drawn::Image(image)),
+                Some(State::Failed) => {
+                    let mut label = div()
+                        .debug_selector(|| "transcript-attachment-name".into())
+                        .size_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .text_size(theme::TEXT_MICRO)
+                        .text_color(rgb(theme.fg[1]))
+                        .child(theme::single_line(name))
+                        .into_any_element();
+                    label.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                    Some(Drawn::Name(label))
+                }
                 _ => None,
             }
         },
-        |bounds, image, window, _| {
-            let Some(image) = image else { return };
-            let bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
-            let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
+        |bounds, drawn, window, cx| match drawn {
+            Some(Drawn::Image(image)) => {
+                let bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+                let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
+            }
+            Some(Drawn::Name(mut label)) => label.paint(window, cx),
+            None => {}
         },
     )
 }

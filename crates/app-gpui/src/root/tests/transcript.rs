@@ -432,6 +432,26 @@ fn user_message_shows_attached_image_thumbnail_and_opens_preview_on_click(
 }
 
 #[gpui::test]
+fn an_attached_image_that_cannot_be_drawn_shows_its_name(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("too-wide.png");
+    image::GrayImage::new(8193, 1).save(&path).unwrap();
+    let mut row = session("unreadable-thumb", "画像", TurnStatus::Completed);
+    row.turns[0].items = vec![TurnItem::Attachment { path }, TurnItem::UserMessage { text: "大きい画像です".into() }];
+    let (_, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root
+    });
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("transcript-attachment-name").is_some());
+}
+
+#[gpui::test]
 fn markdown_code_scrolls_horizontally_inside_the_conversation(cx: &mut gpui::TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut row = session("wide-code", "コード", TurnStatus::Completed);

@@ -559,6 +559,7 @@ fn check_remote_stop_after_reconnect(missing: bool) {
                 prompt_title: None,
                 available_commands: None,
                 sidebar: None,
+                last_outcome: None,
             });
     }
     reopened.work_splits.last_poll = None;

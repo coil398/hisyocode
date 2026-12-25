@@ -29,7 +29,7 @@ mod tools;
 
 use project::{call_project_memory, call_project_task};
 use threads::{
-    caller_permission, display_status, launch, list, live_thread, lookup_caller, read, resolve_launch,
+    caller_permission, display_status, last_error, launch, list, live_thread, lookup_caller, read, resolve_launch,
     send_to_thread, set_thread_permission, state_with_error, visible_thread_permission, wait, Launch,
     LaunchPermission, Read, SendPrompt, Thread, WorkSplitDraft,
 };

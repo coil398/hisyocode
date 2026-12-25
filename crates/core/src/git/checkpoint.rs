@@ -40,7 +40,7 @@ use tree::turn_worktree_tree;
 pub use tree::strip_verbatim;
 pub(crate) use tree::{commit_tree_id, index_tree, worktree_tree};
 use turn::{phone_turn_ref, record_checkpoint_repos, save_turn_ref, save_turn_ref_for_turn};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use turn::save_turn_ref_in_shell;
 pub use turn::{
     TurnDiffRange, diff_from_commit_to_working, discard_turn_checkpoints_in, load_turn_baselines,

@@ -65,9 +65,11 @@ use session::{
     apply_plan_turn, apply_turn_permission, find_in_path, start_live, thread_revert_params,
     turn_interrupt_params, turn_start_params_from_parts, turn_steer_params, version_of, wrap_plan_input,
 };
+#[cfg(all(test, unix))]
+use session::handshake_thread;
 #[cfg(test)]
 use session::{
-    app_server_launch, handshake_thread, initialize_params, parse_thread_open, parse_version,
+    app_server_launch, initialize_params, parse_thread_open, parse_version,
     permission_policy, thread_open_params,
 };
 #[cfg(windows)]

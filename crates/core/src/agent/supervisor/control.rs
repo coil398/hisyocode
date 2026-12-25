@@ -82,10 +82,11 @@ impl Supervisor {
         let (body, delivered) = match project {
             Some(project) => {
                 let memory = project_result("agent_projects.memory", memory::load(&home, &project.id))?;
-                let delivered = Delivered { memory: memory.revision, ..Delivered::from(&project) };
+                let delivered = Delivered::current(&project, &memory, member.coordinator);
                 let body = match member.delivered {
                     Some(previous) if previous == delivered => return None,
-                    Some(previous) if previous.project == delivered.project && previous.revision == delivered.revision => {
+                    Some(previous) if (&previous.project, previous.revision, previous.guide)
+                        == (&delivered.project, delivered.revision, delivered.guide) => {
                         memory::updates(&memory, previous.memory, &key)
                     }
                     _ => Some(format!(

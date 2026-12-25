@@ -352,6 +352,7 @@ fn split_remote_question_interrupt_and_queue_use_the_remote_thread(cx: &mut Test
             prompt_title: Some("Remote".into()),
             available_commands: None,
             sidebar: None,
+            last_outcome: None,
         });
         remote.panel.pending.push((
             remote_id.clone(),
@@ -583,6 +584,7 @@ pub(super) fn remote_fixture_at(origin: String) -> (RemotePanel, ThreadId, Threa
         prompt_title: Some("Remote conversation".into()),
         available_commands: None,
         sidebar: None,
+        last_outcome: None,
     });
     let key = remote.key(&id);
     (remote, id, key)

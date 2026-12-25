@@ -1353,6 +1353,7 @@ fn queued_prompt_restores_photos_and_options_until_removed() {
         supports_images: true,
         prompt_title: None,
         available_commands: None, sidebar: None,
+        last_outcome: None,
     };
     let mut phone = Phone::load(Some(home.path()));
     let parts = json!([

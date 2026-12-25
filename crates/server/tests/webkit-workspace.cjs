@@ -45,6 +45,27 @@ async function main() {
     await dialog.getByRole("button", { name: "..", exact: true }).click();
     await shot("files");
 
+    // A slow file answer does not replace the folder opened after it.
+    let answerFile;
+    const heldFile = new Promise(resolve => { answerFile = resolve; });
+    await page.route("**/phone", async route => {
+      if (route.request().postDataJSON().method === "phone.file") answerFile(route);
+      else await route.continue();
+    });
+    await dialog.getByRole("button", { name: "README.md", exact: true }).click();
+    const slowFile = await heldFile;
+    await dialog.getByRole("button", { name: "src", exact: true }).click();
+    await dialog.getByRole("button", { name: "main.rs", exact: true }).waitFor();
+    const answered = page.waitForResponse(response => response.request() === slowFile.request());
+    await slowFile.continue();
+    await (await answered).finished();
+    await page.waitForTimeout(100);
+    assert.equal(await dialog.locator("#workspace-title").innerText(), "src");
+    assert.equal(await dialog.getByRole("button", { name: "main.rs", exact: true }).count(), 1);
+    await page.unroute("**/phone");
+    await dialog.getByRole("button", { name: "..", exact: true }).click();
+    await dialog.getByRole("button", { name: "README.md", exact: true }).waitFor();
+
     // Terminal keeps its output after the dialog is closed and reopened.
     await tab("ターミナル").click();
     const output = dialog.locator(".terminal-output");
@@ -211,6 +232,14 @@ async function main() {
     if (process.env.HISYOCODE_WEBKIT_SCREENSHOTS) await desktop.screenshot({
       path: path.join(process.env.HISYOCODE_WEBKIT_SCREENSHOTS, "wide.png"), scale: "css",
     });
+    // Widening the window from the list does not bring back the thread that was left.
+    await desktop.setViewportSize({ width: 390, height: 844 });
+    await desktop.locator("#back").click();
+    await desktop.waitForFunction(() => !location.hash);
+    await desktop.setViewportSize({ width: 1280, height: 800 });
+    assert.equal(await desktop.getByText("を直しました").count(), 0);
+    await list.getByText("Workspace thread", { exact: true }).click();
+    await desktop.getByText("を直しました").waitFor();
     console.log("WebKit workspace passed");
   } finally {
     await browser.close();
