@@ -655,6 +655,6 @@ fn resident_supervisor_reads_and_shuts_down_while_rpc_is_waiting() {
     let (_link, token) = hisyocode_core::text::links::background_credential().unwrap();
     // Another test can take over a port that was just closed. Nothing can listen on port 0.
     let nowhere = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    assert!(matches!(resident_http(nowhere, &token, &Call::ReserveThreadId, IO_TIMEOUT, false),
+    assert!(matches!(resident_http(nowhere, &token, &Call::ReserveThreadId, Duration::from_secs(2), false),
         Err(AgentError::SupervisorUnavailable { .. })));
 }

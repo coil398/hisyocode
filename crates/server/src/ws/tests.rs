@@ -19,6 +19,9 @@ mod supervisor;
 use phone::{http_exchange, http_pair};
 use supervisor::supervisor_http;
 
+// Saving a device syncs to disk, which can take longer than the server's own limit on a busy Windows runner.
+const IO_TIMEOUT: Duration = Duration::from_secs(20);
+
 fn started() -> (Server<OsIssuer, MemoryBackend>, Arc<AtomicU64>) {
     started_with(MemoryBackend::new())
 }
