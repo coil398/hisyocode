@@ -1002,21 +1002,10 @@ impl ScanSnapshot {
             .min()
     }
 
-    pub(crate) fn collect(
-        &mut self,
-        roots: &[ScanRoot],
-        changed: &HashSet<PathBuf>,
-        budget: usize,
-        claude: &ClaudeStatuses,
-    ) -> Vec<Agent> {
-        // 監視の差分は他の走査の一覧で代用できない。共有キャッシュが空くまで待つ。
-        let _scan = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
-        self.collect_locked(roots, changed, budget, claude, false)
-    }
-
     pub(crate) fn external_sessions(
         &mut self, roots: &[ScanRoot], changed: &HashSet<PathBuf>, claude: &ClaudeStatuses,
     ) -> Vec<Agent> {
+        // 監視の差分は他の走査の一覧で代用できない。共有キャッシュが空くまで待つ。
         let _scan = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
         self.collect_locked(roots, changed, usize::MAX, claude, true)
     }
@@ -9680,7 +9669,7 @@ mod tests {
         let all_paths = roots.iter().map(|root| root.path.clone()).collect();
         let claude = ClaudeStatuses::new(Instant::now());
         let mut snapshot = ScanSnapshot::default();
-        assert_eq!(snapshot.collect(&roots, &all_paths, usize::MAX, &claude).len(), 2);
+        assert_eq!(snapshot.external_sessions(&roots, &all_paths, &claude).len(), 2);
         fs::remove_file(first).unwrap();
         write(&roots[0], "replacement");
 
@@ -9692,7 +9681,7 @@ mod tests {
             let roots = &roots;
             scope.spawn(move || {
                 ready_tx.send(()).unwrap();
-                let agents = snapshot.collect(roots, &selected, usize::MAX, &claude);
+                let agents = snapshot.external_sessions(roots, &selected, &claude);
                 scan_tx.send(agents).unwrap();
             });
             ready_rx.recv().unwrap();

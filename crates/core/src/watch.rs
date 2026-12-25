@@ -1,9 +1,9 @@
-use crate::scan::{self, Agent, ClaudeStatuses, ScanRoot, ScanSnapshot};
+use crate::scan::{self, ClaudeStatuses, ScanRoot, ScanSnapshot};
 use notify::event::{CreateKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
-use std::ops::ControlFlow::{self, Break, Continue};
+use std::ops::ControlFlow::{self, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
@@ -223,57 +223,6 @@ fn owned_thread_id_from_path(root: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?.to_string_lossy();
     let id = relative.strip_suffix(".jsonl").or_else(|| relative.strip_suffix(".meta.json"))?;
     (!id.is_empty()).then(|| id.replace('\\', "/"))
-}
-
-pub fn start(
-    home: PathBuf,
-    mut publish: impl FnMut(Vec<Agent>, bool) -> ControlFlow<(), Option<Duration>> + Send + 'static,
-) -> ScanWatcher {
-    let mut snapshot = ScanSnapshot::default();
-    let owned = crate::events::events_dir(&home);
-    let mut had_owned = false;
-    spawn(home, true, move |roots, changed, claude| {
-        let started = Instant::now();
-        // イベントが来ないと次の走査はないので、読み残しを次回に持ち越さない。
-        let agents = snapshot.collect(roots, changed, usize::MAX, claude);
-        if !changed.is_empty() {
-            let mut paths: Vec<_> = changed.iter().map(|path| path.to_string_lossy()).collect();
-            paths.sort();
-            crate::dlog::kv(
-                "watch.scan",
-                &[
-                    ("roots", &changed.len().to_string()),
-                    ("paths", &paths.join(" | ")),
-                    ("n", &agents.len().to_string()),
-                    ("ms", &started.elapsed().as_millis().to_string()),
-                ],
-            );
-        }
-        let has_owned = roots.iter().any(|root| root.path == owned);
-        let owned_changed = had_owned != has_owned || changed.contains(&owned);
-        had_owned = has_owned;
-        let Continue(owned_refresh) = publish(agents, owned_changed) else {
-            return Break(());
-        };
-        Continue(
-            snapshot
-                .status_refresh_in()
-                .into_iter()
-                .chain(owned_refresh)
-                .min()
-                .map(|delay| Instant::now() + delay),
-        )
-    })
-}
-
-pub(crate) fn start_events(tx: Sender<()>) -> ScanWatcher {
-    spawn(crate::sys::home_dir(), false, move |_, _, _| {
-        if tx.send(()).is_ok() {
-            Continue(None)
-        } else {
-            Break(())
-        }
-    })
 }
 
 pub fn start_external(
@@ -819,6 +768,7 @@ fn session_file(root: &ScanRoot, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::ControlFlow::Break;
 
     static NATIVE_WATCH_TESTS: Mutex<()> = Mutex::new(());
 
@@ -1135,7 +1085,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut snapshot = ScanSnapshot::default();
         let _watcher = spawn(home.0.clone(), true, move |roots, selected, claude| {
-            let agents = snapshot.collect(roots, selected, usize::MAX, claude);
+            let agents = snapshot.external_sessions(roots, selected, claude);
             let statuses: Vec<_> = agents.into_iter().map(|agent| (agent.session_id, agent.status)).collect();
             if tx.send((selected.clone(), statuses)).is_ok() { Continue(None) } else { Break(()) }
         });
@@ -1176,7 +1126,7 @@ mod tests {
                 claude.refresh(&status_roots, &no_roots, &fallback, at, |_| Some(proc_root.clone()))
             };
             assert!(refresh(&mut claude, now));
-            let initial = snapshot.collect(&roots, &provider_paths, usize::MAX, &claude);
+            let initial = snapshot.external_sessions(&roots, &provider_paths, &claude);
             assert_eq!(initial.iter().find(|agent| agent.session_id == "main").unwrap().status, "running");
 
             std::fs::remove_file(&stat).unwrap();
@@ -1186,7 +1136,7 @@ mod tests {
             assert!(due - now <= Duration::from_secs(30));
             assert!(!refresh(&mut claude, due - Duration::from_millis(1)));
             assert!(refresh(&mut claude, due));
-            let after = snapshot.collect(&roots, &no_roots, usize::MAX, &claude);
+            let after = snapshot.external_sessions(&roots, &no_roots, &claude);
             assert_eq!(after.len(), 2);
             assert_eq!(after.iter().find(|agent| agent.session_id == "main").unwrap().status, "idle");
             assert_eq!(after.iter().find(|agent| agent.session_id == "other").unwrap().status,
@@ -1234,7 +1184,7 @@ mod tests {
         let mut owned = Vec::new();
         let claude = ClaudeStatuses::new(Instant::now());
         let mut collect = |selected: &HashSet<PathBuf>| {
-            let agents = snapshot.collect(&routing_roots, selected, usize::MAX, &claude);
+            let agents = snapshot.external_sessions(&routing_roots, selected, &claude);
             if selected.contains(&events) {
                 owned = event_replay::list_sessions(&home.0);
             }

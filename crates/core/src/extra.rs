@@ -504,26 +504,6 @@ pub fn audit_read() -> Vec<serde_json::Value> {
         .collect()
 }
 
-pub fn whip_today() -> u32 {
-    let day = today();
-    let raw = fs::read_to_string(home().join(".hisyocode/whip-day.json")).unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
-    if v.get("day").and_then(|x| x.as_str()) == Some(day.as_str()) {
-        v.get("n").and_then(|x| x.as_u64()).unwrap_or(0) as u32
-    } else {
-        0
-    }
-}
-
-pub fn whip_bump() -> u32 {
-    let n = whip_today() + 1;
-    let _ = fs::write(
-        home().join(".hisyocode/whip-day.json"),
-        format!(r#"{{"day":"{}","n":{}}}"#, today(), n),
-    );
-    n
-}
-
 pub(crate) fn enqueue_secretary_op(mut op: Value) -> Result<(), String> {
     ensure_op_id(&mut op);
     let path = crate::secretary::home_dir().join("inbox.jsonl");
@@ -544,13 +524,7 @@ fn ensure_op_id(op: &mut Value) -> bool {
     true
 }
 
-pub fn drain_inbox() {
-    if get().secretary {
-        drain_secretary_queue(None);
-    }
-}
-
-pub(crate) fn drain_secretary_queue(supervisor: Option<&Supervisor>) {
+pub(crate) fn drain_secretary_queue(supervisor: &Supervisor) {
     if let Err(error) = drain_secretary_batch(supervisor, &home(), &crate::secretary::home_dir()) {
         crate::dlog::err("secretary.queue", &error.to_string());
     }
@@ -581,7 +555,7 @@ fn acquire_secretary_queue_lease(
 }
 
 fn drain_secretary_batch(
-    supervisor: Option<&Supervisor>,
+    supervisor: &Supervisor,
     base: &Path,
     queue_home: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -653,7 +627,7 @@ fn import_secretary_batch(
 }
 
 fn drain_secretary_ops(
-    supervisor: Option<&Supervisor>,
+    supervisor: &Supervisor,
     base: &Path,
     db: &rusqlite::Connection,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -665,7 +639,7 @@ fn drain_secretary_ops(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut sent = BTreeSet::new();
-    let threads = supervisor.map_or_else(Vec::new, Supervisor::list);
+    let threads = supervisor.list();
     let mut scanned = None;
     let mut pending = 0;
     for (op_id, body) in &rows {
@@ -695,31 +669,22 @@ fn drain_secretary_ops(
         };
         let status = owned
             .as_ref()
-            .and_then(|thread| supervisor.and_then(|supervisor| supervisor.status(thread)));
+            .and_then(|thread| supervisor.status(thread));
         if let Some(thread) = &owned {
             let busy = matches!(
                 status,
                 Some(SessionStatus::Running | SessionStatus::WaitingApproval)
             );
-            if supervisor.is_none()
-                || (matches!(op, "send" | "assign") && (busy || sent.contains(&thread.0)))
-            {
+            if matches!(op, "send" | "assign") && (busy || sent.contains(&thread.0)) {
                 pending += 1;
                 log_secretary_op(op, target, op_id, "waiting", tries);
                 continue;
             }
         }
 
-        let assign_without_supervisor = op == "assign" && supervisor.is_none();
-        let needs_terminal = owned.is_none() && !target.is_empty() && !assign_without_supervisor;
+        let needs_terminal = owned.is_none() && !target.is_empty();
         let terminal = if needs_terminal {
-            let agents = scanned.get_or_insert_with(|| {
-                if supervisor.is_some() {
-                    crate::scan::collect()
-                } else {
-                    crate::scan::last_list()
-                }
-            });
+            let agents = scanned.get_or_insert_with(crate::scan::collect);
             agents.iter().find(|agent| {
                 agent.id == target || agent.name == target || agent.session_id == target
             })
@@ -727,9 +692,8 @@ fn drain_secretary_ops(
             None
         };
         let missing = needs_terminal && terminal.is_none();
-        let owned = supervisor.zip(owned.as_ref());
-        let resume = match owned {
-            Some((supervisor, thread))
+        let resume = match &owned {
+            Some(thread)
                 if status.is_none_or(SessionStatus::is_exited)
                     && (matches!(op, "assign" | "whip")
                         || (op == "send" && !text.trim().is_empty())) =>
@@ -763,16 +727,13 @@ fn drain_secretary_ops(
         // first so a process exit during delivery cannot cause a second attempt.
         db.execute("UPDATE ops SET body = NULL WHERE op_id = ?1", [op_id])?;
         log_secretary_op(op, target, op_id, "dispatching", tries);
-        let result = match (op, owned, terminal) {
-            ("send" | "permit" | "whip" | "assign", Some((supervisor, thread)), _) => {
+        let result = match (op, &owned, terminal) {
+            ("send" | "permit" | "whip" | "assign", Some(thread), _) => {
                 let result = run_owned_op(supervisor, thread, status, request);
                 if matches!(op, "send" | "assign" | "whip") && result.is_ok() {
                     sent.insert(thread.0.clone());
                 }
                 result
-            }
-            ("assign", _, _) if assign_without_supervisor => {
-                crate::work::assign(id, text).map(|_| "ok".into())
             }
             ("send" | "permit" | "whip" | "assign", _, Some(agent)) => {
                 run_terminal_op(agent, op, id, text, action)
@@ -1141,7 +1102,7 @@ mod secretary_queue_tests {
         let op =
             json!({"op": "send", "id": target, "text": "再開後の送信", "op_id": "restart-send"});
         write_inbox(home, &op);
-        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        drain_secretary_batch(&supervisor, home, home).unwrap();
         let thread = ThreadId(THREAD.into());
         let (_, params, _) = supervisor.start_meta(&thread).unwrap();
         assert_eq!(params.resume_native_id.as_deref(), Some(NATIVE));
@@ -1156,7 +1117,7 @@ mod secretary_queue_tests {
         // Simulate a staged copy surviving a crash and a producer retrying the same ID.
         fs::write(home.join("inbox.draining.jsonl"), format!("{op}\n")).unwrap();
         write_inbox(home, &op);
-        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        drain_secretary_batch(&supervisor, home, home).unwrap();
         assert_eq!(adapter.calls(), calls);
     }
 
@@ -1220,7 +1181,7 @@ mod secretary_queue_tests {
         store.save(home).unwrap();
 
         write_inbox(home, &json!({"op": "send", "id": THREAD, "text": "再開"}));
-        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        drain_secretary_batch(&supervisor, home, home).unwrap();
         assert_eq!(
             supervisor.start_meta(&thread_id).unwrap().1.permission_mode,
             PermissionMode::FullAccess
@@ -1233,34 +1194,14 @@ mod secretary_queue_tests {
     }
 
     #[test]
-    fn secretary_drain_without_supervisor_leaves_owned_op_pending() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path();
-        let (adapter, supervisor) = interrupted_thread(home);
-        write_inbox(
-            home,
-            &json!({"op": "send", "id": NATIVE, "text": "待機", "tries": 5}),
-        );
-        drain_secretary_batch(None, home, home).unwrap();
-        let saved = pending_op(home);
-        assert_eq!(saved["tries"], 5);
-        assert!(uuid::Uuid::parse_str(saved["op_id"].as_str().unwrap()).is_ok());
-        drain_secretary_batch(None, home, home).unwrap();
-        assert_eq!(pending_op(home), saved);
-        assert!(adapter.calls().is_empty());
-        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
-        assert_eq!(adapter.calls().len(), 2);
-    }
-
-    #[test]
     fn secretary_send_survives_a_failed_resume_attempt() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         let (adapter, supervisor) = interrupted_thread(home);
         write_inbox(home, &json!({"op": "send", "id": THREAD, "text": "再開"}));
-        drain_secretary_batch(Some(&Supervisor::new(vec![])), home, home).unwrap();
+        drain_secretary_batch(&Supervisor::new(vec![]), home, home).unwrap();
         assert_eq!(pending_op(home)["tries"], 1);
-        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        drain_secretary_batch(&supervisor, home, home).unwrap();
         let calls = adapter.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(
@@ -1293,19 +1234,18 @@ mod secretary_queue_tests {
         write_inbox(home, &json!({"op": "send", "id": THREAD, "text": "待機"}));
 
         let lease = acquire_secretary_queue_lease(home).unwrap().unwrap();
-        drain_secretary_batch(None, home, home).unwrap();
-        drain_secretary_batch(Some(&busy), home, home).unwrap();
+        drain_secretary_batch(&busy, home, home).unwrap();
         assert!(home.join("inbox.jsonl").exists());
         assert!(!home.join("inbox.sqlite").exists());
         drop(lease);
 
         let start = Barrier::new(3);
         std::thread::scope(|scope| {
-            for supervisor in [None, Some(&busy)] {
-                let start = &start;
+            for _ in 0..2 {
+                let (start, busy) = (&start, &busy);
                 scope.spawn(move || {
                     start.wait();
-                    drain_secretary_batch(supervisor, home, home).unwrap();
+                    drain_secretary_batch(busy, home, home).unwrap();
                 });
             }
             start.wait();
@@ -1321,7 +1261,7 @@ mod secretary_queue_tests {
         assert_eq!(count, 1);
         assert!(pending_op(home)["tries"].is_null());
         drop(busy);
-        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        drain_secretary_batch(&supervisor, home, home).unwrap();
         assert_eq!(adapter.calls().len(), 2);
     }
 
@@ -1336,7 +1276,7 @@ mod secretary_queue_tests {
         let inherited = lease.0.try_clone().unwrap();
         drop(lease);
 
-        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        drain_secretary_batch(&supervisor, home, home).unwrap();
         assert_eq!(adapter.calls().len(), 2);
         drop(inherited);
     }

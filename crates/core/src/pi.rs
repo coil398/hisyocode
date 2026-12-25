@@ -33,41 +33,6 @@ pub(crate) fn ensure() -> Result<(), String> {
     Ok(())
 }
 
-pub fn write_fleet(agents: &[crate::scan::Agent]) {
-    let home = crate::secretary::home_dir();
-    let _ = fs::create_dir_all(home.join("state"));
-    let slim: Vec<serde_json::Value> = agents
-        .iter()
-        .map(|s| {
-            serde_json::json!({
-                "id": s.id,
-                "name": s.name,
-                "runtime": s.runtime,
-                "model": s.model,
-                "status": s.status,
-                "task": s.task,
-                "goal": s.goal,
-                "cwd": s.cwd,
-                "last": s.last_event,
-                "permit": s.permit.kind,
-                "permitTitle": s.permit.title,
-                "parent": s.parent_id,
-                "kind": s.agent_kind,
-                "touching": s.touching,
-                "session": s.session_id,
-                "path": s.path,
-                "started": s.started_at,
-            })
-        })
-        .collect();
-    if let Err(error) = save_fleet(&home, &slim) {
-        crate::dlog::err("secretary.fleet", &error);
-    }
-    if let Some(repo) = crate::update::repo_path() {
-        let _ = fs::write(home.join("state/repo.txt"), repo.to_string_lossy().as_bytes());
-    }
-}
-
 pub(crate) fn write_owned_fleet(threads: &[crate::agent::ThreadInfo]) -> Result<(), String> {
     use crate::agent::SessionStatus;
     let home = crate::secretary::home_dir();
@@ -102,27 +67,6 @@ fn save_fleet(home: &Path, rows: &[Value]) -> Result<(), String> {
     }
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     crate::events::save_atomic(&dir, &path, &bytes).map_err(str::to_owned)
-}
-
-pub fn write_issues(rows: &[crate::feedback::FeedbackIssue]) {
-    let home = crate::secretary::home_dir();
-    let _ = fs::create_dir_all(home.join("state"));
-    let slim: Vec<serde_json::Value> = rows
-        .iter()
-        .take(20)
-        .map(|i| {
-            serde_json::json!({
-                "number": i.number,
-                "title": i.title,
-                "state": i.state,
-                "url": i.url,
-            })
-        })
-        .collect();
-    let _ = fs::write(
-        home.join("state/issues.json"),
-        serde_json::to_string_pretty(&slim).unwrap_or_else(|_| "[]".into()),
-    );
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
