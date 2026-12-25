@@ -313,6 +313,11 @@ pub fn prune(base: &Path, now: Timestamp, retention: Retention) -> Result<u32, &
     }
     let mut dropped = 0u32;
     for path in list_logs(&root)? {
+        // Journals are append-only, so the first record is the oldest one.
+        let oldest = log_records(&path)?.next().transpose()?;
+        if oldest.is_none_or(|event| event.at_ms >= cutoff) {
+            continue;
+        }
         let _lease = write_lease(base)?;
         dropped += prune_file(&path, cutoff)?;
     }
@@ -993,6 +998,18 @@ mod tests {
         let window = since(tmp.0.as_path(), "s", 0).unwrap();
         assert_eq!(window.events.len(), 1);
         assert_eq!(window.events[0].seq, 2);
+    }
+
+    #[test]
+    fn prune_leaves_recent_journals_without_waiting_for_writers() {
+        let tmp = Tmp::new("prune-recent");
+        let now = 100 * DAY_MS;
+        append(&tmp.0, &ev("s", 1, now - 10 * DAY_MS, "new")).unwrap();
+        let _writer = write_lease(&tmp.0).unwrap();
+        let base = tmp.0.clone();
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = done.send(prune(&base, now, Retention::default())); });
+        assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(5)), Ok(Ok(0)));
     }
 
     #[test]
