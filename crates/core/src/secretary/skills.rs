@@ -303,4 +303,3 @@ fn first_line(s: &str) -> String {
         .unwrap_or("")
         .to_string()
 }
-

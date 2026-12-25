@@ -4,4 +4,3 @@ pub(crate) mod link;
 pub(crate) mod markdown;
 pub(crate) mod prose;
 pub(crate) mod view;
-

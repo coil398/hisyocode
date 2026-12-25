@@ -372,4 +372,3 @@ fn fixture_session_with_items(
         updated_at: None,
     }
 }
-

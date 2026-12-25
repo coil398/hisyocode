@@ -2,7 +2,7 @@
 
 use crate::{
     agent::{AgentEvent, ProviderId, ThreadEvent, TurnOutcome, bound},
-    project::project_actions, 
+    project::project_actions,
     session::{ApprovalKind, PermissionMode, TurnItem},
     terminal::ProjectDirectory,
     threads::ThreadKey,
