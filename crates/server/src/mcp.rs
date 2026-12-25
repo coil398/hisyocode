@@ -74,7 +74,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thread_list",
-        description: "ワークスペース、状態、件数を指定して所有スレッドを新しい順に一覧する。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）を返す。effort が null なら指定なし。",
+        description: "所有スレッドを新しい順に一覧する。プロジェクトのスレッドから呼ぶと、同じプロジェクトのスレッドだけを返す。ほかも要るときは project に all かプロジェクト名を指定する。workspace を指定したときはそのワークスペースの全スレッドが対象。各行の project と project_name は所属するプロジェクト（所属なしは null）。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）を返す。effort が null なら指定なし。",
         scope: Scope::Read,
     },
     Tool {
@@ -350,6 +350,7 @@ fn schema(name: &str) -> Value {
         "thread_list" => (
             json!({
                 "workspace": {"type":"integer","minimum":1},
+                "project": {"type":"string","description":"プロジェクトの名前か ID。all で全プロジェクトと所属のないスレッド。省略すると呼び出し元のプロジェクト"},
                 "remote": {"type":"string","description":"workspace_list の computers にある ID"},
                 "state": {"enum":["実行中","要対応","完了"]},
                 "limit": limit,
@@ -669,6 +670,7 @@ fn browser_call(
 #[derive(Deserialize)]
 struct List {
     workspace: Option<u64>,
+    project: Option<String>,
     state: Option<State>,
     limit: Option<usize>,
     workspace_folder: Option<String>,
@@ -990,7 +992,7 @@ fn call(
             call_project_task(supervisor, home, scope, name, args, caller)
         }
         "workspace_list" => Ok(json!({"workspaces": Workspaces::load(home)?.workspaces})),
-        "thread_list" => list(supervisor, home, parse(args)?),
+        "thread_list" => list(supervisor, home, parse(args)?, caller),
         "thread_read" => read(supervisor, home, parse(args)?, None),
         "work_split_draft" => {
             let draft: WorkSplitDraft = parse(args)?;
@@ -1578,7 +1580,25 @@ fn thread_settings(
     }
 }
 
-fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, String> {
+fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Option<&str>) -> Result<Value, String> {
+    use hisyocode_core::agent_projects;
+    let projects = agent_projects::list(home)?;
+    let members = agent_projects::members(home)?;
+    let project_of = |key: &ThreadKey| {
+        let id = members.get(key)?.project.as_ref()?;
+        projects.iter().find(|project| &project.id == id)
+    };
+    // 作業フォルダではなく所属の記録で決める。プロジェクト外のフォルダで動くスレッドも含む。
+    let only = match args.project.as_deref() {
+        Some("all") => None,
+        Some(name) => Some(projects.iter().find(|project| project.id.to_string() == name)
+            .or_else(|| projects.iter().find(|project| project.name == name))
+            .ok_or_else(|| format!("プロジェクト「{name}」が見つかりません"))?),
+        None if args.workspace.is_some() => None,
+        None => lookup_caller(supervisor, caller)?
+            .and_then(|(thread, _)| live_thread(supervisor, &thread))
+            .and_then(|info| project_of(&ThreadKey::of_agent(&info))),
+    };
     let override_workspace =
         args.workspace_folder
             .as_ref()
@@ -1609,6 +1629,10 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
         if hisyocode_core::threads::is_deleted(saved) {
             return false;
         }
+        let project = project_of(&thread_key);
+        if only.is_some_and(|only| project.is_none_or(|project| project.id != only.id)) {
+            return false;
+        }
         let archived = hisyocode_core::threads::is_archived(saved);
         let pinned = saved.is_some_and(|meta| meta.pin.is_some());
         let workspace = workspaces
@@ -1632,6 +1656,7 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
                     "model":settings.model,"effort":settings.effort,
                     "account":settings.account,"account_name":settings.account_name,
                     "location":meta.location,"workspace":workspace,"state":state,"status":status,
+                    "project":project.map(|project| &project.id),"project_name":project.map(|project| &project.name),
                     "last_error":last_error,"pinned":pinned,"archived":archived
                 }));
             }
@@ -3235,6 +3260,49 @@ mod archive_tests {
             assert_eq!(result["pinned"], pinned);
             assert_eq!(result["archived"], archived);
         }
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn list_stays_in_the_callers_project_even_from_an_outside_folder() {
+        use hisyocode_core::agent_projects;
+        let (home, supervisor) = fixture();
+        let home = home.path();
+        let start = |folder: &str| {
+            let folder = home.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            call(&supervisor, home, Scope::Full, "thread_launch", json!({
+                "folder":folder, "provider":"codex", "permission_mode":"supervised", "prompt":"hello"
+            }), || true, None).unwrap()["thread_id"].as_str().unwrap().to_owned()
+        };
+        let project = |name: &str, folder: &str| agent_projects::create(home, name.into(), "".into(), "".into(), vec![
+            agent_projects::ProjectFolder { location: Location::Native, remote: None, path: home.join(folder).display().to_string() },
+        ]).unwrap();
+        let (mine, other) = (project("企画", "plan"), project("別件", "other"));
+        // 呼び出し元はプロジェクトのフォルダの外で動き、`stray` は同じフォルダにいるが所属がない。
+        let (caller, member, outsider, stray) = (start("api"), start("plan"), start("other"), start("plan"));
+        for (id, project) in [(&caller, &mine), (&member, &mine), (&outsider, &other)] {
+            agent_projects::set_project(home, &ThreadKey(format!("codex/{id}")), Some(project.id.clone())).unwrap();
+        }
+        let list = |args: Value, from: Option<&String>| {
+            let key = from.map(|id| supervisor.mcp_caller(&ThreadId(id.clone())).unwrap());
+            let result = call(&supervisor, home, Scope::Read, "thread_list", args, || true, key.as_deref())?;
+            Ok::<_, String>(result["threads"].as_array().unwrap().iter().map(|row| {
+                (row["thread_id"].as_str().unwrap().to_owned(), row["project_name"].as_str().map(str::to_owned))
+            }).collect::<std::collections::BTreeMap<_, _>>())
+        };
+        let rows = |threads: &[(&String, Option<&str>)]| threads.iter()
+            .map(|(id, project)| ((*id).clone(), project.map(str::to_owned))).collect::<std::collections::BTreeMap<_, _>>();
+        let in_mine = rows(&[(&caller, Some("企画")), (&member, Some("企画"))]);
+        let everything = rows(&[(&caller, Some("企画")), (&member, Some("企画")), (&outsider, Some("別件")), (&stray, None)]);
+
+        assert_eq!(list(json!({}), Some(&caller)).unwrap(), in_mine);
+        assert_eq!(list(json!({"project":"all"}), Some(&caller)).unwrap(), everything);
+        assert_eq!(list(json!({"project":"別件"}), Some(&caller)).unwrap(), rows(&[(&outsider, Some("別件"))]));
+        assert_eq!(list(json!({"project":mine.id}), Some(&outsider)).unwrap(), in_mine);
+        assert_eq!(list(json!({}), Some(&stray)).unwrap(), everything);
+        assert_eq!(list(json!({}), None).unwrap(), everything);
+        assert_eq!(list(json!({"project":"なし"}), Some(&caller)).unwrap_err(), "プロジェクト「なし」が見つかりません");
         supervisor.shutdown();
     }
 
