@@ -15,7 +15,6 @@ use crate::provider_paths::ProviderPaths;
 use crate::scan::{self, Agent};
 use crate::session::{CommandEnd, Session, Timestamp, Turn, TurnItem, TurnStatus};
 
-#[path = "shell.rs"]
 mod shell;
 
 const START_WINDOW_MS: u64 = 30_000;
@@ -909,5 +908,4 @@ fn provider_for(session: &Session) -> &str {
 }
 
 #[cfg(test)]
-#[path = "external_tests.rs"]
 mod tests;

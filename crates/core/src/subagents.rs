@@ -3,7 +3,6 @@
 use crate::session::{Session, SessionId, Timestamp, TurnItem};
 use serde::{Deserialize, Serialize};
 
-#[path = "agy_subagents.rs"]
 pub mod agy;
 
 pub mod external;

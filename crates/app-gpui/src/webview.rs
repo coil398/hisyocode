@@ -13,7 +13,6 @@ use gpui::{px, App, Bounds, Pixels, Point, Size, Task, WeakEntity, Window};
 use gtk::prelude::*;
 use hisyocode_core::{browser_automation as browser, dlog, sidebar_plugins};
 
-#[path = "preview_browser.rs"]
 mod preview_browser;
 use preview_browser::Work as BrowserWork;
 #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
@@ -21,8 +20,10 @@ use preview_browser::Surface;
 #[cfg(all(target_os = "linux", not(test)))]
 use wry::WebViewBuilderExtUnix;
 
-use crate::preview_protocol as preview;
+use crate::webview::preview_protocol as preview;
 use crate::root::{unread::WebActivity, RootView};
+
+pub(crate) mod preview_protocol;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WebBounds {

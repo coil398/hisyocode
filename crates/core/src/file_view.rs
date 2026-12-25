@@ -4,13 +4,10 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-#[path = "file_view/archive.rs"]
 mod archive;
 pub use archive::Archive;
-#[path = "file_view/html.rs"]
 mod html;
 pub use html::{HtmlBlock, HtmlBlockKind, HtmlCell, html_blocks};
-#[path = "file_view/pdf.rs"]
 mod pdf;
 pub use pdf::{PDF_PAGES, PdfPage, pdf_pages};
 

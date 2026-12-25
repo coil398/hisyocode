@@ -21,25 +21,19 @@ mod latest;
 pub mod live;
 pub mod remote;
 pub mod palette;
-mod prose;
-mod transcript_link;
-mod transcript_image;
-mod transcript_cache;
-mod transcript_markdown;
-mod transcript_view;
+
 pub mod qr;
+mod transcript;
 pub mod root;
 pub mod session_list;
 pub mod settings;
-mod agent_mcp_settings;
-mod bundle_settings;
-mod mcp_settings;
+
 pub mod sidebar;
 mod motion_preference;
 pub mod custom_theme;
 pub mod theme;
 pub mod ui;
 mod webview;
-mod preview_protocol;
+
 mod usage_pricing;
 mod ui_diagnostics;

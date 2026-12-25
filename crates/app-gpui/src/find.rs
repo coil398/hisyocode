@@ -8,7 +8,7 @@ use hisyocode_core::session::{Session, TurnItem};
 use hisyocode_core::threads::ThreadKey;
 
 use crate::root::{RootView, TranscriptRevision};
-use crate::transcript_cache::{MarkdownCache, SearchText};
+use crate::transcript::cache::{MarkdownCache, SearchText};
 
 #[derive(Default)]
 pub struct FindBar {

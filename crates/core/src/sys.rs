@@ -7,6 +7,46 @@ use std::process::Command;
 use std::os::unix::process::CommandExt as _;
 use std::process::Stdio;
 
+mod banner;
+mod net;
+mod speech;
+
+#[cfg(unix)]
+use banner::run_banner_command;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use banner::banner;
+#[cfg(target_os = "macos")]
+pub use banner::banner;
+#[cfg(windows)]
+pub use banner::banner;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use banner::BANNER_COMMAND;
+#[cfg(target_os = "macos")]
+pub(crate) use banner::BANNER_COMMAND;
+#[cfg(unix)]
+pub(crate) use banner::banner_with_activation;
+#[cfg(windows)]
+pub(crate) use banner::banner_with_activation;
+pub use net::tailscale_bin;
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub use net::listen_ips;
+#[cfg(target_os = "linux")]
+pub use net::listen_ips;
+#[cfg(target_os = "macos")]
+pub use net::listen_ips;
+#[cfg(windows)]
+pub use net::{listen_ips, tcp_peer_owned_by};
+#[cfg(windows)]
+use speech::windows_speech;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use speech::speak;
+#[cfg(target_os = "macos")]
+pub use speech::{announce_to_voiceover, speak};
+#[cfg(target_os = "windows")]
+pub use speech::speak;
+#[cfg(unix)]
+pub(crate) use speech::SpeechOutput;
+
 /// 呼び出しスレッドのシグナルマスクを空にする。
 #[cfg(unix)]
 pub(crate) fn clear_signal_mask() -> std::io::Result<()> {
@@ -160,53 +200,6 @@ pub fn cmd(prog: impl AsRef<OsStr>) -> Command {
     c
 }
 
-/// Windows can share a listening TCP port. Check the owner of this exact
-/// loopback connection before writing to it.
-#[cfg(windows)]
-pub fn tcp_peer_owned_by(stream: &std::net::TcpStream, pid: u32) -> std::io::Result<bool> {
-    use std::{io, mem, net::SocketAddr};
-    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-        MIB_TCP_STATE_ESTAB, TCP_TABLE_OWNER_PID_CONNECTIONS,
-    };
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
-
-    let (SocketAddr::V4(client), SocketAddr::V4(server)) = (stream.local_addr()?, stream.peer_addr()?) else {
-        return Ok(false);
-    };
-    const ROWS_OFFSET: usize = mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-    let mut words = vec![0u32; 1024];
-    let rows = loop {
-        let mut bytes = (words.len() * mem::size_of::<u32>()) as u32;
-        // The array is DWORD-aligned and its size is passed in bytes.
-        let status = unsafe {
-            GetExtendedTcpTable(words.as_mut_ptr().cast(), &mut bytes, 0, AF_INET.into(), TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
-        };
-        match status {
-            0 => {
-                let buffer_size = (bytes as usize).min(words.len() * mem::size_of::<u32>());
-                let capacity = buffer_size.saturating_sub(ROWS_OFFSET) / mem::size_of::<MIB_TCPROW_OWNER_PID>();
-                let count = (words[0] as usize).min(capacity);
-                // The API returned count complete MIB_TCPROW_OWNER_PID rows.
-                break unsafe {
-                    let first = words.as_ptr().cast::<u8>().add(ROWS_OFFSET).cast::<MIB_TCPROW_OWNER_PID>();
-                    std::slice::from_raw_parts(first, count)
-                };
-            }
-            ERROR_INSUFFICIENT_BUFFER => words.resize((bytes as usize).div_ceil(mem::size_of::<u32>()), 0),
-            error => return Err(io::Error::from_raw_os_error(error as i32)),
-        }
-    };
-    Ok(rows.iter().any(|row| {
-        row.dwOwningPid == pid && row.dwState == MIB_TCP_STATE_ESTAB as u32
-            && row.dwLocalAddr == u32::from_ne_bytes(server.ip().octets())
-            && row.dwLocalPort as u16 == server.port().to_be()
-            && row.dwRemoteAddr == u32::from_ne_bytes(client.ip().octets())
-            && row.dwRemotePort as u16 == client.port().to_be()
-    }))
-}
-
 #[cfg(all(test, windows))]
 #[test]
 fn ssh_tcp_connection_checks_the_listener_process() {
@@ -218,59 +211,8 @@ fn ssh_tcp_connection_checks_the_listener_process() {
     assert!(!tcp_peer_owned_by(&stream, 0).unwrap());
 }
 
-#[cfg(target_os = "macos")]
-pub fn announce_to_voiceover(text: &str) {
-    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject, MainThreadMarker};
-    use objc2_foundation::NSString;
-
-    #[link(name = "AppKit", kind = "framework")]
-    extern "C" {
-        static NSAccessibilityAnnouncementKey: &'static NSString;
-        static NSAccessibilityPriorityKey: &'static NSString;
-        static NSAccessibilityAnnouncementRequestedNotification: &'static NSString;
-
-        fn NSAccessibilityPostNotificationWithUserInfo(
-            element: &AnyObject,
-            notification: &NSString,
-            user_info: &AnyObject,
-        );
-    }
-
-    let Some(_main) = MainThreadMarker::new() else { return };
-    let message = NSString::from_str(text);
-    // AppKit requires the main thread. The dictionary retains both values.
-    unsafe {
-        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
-        // NSAccessibilityPriorityMedium
-        let priority: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithInteger: 50isize];
-        let message: &AnyObject = &message;
-        let values = [message as *const AnyObject, &*priority as *const AnyObject];
-        let keys = [
-            NSAccessibilityAnnouncementKey as *const NSString,
-            NSAccessibilityPriorityKey as *const NSString,
-        ];
-        let info: Retained<AnyObject> = msg_send![
-            class!(NSDictionary),
-            dictionaryWithObjects: values.as_ptr(),
-            forKeys: keys.as_ptr(),
-            count: keys.len()
-        ];
-        NSAccessibilityPostNotificationWithUserInfo(
-            &app, NSAccessibilityAnnouncementRequestedNotification, &info,
-        );
-    }
-}
-
 #[cfg(target_os = "linux")]
-#[path = "speech_dispatcher.rs"]
 mod speech_dispatcher;
-
-#[cfg(unix)]
-pub(crate) enum SpeechOutput {
-    Process(std::process::Child),
-    #[cfg(target_os = "linux")]
-    Dispatcher(speech_dispatcher::Playback),
-}
 
 #[cfg(unix)]
 impl SpeechOutput {
@@ -327,84 +269,6 @@ impl Drop for SpeechOutput {
 
 #[cfg(windows)]
 pub(crate) use windows_speech::SpeechOutput;
-
-#[cfg(windows)]
-mod windows_speech {
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
-    use windows_sys::core::{GUID, HRESULT, IUnknown_Vtbl};
-    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
-    use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-    };
-
-    const CLSID_SP_VOICE: GUID = GUID::from_u128(0x96749377_3391_11d2_9ee3_00c04f797396);
-    const IID_I_SP_VOICE: GUID = GUID::from_u128(0x6c44df74_72b9_4992_a1ec_ef996e0422d4);
-    const SPF_ASYNC: u32 = 1;
-    const SPF_PURGEBEFORESPEAK: u32 = 2;
-    const SPF_IS_NOT_XML: u32 = 16;
-
-    // ISpVoice's COM ABI (sapi.h). Unused slots preserve the inherited and
-    // intervening methods without exposing them to callers.
-    #[repr(C)]
-    struct VoiceVTable {
-        unknown: IUnknown_Vtbl,
-        notify_source: [unsafe extern "system" fn(); 7],
-        event_source: [unsafe extern "system" fn(); 3],
-        output_and_voice: [unsafe extern "system" fn(); 7],
-        speak: unsafe extern "system" fn(*mut c_void, *const u16, u32, *mut u32) -> HRESULT,
-        stream_and_settings: [unsafe extern "system" fn(); 11],
-        wait_until_done: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
-    }
-
-    pub(crate) struct SpeechOutput(*mut c_void);
-
-    impl SpeechOutput {
-        pub(crate) fn start(text: &str, _language: &str, _cancellable: bool) -> Result<Option<Self>, &'static str> {
-            // The worker owns the COM apartment and releases the voice on the same thread.
-            unsafe {
-                if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
-                    return Err("com_init_failed");
-                }
-                let mut raw = null_mut();
-                if CoCreateInstance(&CLSID_SP_VOICE, null_mut(), CLSCTX_INPROC_SERVER, &IID_I_SP_VOICE, &mut raw) < 0 {
-                    CoUninitialize();
-                    return Err("voice_unavailable");
-                }
-                let voice = Self(raw);
-                let text: Vec<_> = text.encode_utf16().chain([0]).collect();
-                if (voice.vtable().speak)(raw, text.as_ptr(), SPF_ASYNC | SPF_IS_NOT_XML, null_mut()) < 0 {
-                    return Err("speak_failed");
-                }
-                Ok(Some(voice))
-            }
-        }
-
-        fn vtable(&self) -> &VoiceVTable {
-            // CoCreateInstance supplied the ISpVoice interface, whose first word is its vtable.
-            unsafe { &**self.0.cast::<*const VoiceVTable>() }
-        }
-
-        pub(crate) fn finished(&mut self) -> Option<&'static str> {
-            match unsafe { (self.vtable().wait_until_done)(self.0, 0) } {
-                S_OK => Some("sent"),
-                S_FALSE => None,
-                _ => Some("wait_failed"),
-            }
-        }
-    }
-
-    impl Drop for SpeechOutput {
-        fn drop(&mut self) {
-            unsafe {
-                let vtable = self.vtable();
-                (vtable.speak)(self.0, null(), SPF_ASYNC | SPF_PURGEBEFORESPEAK, null_mut());
-                (vtable.unknown.Release)(self.0);
-                CoUninitialize();
-            }
-        }
-    }
-}
 
 /// ユーザーホーム。環境変数があればそれを使う（テストの一時 HOME を含む）。
 /// 未設定なら dirs に倒す。Windows の `dirs` 6 は Known Folder だけを見ます。
@@ -900,340 +764,6 @@ pub fn screenshot() -> Result<Vec<u8>, String> {
     Err("画面が撮れません".into())
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) const BANNER_COMMAND: &str = "osascript";
-#[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) const BANNER_COMMAND: &str = "notify-send";
-
-#[cfg(target_os = "macos")]
-const CLICK_PROGRAM: &str = "alerter";
-#[cfg(target_os = "macos")]
-const CLICK_RESULT: &str = "@CONTENTCLICKED";
-#[cfg(all(unix, not(target_os = "macos")))]
-const CLICK_PROGRAM: &str = BANNER_COMMAND;
-#[cfg(all(unix, not(target_os = "macos")))]
-const CLICK_RESULT: &str = "default";
-
-#[cfg(target_os = "macos")]
-fn sound_for(kind: &str) -> Option<String> {
-    let chosen = crate::notify::sound();
-    match chosen.as_str() {
-        "none" => None,
-        "" => Some(
-            match kind {
-                "permit" | "question" => "Glass",
-                "error" => "Basso",
-                "whip" => "Purr",
-                "update" => "Submarine",
-                "done" => "Tink",
-                _ => "Pop",
-            }
-            .into(),
-        ),
-        name => Some(name.into()),
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub fn banner(kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let sound = sound_for(kind)
-        .map(|name| format!(r#" sound name "{name}""#))
-        .unwrap_or_default();
-    let script = format!(
-        r#"display notification "{}" with title "{}" subtitle "{}"{}"#,
-        esc(body),
-        esc("HISYOCODE"),
-        esc(subtitle),
-        sound
-    );
-    run_banner_command(BANNER_COMMAND, &["-e", &script])
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn banner_args(subtitle: &str, body: &str, with_action: bool) -> Vec<String> {
-    let mut args = Vec::new();
-    match crate::notify::sound().as_str() {
-        "" => {}
-        "none" => args.extend(["-h".to_owned(), "boolean:suppress-sound:true".to_owned()]),
-        name => args.extend(["-h".to_owned(), format!("string:sound-name:{name}")]),
-    }
-    if with_action {
-        args.extend(["--action=default=開く".to_owned(), "--wait".to_owned()]);
-    }
-    args.extend(["--".to_owned(), subtitle.to_owned(), body.to_owned()]);
-    args
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn banner(_kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
-    let args = banner_args(subtitle, body, false);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_banner_command(BANNER_COMMAND, &args)
-}
-
-/// 押せる通知を出せるか。Linux は notify-send の `--action`、macOS は .app 起動なら通知センター、そうでなければ alerter が要る。
-#[cfg(unix)]
-fn click_supported() -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        if !has_bin(CLICK_PROGRAM) {
-            return false;
-        }
-        #[cfg(target_os = "macos")]
-        return true;
-        #[cfg(not(target_os = "macos"))]
-        cmd(CLICK_PROGRAM)
-            .arg("--help")
-            .output()
-            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("--action"))
-    })
-}
-
-#[cfg(unix)]
-fn click_args(kind: &str, subtitle: &str, body: &str) -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut args = vec![
-            "-title".to_owned(),
-            "HISYOCODE".to_owned(),
-            "-subtitle".to_owned(),
-            subtitle.to_owned(),
-            "-message".to_owned(),
-            body.to_owned(),
-            "-timeout".to_owned(),
-            "60".to_owned(),
-        ];
-        if let Some(name) = sound_for(kind) {
-            args.extend(["-sound".to_owned(), name]);
-        }
-        args
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = kind;
-        banner_args(subtitle, body, true)
-    }
-}
-
-/// 通知を押したら `activate` を呼ぶ。押せる通知を出せない環境では表示だけ。
-#[cfg(unix)]
-pub(crate) fn banner_with_activation(
-    kind: &str,
-    subtitle: &str,
-    body: &str,
-    activate: impl FnOnce() + Send + 'static,
-) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    if crate::mac_notify::available() {
-        return crate::mac_notify::post(subtitle, body, sound_for(kind), Some(Box::new(activate)));
-    }
-    if !click_supported() {
-        return banner(kind, subtitle, body);
-    }
-    run_clickable_command(CLICK_PROGRAM, &click_args(kind, subtitle, body), CLICK_RESULT, activate)
-}
-
-#[cfg(unix)]
-const CLICK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
-#[cfg(unix)]
-fn run_clickable_command(
-    program: &str,
-    args: &[String],
-    click: &'static str,
-    activate: impl FnOnce() + Send + 'static,
-) -> Result<(), String> {
-    let mut child = cmd(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => format!("{program} が見つかりません"),
-            _ => format!("{program} を起動できません（{error}）"),
-        })?;
-    let (sent, result) = std::sync::mpsc::channel();
-    let program = program.to_owned();
-    std::thread::Builder::new()
-        .name("os-notification".into())
-        .spawn(move || {
-            // 通知サーバーが通知を残し続けても、待つのは一定時間まで。
-            let deadline = std::time::Instant::now() + CLICK_WAIT;
-            while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-            }
-            let outcome = child
-                .wait_with_output()
-                .map_err(|error| format!("{program} を待てません（{error}）"))
-                .and_then(|output| {
-                    if !output.status.success() {
-                        return Err(banner_failure(&program, &output));
-                    }
-                    Ok(String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .any(|line| line.trim() == click))
-                });
-            if matches!(outcome, Ok(true)) {
-                activate();
-            }
-            let _ = sent.send(outcome.map(|_| ()));
-        })
-        .map_err(|error| format!("通知を起動できません（{error}）"))?;
-    // 出せなかったときだけ直ちに分かる。押されるまで待ち続けない。
-    result.recv_timeout(std::time::Duration::from_millis(400)).unwrap_or(Ok(()))
-}
-
-#[cfg(unix)]
-fn run_banner_command(program: &str, args: &[&str]) -> Result<(), String> {
-    let output = cmd(program)
-        .args(args)
-        .stdout(Stdio::null())
-        .output()
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => format!("{program} が見つかりません"),
-            _ => format!("{program} を起動できません（{error}）"),
-        })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(banner_failure(program, &output))
-}
-
-#[cfg(unix)]
-fn banner_failure(program: &str, output: &std::process::Output) -> String {
-    let status = output.status.code().map_or_else(
-        || "中断".to_owned(),
-        |code| format!("終了コード {code}"),
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut reason = format!("{program} で送れませんでした（{status}）");
-    if let Some(detail) = stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
-        reason.push_str(" · ");
-        reason.extend(detail.chars().take(100));
-    }
-    reason
-}
-
-#[cfg(windows)]
-pub fn banner(_kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
-    banner_with_activation(_kind, subtitle, body, || {})
-}
-
-#[cfg(windows)]
-pub(crate) fn banner_with_activation(
-    _kind: &str,
-    subtitle: &str,
-    body: &str,
-    activate: impl FnOnce() + Send + 'static,
-) -> Result<(), String> {
-    use windows_sys::Win32::UI::{
-        Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
-            NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT,
-            NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
-        },
-        WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, LoadIconW, SetTimer,
-            IDI_APPLICATION, MSG, WM_APP, WM_TIMER, WS_POPUP,
-        },
-    };
-    use windows_sys::w;
-
-    fn text_wide<const N: usize>(text: &str) -> [u16; N] {
-        let mut dest = [0; N];
-        let mut used = 0;
-        for ch in text.chars().take_while(|ch| *ch != '\0') {
-            if used + ch.len_utf16() >= N {
-                break;
-            }
-            ch.encode_utf16(&mut dest[used..]);
-            used += ch.len_utf16();
-        }
-        dest
-    }
-
-    const CALLBACK: u32 = WM_APP + 1;
-    let title = format!("HISYOCODE · {subtitle}");
-    let body = body.to_owned();
-    let silent = crate::notify::sound() == "none";
-    // 送信結果を返し、クリックは通知スレッドで待つ。
-    let (submitted, result) = std::sync::mpsc::channel();
-    let worker = std::thread::Builder::new().name("os-notification".into()).spawn(move || {
-        let clicked = unsafe {
-            let null = std::ptr::null_mut();
-            let hwnd = CreateWindowExW(
-                0, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, null, null, null, std::ptr::null(),
-            );
-            if hwnd.is_null() {
-                let error = std::io::Error::last_os_error();
-                crate::dlog::err("notify.window", &error.to_string());
-                let _ = submitted.send(Err(format!("通知ウィンドウを作れない（{error}）")));
-                return;
-            }
-            let mut icon = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uFlags: NIF_ICON | NIF_MESSAGE,
-                uCallbackMessage: CALLBACK,
-                hIcon: LoadIconW(null, IDI_APPLICATION),
-                ..Default::default()
-            };
-            let added = Shell_NotifyIconW(NIM_ADD, &icon) != 0;
-            let mut clicked = false;
-            if added {
-                icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                Shell_NotifyIconW(NIM_SETVERSION, &icon);
-                icon.uFlags = NIF_INFO;
-                icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME
-                    | if silent { NIIF_NOSOUND } else { 0 };
-                icon.szInfoTitle = text_wide(&title);
-                icon.szInfo = text_wide(&body);
-                if SetTimer(hwnd, 1, 60_000, None) != 0 && Shell_NotifyIconW(NIM_MODIFY, &icon) != 0 {
-                    let _ = submitted.send(Ok(()));
-                    let mut message = MSG::default();
-                    while GetMessageW(&mut message, hwnd, 0, 0) > 0 {
-                        if message.message == WM_TIMER {
-                            break;
-                        }
-                        if message.message == CALLBACK {
-                            match (message.lParam as u32) & 0xffff {
-                                NIN_BALLOONUSERCLICK => {
-                                    clicked = true;
-                                    break;
-                                }
-                                NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => break,
-                                _ => {}
-                            }
-                        }
-                        DispatchMessageW(&message);
-                    }
-                } else {
-                    crate::dlog::err("notify.show", "notification unavailable");
-                    let _ = submitted.send(Err("通知を送れません".into()));
-                }
-                Shell_NotifyIconW(NIM_DELETE, &icon);
-            } else {
-                crate::dlog::err("notify.add", "notification area unavailable");
-                let _ = submitted.send(Err("通知領域が使えません".into()));
-            }
-            DestroyWindow(hwnd);
-            clicked
-        };
-        if clicked {
-            activate();
-        }
-    });
-    if let Err(error) = worker {
-        crate::dlog::err("notify.start", &error.to_string());
-        return Err(format!("通知を起動できません（{error}）"));
-    }
-    result.recv().map_err(|_| "通知処理が中断された".to_owned())?
-}
-
 #[cfg(all(unix, test))]
 #[test]
 fn banner_command_distinguishes_missing_spawn_failure_and_nonzero_exit() {
@@ -1257,212 +787,6 @@ fn banner_command_distinguishes_missing_spawn_failure_and_nonzero_exit() {
         Err("/bin/sh で送れませんでした（終了コード 4）".into()),
     );
     assert_eq!(run_banner_command("/bin/sh", &["-c", "exit 0"]), Ok(()));
-}
-
-#[cfg(target_os = "macos")]
-fn pick_voice() -> String {
-    let out = cmd("say").args(["-v", "?"]).output().ok();
-    let list = out
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    for name in ["Kyoko (Enhanced)", "Kyoko", "Otoya", "Siri"] {
-        if list
-            .lines()
-            .any(|l| l.split_whitespace().next() == Some(name) || l.contains(name))
-        {
-            return name.into();
-        }
-    }
-    String::new()
-}
-
-/// テキストを読み上げる。読み上げ手段がないOSでは Err を返す。
-#[cfg(target_os = "macos")]
-pub fn speak(text: &str) -> Result<(), String> {
-    let voice = pick_voice();
-    let mut cmd = cmd("say");
-    if !voice.is_empty() {
-        cmd.args(["-v", &voice]);
-    }
-    cmd.args(["-r", "185", text]);
-    let st = cmd.status().map_err(|e| e.to_string())?;
-    if !st.success() {
-        return Err("読めません".into());
-    }
-    Ok(())
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn speak(text: &str) -> Result<(), String> {
-    if has_bin("spd-say") {
-        let st = cmd("spd-say")
-            .args(["-l", "ja", text])
-            .status()
-            .map_err(|e| e.to_string())?;
-        return if st.success() {
-            Ok(())
-        } else {
-            Err("読めません".into())
-        };
-    }
-    for bin in ["espeak-ng", "espeak"] {
-        if has_bin(bin) {
-            let st = cmd(bin)
-                .args(["-v", "ja", text])
-                .status()
-                .map_err(|e| e.to_string())?;
-            return if st.success() {
-                Ok(())
-            } else {
-                Err("読めません".into())
-            };
-        }
-    }
-    Err("読み上げコマンドがありません".into())
-}
-
-#[cfg(target_os = "windows")]
-pub fn speak(_text: &str) -> Result<(), String> {
-    Err("読み上げコマンドがありません".into())
-}
-
-#[cfg(target_os = "macos")]
-pub fn listen_ips() -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let raw = cmd("ifconfig").output().map_err(|error| error.to_string())?;
-    for line in String::from_utf8_lossy(&raw.stdout).lines() {
-        let t = line.trim();
-        if !t.starts_with("inet ") {
-            continue;
-        }
-        let ip = t.split_whitespace().nth(1).unwrap_or("");
-        if ip.is_empty() || ip.starts_with("127.") || ip.contains(':') {
-            continue;
-        }
-        if !out.iter().any(|x: &String| x == ip) {
-            out.push(ip.into());
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(target_os = "linux")]
-pub fn listen_ips() -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = Vec::new();
-    let push = |out: &mut Vec<String>, ip: &str| {
-        if !ip.is_empty()
-            && !ip.starts_with("127.")
-            && !ip.contains(':')
-            && !out.iter().any(|x| x == ip)
-        {
-            out.push(ip.to_string());
-        }
-    };
-    let hostname = cmd("hostname").arg("-I").output();
-    if let Ok(o) = &hostname {
-        for ip in String::from_utf8_lossy(&o.stdout).split_whitespace() {
-            push(&mut out, ip);
-        }
-    }
-    if out.is_empty() {
-        let o = match cmd("ip").args(["-o", "-4", "addr", "show", "scope", "global"]).output() {
-            Ok(o) => o,
-            Err(_) if hostname.is_ok() => return Ok(out),
-            Err(error) => return Err(error.to_string()),
-        };
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            let mut it = line.split_whitespace();
-            while let Some(tok) = it.next() {
-                if tok == "inet" {
-                    if let Some(addr) = it.next() {
-                        push(&mut out, addr.split('/').next().unwrap_or(""));
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(windows)]
-pub fn listen_ips() -> Result<Vec<String>, String> {
-    use windows_sys::Win32::{
-        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA},
-        NetworkManagement::{
-            IpHelper::{GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST},
-            Ndis::IfOperStatusUp,
-        },
-        Networking::WinSock::{AF_INET, SOCKADDR_IN},
-    };
-
-    let mut bytes = 15 * 1024u32;
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    for _ in 0..2 {
-        let mut buffer = vec![0u64; (bytes as usize).div_ceil(size_of::<u64>())];
-        let head = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-        // The API writes the adapter and address chains into this aligned buffer.
-        let status = unsafe { GetAdaptersAddresses(AF_INET.into(), flags, std::ptr::null(), head, &mut bytes) };
-        if status == ERROR_BUFFER_OVERFLOW { continue; }
-        if status == ERROR_NO_DATA { return Ok(Vec::new()); }
-        if status != 0 { return Err(std::io::Error::from_raw_os_error(status as i32).to_string()); }
-        let mut ips = Vec::new();
-        let mut next = head;
-        // These pointers stay valid until buffer is dropped.
-        while let Some(adapter) = unsafe { next.as_ref() } {
-            next = adapter.Next;
-            if adapter.OperStatus != IfOperStatusUp { continue; }
-            let mut address = adapter.FirstUnicastAddress;
-            while let Some(row) = unsafe { address.as_ref() } {
-                address = row.Next;
-                if row.Address.iSockaddrLength < size_of::<SOCKADDR_IN>() as i32 { continue; }
-                let Some(ipv4) = (unsafe { row.Address.lpSockaddr.cast::<SOCKADDR_IN>().as_ref() }) else { continue; };
-                if ipv4.sin_family != AF_INET { continue; }
-                let ip = std::net::Ipv4Addr::from(unsafe { ipv4.sin_addr.S_un.S_addr }.to_ne_bytes());
-                if !ip.is_loopback() && !ip.is_unspecified() && !ips.contains(&ip) { ips.push(ip); }
-            }
-        }
-        return Ok(ips.into_iter().map(|ip| ip.to_string()).collect());
-    }
-    Err("ネットワークの一覧を読めませんでした".into())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-pub fn listen_ips() -> Result<Vec<String>, String> { Ok(Vec::new()) }
-
-pub fn tailscale_bin() -> Option<std::path::PathBuf> {
-    for p in [
-        "tailscale",
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        "/usr/local/bin/tailscale",
-        "/opt/homebrew/bin/tailscale",
-    ] {
-        let path = std::path::PathBuf::from(p);
-        if p.contains('/') {
-            if path.is_file() {
-                return Some(path);
-            }
-        } else {
-            let ok = cmd(p)
-                .arg("version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return Some(path);
-            }
-        }
-    }
-    #[cfg(windows)]
-    if let Some(path) = std::env::var_os("ProgramFiles")
-        .map(|dir| std::path::PathBuf::from(dir).join("Tailscale/tailscale.exe"))
-        .filter(|path| path.is_file())
-    {
-        return Some(path);
-    }
-    None
 }
 
 /// 持っている間は PC をスリープさせない。手放すか、アプリが終わると戻る。
