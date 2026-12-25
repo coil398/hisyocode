@@ -25,8 +25,11 @@ Div style composition merges only the text properties explicitly set by each ref
 straight-alpha BGRA before creating a render image.
 
 Tooltips for hovered `div` elements are placed 4px below the owner's bounds, or above them when they do not fit in the window. When neither placement fits, and for `InteractiveText`, tooltips use the cursor position.
+Pressing a mouse button cancels a tooltip that is still waiting to appear, so it does not cover the menu that the press opens.
 
 The `image` dependency enables only the formats the app displays (BMP, GIF, ICO, JPEG, PNG, TIFF, and WebP),
 which leaves the AVIF encoder and the EXR, HDR, and other decoders out of the binary.
 
 `Window::clear_debug_bounds` (test support) drops the recorded debug selectors, so a full redraw reports only the elements it paints.
+
+`Window::painted_quads` (test support) lists the bounds and corner radii of the quads in the last drawn frame, so a test can check that a quad is visible and not only laid out.

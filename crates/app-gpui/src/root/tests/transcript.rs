@@ -232,6 +232,22 @@ fn images_open_a_menu_on_right_click(cx: &mut gpui::TestAppContext) {
         }
         if selector == "transcript-image-thumbnail" {
             let at = cx.debug_bounds(selector).unwrap().origin + gpui::point(px(12.), px(12.));
+            let wait_for_tooltip = |cx: &mut gpui::VisualTestContext| {
+                cx.executor().advance_clock(std::time::Duration::from_secs(1));
+                draw(cx);
+                cx.debug_bounds("tooltip").is_some()
+            };
+            cx.simulate_mouse_move(at + gpui::point(px(1.), px(0.)), None, gpui::Modifiers::default());
+            right_click(cx, selector);
+            assert!(!wait_for_tooltip(cx), "a pending tooltip stays off the menu");
+            cx.simulate_keystrokes("escape");
+            draw(cx);
+            cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+            assert!(wait_for_tooltip(cx), "a resting pointer shows the image name");
+            right_click(cx, selector);
+            assert!(!wait_for_tooltip(cx), "a visible tooltip closes for the menu");
+            cx.simulate_keystrokes("escape");
+            draw(cx);
             cx.simulate_click(at, gpui::Modifiers::default());
             draw(cx);
             draw(cx);
@@ -542,6 +558,8 @@ fn markdown_code_scrolls_horizontally_inside_the_conversation(cx: &mut gpui::Tes
     let content = cx.debug_bounds("transcript-code-text").unwrap();
     let before = view.read_with(cx, |root, _| root.detail_scroll.offset());
     assert!(content.size.width > viewport.size.width);
+    let bar = cx.debug_bounds("markdown-horizontal-scrollbar").unwrap();
+    crate::ui::scroll_tests::assert_bar_is_visible(cx, bar);
 
     cx.simulate_event(gpui::ScrollWheelEvent {
         position: viewport.center(),
@@ -713,6 +731,7 @@ fn markdown_table_scrolls_without_moving_the_transcript(cx: &mut gpui::TestAppCo
     let bar = cx.debug_bounds("markdown-horizontal-scrollbar").unwrap();
     let detail = cx.debug_bounds("detail").unwrap();
     assert!(detail.contains(&bar.center()), "bar={bar:?}, detail={detail:?}");
+    crate::ui::scroll_tests::assert_bar_is_visible(cx, bar);
     let modifiers = gpui::Modifiers::default();
     let left = gpui::point(bar.left() + px(1.), bar.center().y);
     let right = gpui::point(bar.right() + px(10.), bar.center().y);

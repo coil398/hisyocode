@@ -941,7 +941,8 @@ pub(crate) fn hover_tooltips_visible(cx: &App) -> bool {
 
 pub(crate) fn tooltip_panel() -> Div {
     let theme = Theme::current();
-    div().max_w(px(360.)).px(SP_2_5).py(SP_1_5).rounded(R_SM).bg(rgb(theme.card))
+    div().debug_selector(|| "tooltip".into())
+        .max_w(px(360.)).px(SP_2_5).py(SP_1_5).rounded(R_SM).bg(rgb(theme.card))
         .border_1().border_color(rgb(theme.line_strong))
         .text_size(TEXT_XS).text_color(rgb(theme.fg[0]))
 }

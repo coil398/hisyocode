@@ -19,10 +19,23 @@ pub(crate) fn wheel(cx: &mut VisualTestContext, position: gpui::Point<Pixels>, x
     draw(cx);
 }
 
+/// `bar` の中に、溝とつまみが目に見える形で描かれている。角丸が高さの半分を超えた四角は画面に出ない。
+pub(crate) fn assert_bar_is_visible(cx: &mut VisualTestContext, bar: Bounds<Pixels>) {
+    let quads: Vec<_> = cx.update(|window, _| window.painted_quads()).into_iter()
+        .filter(|(quad, _)| quad.size.height == theme::SP_2 && bar.contains(&quad.center())
+            && quad.left() >= bar.left() - px(1.) && quad.right() <= bar.right() + px(1.))
+        .collect();
+    assert_eq!(quads.len(), 2, "track and thumb: {quads:?} {bar:?}");
+    for (quad, radii) in quads {
+        assert!(radii.max() <= quad.size.height / 2., "{quad:?} {radii:?}");
+    }
+}
+
 /// つまみを左端から右端、また左端へ動かす。`content` が枠の右端とそろい、元に戻ることを確かめる。
 fn drag_to_both_ends(cx: &mut VisualTestContext, bar: String, content: impl Fn(&mut VisualTestContext) -> Bounds<Pixels>) {
     let bar = bounds_of(cx, bar);
     assert!(bar.size.height >= theme::SP_4 && bar.size.width > theme::SP_8, "{bar:?}");
+    assert_bar_is_visible(cx, bar);
     let at = |x| point(x, bar.center().y);
     let right = at(bar.right() + px(40.));
     // Start clear of the panel edges, which have their own resize handles.

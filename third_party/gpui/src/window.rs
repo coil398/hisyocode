@@ -1493,6 +1493,16 @@ impl Window {
         self.next_frame.debug_bounds.clear();
     }
 
+    /// The bounds and corner radii of every quad in the last drawn frame.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_quads(&self) -> Vec<(Bounds<Pixels>, Corners<Pixels>)> {
+        let unscale = 1. / self.scale_factor();
+        self.rendered_frame.scene.quads.iter().map(|quad| (
+            quad.bounds.map(|value| px(value.0 * unscale)),
+            quad.corner_radii.map(|value| px(value.0 * unscale)),
+        )).collect()
+    }
+
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;

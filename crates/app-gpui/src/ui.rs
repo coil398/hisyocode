@@ -965,11 +965,13 @@ pub(crate) fn horizontal_scrollbar(state: HorizontalScrollState, theme: Theme) -
                 point(bounds.left(), bounds.center().y - theme::SP_2 / 2.),
                 size(bounds.size.width, theme::SP_2),
             );
-            window.paint_quad(gpui::fill(track, rgb(theme.line)).corner_radii(theme::R_FULL));
+            // `paint_quad` does not clamp radii, and a quad with oversized ones is invisible.
+            let radius = track.size.height / 2.;
+            window.paint_quad(gpui::fill(track, rgb(theme.line)).corner_radii(radius));
             window.paint_quad(gpui::fill(
                 Bounds::new(point(thumb_left, track.top()), size(thumb_width, track.size.height)),
                 rgb(theme.fg[2]),
-            ).corner_radii(theme::R_FULL));
+            ).corner_radii(radius));
 
             let view = window.current_view();
             let scroll_to = move |x: Pixels, grab: Pixels, cx: &mut App| {
