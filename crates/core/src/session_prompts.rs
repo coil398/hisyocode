@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::location::{self, Location};
+use crate::event_replay::file_identity;
 use crate::scan::{self, decode_message_entities, injected_user_turn};
 use crate::session::{AgentKind, HookContext};
 use crate::session_hooks::{wsl_link_target, Filesystem, Provider as HookProvider};
@@ -70,7 +71,7 @@ impl Query {
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompts {
     pub instructions: Arc<Vec<Instruction>>,
-    pub turns: Arc<Vec<InjectedTurn>>,
+    pub turns: Arc<Vec<Arc<InjectedTurn>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_breakdown: Option<ContextBreakdown>,
 }
@@ -132,7 +133,7 @@ type Stamp = (Option<SystemTime>, u64);
 #[derive(Default)]
 struct RecordedPrompts {
     instructions: Option<Arc<Vec<Instruction>>>,
-    turns: Arc<Vec<InjectedTurn>>,
+    turns: Arc<Vec<Arc<InjectedTurn>>>,
     context: ContextTally,
 }
 
@@ -140,7 +141,49 @@ struct CachedTranscript {
     path: PathBuf,
     stamp: Stamp,
     provider: Provider,
+    rows: TranscriptRows,
     prompts: Arc<RecordedPrompts>,
+}
+
+/// The state after the complete rows read so far. Later reads continue at `offset`.
+#[derive(Default)]
+struct TranscriptRows {
+    identity: (u64, u64),
+    offset: u64,
+    anchor: Vec<u8>,
+    transcript: Transcript,
+}
+
+impl TranscriptRows {
+    /// Whether `file` still holds the rows already read.
+    fn continue_in(&self, file: &mut File, identity: (u64, u64)) -> io::Result<bool> {
+        if self.identity != identity || file.metadata()?.len() < self.offset {
+            return Ok(false);
+        }
+        let mut bytes = vec![0; self.anchor.len()];
+        file.seek(SeekFrom::Start(self.offset - bytes.len() as u64))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes == self.anchor)
+    }
+
+    fn read(&mut self, mut reader: impl BufRead, provider: Provider) -> io::Result<RecordedPrompts> {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let len = reader.read_until(b'\n', &mut line)?;
+            if line.last() != Some(&b'\n') {
+                break;
+            }
+            self.transcript.record(&line, provider);
+            self.offset += len as u64;
+            self.anchor.clear();
+            self.anchor.extend_from_slice(&line[line.len().saturating_sub(128)..]);
+        }
+        // The last row can still be growing and the last turn can still be open.
+        let mut transcript = self.transcript.clone();
+        transcript.record(&line, provider);
+        Ok(transcript.finish())
+    }
 }
 
 #[derive(Default)]
@@ -395,16 +438,25 @@ impl Reader {
                 }) {
                     return Ok(old.prompts.clone());
                 }
-                let reader = BufReader::new(File::open(&target)?);
+                let mut file = File::open(&target)?;
+                let identity = file_identity(&file, &file.metadata()?)?;
+                let mut rows = match self.transcript.take() {
+                    Some(old) if old.path == target && old.provider == provider && old.stamp.1 < stamp.1
+                        && old.rows.continue_in(&mut file, identity)? => old.rows,
+                    _ => TranscriptRows { identity, ..Default::default() },
+                };
+                file.seek(SeekFrom::Start(rows.offset))?;
+                let reader = BufReader::new(file);
                 let prompts = Arc::new(if provider == Provider::Devin {
                     read_devin_transcript(reader)?
                 } else {
-                    read_transcript(reader, provider)?
+                    rows.read(reader, provider)?
                 });
                 self.transcript = Some(CachedTranscript {
                     path: target,
                     stamp,
                     provider,
+                    rows,
                     prompts: prompts.clone(),
                 });
                 Ok(prompts)
@@ -1054,7 +1106,7 @@ fn estimate_tokens(text: &str) -> u64 {
     (ascii / 4 + non_ascii * 2 / 3).max(1)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ContextTally {
     records: usize,
     instructions: u64,
@@ -1288,13 +1340,13 @@ fn text_tokens(value: &Value) -> u64 {
     text_blocks(value).into_iter().map(estimate_tokens).sum()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Transcript {
     number: usize,
     timestamp: Option<String>,
     context: Vec<InjectedPrompt>,
     seen: HashSet<InjectedPrompt>,
-    turns: Vec<InjectedTurn>,
+    turns: Vec<Arc<InjectedTurn>>,
     instructions: Option<Arc<Vec<Instruction>>>,
     assistant_seen: bool,
     awaiting_user: bool,
@@ -1341,69 +1393,66 @@ impl Transcript {
 
     fn finish_turn(&mut self) {
         if !self.context.is_empty() {
-            self.turns.push(InjectedTurn {
+            self.turns.push(Arc::new(InjectedTurn {
                 number: self.number.max(1),
                 timestamp: self.timestamp.take(),
                 context: std::mem::take(&mut self.context),
-            });
+            }));
         }
         self.seen.clear();
         self.timestamp = None;
         self.assistant_seen = false;
     }
-}
 
-fn read_transcript(mut reader: impl BufRead, provider: Provider) -> io::Result<RecordedPrompts> {
-    let mut transcript = Transcript::default();
-    let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line)? != 0 {
-        let parsed = serde_json::from_slice::<Value>(&line);
-        line.clear();
-        let Ok(record) = parsed else { continue };
-        if !record.is_object() {
-            continue;
+    fn finish(mut self) -> RecordedPrompts {
+        self.finish_turn();
+        RecordedPrompts {
+            instructions: self.instructions,
+            turns: self.turns.into(),
+            context: self.tally,
         }
-        transcript.tally.records += 1;
+    }
+
+    fn record(&mut self, line: &[u8], provider: Provider) {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else { return };
+        if !record.is_object() {
+            return;
+        }
+        self.tally.records += 1;
         let at = record["timestamp"]
             .as_str()
             .or_else(|| record["created_at"].as_str())
             .filter(|at| recorded_timestamp(at));
         match provider {
-            Provider::Claude => claude_record(&record, at, &mut transcript),
-            Provider::Codex => codex_record(&record, at, &mut transcript),
+            Provider::Claude => claude_record(&record, at, self),
+            Provider::Codex => codex_record(&record, at, self),
             Provider::Antigravity => match record["type"].as_str() {
                 Some("USER_INPUT") => {
-                    transcript.start(at);
-                    transcript.tally.messages += text_tokens(&record["content"]);
+                    self.start(at);
+                    self.tally.messages += text_tokens(&record["content"]);
                 }
                 Some("SYSTEM_MESSAGE") => {
                     if let Some(text) = record["content"].as_str() {
-                        transcript.add(text, at);
-                        transcript.tally.instructions += estimate_tokens(text);
+                        self.add(text, at);
+                        self.tally.instructions += estimate_tokens(text);
                     }
                 }
                 Some("PLANNER_RESPONSE") => {
-                    transcript.tally.messages += text_tokens(&record["content"]);
-                    transcript.tally.reasoning += text_tokens(&record["thinking"]);
+                    self.tally.messages += text_tokens(&record["content"]);
+                    self.tally.reasoning += text_tokens(&record["thinking"]);
                     for call in record["tool_calls"].as_array().into_iter().flatten() {
-                        transcript.tally.tool_calls += text_tokens(&call["name"])
+                        self.tally.tool_calls += text_tokens(&call["name"])
                             + value_tokens(call.get("args").or_else(|| call.get("arguments")).unwrap_or(&Value::Null));
                     }
                 }
                 Some("GENERIC" | "TOOL_RESULT") => {
-                    transcript.tally.tool_results += text_tokens(&record["content"]);
+                    self.tally.tool_results += text_tokens(&record["content"]);
                 }
                 _ => {}
             },
             Provider::Cursor | Provider::OpenCode | Provider::Grok | Provider::Devin => {}
         }
     }
-    transcript.finish_turn();
-    Ok(RecordedPrompts {
-        instructions: transcript.instructions,
-        turns: transcript.turns.into(),
-        context: transcript.tally,
-    })
 }
 
 fn recorded_timestamp(at: &str) -> bool {
@@ -1452,12 +1501,7 @@ fn read_devin_transcript(reader: impl io::Read) -> io::Result<RecordedPrompts> {
             _ => {}
         }
     }
-    transcript.finish_turn();
-    Ok(RecordedPrompts {
-        instructions: None,
-        turns: transcript.turns.into(),
-        context: transcript.tally,
-    })
+    Ok(transcript.finish())
 }
 
 fn claude_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) {
@@ -1896,6 +1940,10 @@ fn codex_response_item(payload: &Value, at: Option<&str>, transcript: &mut Trans
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn read_transcript(reader: impl BufRead, provider: Provider) -> io::Result<RecordedPrompts> {
+        TranscriptRows::default().read(reader, provider)
+    }
 
     fn tally(provider: Provider, records: &[Value]) -> ContextTally {
         let jsonl = records.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
@@ -2360,18 +2408,18 @@ mod tests {
         assert_eq!(
             &*prompts.turns,
             &[
-                InjectedTurn {
+                Arc::new(InjectedTurn {
                     number: 1,
                     timestamp: Some("2026-10-02T04:04:32.258323914+00:00".into()),
                     context: vec![InjectedPrompt::Text("initial instructions".into())],
-                },
-                InjectedTurn {
+                }),
+                Arc::new(InjectedTurn {
                     number: 2,
                     timestamp: Some("2026-10-02T04:04:34+00:00".into()),
                     context: vec![InjectedPrompt::Text(
                         "<rules>project rules</rules>\nAPI_KEY=[伏字]".into()
                     )],
-                },
+                }),
             ]
         );
         query.native_id = Some("missing".into());
@@ -2609,6 +2657,69 @@ mod tests {
             event: "UserPromptSubmit".into(),
             text: "追加の指示".into(),
         })]);
+    }
+
+    fn assert_same_as_full_read(reader: &mut Reader, path: &Path) -> Arc<RecordedPrompts> {
+        let cached = reader.recorded(path, Provider::Claude).unwrap();
+        let full = Reader::default().recorded(path, Provider::Claude).unwrap();
+        assert_eq!(cached.turns, full.turns);
+        assert_eq!(cached.instructions, full.instructions);
+        assert_eq!(cached.context.records, full.context.records);
+        assert_eq!(cached.context.breakdown(&[]), full.context.breakdown(&[]));
+        cached
+    }
+
+    #[test]
+    fn appended_transcripts_continue_from_the_last_read() {
+        use std::io::Write;
+
+        let user = |text: &str| format!("{}\n", serde_json::json!({"type":"user","message":{"content":text}}));
+        let meta = |text: &str| format!("{}\n", serde_json::json!({"type":"user","isMeta":true,"message":{"content":text}}));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let mut raw = user("first") + &meta("early note");
+        for turn in 0..200 {
+            raw += &user(&format!("prompt {turn}"));
+            raw += &meta(&format!("note {turn}"));
+        }
+        fs::write(&path, &raw).unwrap();
+        let mut reader = Reader::default();
+        let before = assert_same_as_full_read(&mut reader, &path);
+        assert_eq!(before.turns.len(), 201);
+
+        // The last turn is still open. Finishing it for display must not close it for later rows.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(meta("same turn").as_bytes()).unwrap();
+        let after = assert_same_as_full_read(&mut reader, &path);
+        assert_eq!(after.turns.last().unwrap().context.len(), 2);
+
+        // A row can be visible before its newline, or cut in the middle.
+        let row = meta("split row");
+        let (start, end) = row.split_at(20);
+        file.write_all(start.as_bytes()).unwrap();
+        assert_same_as_full_read(&mut reader, &path);
+        file.write_all(end.trim_end().as_bytes()).unwrap();
+        assert_same_as_full_read(&mut reader, &path);
+        file.write_all(b"\n").unwrap();
+        let after = assert_same_as_full_read(&mut reader, &path);
+        assert_eq!(after.turns.last().unwrap().context.len(), 3);
+
+        // Rows already read are not parsed again: an edit that leaves the tail intact goes unnoticed.
+        let mut edit = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        edit.seek(SeekFrom::Start(raw.find("early note").unwrap() as u64)).unwrap();
+        edit.write_all(b"EDITED").unwrap();
+        file.write_all(user("another").as_bytes()).unwrap();
+        let resumed = reader.recorded(&path, Provider::Claude).unwrap();
+        assert_eq!(resumed.turns[0].context[0].text(), "early note");
+
+        // A shorter file and a replaced file start over.
+        fs::write(&path, user("short") + &meta("rewritten")).unwrap();
+        let short = assert_same_as_full_read(&mut reader, &path);
+        assert_eq!(short.turns.len(), 1);
+        let replacement = temp.path().join("replacement.jsonl");
+        fs::write(&replacement, raw + &meta("longer than before")).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(assert_same_as_full_read(&mut reader, &path).turns.len(), 201);
     }
 
     #[test]
