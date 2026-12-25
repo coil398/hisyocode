@@ -5,7 +5,7 @@ use gpui::{
     Task, TextStyle, Window,
 };
 use hisyocode_core::{session::Timestamp, tool_view::elapsed_text};
-use super::turn_spinner::{paint_shimmer_bands, shape_shimmer_bands, shimmer_phase};
+use super::turn_spinner::{paint_shimmer_bands, shape_shimmer_bands};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Format {
@@ -137,14 +137,14 @@ impl LiveDurations {
     }
 
     #[cfg(not(test))]
-    fn now(&self) -> Duration {
+    pub(super) fn now(&self) -> Duration {
         std::time::SystemTime::UNIX_EPOCH
             .elapsed()
             .unwrap_or_default()
     }
 
     #[cfg(test)]
-    fn now(&self) -> Duration {
+    pub(super) fn now(&self) -> Duration {
         let (instant, elapsed) = self.epoch;
         elapsed + self.clock.now().duration_since(instant)
     }
@@ -154,19 +154,19 @@ impl LiveDurations {
     }
 
     // Tick the window overlay while the cached transcript and panels reuse their paint.
+    // Returns whether a highlighted label is moving and needs the next animation frame.
     pub(super) fn paint(
         &self,
         window: &mut Window,
         cx: &mut App,
         active: bool,
-        shimmer: bool,
+        phase: Option<f32>,
         notify: impl FnOnce(&mut App) + 'static,
-    ) {
+    ) -> bool {
         let now_ms = self.now_ms();
         let mut state = self.state.borrow_mut();
         let mut next = None::<Timestamp>;
         let mut animating = false;
-        let phase = shimmer.then(shimmer_phase);
         for label in &mut state.labels {
             let seconds = now_ms.saturating_sub(label.start) / 1000;
             if label
@@ -196,12 +196,9 @@ impl LiveDurations {
             let boundary = label.start + (seconds + 1) * 1000;
             next = Some(next.map_or(boundary, |best| best.min(boundary)));
         }
-        if animating {
-            window.request_animation_frame();
-        }
         let Some(next) = next.filter(|_| active) else {
             state.timer = None;
-            return;
+            return animating;
         };
         if state
             .timer
@@ -223,6 +220,7 @@ impl LiveDurations {
                 }),
             ));
         }
+        animating
     }
 }
 

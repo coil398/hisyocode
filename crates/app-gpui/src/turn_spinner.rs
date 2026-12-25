@@ -2,19 +2,22 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use gpui::{
-    canvas, div, percentage, prelude::*, px, rgb, size, Animation, AnimationElement, AnimationExt,
-    AnyElement, AnyView, App, Bounds, ContentMask, Context, Entity, Global, Pixels, ShapedLine, Svg,
-    SharedString, TextRun, TextStyle, Transformation, Window,
+    canvas, div, percentage, prelude::*, px, rgb, size, AnyElement, AnyView, App, Bounds, ContentMask,
+    Context, Entity, Global, Pixels, ShapedLine, SharedString, Task, TextRun, TextStyle,
+    Transformation, Window,
 };
 
 use super::{live_duration::LiveDurations, RootView};
 use crate::ui::{icon, Icon};
 
 const SIZE: Pixels = px(14.);
+const TURN: Duration = Duration::from_secs(3);
+/// 回る印と光る文字を描き直す間隔。動きは時刻から決めるので、画面の更新周期には合わせない。
+const FRAME: Duration = Duration::from_millis(33);
 
 #[derive(Clone, Copy)]
 struct Placement {
@@ -163,9 +166,8 @@ fn mix_color(base: u32, highlight: u32, amount: f32) -> u32 {
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
-pub(super) fn shimmer_phase() -> f32 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let period = crate::theme::MOTION_SHIMMER;
+/// 時刻 `now` が、`period` ごとにくり返す動きのどこに当たるか。
+pub(super) fn loop_phase(now: Duration, period: Duration) -> f32 {
     (now.as_millis() % period.as_millis()) as f32 / period.as_millis() as f32
 }
 
@@ -214,20 +216,14 @@ pub(super) fn paint_shimmer_bands(
     true
 }
 
-fn paint_shimmers(slots: &ShimmerSlots, window: &mut Window, cx: &mut App, allowed: bool) {
-    if !allowed || !window.is_window_active() || slots.borrow().is_empty() {
-        return;
-    }
-    let phase = shimmer_phase();
+fn paint_shimmers(slots: &ShimmerSlots, phase: f32, window: &mut Window, cx: &mut App) -> bool {
     let mut animated = false;
     for slot in slots.borrow().values() {
         if let Some(row) = slot.borrow().as_ref() {
             animated |= paint_shimmer_bands(&row.bands, row.bounds, row.clip, row.line_height, phase, window, cx);
         }
     }
-    if animated {
-        window.request_animation_frame();
-    }
+    animated
 }
 
 fn visible_shimmer_clip(
@@ -258,22 +254,11 @@ impl RootView {
     }
 }
 
-fn animated_icon(color: u32) -> AnimationElement<Svg> {
-    icon(Icon::LoaderCircle, SIZE, color).with_animation(
-        "turn-progress-spin",
-        Animation::new(Duration::from_secs(3)).repeat(),
-        |svg, delta| {
-            #[cfg(test)]
-            ANIMATION_PHASE.set(Some(delta));
-            svg.with_transformation(Transformation::rotate(percentage(delta)))
-        },
-    )
-}
-
 pub(super) struct TurnSpinnerWindow {
     pub(super) root: Entity<RootView>,
     spinner: TurnSpinner,
     durations: LiveDurations,
+    frame: Rc<RefCell<Option<Task<()>>>>,
 }
 
 impl TurnSpinnerWindow {
@@ -284,7 +269,7 @@ impl TurnSpinnerWindow {
             root.turn_spinner = Some(spinner.clone());
             root.live_durations = Some(durations.clone());
         });
-        Self { root, spinner, durations }
+        Self { root, spinner, durations, frame: Rc::default() }
     }
 }
 
@@ -298,6 +283,8 @@ impl Render for TurnSpinnerWindow {
         let sidebar_shimmers = self.spinner.sidebar_shimmers.clone();
         let show_sidebar = !self.root.read(cx).settings.open && !self.root.read(cx).sidebar.collapsed;
         let durations = self.durations.clone();
+        let now = durations.now();
+        let frame = self.frame.clone();
         let handle = cx.weak_entity();
         let active = !self.root.read(cx).desktop_services || window.is_window_active();
         let animate = active
@@ -310,27 +297,51 @@ impl Render for TurnSpinnerWindow {
                     clip,
                     color,
                 } = placement.get()?;
-                let mut icon = if animate {
-                    animated_icon(color).into_any_element()
-                } else {
-                    icon(Icon::LoaderCircle, SIZE, color).into_any_element()
-                };
+                let mut icon = icon(Icon::LoaderCircle, SIZE, color).when(animate, |icon| {
+                    let turned = loop_phase(now, TURN);
+                    #[cfg(test)]
+                    ANIMATION_PHASE.set(Some(turned));
+                    icon.with_transformation(Transformation::rotate(percentage(turned)))
+                }).into_any_element();
                 window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                     icon.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
                 });
                 Some((icon, clip))
             },
             move |_, icon, window, cx| {
+                let mut moving = false;
                 if let Some((mut icon, clip)) = icon {
+                    moving = animate;
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                         icon.paint(window, cx);
                     });
                 }
-                durations.paint(window, cx, active, show_sidebar && shimmer_allowed && animate, move |cx| {
-                    let _ = handle.update(cx, |_, cx| cx.notify());
+                let shimmer = shimmer_allowed && animate;
+                let phase = loop_phase(now, crate::theme::MOTION_SHIMMER);
+                let tick = handle.clone();
+                moving |= durations.paint(window, cx, active, (show_sidebar && shimmer).then_some(phase), move |cx| {
+                    let _ = tick.update(cx, |_, cx| cx.notify());
                 });
-                paint_shimmers(&shimmers, window, cx, shimmer_allowed && animate);
-                paint_shimmers(&sidebar_shimmers, window, cx, show_sidebar && shimmer_allowed && animate);
+                if shimmer && window.is_window_active() {
+                    moving |= paint_shimmers(&shimmers, phase, window, cx);
+                    if show_sidebar {
+                        moving |= paint_shimmers(&sidebar_shimmers, phase, window, cx);
+                    }
+                }
+                let mut pending = frame.borrow_mut();
+                if !moving {
+                    *pending = None;
+                } else if pending.is_none() {
+                    let timer = cx.background_executor().timer(FRAME);
+                    let frame = Rc::downgrade(&frame);
+                    *pending = Some(cx.spawn(async move |cx| {
+                        timer.await;
+                        if let Some(frame) = frame.upgrade() {
+                            *frame.borrow_mut() = None;
+                        }
+                        let _ = handle.update(cx, |_, cx| cx.notify());
+                    }));
+                }
             },
         )
         .absolute();
@@ -341,16 +352,6 @@ impl Render for TurnSpinnerWindow {
 #[cfg(test)]
 thread_local! {
     static ANIMATION_PHASE: Cell<Option<f32>> = const { Cell::new(None) };
-}
-
-#[cfg(test)]
-#[test]
-fn spinner_uses_gpui_animation_element() {
-    let spinner: AnimationElement<Svg> = animated_icon(0);
-    assert_eq!(
-        gpui::Element::id(&spinner),
-        Some("turn-progress-spin".into())
-    );
 }
 
 #[cfg(test)]
@@ -395,26 +396,26 @@ fn spinner_frames_reuse_the_running_turn_layout(cx: &mut gpui::TestAppContext) {
         .get("turn-progress-activity").is_some_and(|slot| slot.borrow().is_some())));
 
     let mut previous = ANIMATION_PHASE.take().unwrap();
-    let mut costs = [Duration::ZERO; 60];
-    for cost in &mut costs {
-        // TestWindow draws on notification. Deliver the same notification as
-        // GPUI's animation frame callback once for each simulated frame.
-        clock.advance_clock(Duration::from_secs_f64(1. / 60.));
+    let mut costs = Vec::new();
+    // A 120 Hz display passes 120 refreshes per second. Only the timer may redraw the window.
+    for _ in 0..120 {
         let started = Instant::now();
-        let spans = measure_frame(|| layer.update(cx, |_, cx| cx.notify()));
-        *cost = started.elapsed();
+        let spans = measure_frame(|| {
+            clock.advance_clock(Duration::from_secs_f64(1. / 120.));
+            cx.run_until_parked();
+        });
         assert!(!spans.iter().any(|(name, _)| matches!(
             *name, "render.transcript" | "render.sidebar" | "render.right_panel"
         )));
-        let phase = ANIMATION_PHASE.take().expect("spinner advanced");
-        assert_ne!(phase, previous);
-        previous = phase;
+        let drawn = spans.iter().filter(|(name, _)| *name == "render.root").count();
+        assert_eq!(ANIMATION_PHASE.take().map(|phase| phase != std::mem::replace(&mut previous, phase)),
+            (drawn > 0).then_some(true), "the spinner advances whenever the window is drawn");
+        costs.extend(std::iter::repeat_n(started.elapsed(), drawn));
     }
+    // The elapsed label adds one draw at the turn of the second.
+    assert!((25..=33).contains(&costs.len()), "{} draws in one second", costs.len());
     costs.sort();
-    eprintln!(
-        "spinner: 60 frames, draw p50={:?} p95={:?} max={:?}",
-        costs[30], costs[56], costs[59],
-    );
+    eprintln!("spinner: {} draws in one second, p50={:?} max={:?}", costs.len(), costs[costs.len() / 2], costs[costs.len() - 1]);
 
     for open in [true, false] {
         root.update(cx, |root, cx| {
@@ -422,6 +423,7 @@ fn spinner_frames_reuse_the_running_turn_layout(cx: &mut gpui::TestAppContext) {
             cx.notify();
         });
         assert_eq!(ANIMATION_PHASE.take().is_none(), open);
+        assert_eq!(layer.read_with(cx, |layer, _| layer.frame.borrow().is_none()), open);
     }
 
     root.update(cx, |root, cx| {
@@ -439,4 +441,5 @@ fn spinner_frames_reuse_the_running_turn_layout(cx: &mut gpui::TestAppContext) {
     assert!(layer.read_with(cx, |layer, _| !layer.spinner.shimmers.borrow()
         .contains_key("turn-progress-activity")));
     assert!(ANIMATION_PHASE.take().is_none());
+    assert!(layer.read_with(cx, |layer, _| layer.frame.borrow().is_none()), "nothing schedules a frame at rest");
 }
