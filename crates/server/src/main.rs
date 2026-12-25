@@ -26,6 +26,8 @@ fn main() {
 fn serve(stop: &AtomicBool) -> Result<(), &'static str> {
     let args = args()?;
     if args.as_slice() == ["--desktop-background"] {
+        // 端末のシェルの PATH は数秒かかる。待ち受けは待たせず、最初に起動するエージェントだけが待つ。
+        std::thread::spawn(hisyocode_core::sys::agent_path);
         hisyocode_core::mcp_selection::remove_stale_configs(&hisyocode_core::sys::home_dir());
         let backend = hisyocode_server::backend::CoreBackend::new();
         return hisyocode_server::launch::run_with_mcp(

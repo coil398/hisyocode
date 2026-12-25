@@ -1709,6 +1709,97 @@ fn unix_pid_state_recognizes_current_process_and_invalid_pids() {
     assert_eq!(pid_state(u32::MAX), PidState::Dead);
 }
 
+/// Mac で起動するエージェントの PATH。アプリの PATH の後ろに、端末のシェルだけで入るフォルダ
+/// （mise や asdf など）を足す。シェルの起動は数秒かかるので、常駐サーバーが開始時に別スレッドで一度呼ぶ。
+/// 取得中に呼ぶと、終わるまで待つ。
+pub fn agent_path() -> Option<String> {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        use std::time::{Duration, Instant};
+        static SHELL: std::sync::Mutex<Option<(Instant, Option<String>)>> = std::sync::Mutex::new(None);
+        const RETRY_AFTER: Duration = Duration::from_secs(600);
+        let mut cached = SHELL.lock().unwrap_or_else(|error| error.into_inner());
+        if !cached.as_ref().is_some_and(|(at, path)| path.is_some() || at.elapsed() < RETRY_AFTER) {
+            let started = Instant::now();
+            let path = shell_path(&std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into()));
+            crate::dlog::kv("agent.shell_path", &[
+                ("found", if path.is_some() { "1" } else { "0" }),
+                ("ms", &started.elapsed().as_millis().to_string()),
+            ]);
+            *cached = Some((Instant::now(), path));
+        }
+        let shell = cached.as_ref()?.1.clone()?;
+        Some(join_path_lists(&std::env::var("PATH").unwrap_or_default(), &shell))
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    None
+}
+
+/// ログインした対話シェルの PATH。設定ファイルが何か表示しても、目印の間だけを読む。
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn shell_path(shell: &std::ffi::OsStr) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+
+    const MARK: &str = "__HISYOCODE_PATH__";
+    let mut command = cmd(shell);
+    command.args(["-lic", &format!("echo {MARK}; /usr/bin/printenv PATH; echo {MARK}")])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // 対話シェルが、起動元の端末を取り合って止まらないようにする。
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 { return Err(std::io::Error::last_os_error()) }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut text, mut buffer) = (Vec::new(), [0; 4096]);
+        while let Ok(read @ 1..) = stdout.read(&mut buffer) {
+            text.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&text);
+            if let Some((path, _)) = text.split_once(MARK).and_then(|(_, rest)| rest.split_once(MARK)) {
+                let _ = tx.send(path.trim().to_owned());
+                return;
+            }
+        }
+    });
+    let path = rx.recv_timeout(std::time::Duration::from_secs(10)).ok().filter(|path| !path.is_empty());
+    // 目印を読めなかったときに、設定ファイルが起動した途中のコマンドも残さない。
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL); }
+    let _ = child.wait();
+    path
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn join_path_lists(first: &str, second: &str) -> String {
+    let mut dirs: Vec<&str> = Vec::new();
+    for dir in first.split(':').chain(second.split(':')).filter(|dir| !dir.is_empty()) {
+        if !dirs.contains(&dir) { dirs.push(dir); }
+    }
+    dirs.join(":")
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn shell_path_ignores_other_output_and_adds_only_new_folders() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shell = dir.path().join("shell");
+    // 設定ファイルが表示し、端末を待つ子を残すシェル。
+    std::fs::write(&shell, "#!/bin/sh\necho welcome\nsleep 30 &\nexport PATH=/usr/bin:/bin:/tools/mise\n\
+        eval \"$2\"\necho bye\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = std::time::Instant::now();
+    let path = shell_path(shell.as_os_str()).unwrap();
+    assert_eq!(path, "/usr/bin:/bin:/tools/mise");
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    assert_eq!(join_path_lists("/bin:/opt/homebrew/bin", &path), "/bin:/opt/homebrew/bin:/usr/bin:/tools/mise");
+}
+
 /// pid が生きているか。送信プロセスの追跡スレッドがアプリ再起動で
 /// 死んだとき、結果を "fired" のまま放置しないために使う。
 pub fn pid_alive(pid: u32) -> bool {
