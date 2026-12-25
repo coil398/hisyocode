@@ -1359,16 +1359,18 @@ pub fn listen_ips() -> Result<Vec<String>, String> {
             out.push(ip.to_string());
         }
     };
-    if let Ok(o) = cmd("hostname").arg("-I").output() {
+    let hostname = cmd("hostname").arg("-I").output();
+    if let Ok(o) = &hostname {
         for ip in String::from_utf8_lossy(&o.stdout).split_whitespace() {
             push(&mut out, ip);
         }
     }
     if out.is_empty() {
-        let o = cmd("ip")
-            .args(["-o", "-4", "addr", "show", "scope", "global"])
-            .output()
-            .map_err(|error| error.to_string())?;
+        let o = match cmd("ip").args(["-o", "-4", "addr", "show", "scope", "global"]).output() {
+            Ok(o) => o,
+            Err(_) if hostname.is_ok() => return Ok(out),
+            Err(error) => return Err(error.to_string()),
+        };
         for line in String::from_utf8_lossy(&o.stdout).lines() {
             let mut it = line.split_whitespace();
             while let Some(tok) = it.next() {
@@ -1387,7 +1389,7 @@ pub fn listen_ips() -> Result<Vec<String>, String> {
 #[cfg(windows)]
 pub fn listen_ips() -> Result<Vec<String>, String> {
     use windows_sys::Win32::{
-        Foundation::ERROR_BUFFER_OVERFLOW,
+        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA},
         NetworkManagement::{
             IpHelper::{GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST},
             Ndis::IfOperStatusUp,
@@ -1403,6 +1405,7 @@ pub fn listen_ips() -> Result<Vec<String>, String> {
         // The API writes the adapter and address chains into this aligned buffer.
         let status = unsafe { GetAdaptersAddresses(AF_INET.into(), flags, std::ptr::null(), head, &mut bytes) };
         if status == ERROR_BUFFER_OVERFLOW { continue; }
+        if status == ERROR_NO_DATA { return Ok(Vec::new()); }
         if status != 0 { return Err(std::io::Error::from_raw_os_error(status as i32).to_string()); }
         let mut ips = Vec::new();
         let mut next = head;
