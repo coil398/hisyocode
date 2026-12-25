@@ -182,6 +182,20 @@ pub(crate) fn issue(home: &Path, name: String, computer_name: String, kind: Devi
     })
 }
 
+/// Give a paired device a new token. The previous token stops working.
+pub(crate) fn reissue(home: &Path, id: &str, computer_name: String) -> Result<Paired, String> {
+    let mut bytes = [0; 32];
+    crate::pairing::read_entropy(&mut bytes);
+    let token = URL_SAFE_NO_PAD.encode(bytes);
+    update(home, |devices| {
+        let device = devices.iter_mut().find(|device| device.id == id).ok_or("unauthorized")?;
+        device.digest = digest(&token);
+        device.last_seen = Some(now_secs());
+        Ok::<_, String>(())
+    })??;
+    Ok(Paired { device_id: id.to_owned(), computer_name, token })
+}
+
 pub(crate) fn authenticate(home: &Path, token: &str, kind: DeviceKind) -> Option<String> {
     if token.len() != 43 {
         return None;

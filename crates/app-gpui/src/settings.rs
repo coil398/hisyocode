@@ -747,11 +747,17 @@ impl Settings {
                     if Arc::ptr_eq(&server.serve, &serve) && !server.stop.load(Ordering::SeqCst) {
                         server.late_serve_starting = false;
                         server.https_origin = outcome.ok();
+                        root.settings.publish_https_origin();
                         cx.notify();
                     }
                 }
             });
         }).detach();
+    }
+
+    /// Phones opened over HTTP move to this address.
+    fn publish_https_origin(&self) {
+        self.phone_sidebar.set_https_origin(self.server.as_ref().and_then(|server| server.https_origin.clone()));
     }
 
     fn apply_started(&mut self, started: StartedServer) {
@@ -766,6 +772,7 @@ impl Settings {
         self.addr = Some(started.addr);
         self.status = "起動中".into();
         self.server = Some(started.server);
+        self.publish_https_origin();
     }
 
     pub(crate) fn connection_revision(&self) -> (u64, u64) {
@@ -885,6 +892,7 @@ impl Settings {
                 if server.https_origin.is_some() && !server.serve.running() {
                     server.https_origin = None;
                     server.late_serve_attempt = None;
+                    self.phone_sidebar.set_https_origin(None);
                     if self.lan_ips.get(self.selected_lan).is_some_and(|ip| is_tailscale_ip(ip)) {
                         self.link_url = None;
                     }
@@ -1004,6 +1012,7 @@ impl Settings {
 
     fn clear_share(&mut self) {
         self.mcp.auth.set_https_origin(None);
+        self.phone_sidebar.set_https_origin(None);
         self.mcp.pending = None;
         self.mcp.issued = None;
         self.phone_invite = None;

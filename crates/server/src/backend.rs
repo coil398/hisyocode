@@ -386,6 +386,8 @@ pub struct MemoryBackend {
     #[cfg(test)]
     pub(crate) phone_home: Option<std::path::PathBuf>,
     #[cfg(test)]
+    pub(crate) phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
+    #[cfg(test)]
     pub(crate) thread_load_fails: bool,
     sessions: Vec<Session>,
     sends: Vec<SendReq>,
@@ -407,6 +409,8 @@ impl Default for MemoryBackend {
         Self {
             #[cfg(test)]
             phone_home: None,
+            #[cfg(test)]
+            phone_sidebar: None,
             #[cfg(test)]
             thread_load_fails: false,
             sessions: Vec::new(),
@@ -480,6 +484,9 @@ impl MemoryBackend {
 impl Backend for MemoryBackend {
     #[cfg(test)]
     fn phone_home(&self) -> Option<std::path::PathBuf> { self.phone_home.clone() }
+
+    #[cfg(test)]
+    fn phone_sidebar(&self) -> Option<crate::phone_sidebar::PhoneSidebar> { self.phone_sidebar.clone() }
 
     fn sessions(&self) -> Vec<Session> {
         self.sessions.clone()

@@ -16,6 +16,7 @@ struct State {
     settings: RwLock<Option<Arc<DesktopSettings>>>,
     edits: Mutex<Vec<EditRequest>>,
     project_runner: RwLock<Weak<Runner>>,
+    https_origin: RwLock<Option<String>>,
 }
 
 pub enum Edit {
@@ -88,6 +89,15 @@ pub struct ResourceSettingStatus {
 impl PhoneSidebar {
     pub fn set_project_runner(&self, runner: &Arc<Runner>) {
         *self.0.project_runner.write().unwrap() = Arc::downgrade(runner);
+    }
+
+    /// The HTTPS address that currently forwards to this server.
+    pub fn set_https_origin(&self, origin: Option<String>) {
+        *self.0.https_origin.write().unwrap() = origin;
+    }
+
+    pub(crate) fn https_origin(&self) -> Option<String> {
+        self.0.https_origin.read().unwrap().clone()
     }
 
     pub(crate) fn wake_project_runner(&self) -> Result<(), String> {

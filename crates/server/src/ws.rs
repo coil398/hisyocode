@@ -141,6 +141,14 @@ struct Shared<I, B> {
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     mcp_auth: crate::mcp_auth::Authorization,
     phone_invite: PhoneInviteSlot,
+    phone_moves: Mutex<Vec<PhoneMove>>,
+}
+
+/// A paired phone moving from the HTTP address to the HTTPS one. The code works once.
+struct PhoneMove {
+    code: PairingCode,
+    device_id: String,
+    expires: Instant,
 }
 
 #[derive(Default)]
@@ -369,6 +377,7 @@ where
             clock,
             mcp_auth,
             phone_invite: phone_invite.clone(),
+            phone_moves: Mutex::default(),
         });
         let worker = thread::spawn({
             let stop = stop.clone();
@@ -1088,6 +1097,7 @@ fn handle_plain_http<I, B>(
                     &headers, &body);
             }
         }
+        ("POST", "/phone/secure") => handle_phone_secure(stream, shared, request),
         ("POST", "/rpc") => handle_http_rpc(stream, shared, request, stop),
         ("POST", crate::link_identity::PATH) => {
             let proof = serde_json::from_slice::<crate::link_identity::Challenge>(&request.body)
@@ -1132,11 +1142,46 @@ fn handle_plain_http<I, B>(
                 }
             }
         }
-        ("GET", path) if crate::phone_web::serve(stream, path) => {}
+        ("GET", path) if crate::phone_web::serve(
+            stream, path, shared.phone_sidebar.as_ref().and_then(|sidebar| sidebar.https_origin()).as_deref(),
+        ) => {}
         _ => {
             let _ = http::write_response(stream, 404, "not found", JSON, br#"{"error":"not found"}"#);
         }
     }
+}
+
+/// Tell a page opened over HTTP where the HTTPS address is.
+/// With `move`, a paired phone also gets a code that carries its pairing over.
+fn handle_phone_secure<I, B>(stream: &mut TcpStream, shared: &Shared<I, B>, request: &HttpRequest) {
+    let headers = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")];
+    if web_origin(request) != Some(false) {
+        let _ = http::write_response_headers(stream, 401, UNAUTHORIZED, JSON, &headers, br#"{"error":"unauthorized"}"#);
+        return;
+    }
+    let origin = shared.phone_sidebar.as_ref().and_then(|sidebar| sidebar.https_origin());
+    let moving = serde_json::from_slice::<serde_json::Value>(&request.body)
+        .is_ok_and(|body| body["move"].as_bool() == Some(true));
+    let code = origin.as_ref().filter(|_| moving).and_then(|_| {
+        let token = crate::phone_web::token(request.header("cookie")?)?;
+        let device_id = phone_device(shared.phone_home.as_deref(), token, DeviceKind::Web)?;
+        let code = OsIssuer.code();
+        let text = std::str::from_utf8(code.as_bytes()).ok()?.to_owned();
+        let now = Instant::now();
+        let mut moves = lock(&shared.phone_moves);
+        moves.retain(|pending| pending.expires > now && pending.device_id != device_id);
+        moves.push(PhoneMove { code, device_id, expires: now + PHONE_INVITE_TTL });
+        Some(text)
+    });
+    let body = serde_json::json!({ "origin": origin, "code": code }).to_string();
+    let _ = http::write_response_headers(stream, 200, "ok", JSON, &headers, body.as_bytes());
+}
+
+fn claim_phone_move(moves: &Mutex<Vec<PhoneMove>>, code: &PairingCode) -> Option<String> {
+    let mut moves = lock(moves);
+    let at = moves.iter().position(|pending| &pending.code == code)?;
+    let pending = moves.swap_remove(at);
+    (pending.expires > Instant::now()).then_some(pending.device_id)
 }
 
 fn handle_http_pair<I, B>(
@@ -1173,7 +1218,10 @@ fn handle_http_pair<I, B>(
         let action = if state.pair_fails.is_blocked(peer, now) {
             Err(StatusCode::TOO_MANY_REQUESTS)
         } else if let Some(code) = code {
-            let action = if phone {
+            let moved = if browser_secure == Some(true) { claim_phone_move(&shared.phone_moves, &code) } else { None };
+            let action = if let (Some(home), Some(device_id)) = (shared.phone_home.as_deref(), moved) {
+                Ok(PairAction::Move(home, device_id))
+            } else if phone {
                 match (shared.phone_home.as_deref(), name) {
                     (Some(home), Some(name)) => claim_phone(&mut state.pairing, &shared.phone_invite, &code, now)
                         .map(|invite| PairAction::Phone(home, name, invite)),
@@ -1202,9 +1250,14 @@ fn handle_http_pair<I, B>(
         (now, action)
     };
     match action {
-        Ok(PairAction::Phone(home, name, invite)) => {
+        Ok(action @ (PairAction::Phone(..) | PairAction::Move(..))) => {
             let kind = if browser_secure.is_some() { DeviceKind::Web } else { DeviceKind::App };
-            let paired = crate::phone_auth::issue(home, name, hisyocode_core::sys::host_name(), kind);
+            let computer_name = hisyocode_core::sys::host_name();
+            let (paired, invite) = match action {
+                PairAction::Phone(home, name, invite) => (crate::phone_auth::issue(home, name, computer_name, kind), invite),
+                PairAction::Move(home, device_id) => (crate::phone_auth::reissue(home, &device_id, computer_name), None),
+                _ => unreachable!(),
+            };
             if let Some(invite) = invite {
                 *lock(&invite.status) = if paired.is_ok() { InviteStatus::Paired } else { InviteStatus::Open };
             }
@@ -1262,6 +1315,7 @@ fn handle_http_pair<I, B>(
 
 enum PairAction<'a> {
     Phone(&'a Path, String, Option<PhoneInvite>),
+    Move(&'a Path, String),
     Link(String),
     Access(Ticket),
 }
@@ -3550,6 +3604,78 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_webkit_long_thread() {
+        use crate::phone_sidebar::{PhoneSidebar, SidebarSection, SidebarSnapshot, SidebarThread};
+        use hisyocode_core::session::{ItemTime, Turn, TurnItem, TurnStatus};
+        use hisyocode_core::threads::ThreadKey;
+
+        // The page only moves away from addresses other than loopback.
+        let ip = std::env::var("HISYOCODE_WEBKIT_BIND").ok().and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+            .or_else(|| hisyocode_core::sys::listen_ips().iter().filter_map(|ip| ip.parse::<Ipv4Addr>().ok())
+                .find(|&ip| is_rfc1918(ip) || is_tailnet(ip)))
+            .expect("a private address");
+        let home = tempfile::tempdir().unwrap();
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let turn = |items: Vec<TurnItem>| Turn {
+            index: 0, status: TurnStatus::Running, started_at: Some(now - 41 * 3_600_000), completed_at: None, items,
+            item_times: Default::default(), user_message_sends: Default::default(), tool_updates: Default::default(),
+            event_ids: Default::default(), usage: None, reported_usage: Vec::new(), checkpoint: None,
+        };
+        let mut asleep = fixture_session("asleep", "Asleep", AgentKind::Codex);
+        let mut items = Vec::new();
+        for n in 0..3_000 {
+            items.push(TurnItem::Command {
+                command: format!("cat {n}"), context: Default::default(), exit_code: Some(0), end: Default::default(),
+                output: Some("出力".repeat(if n % 500 == 0 { 200_000 } else { 100 })),
+            });
+            items.push(TurnItem::AssistantMessage { text: format!("reply {n:05}") });
+        }
+        items.push(TurnItem::OtherTool { name: "sleep".into() });
+        let mut row = turn(items);
+        let sleep = row.items.len() - 1;
+        let since = now - 46 * 60_000 - 30_000;
+        row.item_times.insert(sleep, ItemTime { started_at: since, updated_at: since });
+        row.tool_updates.insert(sleep, serde_json::from_value(serde_json::json!({ "order": 1, "finished": false })).unwrap());
+        asleep.turns = vec![row];
+        let mut unopened = fixture_session("unopened", "Unopened", AgentKind::Codex);
+        unopened.turns = vec![turn(vec![TurnItem::AssistantMessage { text: "short reply".into() }])];
+        let sessions = vec![asleep, unopened];
+        let keys: Vec<_> = sessions.iter().map(ThreadKey::of).collect();
+        let sidebar = PhoneSidebar::default();
+        sidebar.publish(SidebarSnapshot {
+            host_pins: true, collapsed_sections: Default::default(), groups: Vec::new(),
+            sections: vec![SidebarSection {
+                id: "working".into(), name: "実行中".into(), group: None, unread_count: 0,
+                threads: sessions.iter().zip(&keys).map(|(session, key)| SidebarThread {
+                    key: key.clone(), thread_id: session.id.0.clone(), title: session.title.clone().unwrap(),
+                    provider: "codex".into(), agent: "Codex".into(), subtitle: String::new(),
+                    status: "running", status_label: "実行中", status_hint: None,
+                    unread: false, unread_children: 0, pin: None, active: true, depth: 0,
+                    origin_group: None, origin_kind: "working",
+                    started_at: session.turns[0].started_at, elapsed: None,
+                    sleeping_since: hisyocode_core::tool_view::sleeping_since(&session.turns[0]), sleeping: None,
+                    completed_at: None, completed_ago: None,
+                }).collect(),
+            }],
+            projects: Vec::new(), sessions: Arc::new(sessions), thread_keys: keys.iter().cloned().collect(),
+            project_boards: Default::default(), history: None,
+        });
+        // Another host name keeps the cookies of the two addresses apart.
+        let https = format!("https://localhost:{}", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port());
+        sidebar.set_https_origin(Some(https.clone()));
+        let mut backend = MemoryBackend::new();
+        backend.set_now(now);
+        backend.phone_home = Some(home.path().to_owned());
+        backend.phone_sidebar = Some(sidebar);
+        let server = Server::bind(SocketAddr::new(IpAddr::V4(ip), 0), OsIssuer, backend, Arc::new(SystemTime::now)).unwrap();
+        let qr = server.relay_claimer().issue_phone_invite().url(&format!("http://{}", server.local_addr()));
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-long-thread.cjs")).args([qr, https]).status().unwrap();
+        assert!(status.success(), "WebKit long thread failed");
+    }
+
+    #[test]
     fn phone_qr_expires_and_can_only_enroll_one_device() {
         let home = tempfile::tempdir().unwrap();
         let mut backend = MemoryBackend::new();
@@ -3680,6 +3806,54 @@ mod tests {
             assert_eq!(reply.headers()["cache-control"], "no-store");
         }
         assert!(dial(server.local_addr().port(), "/phone", None).is_err());
+    }
+
+    #[test]
+    fn http_page_moves_its_pairing_to_the_https_origin_once() {
+        let home = tempfile::tempdir().unwrap();
+        let sidebar = crate::phone_sidebar::PhoneSidebar::default();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.phone_sidebar = Some(sidebar.clone());
+        let (server, _) = started_with(backend);
+        let base = format!("http://{}", server.local_addr());
+        let https_origin = "https://pc.example.ts.net";
+        let client = reqwest::blocking::Client::new();
+        let device = crate::phone_auth::issue(home.path(), "iPhone".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let cookie = format!("hisyocode_web={}", device.token);
+        let secure = |origin: &str, site: &str, cookie: &str, body: &'static str| {
+            let reply = client.post(format!("{base}/phone/secure")).header("origin", origin)
+                .header("sec-fetch-site", site).header("cookie", cookie).body(body).send().unwrap();
+            (reply.status().as_u16(), serde_json::from_str::<serde_json::Value>(&reply.text().unwrap()).unwrap())
+        };
+        let policy = || client.get(&base).send().unwrap().headers()["content-security-policy"].to_str().unwrap().to_owned();
+
+        assert_eq!(secure(&base, "same-origin", &cookie, "{\"move\":true}").1, serde_json::json!({ "origin": null, "code": null }));
+        assert!(!policy().contains("https://"));
+        sidebar.set_https_origin(Some(https_origin.into()));
+        assert!(policy().contains(&format!("connect-src 'self' ws: wss: {https_origin};")));
+        assert_eq!(secure("https://other.test", "cross-site", &cookie, "{}").0, 401);
+        assert_eq!(secure(https_origin, "same-origin", &cookie, "{}").0, 401, "an HTTPS page has nowhere to move");
+        assert_eq!(secure(&base, "same-origin", &cookie, "{}").1["code"], serde_json::Value::Null);
+        assert_eq!(secure(&base, "same-origin", "", "{\"move\":true}").1["code"], serde_json::Value::Null);
+        let code = secure(&base, "same-origin", &cookie, "{\"move\":true}").1["code"].as_str().unwrap().to_owned();
+
+        let pair = |origin: &str| client.post(format!("{base}/pair")).header("origin", origin)
+            .header("sec-fetch-site", "same-origin").header(PAIR_HEADER, &code).header(SCOPE_HEADER, "phone")
+            .header("x-hisyocode-device-name", "iPhone").send().unwrap();
+        assert_eq!(pair(&base).status(), 401, "the code only works over HTTPS");
+        let moved = pair(https_origin);
+        assert_eq!(moved.status(), 200);
+        let moved_cookie = moved.headers()["set-cookie"].to_str().unwrap().to_owned();
+        assert!(moved_cookie.ends_with("; Secure"));
+        assert_eq!(pair(https_origin).status(), 401);
+
+        let devices = crate::phone_auth::list(home.path()).unwrap();
+        assert_eq!(devices.len(), 1, "the phone keeps its registration");
+        assert_eq!(devices[0].id, device.device_id);
+        let token = moved_cookie.split(';').next().unwrap().strip_prefix("hisyocode_web=").unwrap();
+        assert!(phone_device(Some(home.path()), token, DeviceKind::Web).is_some());
+        assert!(phone_device(Some(home.path()), &device.token, DeviceKind::Web).is_none());
     }
 
     #[test]
