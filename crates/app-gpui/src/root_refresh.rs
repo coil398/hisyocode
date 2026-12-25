@@ -1373,7 +1373,7 @@ impl RootView {
                 let _span = ui_diagnostics::span("owned.detail.apply");
                 root.refresh.detail_busy = false;
                 if root.refresh.history_selection_revision == selection_revision
-                    && root.refresh.detail_source_revision == revision && root.selected_key().as_ref() == Some(&key)
+                    && root.selected_key().as_ref() == Some(&key)
                     && root.local_detail_session().is_some()
                 {
                     if root.refresh.replay_usage.as_ref().is_some_and(|(loaded, rev, _)| loaded != &key || *rev != revision) {
@@ -7182,6 +7182,34 @@ mod owned_watch_tests {
         assert!(tops.is_some());
         assert!(cx.update(|_, cx| crate::transcript_image::test_decodes(cx)) >= 2);
         drop(view);
+    }
+
+    #[gpui::test]
+    fn detail_is_shown_even_when_the_log_grows_during_each_load(cx: &mut gpui::TestAppContext) {
+        let mut log = GrowingThread::new("h-busy-thread");
+        log.start(0, "質問".into());
+        let root = log.open();
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        select_thread(&view, cx, 720.);
+        each_frame(cx, |_| {});
+        log.message(0, "reply", ItemKind::AgentMessage, "作業中の返答".into());
+        view.update(cx, |root, cx| {
+            root.refresh.detail_source_revision += 1;
+            root.refresh_detail(cx);
+        });
+        let clock = cx.executor();
+        for _ in 0..200 {
+            view.update(cx, |root, _| {
+                if root.refresh.detail_busy {
+                    root.refresh.detail_source_revision += 1;
+                }
+            });
+            assert!(clock.tick());
+            if view.read_with(cx, |root, _| root.list.selected_detail().unwrap().turns[0].items.len() == 2) {
+                return;
+            }
+        }
+        panic!("each new event discarded the finished load");
     }
 
     #[gpui::test]
