@@ -25,7 +25,9 @@ pub(crate) fn measure_frame(draw: impl FnOnce()) -> Vec<(&'static str, Duration)
 #[cfg(test)]
 pub(crate) fn draw_for_bounds(window: &mut gpui::Window, cx: &mut gpui::App) {
     // GPUI replays cached hit boxes and scene data, but writes debug selectors only during paint.
+    // Drop the selectors of earlier frames too, so an element that is gone has no bounds.
     window.refresh();
+    window.clear_debug_bounds();
     window.draw(cx).clear();
 }
 

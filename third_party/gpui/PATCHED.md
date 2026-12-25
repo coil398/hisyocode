@@ -28,3 +28,5 @@ Tooltips for hovered `div` elements are placed 4px below the owner's bounds, or 
 
 The `image` dependency enables only the formats the app displays (BMP, GIF, ICO, JPEG, PNG, TIFF, and WebP),
 which leaves the AVIF encoder and the EXR, HDR, and other decoders out of the binary.
+
+`Window::clear_debug_bounds` (test support) drops the recorded debug selectors, so a full redraw reports only the elements it paints.

@@ -1486,6 +1486,13 @@ impl Window {
         }
     }
 
+    /// Forget the debug selectors recorded so far. A full redraw after this records only what it paints.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_debug_bounds(&mut self) {
+        self.rendered_frame.debug_bounds.clear();
+        self.next_frame.debug_bounds.clear();
+    }
+
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;
