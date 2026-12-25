@@ -153,6 +153,22 @@ struct PhoneLimit {
     resets_at_ms: Option<u64>,
 }
 
+/// Add an identifier of the body, or replace a body the page already has with a short reply.
+pub(crate) fn tag_body(body: &mut Value, known: Option<&str>) {
+    use sha2::{Digest, Sha256};
+
+    if !body.is_object() {
+        return;
+    }
+    let mut etag = format!("{:x}", Sha256::digest(body.to_string()));
+    etag.truncate(16);
+    if known == Some(etag.as_str()) {
+        *body = json!({ "unchanged": true, "etag": etag });
+    } else {
+        body["etag"] = etag.into();
+    }
+}
+
 fn phone_limits(home: &Path, supervisor: Option<&Supervisor>, row: &Summary, live: Option<&ThreadInfo>, account: Option<&str>, now: u64) -> Vec<PhoneLimit> {
     use hisyocode_core::agent::UsageState;
     let mut cache = hisyocode_core::usage_history::LimitCache::load(home);

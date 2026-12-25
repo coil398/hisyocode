@@ -873,9 +873,26 @@ fn phone_response<I, B: Backend + 'static>(
     kind: DeviceKind,
     secure_web: bool,
 ) -> RpcResponse {
-    let Ok(request) = serde_json::from_slice::<RpcRequest>(bytes) else {
+    let Ok(mut request) = serde_json::from_slice::<RpcRequest>(bytes) else {
         return crate::invalid_request();
     };
+    let tagged = matches!(request.method.as_str(), "phone.list" | "phone.detail");
+    // `known` names the body the page already has. Pages that do not send it always get a full body.
+    let known = request.body.as_object_mut().filter(|_| tagged).and_then(|body| body.remove("known"));
+    let mut response = phone_reply(shared, token, request, kind, secure_web);
+    if let Some(body) = response.body.as_mut().filter(|_| tagged) {
+        crate::phone_rpc::tag_body(body, known.as_ref().and_then(serde_json::Value::as_str));
+    }
+    response
+}
+
+fn phone_reply<I, B: Backend + 'static>(
+    shared: &Shared<I, B>,
+    token: &str,
+    request: RpcRequest,
+    kind: DeviceKind,
+    secure_web: bool,
+) -> RpcResponse {
     let Some(home) = shared.phone_home.as_deref() else {
         return crate::fail(request.id, UNAUTHORIZED);
     };
@@ -1079,8 +1096,8 @@ fn handle_plain_http<I, B>(
                         "hisyocode_web=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
                     }));
                 }
-                let _ = http::write_response_headers(stream, status, if status == 401 { UNAUTHORIZED } else { "ok" }, JSON,
-                    &headers, &body);
+                let _ = http::write_text_response(stream, request.accepts_gzip(), status,
+                    if status == 401 { UNAUTHORIZED } else { "ok" }, JSON, &headers, &body);
             }
         }
         ("POST", "/rpc") => handle_http_rpc(stream, shared, request, stop),
@@ -1127,7 +1144,7 @@ fn handle_plain_http<I, B>(
                 }
             }
         }
-        ("GET", path) if crate::phone_web::serve(stream, path) => {}
+        ("GET", path) if crate::phone_web::serve(stream, path, request.accepts_gzip()) => {}
         _ => {
             let _ = http::write_response(stream, 404, "not found", JSON, br#"{"error":"not found"}"#);
         }
@@ -3675,6 +3692,74 @@ mod tests {
             assert_eq!(reply.headers()["cache-control"], "no-store");
         }
         assert!(dial(server.local_addr().port(), "/phone", None).is_err());
+    }
+
+    #[test]
+    fn phone_reads_omit_a_body_the_page_already_has() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
+        let (server, _) = started_with(backend);
+        let web = crate::phone_auth::issue(home.path(), "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let detail = |known: Option<&str>| {
+            let mut body = serde_json::json!({ "key": "codex/web" });
+            if let Some(known) = known {
+                body["known"] = known.into();
+            }
+            let reply = phone_response(&server.shared, &web.token, frame("detail", "phone.detail", body).as_bytes(), DeviceKind::Web, false);
+            assert_eq!(reply.error, None);
+            reply.body.unwrap()
+        };
+        let first = detail(None);
+        let etag = first["etag"].as_str().unwrap();
+        assert_eq!(first["thread"]["title"], "Web thread");
+        // Pages that do not send `known` keep receiving the whole body.
+        assert_eq!(detail(None), first);
+        assert_eq!(detail(Some(etag)), serde_json::json!({ "unchanged": true, "etag": etag }));
+
+        let body = serde_json::json!({ "key": "codex/web", "title": "Renamed" });
+        let reply = phone_response(&server.shared, &web.token, frame("rename", "phone.rename", body).as_bytes(), DeviceKind::Web, false);
+        assert_eq!(reply.error, None);
+        let renamed = detail(Some(etag));
+        assert_eq!(renamed["thread"]["title"], "Renamed");
+        assert_ne!(renamed["etag"], first["etag"]);
+    }
+
+    #[test]
+    fn phone_http_compresses_text_for_clients_that_accept_gzip() {
+        use std::io::Read;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_path_buf());
+        for index in 0..40 {
+            backend.insert_session(fixture_session(&format!("web-{index}"), "Web thread", AgentKind::Codex));
+        }
+        let (server, _) = started_with(backend);
+        let token = crate::phone_auth::issue(home.path(), "スマホ".into(), "PC".into(), DeviceKind::App).unwrap().token;
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::new();
+        let unpack = |reply: reqwest::blocking::Response| {
+            assert_eq!(reply.headers()["content-encoding"], "gzip");
+            assert_eq!(reply.headers()["vary"], "Accept-Encoding");
+            let packed = reply.bytes().unwrap();
+            let mut text = Vec::new();
+            flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut text).unwrap();
+            assert!(packed.len() < text.len());
+            text
+        };
+        for path in ["/webapp/app.js", "/webapp/sw.js"] {
+            let plain = client.get(format!("{origin}{path}")).send().unwrap();
+            assert!(!plain.headers().contains_key("content-encoding"), "{path}");
+            let packed = client.get(format!("{origin}{path}")).header("accept-encoding", "gzip, deflate, br").send().unwrap();
+            assert_eq!(unpack(packed), plain.bytes().unwrap(), "{path}");
+        }
+        let icon = client.get(format!("{origin}/webapp/icon-192.png")).header("accept-encoding", "gzip").send().unwrap();
+        assert!(!icon.headers().contains_key("content-encoding"));
+        let list = client.post(format!("{origin}/phone")).header("accept-encoding", "gzip")
+            .bearer_auth(&token).body(frame("list", "phone.list", serde_json::json!({}))).send().unwrap();
+        assert!(String::from_utf8(unpack(list)).unwrap().contains("Web thread"));
     }
 
     #[test]

@@ -18,6 +18,7 @@ x25519-dalek = { version = "2", features = ["getrandom", "zeroize", "static_secr
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
+flate2 = "1"
 zeroize = "1"
 ring = "0.17"
 web-push-native = { version = "0.5.0", default-features = false, features = ["vapid"] }

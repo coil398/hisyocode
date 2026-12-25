@@ -26,6 +26,13 @@ impl HttpRequest {
             .map(|(_, value)| value.as_str())
     }
 
+    pub fn accepts_gzip(&self) -> bool {
+        self.header("accept-encoding").is_some_and(|value| value.split(',').any(|part| {
+            let mut part = part.split(';').map(str::trim);
+            part.next() == Some("gzip") && part.next() != Some("q=0")
+        }))
+    }
+
     pub fn is_websocket_upgrade(&self) -> bool {
         let upgrade = self
             .header("upgrade")
@@ -142,6 +149,22 @@ pub fn write_response_headers(
     response.extend_from_slice(body);
     stream.write_all(&response).map_err(|_| "io")?;
     stream.flush().map_err(|_| "io")
+}
+
+/// Like `write_response_headers`, compressed when the client accepts gzip.
+pub fn write_text_response(
+    stream: &mut TcpStream, gzip: bool, status: u16, reason: &str, content_type: &str,
+    headers: &[(&str, &str)], body: &[u8],
+) -> Result<(), &'static str> {
+    if !gzip {
+        return write_response_headers(stream, status, reason, content_type, headers, body);
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(body).map_err(|_| "io")?;
+    let packed = encoder.finish().map_err(|_| "io")?;
+    let mut headers = headers.to_vec();
+    headers.extend([("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")]);
+    write_response_headers(stream, status, reason, content_type, &headers, &packed)
 }
 
 fn parse_head(head: &[u8]) -> Result<(String, String, Option<String>, Vec<(String, String)>), &'static str> {

@@ -2,7 +2,7 @@ use std::net::TcpStream;
 
 use crate::http;
 
-pub(crate) fn serve(stream: &mut TcpStream, path: &str) -> bool {
+pub(crate) fn serve(stream: &mut TcpStream, path: &str, gzip: bool) -> bool {
     let (content_type, body): (&str, &[u8]) = match path {
         "/" => (
             "text/html; charset=utf-8",
@@ -45,8 +45,9 @@ pub(crate) fn serve(stream: &mut TcpStream, path: &str) -> bool {
         "/webapp/sw.js" => {
             let body = include_str!("../webapp/sw.js")
                 .replace("__HISYOCODE_VERSION__", env!("CARGO_PKG_VERSION"));
-            let _ = http::write_response_headers(
+            let _ = http::write_text_response(
                 stream,
+                gzip,
                 200,
                 "ok",
                 "text/javascript; charset=utf-8",
@@ -60,8 +61,8 @@ pub(crate) fn serve(stream: &mut TcpStream, path: &str) -> bool {
         }
         _ => return false,
     };
-    let _ = http::write_response_headers(
-        stream, 200, "ok", content_type,
+    let _ = http::write_text_response(
+        stream, gzip && content_type != "image/png", 200, "ok", content_type,
         &[
             ("Cache-Control", "no-cache"),
             ("X-Content-Type-Options", "nosniff"),
