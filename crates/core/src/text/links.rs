@@ -594,7 +594,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let lease = remote_lease(&path).unwrap();
         let spawn = || crate::sys::cmd(std::env::current_exe().unwrap())
-            .args(["--exact", "links::tests::remotes_lease_child_updates"])
+            .args(["--exact", concat!(module_path!(), "::remotes_lease_child_updates").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::"))])
             .env("HISYOCODE_REMOTE_LEASE_TEST_PATH", &path)
             .stdout(std::process::Stdio::null())
             .spawn().unwrap();

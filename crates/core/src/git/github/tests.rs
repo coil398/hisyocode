@@ -149,7 +149,7 @@ esac
 "#).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "github::tests::fetches_failed_job_logs_with_fallback_and_skips_external_ci"])
+        .args(["--exact", concat!(module_path!(), "::fetches_failed_job_logs_with_fallback_and_skips_external_ci").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::"))])
         .env(CHILD, dir.path()).env("HISYOCODE_GH", fake)
         .output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -236,7 +236,7 @@ fn pull_edit_passes_all_changes_to_gh() {
 "#).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "github::tests::pull_edit_passes_all_changes_to_gh"])
+        .args(["--exact", concat!(module_path!(), "::pull_edit_passes_all_changes_to_gh").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::"))])
         .env(CHILD, dir.path()).env("HISYOCODE_GH", fake)
         .output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);

@@ -847,7 +847,7 @@ fn threads_lease_preserves_parallel_process_updates() {
     let executable = std::env::current_exe().unwrap();
     let mut workers: Vec<_> = (0..2).map(|worker| {
         Command::new(&executable)
-            .args(["--exact", "threads::tests::threads_lease_worker", "--nocapture"])
+            .args(["--exact", concat!(module_path!(), "::threads_lease_worker").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::")), "--nocapture"])
             .env("HISYOCODE_TEST_THREADS_LEASE_HOME", home.path())
             .env("HISYOCODE_TEST_THREADS_LEASE_WORKER", worker.to_string())
             .stdout(Stdio::piped())

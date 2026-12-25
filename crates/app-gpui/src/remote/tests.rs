@@ -541,7 +541,7 @@ fn remote_dev_port_skips_conflicting_client_listener() {
     let port = local.local_addr().unwrap().port();
     let project = tempfile::tempdir().unwrap();
     let mut fixture = Fixture(hisyocode_core::sys::cmd(std::env::current_exe().unwrap())
-        .args(["--exact", "remote::tests::remote_dev_port_skips_conflicting_client_listener", "--nocapture"])
+        .args(["--exact", concat!(module_path!(), "::remote_dev_port_skips_conflicting_client_listener").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::")), "--nocapture"])
         .env("HISYOCODE_TEST_DEV_PORT", port.to_string())
         .current_dir(project.path()).stdout(Stdio::piped()).spawn().unwrap());
     let mut output = BufReader::new(fixture.0.stdout.take().unwrap());

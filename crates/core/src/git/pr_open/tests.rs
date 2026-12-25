@@ -486,7 +486,7 @@ printf '{"number":%s,"title":"PR","url":"","state":"%s","headRefOid":"%s","headR
         let project = dir.path().join(mode);
         fs::create_dir(&project).unwrap();
         let output = crate::sys::cmd(std::env::current_exe().unwrap())
-            .args(["--exact", "pr_open::tests::merge_stack_retargets_children_then_stops_on_conflict_or_checks"])
+            .args(["--exact", concat!(module_path!(), "::merge_stack_retargets_children_then_stops_on_conflict_or_checks").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::"))])
             .env(CHILD, mode).env("HISYOCODE_GH", &fake).current_dir(project).output().unwrap();
         assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{mode}: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -575,7 +575,7 @@ esac
 "#).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     let output = crate::sys::cmd(std::env::current_exe().unwrap())
-        .args(["--exact", "pr_open::tests::auto_merge_commands_use_the_project_and_report_gh_errors"])
+        .args(["--exact", concat!(module_path!(), "::auto_merge_commands_use_the_project_and_report_gh_errors").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::"))])
         .env(CHILD, &dir).env("HISYOCODE_GH", fake)
         .output().unwrap();
     fs::remove_dir_all(&dir).unwrap();

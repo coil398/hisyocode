@@ -573,7 +573,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "dlog::tests::panic_hook_records_abort", "--test-threads=1", "--nocapture"])
+            .args(["--exact", concat!(module_path!(), "::panic_hook_records_abort").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::")), "--test-threads=1", "--nocapture"])
             .env(CHILD_LOG_DIR, dir.path())
             .env("RUST_BACKTRACE", "0")
             .current_dir(dir.path())

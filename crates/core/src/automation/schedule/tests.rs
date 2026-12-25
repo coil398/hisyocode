@@ -304,7 +304,7 @@ fn schedule_concurrent_processes_create_one_run() {
     let child = crate::sys::cmd(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "schedule::tests::schedule_concurrent_processes_create_one_run",
+            concat!(module_path!(), "::schedule_concurrent_processes_create_one_run").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::")),
         ])
         .env(CHILD_PROJECT, folder)
         .stdout(std::process::Stdio::piped())
@@ -381,7 +381,7 @@ fn schedule_history_recognizes_live_owner_in_another_process() {
     fs::create_dir(&project).unwrap();
     add(&home, &project, "check", 1, 0).unwrap();
     let mut child = crate::sys::cmd(std::env::current_exe().unwrap())
-        .args(["--exact", "schedule::tests::schedule_history_recognizes_live_owner_in_another_process", "--nocapture"])
+        .args(["--exact", concat!(module_path!(), "::schedule_history_recognizes_live_owner_in_another_process").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::")), "--nocapture"])
         .env(CHILD_PROJECT, &project)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());

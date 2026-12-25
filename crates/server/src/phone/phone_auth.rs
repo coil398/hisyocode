@@ -325,7 +325,7 @@ mod tests {
         let device = issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
         let (mut child, _stdout) = update(home.path(), |devices| {
             let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "phone_auth::tests::notification_update_child", "--ignored", "--nocapture"])
+                .args(["--exact", concat!(module_path!(), "::notification_update_child").trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::")), "--ignored", "--nocapture"])
                 .env("HISYOCODE_TEST_DEVICES_HOME", home.path())
                 .env("HISYOCODE_TEST_DEVICE_ID", &device.device_id)
                 .stdout(Stdio::piped())
