@@ -1750,7 +1750,7 @@ pub fn pid_alive(pid: u32) -> bool {
 #[test]
 fn crate_processes_use_the_shared_constructor() {
     let needle = ["Command", "::", "new("].concat();
-    let constructor = format!("letmutc={needle}prog;");
+    let constructor = format!("letmutc={needle}prog);");
     let core = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut constructors = 0;
     let mut violations = Vec::new();
