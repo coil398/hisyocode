@@ -16,7 +16,7 @@ use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::agent::{
-    bound, AgentEvent, ApprovalKind, ApprovalRequest, EventWindow, ItemPhase, ThreadEvent,
+    bound, AgentEvent, ApprovalKind, ApprovalRequest, EventWindow, ItemKind, ItemPhase, ThreadEvent,
     DETAIL_MAX_BYTES, EVENT_RING, ITEM_TEXT_MAX_BYTES,
 };
 use crate::session::Timestamp;
@@ -63,6 +63,12 @@ impl Default for Retention {
 
 /// 1 行を追記する。本文は上限で切ってから書く。
 pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
+    append_with(base, event, File::sync_all)
+}
+
+fn append_with(
+    base: &Path, event: &ThreadEvent, sync: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<(), &'static str> {
     let _timer = crate::dlog::slow("events.write");
     let mut capped = cap_thread_event(event);
     store_output_images(base, &mut capped.event)?;
@@ -71,7 +77,7 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
     ensure_dir_once(dir, false)?;
     let mut line = serde_json::to_vec(&capped).map_err(|_| ENCODE)?;
     line.push(b'\n');
-    let _lease = write_lease(base)?;
+    let lease = write_lease(base)?;
     let mut file = match open_append(&path) {
         Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
             ensure_dir_once(dir, true)?;
@@ -80,8 +86,10 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
         result => result,
     }.map_err(io)?;
     file.write_all(&line).map_err(io)?;
+    // Every thread shares the lease. Syncing needs only this file.
+    drop(lease);
     if should_sync_event(&capped.event) {
-        file.sync_all().map_err(io)?;
+        sync(&file).map_err(io)?;
     }
     // Age-based pruning handles retention separately. Rewriting a full journal
     // here invalidates live readers after every appended record.
@@ -92,7 +100,9 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
 fn should_sync_event(event: &AgentEvent) -> bool {
     !matches!(event,
         AgentEvent::Delta { .. }
-        | AgentEvent::Item { phase: ItemPhase::Updated, .. }
+        | AgentEvent::Item { phase: ItemPhase::Started | ItemPhase::Updated, .. }
+        | AgentEvent::Item { kind: ItemKind::Hook { .. } | ItemKind::HookContext { .. }, .. }
+        | AgentEvent::AvailableCommands { .. }
         | AgentEvent::Status { .. }
         | AgentEvent::Usage { .. }
         | AgentEvent::ReportedUsage { .. }
@@ -842,12 +852,17 @@ mod tests {
 
     #[test]
     fn stream_updates_defer_sync_to_durability_boundaries() {
-        use crate::agent::{DeltaStream, ItemKind, RateLimitSnapshot, RunStatus, TurnOutcome};
-        use crate::session::{ContextWindow, TokenUsage};
+        use crate::agent::{DeltaStream, HookStatus, ItemKind, RateLimitSnapshot, RunStatus, TurnOutcome};
+        use crate::session::{ContextWindow, HookContext, TokenUsage};
 
         let item = |phase| AgentEvent::Item {
             turn_id: "turn".into(), item_id: "item".into(), phase,
             kind: ItemKind::AgentMessage, text: "hello".into(), exit_code: None, outcome: None,
+        };
+        let hook = |phase, status| AgentEvent::Item {
+            turn_id: "turn".into(), item_id: "hook".into(), phase,
+            kind: ItemKind::Hook { event: "PreToolUse".into(), label: "hook".into(), status, source: None, duration_ms: None },
+            text: String::new(), exit_code: None, outcome: None,
         };
         for event in [
             AgentEvent::Delta {
@@ -859,6 +874,11 @@ mod tests {
             AgentEvent::ReportedUsage { records: Vec::new() },
             AgentEvent::ContextWindow { context: ContextWindow { used: 1, max: None, auto_compact_threshold: None } },
             AgentEvent::RateLimits { snapshot: RateLimitSnapshot { windows: Vec::new(), plan: None } },
+            AgentEvent::AvailableCommands { commands: Vec::new() },
+            item(ItemPhase::Started),
+            hook(ItemPhase::Started, HookStatus::Running),
+            hook(ItemPhase::Completed, HookStatus::Succeeded),
+            HookContext { event: "SessionStart".into(), text: "context".into() }.into_event("turn", "context".into()),
         ] {
             assert!(!should_sync_event(&event), "{event:?}");
         }
@@ -873,11 +893,27 @@ mod tests {
             AgentEvent::Error { message: "error".into(), fatal: true },
             AgentEvent::Exited { code: Some(0) },
             AgentEvent::OutputImages { turn_id: "turn".into(), item_id: "item".into(), images: Vec::new(), tool: false },
-            item(ItemPhase::Started),
             item(ItemPhase::Completed),
         ] {
             assert!(should_sync_event(&event), "{event:?}");
         }
+    }
+
+    #[test]
+    fn syncing_one_thread_does_not_hold_back_another() {
+        let tmp = Tmp::new("sync-unlocked");
+        let base = tmp.0.as_path();
+        std::thread::scope(|scope| {
+            append_with(base, &ev("slow", 1, 1, "synced"), |file| {
+                let (done, wait) = std::sync::mpsc::channel();
+                scope.spawn(move || done.send(append(base, &ev("other", 1, 1, "written"))).unwrap());
+                wait.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("another thread's append waits for the sync").unwrap();
+                file.sync_all()
+            }).unwrap();
+        });
+        assert_eq!(load(base, "slow").unwrap().len(), 1);
+        assert_eq!(load(base, "other").unwrap().len(), 1);
     }
 
     #[test]
