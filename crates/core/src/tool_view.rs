@@ -227,6 +227,7 @@ fn named_tool(name: &str, arguments: Option<&str>, running: bool) -> Activity {
     }
     let text = match lower.as_str() {
         "askuserquestion" => Some(if running { "回答を待っている" } else { "質問した" }.to_owned()),
+        "sleep" => Some(if running { "スリープ中" } else { "スリープ" }.to_owned()),
         "toolsearch" => Some(if running { "ツールを準備中" } else { "ツールを準備" }.to_owned()),
         "grep" | "glob" | "search" | "websearch" | "web_search" =>
             field(&["pattern", "query", "q"]).map(|query| action(format!("\"{}\"", short(query)), " を検索中", " を検索")),
@@ -378,6 +379,20 @@ pub fn turn_activity(turn: &Turn) -> Activity {
     }
     current_activity(turn, 0..turn.items.len())
         .unwrap_or_else(|| Activity::new(Operation::Tool, "作業中", true))
+}
+
+/// The agent paused itself with its sleep tool. Returns when the pause began.
+pub fn sleeping_since(turn: &Turn) -> Option<Timestamp> {
+    if !turn.status.is_active() {
+        return None;
+    }
+    let (index, running) = latest_activity_item(turn, 0..turn.items.len())?;
+    let TurnItem::OtherTool { name } = &turn.items[index] else { return None };
+    (running && tool_parts(name).0 == "sleep").then(|| turn.item_times.get(&index).map(|time| time.started_at))?
+}
+
+pub fn sleeping_text(since: Timestamp, now: Timestamp) -> String {
+    format!("スリープ {}", crate::session::duration_text(now.saturating_sub(since)))
 }
 
 /// Prefer a tool still in flight, then the last completed one, by update order.
@@ -624,6 +639,25 @@ mod tests {
             ],
             &[(0, 1_000, 2_000), (2, 9_000, 10_000)]);
         assert_eq!(work_log_timing(&turn, 0..1), WorkLogTiming::Elapsed("0:01".into()));
+    }
+
+    #[test]
+    fn sleep_time_starts_when_the_running_sleep_tool_starts() {
+        use crate::session::ToolUpdate;
+        let tool = |name: &str| TurnItem::OtherTool { name: name.into() };
+        let update = |order, finished| ToolUpdate { order, finished, ..Default::default() };
+        let mut turn = timed_turn(crate::session::TurnStatus::Running,
+            vec![tool("Search"), tool("sleep")], &[(0, 2_000, 3_000), (1, 100_000, 100_000)]);
+        turn.tool_updates.extend([(0, update(1, true)), (1, update(2, false))]);
+        assert_eq!(sleeping_since(&turn), Some(100_000));
+        assert_eq!(sleeping_text(100_000, 100_000 + 47 * 60_000), "スリープ 47 分");
+        assert_eq!(turn_activity(&turn).text, "スリープ中");
+
+        turn.tool_updates.insert(1, update(3, true));
+        assert_eq!(sleeping_since(&turn), None, "a finished sleep returns to the turn clock");
+        turn.tool_updates.insert(1, update(2, false));
+        turn.status = crate::session::TurnStatus::Completed;
+        assert_eq!(sleeping_since(&turn), None);
     }
 
     #[test]

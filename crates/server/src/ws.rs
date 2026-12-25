@@ -5183,7 +5183,7 @@ mod tests {
                     status: "completed", status_label: "完了", status_hint: None,
                     unread: false, unread_children: 0, pin: meta.threads[key].pin, active: true, depth: 0,
                     origin_group: Some("folder:example".into()), origin_kind: "settled",
-                    started_at: None, elapsed: None, completed_at: None, completed_ago: None,
+                    started_at: None, elapsed: None, sleeping_since: None, sleeping: None, completed_at: None, completed_ago: None,
                 }).collect(),
             }],
             projects: Vec::new(),

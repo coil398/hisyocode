@@ -200,6 +200,8 @@ fn progress(session: &Session, row: &Summary, live: Option<&ThreadInfo>) -> Prog
 struct Detail {
     thread: Summary,
     progress: Progress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sleeping: Option<String>,
     limits: Vec<PhoneLimit>,
     observed: Option<(u64, u64)>,
     turns: Vec<PhoneTurn>,
@@ -1067,6 +1069,9 @@ impl Phone {
                     && live.is_some_and(|row| row.status == SessionStatus::Running);
                 let detail = Detail {
                     progress: progress(&session, &thread, live),
+                    sleeping: session.turns.last().filter(|_| thread.status == "running")
+                        .and_then(tool_view::sleeping_since)
+                        .map(|since| tool_view::sleeping_text(since, backend.now_ms())),
                     limits: phone_limits(home, backend.supervisor(), &thread, live, account.as_deref(), backend.now_ms()),
                     thread,
                     observed: reads.0.get(&key).and_then(|read| read.observed),
@@ -2074,7 +2079,10 @@ fn turn(
                     let (elapsed, started_at) = match tool_view::work_log_timing(turn, work_start..work_end + 1) {
                         tool_view::WorkLogTiming::None => (None, None),
                         tool_view::WorkLogTiming::Elapsed(text) => (Some(text), None),
-                        tool_view::WorkLogTiming::RunningSince(at) => (None, Some(at)),
+                        tool_view::WorkLogTiming::RunningSince(at) => match tool_view::sleeping_since(turn) {
+                            Some(since) => (Some(tool_view::elapsed_text(at, since)), None),
+                            None => (None, Some(at)),
+                        },
                     };
                     if elapsed.is_some() || started_at.is_some() {
                         work_log_times.insert(start, WorkLogTime { elapsed, started_at });

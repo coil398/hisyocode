@@ -744,7 +744,8 @@ function sidebarSection(section, hasChildren, previousRows) {
       link.append(mark);
       link.append(element("span", thread.title, "thread-title"));
       if (thread.status === "running") {
-        const label = element("span", thread.elapsed || threadStatusName(thread), "thread-trailing elapsed shimmer");
+        const label = thread.sleeping ? element("span", thread.sleeping, "thread-trailing") :
+          element("span", thread.elapsed || threadStatusName(thread), "thread-trailing elapsed shimmer");
         if (thread.elapsed) label.setAttribute("aria-label", `${threadStatusName(thread)} ${thread.elapsed}`);
         link.append(label);
       } else if (thread.status === "completed") {
@@ -1086,15 +1087,15 @@ function drawProgress(detail) {
   const active = progress && isActive(progress.phase);
   const limits = detail.limits || [];
   const activity = progress?.phase === "running" ? detail.turns.at(-1)?.activity?.text : null;
-  renderValue("phone-progress", [progress, limits, detail.thread.statusLabel, activity], bar => {
+  renderValue("phone-progress", [progress, limits, detail.thread.statusLabel, activity, detail.sleeping], bar => {
     bar.replaceChildren();
     if (active) {
-      const summary = [activity || threadStatusName(detail.thread)];
+      const summary = [detail.sleeping || activity || threadStatusName(detail.thread)];
       if (progress.approvalCount) summary.push(`承認待ち ${progress.approvalCount} 件`);
       if (progress.commands) summary.push(`コマンド ${progress.commands} 件`);
       if (progress.files) summary.push(`変更 ${progress.files} ファイル`);
       bar.append(element("span", summary.filter(Boolean).join(" · ")));
-      if (progress.startedAtMs != null) {
+      if (progress.startedAtMs != null && !detail.sleeping) {
         const elapsed = element("span", clock(progress.startedAtMs));
         elapsed.dataset.started = progress.startedAtMs;
         elapsed.setAttribute("aria-label", "経過時間");

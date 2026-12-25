@@ -376,7 +376,10 @@ impl SidebarSnapshot {
                 section.threads = blocks.into_iter().flatten().collect();
             }
             for row in &mut section.threads {
-                row.elapsed = row.started_at.map(|start| hisyocode_core::tool_view::elapsed_text(start, now));
+                row.sleeping = row.sleeping_since.map(|since| hisyocode_core::tool_view::sleeping_text(since, now));
+                // The turn clock keeps running while the agent sleeps, so show only the pause.
+                row.elapsed = row.started_at.filter(|_| row.sleeping_since.is_none())
+                    .map(|start| hisyocode_core::tool_view::elapsed_text(start, now));
                 row.completed_ago = row.completed_at.map(|at| hisyocode_core::session::relative_time(at, now));
             }
             true
@@ -435,6 +438,9 @@ pub struct SidebarThread {
     pub started_at: Option<u64>,
     pub elapsed: Option<String>,
     #[serde(skip)]
+    pub sleeping_since: Option<u64>,
+    pub sleeping: Option<String>,
+    #[serde(skip)]
     pub completed_at: Option<u64>,
     pub completed_ago: Option<String>,
 }
@@ -463,12 +469,31 @@ mod tests {
             origin_group: Some("folder:example".into()),
             origin_kind: match status { "running" => "working", "completed" => "settled", _ => "active" },
             started_at: None, completed_at: None,
-            elapsed: None, completed_ago: None,
+            elapsed: None, sleeping_since: None, sleeping: None, completed_ago: None,
         }
     }
 
     fn section(id: &str, group: Option<&str>, threads: Vec<SidebarThread>) -> SidebarSection {
         SidebarSection { id: id.into(), name: id.into(), group: group.map(str::to_owned), unread_count: 99, threads }
+    }
+
+    #[test]
+    fn sleeping_row_reports_the_pause_instead_of_the_turn_clock() {
+        let now = 41 * 3_600_000;
+        let sidebar = SidebarSnapshot {
+            sections: vec![section("folder:example/working", None, vec![
+                SidebarThread { started_at: Some(0), sleeping_since: Some(now - 47 * 60_000), ..row("asleep", "running", 0, true) },
+                SidebarThread { started_at: Some(0), ..row("busy", "running", 0, true) },
+            ])],
+            host_pins: true, collapsed_sections: BTreeSet::new(), groups: Vec::new(),
+            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), project_boards: Default::default(), history: None,
+        };
+        let response = sidebar.response(now, &MetaStore::default());
+        let threads = &response["sections"][0]["threads"];
+        assert_eq!(threads[0]["sleeping"], "スリープ 47 分");
+        assert_eq!(threads[0]["elapsed"], Value::Null);
+        assert_eq!(threads[1]["sleeping"], Value::Null);
+        assert_eq!(threads[1]["elapsed"], "41:00:00");
     }
 
     #[test]
