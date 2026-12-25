@@ -691,18 +691,21 @@ impl OwnedWatcher {
             }
             drop(cache);
             let build_time = build_started.elapsed();
-            hisyocode_core::dlog::kv("app.owned.load", &[
-                ("n", &list.sessions.len().to_string()),
-                ("pending", &pending_count.to_string()),
-                ("replayed", &replayed.to_string()),
-                ("deleted", &deleted.to_string()),
-                ("ms", &started.elapsed().as_millis().to_string()),
-                ("full", if changes.full { "yes" } else { "no" }),
-                ("checked", &checked.to_string()),
-                ("stat_ms", &stat_time.as_millis().to_string()),
-                ("replay_ms", &replay_time.as_millis().to_string()),
-                ("build_ms", &build_time.as_millis().to_string()),
-            ]);
+            let elapsed = started.elapsed();
+            if owned_load_logged(changes.full, elapsed) {
+                hisyocode_core::dlog::kv("app.owned.load", &[
+                    ("n", &list.sessions.len().to_string()),
+                    ("pending", &pending_count.to_string()),
+                    ("replayed", &replayed.to_string()),
+                    ("deleted", &deleted.to_string()),
+                    ("ms", &elapsed.as_millis().to_string()),
+                    ("full", if changes.full { "yes" } else { "no" }),
+                    ("checked", &checked.to_string()),
+                    ("stat_ms", &stat_time.as_millis().to_string()),
+                    ("replay_ms", &replay_time.as_millis().to_string()),
+                    ("build_ms", &build_time.as_millis().to_string()),
+                ]);
+            }
             let replaced = {
                 let mut latest = published.lock().unwrap();
                 // The list can supersede an unconsumed batch, but detail still needs its changes.
@@ -726,6 +729,11 @@ impl OwnedWatcher {
         });
         Ok(Self { _watcher: watcher, resident_changes, results: OwnedResults { latest, wake }, histories })
     }
+}
+
+/// A short incremental update runs about once a second. The bench counts every update from the log.
+fn owned_load_logged(full: bool, elapsed: Duration) -> bool {
+    cfg!(feature = "bench") || full || elapsed >= Duration::from_millis(50)
 }
 
 #[derive(Default, PartialEq)]
@@ -7191,6 +7199,13 @@ mod owned_watch_tests {
             assert!(!session.turns[recent - 1].items.is_empty(), "visible placeholder stayed blank");
             assert!(root.detail_rows.contains(&session_list::TranscriptRow::Item(recent - 1, 0)));
         });
+    }
+
+    #[test]
+    fn short_incremental_list_updates_stay_out_of_the_log() {
+        assert_eq!(owned_load_logged(false, Duration::from_millis(3)), cfg!(feature = "bench"));
+        assert!(owned_load_logged(false, Duration::from_millis(50)));
+        assert!(owned_load_logged(true, Duration::ZERO));
     }
 
     #[test]
