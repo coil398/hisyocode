@@ -68,6 +68,7 @@ fn history_window_reload_keeps_usage_for_the_current_thread_only() {
     assert!(refresh.compact_threshold_for(&another).is_none());
 }
 
+#[derive(PartialEq)]
 struct ThreadUsageDisplay {
     key: ThreadKey,
     breakdown: Option<Arc<ThreadBreakdown>>,
@@ -1519,16 +1520,19 @@ impl RootView {
                 if root.refresh.detail_source_revision == revision && root.selected_key().as_ref() == Some(&key)
                     && root.local_detail_session().is_some()
                 {
-                    root.refresh.usage_display = Some(ThreadUsageDisplay {
+                    let display = Some(ThreadUsageDisplay {
                         key: key.clone(), breakdown: usage, compact_threshold: threshold,
                     });
+                    if root.refresh.usage_display != display {
+                        root.refresh.usage_display = display;
+                        cx.notify();
+                    }
                     root.refresh.usage_loaded = Some((key, revision));
                     root.refresh.usage_has_rates = has_rates;
                     root.refresh.agy_usage_checked = is_agy.then(Instant::now);
                 } else {
                     root.refresh_detail_usage(cx);
                 }
-                cx.notify();
             });
         }).detach();
     }
@@ -1585,7 +1589,7 @@ impl RootView {
             share_url: (page == crate::settings::Page::Connection)
                 .then(|| self.settings.phone_url()).flatten(),
             data_revision: if page == crate::settings::Page::Data {
-                (self.refresh.revision, self.usage_page.data_revision, self.models.revision)
+                (0, self.usage_page.data_revision, self.models.revision)
             } else if page == crate::settings::Page::Connection {
                 let (phones, pcs) = self.settings.connection_revision();
                 (phones, pcs, 0)
@@ -2217,18 +2221,6 @@ impl RootView {
         })
         .detach();
     }
-}
-
-pub(super) fn git_status(cwd: &Path) -> GitStatusView {
-    let ctx = hisyocode_core::checkpoint::git_context(cwd);
-    GitStatusView {
-        branch: ctx.as_ref().and_then(|ctx| ctx.branch.clone()),
-        worktree: ctx.and_then(|ctx| ctx.worktree),
-        changes: hisyocode_core::checkpoint::working_changes(cwd),
-        ahead_behind: hisyocode_core::checkpoint::ahead_behind(cwd),
-    }
-}
-
 
     /// 選んでいる会話の作業フォルダの状態を入れ、変わったときだけ true を返す。
     pub(super) fn accept_git_status(&mut self, cwd: PathBuf, status: GitStatusView) -> bool {
@@ -2241,6 +2233,18 @@ pub(super) fn git_status(cwd: &Path) -> GitStatusView {
         self.git_status_at = self.sidebar.now_ms;
         changed
     }
+}
+
+pub(super) fn git_status(cwd: &Path) -> GitStatusView {
+    let ctx = hisyocode_core::checkpoint::git_context(cwd);
+    GitStatusView {
+        branch: ctx.as_ref().and_then(|ctx| ctx.branch.clone()),
+        worktree: ctx.and_then(|ctx| ctx.worktree),
+        changes: hisyocode_core::checkpoint::working_changes(cwd),
+        ahead_behind: hisyocode_core::checkpoint::ahead_behind(cwd),
+    }
+}
+
 impl RefreshState {
     pub(super) fn update_project(&mut self, meta: project_meta::ProjectMeta) {
         let projects = &mut self.frame.projects.projects;
@@ -5421,6 +5425,68 @@ mod owned_watch_tests {
         }), Some(&MetaHint {
             agent: "claude".into(), title: Some(id.into()), ..Default::default()
         })).unwrap();
+    }
+
+    #[gpui::test]
+    fn thread_updates_do_not_reload_the_data_settings(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|_| RootView::with_sessions(Vec::new()));
+        view.update(cx, |root, _| {
+            root.settings.open = true;
+            root.settings.select_page(crate::settings::Page::Data);
+            let before = root.settings_request();
+            root.refresh.revision += 1;
+            assert!(root.settings_request() == before);
+        });
+    }
+
+    #[gpui::test]
+    fn storage_is_measured_when_opened_and_after_a_cleanup(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.refresh.home = Some(home.path().to_owned());
+            root.settings.open = true;
+            root.settings.select_page(crate::settings::Page::Data);
+            root
+        });
+        let read = |cx: &mut gpui::TestAppContext| {
+            view.update(cx, |root, cx| root.refresh_frame(cx));
+            cx.run_until_parked();
+            view.read_with(cx, |root, _| root.refresh.frame.settings.measured.as_ref().unwrap().storage[0].1.clone())
+        };
+        let first = read(cx);
+        view.update(cx, |root, _| {
+            root.refresh.revision += 1;
+            root.usage_page.data_revision += 1;
+        });
+        assert!(Arc::ptr_eq(&first, &read(cx)));
+        view.update(cx, |root, _| root.settings.data_generation += 1);
+        assert!(!Arc::ptr_eq(&first, &read(cx)));
+    }
+
+    #[gpui::test]
+    fn a_failed_account_read_keeps_the_settings_choices(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let profiles = home.path().join(".hisyocode/codex-profiles");
+        std::fs::create_dir_all(profiles.join("work")).unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.refresh.home = Some(home.path().to_owned());
+            root.settings.open = true;
+            root.settings.select_page(crate::settings::Page::Providers);
+            root
+        });
+        let read = |cx: &mut gpui::TestAppContext| {
+            view.update(cx, |root, cx| root.refresh_frame(cx));
+            cx.run_until_parked();
+            view.read_with(cx, |root, _| root.refresh.frame.accounts.get("codex").cloned())
+        };
+        assert_eq!(read(cx), Some(vec!["work".to_owned()]));
+        std::fs::remove_dir_all(&profiles).unwrap();
+        std::fs::write(&profiles, "").unwrap();
+        assert_eq!(read(cx), Some(vec!["work".to_owned()]));
+        std::fs::remove_file(&profiles).unwrap();
+        assert_eq!(read(cx), Some(Vec::new()));
     }
 
     #[gpui::test]
