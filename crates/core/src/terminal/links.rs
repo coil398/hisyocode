@@ -8,16 +8,6 @@ pub enum TerminalLink {
     Path { path: String, line: Option<usize> },
 }
 
-impl TerminalLink {
-    /// コピーするときの文字列。
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Url(url) => url,
-            Self::Path { path, .. } => path,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkMatch {
     /// 行の文字の位置。

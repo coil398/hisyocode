@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn npm_update_runs_the_fake_cli_in_the_owned_terminal() {
         use crate::agent::location::HostOs;
-        use crate::terminal::{ShellChoice, Terminal};
+        use crate::terminal::{spawn_shell, ShellChoice};
         use std::{
             fs,
             os::unix::fs::{symlink, PermissionsExt},
@@ -376,7 +376,8 @@ esac
                     concat!(
                         module_path!(),
                         "::npm_update_runs_the_fake_cli_in_the_owned_terminal"
-                    ),
+                    )
+                    .trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::")),
                 ])
                 .env(CHILD, &prefix)
                 .env("PATH", bin)
@@ -385,11 +386,8 @@ esac
                 .output()
                 .unwrap();
             fs::remove_dir_all(prefix).unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stdout)
-            );
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}");
             return;
         };
         let place = Location::Native;
@@ -408,35 +406,31 @@ esac
             Path::new(&prefix).join("bin/npm").display().to_string()
         );
         let key = "update:codex:native";
-        let mut terminal = Terminal::new(key, None);
-        terminal
-            .start(
-                &ShellChoice {
-                    id: key.into(),
-                    label: "fake npm".into(),
-                    program: spec.program,
-                    args: spec.args,
-                    location: place.clone(),
-                },
-                HostOs::Unix,
-            )
-            .unwrap();
+        let choice = ShellChoice {
+            id: key.into(),
+            label: "fake npm".into(),
+            program: spec.program,
+            args: spec.args,
+            location: place.clone(),
+        };
+        let mut terminal = spawn_shell(&choice, None, HostOs::Unix, &[]).unwrap();
+        let mut output = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            terminal.poll().unwrap();
+            output.extend(terminal.read().unwrap());
             if let Some(code) = terminal.exit_code().unwrap() {
                 assert_eq!(code, 0);
-                while terminal.poll_changed().unwrap() {}
+                loop {
+                    let rest = terminal.read().unwrap();
+                    if rest.is_empty() { break; }
+                    output.extend(rest);
+                }
                 break;
             }
             assert!(Instant::now() < deadline, "fake updater timed out");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(terminal
-            .snapshot()
-            .lines
-            .iter()
-            .any(|line| line.contains("fake npm output")));
+        assert!(String::from_utf8_lossy(&output).contains("fake npm output"));
         let installed = provider_status::probe(ProviderLogin::Codex, &place);
         assert_eq!(installed.version.as_deref(), Some("codex-cli 10.2.3"));
         assert!(!is_newer("10.2.3", installed.version.as_deref().unwrap()));
