@@ -8,10 +8,10 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
 };
 use hisyocode_core::{
-    config_edit::{Error, Snapshot, Target},
-    hook_edit::{self, Document, Form, Kind, Source},
-    session_hooks::{Filesystem, Provider},
-    session_prompts::{self, Application, InstructionFolder, InstructionKind, Query},
+    settings::config_edit::{Error, Snapshot, Target},
+    settings::hook_edit::{self, Document, Form, Kind, Source},
+    session::session_hooks::{Filesystem, Provider},
+    session::session_prompts::{self, Application, InstructionFolder, InstructionKind, Query},
 };
 
 use super::{Focus, InputField, RootView, input_field};

@@ -370,7 +370,7 @@ pub fn flush() {
 
 fn fire(runtime: &str, session_id: &str, cwd: &str, text: &str, rid: &str) -> Result<(), String> {
     let home = home();
-    let cfg = crate::plugins::load_config(&home);
+    let cfg = crate::settings::plugins::load_config(&home);
     let plug = cfg.plugins.get(runtime);
     let model = plug.and_then(|p| p.model.clone()).unwrap_or_default();
     let effort = plug.and_then(|p| p.effort.clone()).unwrap_or_default();
@@ -703,7 +703,7 @@ fn spawn_tracked_native(
     let dir = if cwd.is_dir() { cwd.to_path_buf() } else { home() };
     let (err_path, err_file) = prepare_err_log(rid)?;
     let (program, full_args): (PathBuf, Vec<String>) =
-        if let Some((path, mut prefix)) = crate::provider_login::native_cli(runtime) {
+        if let Some((path, mut prefix)) = crate::providers::provider_login::native_cli(runtime) {
             prefix.extend(args.iter().cloned());
             (path, prefix)
         } else {

@@ -387,7 +387,7 @@ fn fresh_remote_send_starts_once_then_sends_the_same_draft() {
         Some((id.into(), ThreadId("remote-id".into())))
     );
     let key = ThreadKey(format!("@{id}:remote-id"));
-    let next_route = hisyocode_core::links::Route::direct("http://100.64.0.5:17475".into());
+    let next_route = hisyocode_core::text::links::Route::direct("http://100.64.0.5:17475".into());
     root.remotes[0].switch_route(next_route.clone());
     root.remotes[0].state = crate::remote::RemoteState::Connected;
     assert_eq!(root.remotes[0].connected_route(), Some(&next_route));
@@ -404,7 +404,7 @@ fn workspace_plus_presets_the_fresh_view_and_launch_without_starting_it(cx: &mut
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(vec![]);
         root.live = fake_live();
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "Work".into(),
             folder: std::env::temp_dir().join("work").to_string_lossy().into_owned(),
             additional_folders: vec!["/shared data".into()],
@@ -446,7 +446,7 @@ fn workspace_folder_notice_tracks_the_selected_provider_before_send(cx: &mut gpu
                 id: ProviderId(id.into()), ..root.live.providers[0].clone()
             });
         }
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "Work".into(),
             folder: std::env::temp_dir().join("work").to_string_lossy().into_owned(),
             additional_folders: vec!["/shared data".into()],
@@ -488,7 +488,7 @@ fn workspace_folder_picker_keeps_registered_folders_and_detaches_for_an_outside_
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(vec![]);
         root.live = fake_live();
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "Work".into(),
             folder: main_path.clone(),
             additional_folders: vec![extra_path.clone()],
@@ -876,7 +876,7 @@ fn local_scratch_fresh_send_shows_preview_then_hands_off_the_same_selected_threa
         let session = root.transcript_session().unwrap();
         assert_eq!(session.title.as_deref(), Some("最初の質問"));
         let scratch_path = session.cwd.as_ref().unwrap().clone();
-        assert!(hisyocode_core::worktrees::is_scratch_path_str(&scratch_path.display().to_string()));
+        assert!(hisyocode_core::git::worktrees::is_scratch_path_str(&scratch_path.display().to_string()));
         assert!(scratch_path.is_dir());
         assert_eq!(root.fill.prefs.last_folder, None);
         assert!(root.recent_folders().is_empty());
@@ -949,7 +949,7 @@ fn local_scratch_fresh_send_shows_preview_then_hands_off_the_same_selected_threa
         root.dispatch("composer.send").unwrap();
         complete_fresh_reservation(root);
         let path = root.transcript_session().unwrap().cwd.as_ref().unwrap().clone();
-        assert!(hisyocode_core::worktrees::is_scratch_path_str(&path.display().to_string()));
+        assert!(hisyocode_core::git::worktrees::is_scratch_path_str(&path.display().to_string()));
         assert_ne!(path, scratch_path);
         assert!(path.is_dir());
         assert_eq!(root.fill.prefs.last_folder, None);

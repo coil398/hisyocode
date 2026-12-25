@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
-use hisyocode_core::announce::TurnNotice;
+use hisyocode_core::desktop::announce::TurnNotice;
 use hisyocode_core::event_replay::{ArchivedHooks, History, TurnStub};
-use hisyocode_core::{diff_comments, extra, project_meta, settings_layers, titles};
-use hisyocode_core::usage_history::{ThreadBreakdown, ThreadUsage};
+use hisyocode_core::{git::diff_comments, secretary::extra, project::project_meta, settings::settings_layers, session::titles};
+use hisyocode_core::usage::usage_history::{ThreadBreakdown, ThreadUsage};
 
 mod background;
 mod owned_history;
@@ -139,7 +139,7 @@ pub(crate) struct FrameData {
     pub settings: crate::settings::PanelData,
     pub model_prefs: Option<(u64, Arc<ModelPrefs>)>,
     pub default_permission: Option<hisyocode_core::session::PermissionMode>,
-    pub defaults: hisyocode_core::defaults::Defaults,
+    pub defaults: hisyocode_core::providers::defaults::Defaults,
     pub accounts: BTreeMap<String, Vec<String>>,
     phone_settings_revision: u64,
     shared_settings: Option<SharedSettings>,
@@ -148,9 +148,9 @@ pub(crate) struct FrameData {
 #[derive(PartialEq)]
 struct SharedSettings {
     prefs: hisyocode_core::ui_prefs::UiPrefs,
-    plugins: hisyocode_core::sidebar_plugins::SidebarPluginsConfig,
+    plugins: hisyocode_core::settings::sidebar_plugins::SidebarPluginsConfig,
     hermes: hisyocode_core::hermes::Config,
-    providers: hisyocode_core::project_providers::ProjectProviders,
+    providers: hisyocode_core::project::project_providers::ProjectProviders,
 }
 
 impl RootView {
@@ -192,7 +192,7 @@ impl RootView {
             cx.spawn(async move |this, cx| {
                 let prefs = cx.background_executor().spawn(async move {
                     let _span = hisyocode_core::dlog::slow("settings.model_prefs.load");
-                    Arc::new(hisyocode_core::model_prefs::load_from(&home))
+                    Arc::new(hisyocode_core::providers::model_prefs::load_from(&home))
                 }).await;
                 let _ = this.update(cx, |root, cx| {
                     root.refresh.picker_prefs_loading = false;
@@ -288,9 +288,9 @@ impl RootView {
                     let phone_settings_revision = hisyocode_core::settings_catalog::phone_revision();
                     let shared_settings = desktop_services.then(|| SharedSettings {
                         prefs: hisyocode_core::ui_prefs::load(&home),
-                        plugins: hisyocode_core::sidebar_plugins::load_config(&home),
+                        plugins: hisyocode_core::settings::sidebar_plugins::load_config(&home),
                         hermes: hisyocode_core::hermes::Config::load(&home),
-                        providers: hisyocode_core::project_providers::ProjectProviders::load(&home),
+                        providers: hisyocode_core::project::project_providers::ProjectProviders::load(&home),
                     });
                     let mut resolved = settings_layers::resolve_in(&home, cwd.as_deref());
                     let compact_projects: BTreeMap<_, _> = compact_projects.into_iter().map(|project| {
@@ -319,12 +319,12 @@ impl RootView {
                         .as_deref()
                         .map(|cwd| diff_comments::list(&comment_home, cwd))
                         .unwrap_or_default();
-                    let defaults = hisyocode_core::defaults::load(&home);
+                    let defaults = hisyocode_core::providers::defaults::load(&home);
                     let accounts = if show_accounts {
                         hisyocode_core::settings_catalog::PROVIDERS.into_iter()
-                            .filter(|id| hisyocode_core::account_profiles::supported(id))
+                            .filter(|id| hisyocode_core::providers::account_profiles::supported(id))
                             .map(|id| {
-                                let names = hisyocode_core::account_profiles::names(&home, id).unwrap_or_else(|error| {
+                                let names = hisyocode_core::providers::account_profiles::names(&home, id).unwrap_or_else(|error| {
                                     hisyocode_core::dlog::err("settings.accounts", &error);
                                     prior_accounts.get(id).cloned().unwrap_or_default()
                                 });
@@ -334,7 +334,7 @@ impl RootView {
                     let default_permission = defaults.permission_mode();
                     let model_prefs = wants_models.then(|| {
                         let _span = hisyocode_core::dlog::slow("settings.model_prefs.load");
-                        (prefs_generation, Arc::new(hisyocode_core::model_prefs::load_from(&home)))
+                        (prefs_generation, Arc::new(hisyocode_core::providers::model_prefs::load_from(&home)))
                     });
                     let deepseek = request.is_some().then(|| crate::settings::Settings::load_deepseek_config(&home));
                     let settings = request.zip(model_prefs.as_ref()).map_or_else(Default::default, |(request, (_, prefs))| {
@@ -356,7 +356,7 @@ impl RootView {
                         comment_cwd,
                         comments,
                         repo_roots: repo_config.map(|cwd| {
-                            let roots = hisyocode_core::project_repos::configured_roots(&cwd);
+                            let roots = hisyocode_core::project::project_repos::configured_roots(&cwd);
                             (cwd, roots)
                         }),
                         key_bindings: keys::load(&home),
@@ -427,7 +427,7 @@ impl RootView {
                             root.reset_transcript_expansions();
                         }
                         if old_sound != root.fill.prefs.notify_sound {
-                            hisyocode_core::notify::set_sound(&root.fill.prefs.notify_sound);
+                            hisyocode_core::desktop::notify::set_sound(&root.fill.prefs.notify_sound);
                         }
                         if old_awake != root.fill.prefs.keep_awake {
                             root.sync_keep_awake();

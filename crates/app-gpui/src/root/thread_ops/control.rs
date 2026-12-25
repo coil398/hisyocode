@@ -62,7 +62,7 @@ impl RootView {
     }
 
     pub(in crate::root) fn session_permission(&self, session: &Session) -> hisyocode_core::session::PermissionMode {
-        use hisyocode_core::{mode_filter, session::PermissionMode};
+        use hisyocode_core::{providers::mode_filter, session::PermissionMode};
         let provider = crate::session_list::runtime_name(&session.agent);
         let declared = mode_filter::declared_for(provider);
         let allowed = mode_filter::allowed(declared.as_deref());

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{Paths, Preferences, Provider, Source, claude_project_root};
-use crate::{agent::location::Location, codex_config_file};
+use crate::{agent::location::Location, providers::codex_config_file};
 
 mod oauth;
 
@@ -251,7 +251,7 @@ pub(crate) fn stdio(args: &[String]) -> i32 {
     let Some(index) = count.checked_mul(2).and_then(|count| count.checked_add(1)) else { return 2 };
     let Some(program) = args.get(index) else { return 2 };
     #[cfg(windows)]
-    let Some(program) = crate::provider_login::windows_stdio_program(program) else { return 1 };
+    let Some(program) = crate::providers::provider_login::windows_stdio_program(program) else { return 1 };
     let mut command = crate::sys::cmd(program);
     command.args(&args[index + 1..]);
     for pair in args[1..index].chunks_exact(2) {

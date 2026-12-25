@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, Context, Div};
-use hisyocode_core::githost::GitHost;
-use hisyocode_core::github::{self, Data, LineComment, Query, Repository, ReviewEvent};
+use hisyocode_core::git::githost::GitHost;
+use hisyocode_core::git::github::{self, Data, LineComment, Query, Repository, ReviewEvent};
 use hisyocode_core::generate::GuideItem;
-use hisyocode_core::pr_diff::{DiffFile, LineKind, Side};
+use hisyocode_core::git::pr_diff::{DiffFile, LineKind, Side};
 
 use super::github_panel::{actions, message};
 use super::{RootView, Theme};
@@ -57,7 +57,7 @@ impl RootView {
         let session = self.list.selected_session();
         let agent = session
             .map(|session| session.agent.clone())
-            .filter(hisyocode_core::titles::supported)
+            .filter(hisyocode_core::session::titles::supported)
             .unwrap_or(hisyocode_core::session::AgentKind::Claude);
         let native_id = session.map(|session| session.id.0.clone());
         self.github.review.guiding = true;
@@ -72,7 +72,7 @@ impl RootView {
                         return Err("差分を読み込めませんでした".to_owned());
                     };
                     let prompt = hisyocode_core::generate::guide_prompt(&title, &body, &files);
-                    let output = hisyocode_core::titles::TitleCli
+                    let output = hisyocode_core::session::titles::TitleCli
                         .complete(&home, &agent, &repo.project.location, account.as_deref(), &prompt, 90, 16 * 1024)
                         .map_err(|_| "読む順番を作れませんでした".to_owned())?;
                     let items = hisyocode_core::generate::parse_guide(&output, &files);

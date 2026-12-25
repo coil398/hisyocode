@@ -35,7 +35,7 @@ fn desktop_update_decision_covers_versions_and_rpc_outcomes() {
 
 #[test]
 fn desktop_replaces_server_missing_supervisor_even_with_idle_shutdown() {
-    use hisyocode_core::{agent::supervisor_rpc::{METHOD, SupervisorCall}, links};
+    use hisyocode_core::{agent::supervisor_rpc::{METHOD, SupervisorCall}, text::links};
     use hisyocode_server::{DESKTOP_SHUTDOWN_WHEN_IDLE, http, link_identity::{Challenge, PATH}};
 
     let home = tempfile::tempdir().unwrap();
@@ -260,8 +260,8 @@ fn remote_alternate_route_does_not_send_bearer_to_a_different_pc() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let route = Route::direct(format!("http://{}", listener.local_addr().unwrap()));
     let other_home = tempfile::tempdir().unwrap();
-    hisyocode_core::links::issue_at(&other_home.path().join(".hisyocode/links.json"), "other link").unwrap();
-    let links = hisyocode_core::links::list_at_home(other_home.path()).unwrap();
+    hisyocode_core::text::links::issue_at(&other_home.path().join(".hisyocode/links.json"), "other link").unwrap();
+    let links = hisyocode_core::text::links::list_at_home(other_home.path()).unwrap();
     let worker = std::thread::spawn(move || {
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
@@ -305,8 +305,8 @@ fn remote_verified_route_sends_only_signed_requests_after_identity_check() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let route = Route::direct(format!("http://{}", listener.local_addr().unwrap()));
     let home = tempfile::tempdir().unwrap();
-    let (_, token) = hisyocode_core::links::issue_at(&home.path().join(".hisyocode/links.json"), "linked").unwrap();
-    let links = hisyocode_core::links::list_at_home(home.path()).unwrap();
+    let (_, token) = hisyocode_core::text::links::issue_at(&home.path().join(".hisyocode/links.json"), "linked").unwrap();
+    let links = hisyocode_core::text::links::list_at_home(home.path()).unwrap();
     let secret = token.clone();
     let worker = std::thread::spawn(move || {
         let accepted = || {
@@ -560,7 +560,7 @@ fn remote_dev_port_skips_conflicting_client_listener() {
         MemoryBackend::with_supervisor(supervisor), Arc::new(SystemTime::now)).unwrap();
     let (_, token) = {
         let _links = LINK_FIXTURES.lock().unwrap();
-        hisyocode_core::links::issue("dev port test").unwrap()
+        hisyocode_core::text::links::issue("dev port test").unwrap()
     };
     let authority = server.local_addr().to_string();
     let socket = TcpStream::connect(server.local_addr()).unwrap();
@@ -801,7 +801,7 @@ fn remote_visible_already_read_marker_does_not_clear_manual_unread(cx: &mut gpui
         root.sync_remote_sidebar_reads("pc");
         assert!(root.thread_unread(&key));
         assert!(root.remotes[0].sidebar_changes.is_empty());
-        use hisyocode_core::notify::{Activity, Kind};
+        use hisyocode_core::desktop::notify::{Activity, Kind};
         let activity = Activity { at: 31, seq: 1, kind: Kind::Completed };
         root.observe_thread_activity([(key.clone(), Some(activity), "会話".into())], false, cx);
         root.sync_remote_sidebar_reads("pc");
@@ -846,7 +846,7 @@ fn remote_visible_unread_acknowledges_new_poll_and_reconnect_but_keeps_manual_un
     cx.run_until_parked();
     cx.update(crate::ui_diagnostics::draw_for_bounds);
     view.update(cx, |root, cx| {
-        use hisyocode_core::notify::{Activity, Kind};
+        use hisyocode_core::desktop::notify::{Activity, Kind};
         root.sync_remote_sidebar_reads("pc");
         assert!(root.remotes[0].sidebar_changes.is_empty());
         let first = Activity { at: 30, seq: 2, kind: Kind::Completed };
@@ -872,7 +872,7 @@ fn remote_visible_unread_acknowledges_new_poll_and_reconnect_but_keeps_manual_un
 
 #[gpui::test]
 fn remote_unread_keeps_client_activity_when_host_marker_is_older(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::notify::{Activity, Kind};
+    use hisyocode_core::desktop::notify::{Activity, Kind};
     let key = ThreadKey("@pc:response".into());
     let view = cx.new(|_| {
         let mut root = crate::root::RootView::with_sessions(Vec::new());
@@ -1085,7 +1085,7 @@ fn a_failed_model_read_keeps_the_previous_catalog() {
 
 #[test]
 fn a_pc_is_disconnected_only_after_every_route_failed() {
-    let route = |port: u16| Route::Url { kind: hisyocode_core::links::UrlRouteKind::Lan, origin: format!("http://127.0.0.1:{port}") };
+    let route = |port: u16| Route::Url { kind: hisyocode_core::text::links::UrlRouteKind::Lan, origin: format!("http://127.0.0.1:{port}") };
     let mut panel = poll_panel(vec![route(1), route(2)]);
     let revision = panel.sidebar_revision;
     let first = panel.begin_poll(0, false).unwrap();
@@ -1235,7 +1235,7 @@ fn history_diffs_keep_thread_and_approval_order_and_replace_truncated_windows() 
     assert_eq!(initial.changed[&b].session.id.0, "@pc:b");
     let activity = initial.changed[&b].activity.unwrap();
     assert_eq!(activity.seq, 3);
-    assert_eq!(activity.kind, hisyocode_core::notify::Kind::Approval);
+    assert_eq!(activity.kind, hisyocode_core::desktop::notify::Kind::Approval);
     assert_eq!(worker.cursor(&b), 3);
 
     let unchanged = worker.apply(
@@ -1495,7 +1495,7 @@ fn history_incremental_append_matches_full_replay() {
     for (index, event) in events.iter().enumerate() {
         let (info, full) = window("a", 2, false, events[..=index].to_vec());
         let full = full.unwrap();
-        let (mut expected, usage) = hisyocode_core::usage_history::from_events(
+        let (mut expected, usage) = hisyocode_core::usage::usage_history::from_events(
             &id.0, Some(&ThreadMeta {
                 side_session: false,
                 thread_id: id.0.clone(), agent: info.provider.0.clone(), cwd: None,

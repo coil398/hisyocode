@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hisyocode_core::model_prefs::ModelPrefs;
+use hisyocode_core::providers::model_prefs::ModelPrefs;
 use hisyocode_core::session::Session;
 use hisyocode_core::usage::UsageQuote;
 use hisyocode_core::usage::Rates;
-use hisyocode_core::usage_history::{ThreadBreakdown, ThreadUsage, UsageRecord};
+use hisyocode_core::usage::usage_history::{ThreadBreakdown, ThreadUsage, UsageRecord};
 use serde::{Deserialize, Serialize};
 
 const URL: &str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -120,12 +120,12 @@ fn prefs() -> Arc<ModelPrefs> {
     if let Some((_, _, prefs)) = cache.as_ref().filter(|(checked, _, _)| checked.elapsed() < std::time::Duration::from_secs(1)) {
         return prefs.clone();
     }
-    let modified = std::fs::metadata(hisyocode_core::model_prefs::path(&home)).and_then(|meta| meta.modified()).ok();
+    let modified = std::fs::metadata(hisyocode_core::providers::model_prefs::path(&home)).and_then(|meta| meta.modified()).ok();
     if let Some((checked, _, prefs)) = cache.as_mut().filter(|(_, cached, _)| *cached == modified) {
         *checked = std::time::Instant::now();
         return prefs.clone();
     }
-    let prefs = Arc::new(hisyocode_core::model_prefs::load_from(&home));
+    let prefs = Arc::new(hisyocode_core::providers::model_prefs::load_from(&home));
     *cache = Some((std::time::Instant::now(), modified, prefs.clone()));
     prefs
 }
@@ -133,7 +133,7 @@ fn prefs() -> Arc<ModelPrefs> {
 /// ターンの費用（USD）。料金が分からないリクエストが一つでもあれば出さない。
 pub(crate) fn turn_cost(session: &Session, turn: &hisyocode_core::session::Turn) -> Option<f64> {
     let provider = crate::session_list::runtime_name(&session.agent);
-    if hisyocode_core::usage_history::is_agy(provider) {
+    if hisyocode_core::usage::usage_history::is_agy(provider) {
         return None;
     }
     let rates = rates();
@@ -148,7 +148,7 @@ pub(crate) fn turn_cost(session: &Session, turn: &hisyocode_core::session::Turn)
             continue;
         }
         let quote = hisyocode_core::usage::quote_usage(
-            rates.as_deref(), model.unwrap_or(hisyocode_core::usage_history::UNKNOWN_MODEL), &usage, tier.or(thread_tier), &prefs, reported,
+            rates.as_deref(), model.unwrap_or(hisyocode_core::usage::usage_history::UNKNOWN_MODEL), &usage, tier.or(thread_tier), &prefs, reported,
         )?;
         total += quote.usd;
         any = true;

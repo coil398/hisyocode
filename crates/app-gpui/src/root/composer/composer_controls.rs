@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use gpui::{ScrollHandle, ScrollStrategy, UniformListScrollHandle};
 use hisyocode_core::agent::{Availability, CodexSpeed, StartParams};
-use hisyocode_core::model_catalog::Model;
-use hisyocode_core::model_prefs::FavoriteModel;
+use hisyocode_core::providers::model_catalog::Model;
+use hisyocode_core::providers::model_prefs::FavoriteModel;
 use hisyocode_core::session::PermissionMode;
-use hisyocode_core::workspaces::same_folder;
+use hisyocode_core::project::workspaces::same_folder;
 
 use super::*;
 
@@ -64,7 +64,7 @@ pub(in crate::root) struct FreshThread {
     pub(in crate::root) plan_mode: bool,
     pub(in crate::root) cwd: String,
     pub(in crate::root) workspace: Option<u64>,
-    pub(in crate::root) project: Option<hisyocode_core::work_split::UuidString>,
+    pub(in crate::root) project: Option<hisyocode_core::project::work_split::UuidString>,
     /// 調整役がいないプロジェクトで、普通のスレッドを選んだ。
     pub(in crate::root) ordinary: bool,
     pub(in crate::root) provider: Option<ProviderId>,
@@ -103,7 +103,7 @@ enum FreshWorktree {
 
 pub(in crate::root) struct FreshLaunch {
     pub(in crate::root) preview: Session,
-    pub(in crate::root) project: Option<hisyocode_core::work_split::UuidString>,
+    pub(in crate::root) project: Option<hisyocode_core::project::work_split::UuidString>,
     pub(in crate::root) workspace: Option<u64>,
     coordinator: bool,
     state: FreshLaunchState,
@@ -114,14 +114,14 @@ enum FreshLaunchState {
     Sent,
     Failed {
         error: String,
-        setup_failure: Option<hisyocode_core::worktrees::WorktreeSetupFailure>,
+        setup_failure: Option<hisyocode_core::git::worktrees::WorktreeSetupFailure>,
         draft: Option<PromptStash>,
         request: Box<FreshLaunchRequest>,
     },
 }
 
 impl FreshLaunch {
-    pub(in crate::root) fn starting_coordinator(&self, project: &hisyocode_core::work_split::UuidString) -> bool {
+    pub(in crate::root) fn starting_coordinator(&self, project: &hisyocode_core::project::work_split::UuidString) -> bool {
         self.coordinator && self.project.as_ref() == Some(project) && matches!(self.state, FreshLaunchState::Starting)
     }
 

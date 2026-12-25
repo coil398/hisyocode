@@ -398,7 +398,7 @@ impl RootView {
         let cwd = repo.project.cwd.clone();
         let strip_ai = self.fill.prefs.strip_ai_coauthors;
         self.queue_remote(move || {
-            hisyocode_core::pr_open::merge_number(&cwd, number, method, &head, strip_ai)?;
+            hisyocode_core::git::pr_open::merge_number(&cwd, number, method, &head, strip_ai)?;
             Ok(Box::new(move |root| {
                 root.github.invalidate_pulls(&RepoKey::from(&repo), Some(number));
                 root.fill.note("マージしました");

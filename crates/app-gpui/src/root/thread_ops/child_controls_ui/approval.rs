@@ -48,7 +48,7 @@ impl RootView {
         let end_plan = (matches!(
             decision,
             ApprovalDecision::Accept | ApprovalDecision::AcceptForSession
-        ) && hisyocode_core::plan_doc::is_exit_plan(&request))
+        ) && hisyocode_core::session::plan_doc::is_exit_plan(&request))
         .then(|| target.key.clone());
         self.submit_approval(
             Self::child_approval_key(target),

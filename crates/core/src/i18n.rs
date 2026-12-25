@@ -31,7 +31,7 @@ pub fn schedule_action_exit(lang: UiLanguage, code: i32) -> String {
     }
 }
 
-pub fn schedule_weekday(lang: UiLanguage, day: crate::schedule::Weekday) -> &'static str {
+pub fn schedule_weekday(lang: UiLanguage, day: crate::automation::schedule::Weekday) -> &'static str {
     let index = day as usize;
     match lang {
         UiLanguage::Ja => ["月", "火", "水", "木", "金", "土", "日"][index],

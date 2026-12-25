@@ -863,7 +863,7 @@ impl RootView {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct HistoryVersion(u64, Option<hisyocode_core::provider_switch::SwitchChain>, bool);
+struct HistoryVersion(u64, Option<hisyocode_core::providers::provider_switch::SwitchChain>, bool);
 
 struct ConversationHistory {
     version: HistoryVersion,

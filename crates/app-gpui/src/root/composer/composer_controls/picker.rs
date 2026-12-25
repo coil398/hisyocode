@@ -35,7 +35,7 @@ pub(super) enum PickerFocus {
 #[derive(Default)]
 pub(in crate::root) struct Picker {
     pub(super) account_profiles: BTreeMap<String, Vec<String>>,
-    pub(super) presets: Vec<hisyocode_core::presets::Preset>,
+    pub(super) presets: Vec<hisyocode_core::settings::presets::Preset>,
     pub(super) account_target: Option<AccountTarget>,
     /// Display names per provider, keyed by folder name ("" is the default account).
     pub(super) account_labels: BTreeMap<String, BTreeMap<String, String>>,
@@ -446,7 +446,7 @@ impl RootView {
             return None;
         }
         let session = self.list.selected_session()?;
-        self.composer_provider().filter(|id| hisyocode_core::account_profiles::supported(id.as_str()))?;
+        self.composer_provider().filter(|id| hisyocode_core::providers::account_profiles::supported(id.as_str()))?;
         Some(AccountTarget { location: self.composer_location(), session: Some(session.id.0.clone()) })
     }
 
@@ -467,7 +467,7 @@ impl RootView {
         let session_cwd = self.list.selected_session().and_then(|session| session.cwd.clone());
         let supervisor = self.live.supervisor_handle();
         let worker = cx.background_executor().spawn(async move {
-            use hisyocode_core::account_profiles::{AccountHome, PROVIDERS};
+            use hisyocode_core::providers::account_profiles::{AccountHome, PROVIDERS};
             let home = AccountHome::for_location(&hisyocode_core::sys::home_dir(), &place.location)?;
             let profiles = PROVIDERS.into_iter().map(|provider| {
                 home.names(provider).map(|names| (provider.to_owned(), names))
@@ -530,7 +530,7 @@ impl RootView {
         }
         if account.current == name {
             if account.provider.as_str() == "claude" {
-                hisyocode_core::account_profiles::remember_claude(
+                hisyocode_core::providers::account_profiles::remember_claude(
                     &hisyocode_core::sys::home_dir(), &account.location, name.as_deref(),
                 )?;
             }
@@ -549,13 +549,13 @@ impl RootView {
         let (work, target) = (account.clone(), name.clone());
         self.serial_command("thread.account", move || {
             let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
-            let conversation = hisyocode_core::account_transfer::Conversation {
+            let conversation = hisyocode_core::providers::account_transfer::Conversation {
                 provider: work.provider.as_str(), location: &work.location,
                 cwd: &work.cwd, native_id: &work.native_id,
             };
             supervisor.switch_account(&base, &work.thread, conversation, work.current.as_deref(), target.clone()).map_err(|error| error.to_string())?;
             Ok(if work.provider.as_str() == "claude" {
-                hisyocode_core::account_profiles::remember_claude(
+                hisyocode_core::providers::account_profiles::remember_claude(
                     &hisyocode_core::sys::home_dir(), &work.location, target.as_deref(),
                 )
             } else {
@@ -592,7 +592,7 @@ impl RootView {
     pub(in crate::root) fn account_label(&self, provider: &str, name: Option<&str>) -> String {
         static EMPTY: std::sync::LazyLock<BTreeMap<String, String>> = std::sync::LazyLock::new(BTreeMap::new);
         let labels = self.picker.account_labels.get(provider).unwrap_or(&EMPTY);
-        hisyocode_core::account_profiles::display_name(labels, name)
+        hisyocode_core::providers::account_profiles::display_name(labels, name)
     }
 
     pub(in crate::root) fn sync_model_picker(&mut self, cx: &mut Context<Self>) {
@@ -699,7 +699,7 @@ impl RootView {
             self.settings.data_generation += 1;
             self.picker.auto_favorites = self.new_composer();
             if self.new_composer() {
-                self.picker.presets = hisyocode_core::presets::list(&hisyocode_core::sys::home_dir());
+                self.picker.presets = hisyocode_core::settings::presets::list(&hisyocode_core::sys::home_dir());
             }
             if let Some(group) = self.current_model().zip(self.composer_provider())
                 .and_then(|(model, provider)| model_group(model, &provider))
@@ -813,10 +813,10 @@ impl RootView {
                         } else if row.provider.as_str() == "claude" {
                             self.fresh_claude_account()
                         } else if self.new_thread.remote.is_none() {
-                            hisyocode_core::account_profiles::launch_choice_from(
+                            hisyocode_core::providers::account_profiles::launch_choice_from(
                                 &self.frame_data().defaults.clone(),
                                 &self.fill.prefs,
-                                &hisyocode_core::account_profiles::last_launches(&self.refresh_home()),
+                                &hisyocode_core::providers::account_profiles::last_launches(&self.refresh_home()),
                                 row.provider.as_str(),
                                 &location,
                             )
@@ -852,13 +852,13 @@ impl RootView {
                     }
                 }
                 let mut next = self.frame_data().model_prefs.as_ref().map(|(_, prefs)| (**prefs).clone())
-                    .or_else(|| self.term_base.as_ref().map(|home| hisyocode_core::model_prefs::load_from(home)))
+                    .or_else(|| self.term_base.as_ref().map(|home| hisyocode_core::providers::model_prefs::load_from(home)))
                     .unwrap_or_default();
                 next.recent.retain(|item| item != &recent);
                 next.recent.insert(0, recent.clone());
-                next.recent.truncate(hisyocode_core::model_prefs::RECENT_MODEL_LIMIT);
+                next.recent.truncate(hisyocode_core::providers::model_prefs::RECENT_MODEL_LIMIT);
                 if let Some(home) = self.term_base.as_ref() {
-                    if let Err(err) = hisyocode_core::model_prefs::record_recent(home, recent) {
+                    if let Err(err) = hisyocode_core::providers::model_prefs::record_recent(home, recent) {
                         hisyocode_core::dlog::err("model_prefs.recent", &err);
                     }
                 }

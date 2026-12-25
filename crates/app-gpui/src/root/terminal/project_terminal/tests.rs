@@ -478,7 +478,7 @@ fn project_terminal_drawer_sits_below_composer_and_spans_right_panel(
     view.read_with(cx, |root, _| assert!(root.pending_confirm.is_none()));
     cx.update(crate::ui_diagnostics::draw_for_bounds);
     assert_eq!(cx.debug_bounds("project-terminal"), Some(maximized));
-    assert_eq!(hisyocode_core::project_actions::permission(home.path(), &project).unwrap(), Some(false));
+    assert_eq!(hisyocode_core::project::project_actions::permission(home.path(), &project).unwrap(), Some(false));
 
     view.update(cx, |root, cx| {
         assert_eq!(root.visible_project_terminal().unwrap().1.id, tab_id);
@@ -616,7 +616,7 @@ fn terminal_keys_do_nothing_outside_the_terminal() {
 
 #[test]
 fn registered_tabs_start_once_the_folder_is_allowed() {
-    use hisyocode_core::project_actions;
+    use hisyocode_core::project::project_actions;
 
     let base = std::env::temp_dir().join(format!("hisyocode-presets-{}", std::process::id()));
     let (home, project) = (base.join("home"), base.join("project"));
@@ -752,7 +752,7 @@ fn project_git_workspace_repo_switch_sets_terminal_cwd_and_tab_titles(cx: &mut g
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(vec![session]);
         root.term_base = Some(dir.path().to_owned());
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "workspace".into(), folder: main.display().to_string(),
             additional_folders: vec![extra.display().to_string()], ..Default::default()
         });
@@ -796,7 +796,7 @@ fn project_terminal_repo_selection_preserves_a_wsl_unc_location() {
     let mut root = RootView::with_sessions(Vec::new());
     root.new_thread.open = true;
     root.new_thread.workspace = Some(1);
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         name: "mixed".into(), folder: r"C:\work\main".into(), location: Location::Native,
         additional_folders: vec![r"\\wsl.localhost\Ubuntu\home\dev\extra".into()], ..Default::default()
     });
@@ -820,7 +820,7 @@ fn project_terminal_keeps_an_additional_repo_in_another_wsl_distro() {
     root.new_thread.open = true;
     root.new_thread.workspace = Some(1);
     root.new_thread.location = ubuntu.clone();
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         name: "workspace".into(), folder: "/home/user/main".into(), location: ubuntu.clone(),
         additional_folders: vec![extra.into()], ..Default::default()
     });
@@ -878,7 +878,7 @@ esac
     let key = super::super::ThreadKey::of(&session);
     let mut root = RootView::with_sessions(vec![session]);
     root.term_base = Some(dir.path().to_owned());
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         folder: main.display().to_string(), additional_folders: vec![extra.display().to_string()],
         ..Default::default()
     });
@@ -904,7 +904,7 @@ esac
 #[cfg(unix)]
 #[test]
 fn project_terminal_repo_switch_starts_registered_tabs_in_the_new_repo() {
-    use hisyocode_core::project_actions;
+    use hisyocode_core::project::project_actions;
     let base = tempfile::tempdir().unwrap();
     let main = base.path().join("main");
     let extra = base.path().join("extra");
@@ -914,7 +914,7 @@ fn project_terminal_repo_switch_starts_registered_tabs_in_the_new_repo() {
     root.term_base = Some(base.path().to_owned());
     root.new_thread.open = true;
     root.new_thread.workspace = Some(1);
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         name: "workspace".into(), folder: main.display().to_string(),
         additional_folders: vec![extra.display().to_string()], ..Default::default()
     });
@@ -936,7 +936,7 @@ fn project_terminal_repo_switch_starts_registered_tabs_in_the_new_repo() {
 fn remote_project_targets_keep_host_paths_and_separate_terminal_tabs() {
     let mut root = RootView::with_sessions(Vec::new());
     for id in ["first", "second"] {
-        root.remotes.push(crate::remote::RemotePanel::new(hisyocode_core::links::Remote {
+        root.remotes.push(crate::remote::RemotePanel::new(hisyocode_core::text::links::Remote {
             id: id.into(), name: id.into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
             routes: Vec::new(),
         }));
@@ -1083,7 +1083,7 @@ fn provider_logout_start_failed_records_row_error_without_overwriting_shared_err
     }).unwrap();
     let id = root.pending_login.as_ref().unwrap().terminal.id;
     root.settings.provider_logout_terminals.insert(id, (
-        hisyocode_core::provider_login::ProviderLogin::OpenCode,
+        hisyocode_core::providers::provider_login::ProviderLogin::OpenCode,
         hisyocode_core::agent::location::Location::Native,
     ));
     started.recv_timeout(Duration::from_secs(5)).unwrap();

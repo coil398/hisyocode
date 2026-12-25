@@ -523,12 +523,12 @@ pub enum AgentEvent {
     OutputPreviews {
         turn_id: String,
         item_id: String,
-        previews: Vec<crate::conversation_preview::Preview>,
+        previews: Vec<crate::session::conversation_preview::Preview>,
     },
     OutputImages {
         turn_id: String,
         item_id: String,
-        images: Vec<crate::conversation_image::ConversationImage>,
+        images: Vec<crate::session::conversation_image::ConversationImage>,
         tool: bool,
     },
     Attachment {

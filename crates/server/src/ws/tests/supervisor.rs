@@ -14,13 +14,13 @@ fn supervisor_call_requires_the_desktop_link_and_http() {
     use hisyocode_core::agent::supervisor_rpc::SupervisorCall;
 
     let _home = crate::backend::IsolatedHome::new();
-    let (_, ordinary_token) = hisyocode_core::links::issue("ordinary link").unwrap();
-    let (link, desktop_token) = hisyocode_core::links::background_credential().unwrap();
+    let (_, ordinary_token) = hisyocode_core::text::links::issue("ordinary link").unwrap();
+    let (link, desktop_token) = hisyocode_core::text::links::background_credential().unwrap();
     let addr = (Ipv4Addr::LOCALHOST, 0).into();
     let ordinary = Server::bind(addr, OsIssuer, MemoryBackend::new(), Arc::new(SystemTime::now)).unwrap();
     let desktop = Server::bind_with_links(
         addr, OsIssuer, MemoryBackend::new(), Arc::new(SystemTime::now),
-        crate::mcp_auth::Authorization::memory(), Some(link),
+        crate::mcp::mcp_auth::Authorization::memory(), Some(link),
     ).unwrap();
     let (status, body) = supervisor_http(ordinary.local_addr().port(), &ordinary_token, &SupervisorCall::Snapshot { probe_providers: true });
     assert_eq!(status, 200);
@@ -202,7 +202,7 @@ fn supervisor_call_matches_local_operations_and_replays_disconnected_events() {
         assert_eq!(owner.list().into_iter().find(|info| info.thread_id == fork).unwrap().parent, Some(first.clone()));
         let _: () = read(call(Call::Clear { thread: first.clone() }));
         assert_eq!(owner.status(&first), Some(SessionStatus::Idle));
-        let profiles = hisyocode_core::account_profiles::AccountHome::for_location(
+        let profiles = hisyocode_core::providers::account_profiles::AccountHome::for_location(
             &hisyocode_core::sys::home_dir(), &params.location,
         ).unwrap();
         let source = profiles.resolve("codex", "work").unwrap();
@@ -244,7 +244,7 @@ fn supervisor_call_matches_local_operations_and_replays_disconnected_events() {
         (after_exit.cursor, thread)
     };
 
-    hisyocode_core::account_profiles::AccountHome::for_location(
+    hisyocode_core::providers::account_profiles::AccountHome::for_location(
         &hisyocode_core::sys::home_dir(), &params.location,
     ).unwrap().create("codex", "work").unwrap();
 
@@ -252,10 +252,10 @@ fn supervisor_call_matches_local_operations_and_replays_disconnected_events() {
     exercise(&local, &home.path().join("local"), &|call| call.apply(&local).unwrap());
     let owner = Supervisor::new(vec![Arc::new(FakeAdapter::new(script()))]);
     let bind = |owner: &Supervisor| {
-        let (link, token) = hisyocode_core::links::background_credential().unwrap();
+        let (link, token) = hisyocode_core::text::links::background_credential().unwrap();
         let server = Server::bind_with_links(
             (Ipv4Addr::LOCALHOST, 0).into(), OsIssuer, MemoryBackend::with_supervisor(owner.handle()),
-            Arc::new(SystemTime::now), crate::mcp_auth::Authorization::memory(), Some(link),
+            Arc::new(SystemTime::now), crate::mcp::mcp_auth::Authorization::memory(), Some(link),
         ).unwrap();
         (server, token)
     };
@@ -290,10 +290,10 @@ fn supervisor_call_matches_local_operations_and_replays_disconnected_events() {
 }
 
 fn bind_supervisor(owner: &hisyocode_core::agent::Supervisor) -> (Server<OsIssuer, MemoryBackend>, String) {
-    let (link, token) = hisyocode_core::links::background_credential().unwrap();
+    let (link, token) = hisyocode_core::text::links::background_credential().unwrap();
     let server = Server::bind_with_links(
         (Ipv4Addr::LOCALHOST, 0).into(), OsIssuer, MemoryBackend::with_supervisor(owner.handle()),
-        Arc::new(SystemTime::now), crate::mcp_auth::Authorization::memory(), Some(link),
+        Arc::new(SystemTime::now), crate::mcp::mcp_auth::Authorization::memory(), Some(link),
     ).unwrap();
     (server, token)
 }
@@ -652,7 +652,7 @@ fn resident_supervisor_reads_and_shuts_down_while_rpc_is_waiting() {
     assert!(matches!(resident.reserve_thread_id(), Err(AgentError::SupervisorUnavailable { .. })));
     release.send(()).unwrap();
     fixture.join().unwrap();
-    let (_link, token) = hisyocode_core::links::background_credential().unwrap();
+    let (_link, token) = hisyocode_core::text::links::background_credential().unwrap();
     // Another test can take over a port that was just closed. Nothing can listen on port 0.
     let nowhere = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     assert!(matches!(resident_http(nowhere, &token, &Call::ReserveThreadId, IO_TIMEOUT, false),

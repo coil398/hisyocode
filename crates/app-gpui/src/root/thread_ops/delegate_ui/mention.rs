@@ -108,7 +108,7 @@ impl RootView {
         };
         ProjectDirectory::new(&cwd, self.composer_location())
             .ok()
-            .and_then(|project| hisyocode_core::project_files::filesystem_root(&project).ok())
+            .and_then(|project| hisyocode_core::project::project_files::filesystem_root(&project).ok())
             .is_some_and(|root| root.join(token).exists())
     }
 

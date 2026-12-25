@@ -246,7 +246,7 @@ fn announce_and_window_title_follow_hermes_turns(cx: &mut gpui::TestAppContext) 
         root.sync_announce();
         root
     });
-    use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+    use hisyocode_core::desktop::announce::{TurnNotice, TurnNoticeKind};
     for (at, (running, waiting, notice, status)) in [
         (true, false, None, "作業中"),
         (true, true, Some(TurnNoticeKind::NeedsInput), "確認が必要"),

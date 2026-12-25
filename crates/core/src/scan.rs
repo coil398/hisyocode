@@ -88,7 +88,7 @@ use walk::wsl_homes;
 pub(crate) use walk::{skip_dir, visit_session_dir};
 
 fn keep_ms() -> u128 {
-    let config = crate::plugins::load_config(&crate::sys::home_dir());
+    let config = crate::settings::plugins::load_config(&crate::sys::home_dir());
     u128::from(config.agent_max_age_ms.unwrap_or_default())
 }
 
@@ -479,7 +479,7 @@ pub(crate) fn roots(home: &Path) -> Vec<ScanRoot> {
     if home.as_os_str().is_empty() {
         return vec![];
     }
-    use crate::provider_paths::ProviderPaths;
+    use crate::providers::provider_paths::ProviderPaths;
 
     let mut roots = Vec::new();
     let native = ProviderPaths::native(home);
@@ -490,7 +490,7 @@ pub(crate) fn roots(home: &Path) -> Vec<ScanRoot> {
         let location = crate::agent::location::Location::Wsl { distro: distro.clone() };
         ProviderPaths::resolve(home, &location).ok()
     }).collect();
-    for plugin in crate::plugins::load(home) {
+    for plugin in crate::settings::plugins::load(home) {
         if !plugin.enabled {
             continue;
         }
@@ -529,7 +529,7 @@ pub(crate) fn roots(home: &Path) -> Vec<ScanRoot> {
                         }
                     }
                 }
-                ("cursor", crate::plugins::CURSOR_DESKTOP_DB) => {
+                ("cursor", crate::settings::plugins::CURSOR_DESKTOP_DB) => {
                     for dir in crate::sys::cursor_config_dirs(home) {
                         add(dir.join(spec), "cursor-db");
                     }
@@ -540,7 +540,7 @@ pub(crate) fn roots(home: &Path) -> Vec<ScanRoot> {
                     } else {
                         &plugin.kind
                     };
-                    add(crate::plugins::expand_root(home, spec), kind);
+                    add(crate::settings::plugins::expand_root(home, spec), kind);
                     #[cfg(windows)]
                     for wh in &wsl_homes {
                         if let Some(dir) = crate::agent::location::under_home(&wh.to_string_lossy(), spec) {

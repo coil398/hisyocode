@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use gpui::{App, Window};
-use hisyocode_core::notify::{self, Activity, Kind, OsSink};
+use hisyocode_core::desktop::notify::{self, Activity, Kind, OsSink};
 #[cfg(test)]
-use hisyocode_core::notify::Sink;
+use hisyocode_core::desktop::notify::Sink;
 use hisyocode_core::threads::ThreadKey;
 pub(in crate::root) use hisyocode_core::ui_prefs::ThreadReads;
 use serde::Deserialize;
@@ -831,7 +831,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(vec![first, second]);
             root.term_base = Some(home.path().to_owned());
-            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
                 name: "Main".into(), folder: "/projects/main".into(), ..Default::default()
             });
             root

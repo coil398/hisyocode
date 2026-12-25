@@ -1,36 +1,19 @@
 #[cfg(test)]
 #[path = "../../test_home.rs"]
 mod test_home;
-
-pub mod agent_rpc;
+pub mod phone;
+pub mod rpc;
 pub mod backend;
 pub mod e2e;
-pub mod events_rpc;
-pub mod handoff_rpc;
-mod guest_web;
 pub mod http;
 mod automation_http;
 pub mod launch;
 pub mod mcp;
-mod mcp_settings;
-pub mod mcp_auth;
-mod mcp_http;
-pub mod queue_rpc;
-pub mod search_rpc;
 pub mod link;
 pub mod link_identity;
 pub mod pairing;
-pub mod phone_auth;
-mod phone_images;
-mod phone_rpc;
-pub mod phone_sidebar;
-pub mod phone_push;
-mod phone_web;
-mod web_push;
-pub mod pending_rpc;
 pub mod port_tunnel;
 pub mod terminal_tunnel;
-pub mod workspace_rpc;
 pub mod ws;
 
 use std::collections::HashMap;
@@ -42,7 +25,7 @@ use crate::backend::Backend;
 use crate::link::{LinkError, RelayLink};
 use hisyocode_core::agent::{SessionStatus, Supervisor};
 use hisyocode_core::permit::DecideReq;
-use hisyocode_core::provider_switch;
+use hisyocode_core::providers::provider_switch;
 use hisyocode_core::send::SendReq;
 use hisyocode_core::session::{Session, SessionId, TurnItem, TurnStatus};
 use hisyocode_core::threads::{
@@ -151,12 +134,12 @@ pub struct RpcResponse {
 
 pub struct Loopback<B> {
     backend: B,
-    panel_readers: agent_rpc::PanelReaders,
+    panel_readers: rpc::agent_rpc::PanelReaders,
 }
 
 impl<B> Loopback<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend, panel_readers: agent_rpc::PanelReaders::default() }
+        Self { backend, panel_readers: rpc::agent_rpc::PanelReaders::default() }
     }
 
     #[cfg(test)]
@@ -230,7 +213,7 @@ impl<B: Backend> Loopback<B> {
             | "agent.usage"
             | "agent.eventsBatch"
             | "agent.firstReply" => {
-                crate::agent_rpc::dispatch(self.backend.supervisor(), id, &method, body)
+                crate::rpc::agent_rpc::dispatch(self.backend.supervisor(), id, &method, body)
             }
             "agent.sessionHooks" | "agent.sessionMcp" | "agent.sessionPrompts" | "agent.agyWorker" | "agent.projectPorts" => {
                 self.panel_readers.dispatch(self.backend.supervisor(), id, &method, body)
@@ -238,7 +221,7 @@ impl<B: Backend> Loopback<B> {
             "search" => {
                 let sessions = self.backend.sessions();
                 let store = self.backend.load_threads().ok();
-                crate::search_rpc::dispatch(
+                crate::rpc::search_rpc::dispatch(
                     &sessions,
                     self.backend.now_ms(),
                     id,
@@ -257,19 +240,19 @@ impl<B: Backend> Loopback<B> {
             | "queue.resume"
             | "queue.holdAll" => {
                 let sessions = self.backend.sessions();
-                crate::queue_rpc::dispatch(&mut self.backend, &sessions, id, &method, body)
+                crate::rpc::queue_rpc::dispatch(&mut self.backend, &sessions, id, &method, body)
             }
-            "threads.events" => crate::events_rpc::dispatch(&self.backend, id, body),
-            "threads.handoff" => crate::handoff_rpc::dispatch(&self.backend, id, body),
+            "threads.events" => crate::rpc::events_rpc::dispatch(&self.backend, id, body),
+            "threads.handoff" => crate::rpc::handoff_rpc::dispatch(&self.backend, id, body),
             "workspace.worktree" | "workspace.scratch" | "workspace.remove" => {
-                crate::workspace_rpc::dispatch(&self.backend, id, &method, body)
+                crate::rpc::workspace_rpc::dispatch(&self.backend, id, &method, body)
             }
-            "pending.list" => crate::pending_rpc::list(&self.backend, id, body),
-            "pending.enqueue" => crate::pending_rpc::enqueue(&mut self.backend, id, body),
-            "pending.flush" => crate::pending_rpc::flush(&mut self.backend, id, body),
+            "pending.list" => crate::rpc::pending_rpc::list(&self.backend, id, body),
+            "pending.enqueue" => crate::rpc::pending_rpc::enqueue(&mut self.backend, id, body),
+            "pending.flush" => crate::rpc::pending_rpc::flush(&mut self.backend, id, body),
             "app.version" => json_ok(id, serde_json::json!({
                 "version": hisyocode_core::version(),
-                "updatable": hisyocode_core::release_update::supported() && !hisyocode_core::release_update::development(),
+                "updatable": hisyocode_core::update::release_update::supported() && !hisyocode_core::update::release_update::development(),
                 "updateError": UPDATE_ERROR.lock().unwrap().clone(),
             })),
             "app.update" => app_update(id),
@@ -281,13 +264,13 @@ impl<B: Backend> Loopback<B> {
 
     fn agent_list(&self, id: String) -> RpcResponse {
         let Some(supervisor) = self.backend.supervisor() else {
-            return crate::agent_rpc::dispatch(None, id, "agent.list", serde_json::Value::Null);
+            return crate::rpc::agent_rpc::dispatch(None, id, "agent.list", serde_json::Value::Null);
         };
         let mut listed = supervisor.list();
         if let Some(home) = self.backend.phone_home() {
             if let Ok(store) = self.backend.load_threads() {
                 let reads = hisyocode_core::ui_prefs::ThreadReads::load(&home);
-                let switches = hisyocode_core::provider_switch::load(&home);
+                let switches = hisyocode_core::providers::provider_switch::load(&home);
                 let now = self.backend.now_ms();
                 let snapshot = self.backend.phone_sidebar().and_then(|sidebar| sidebar.snapshot());
                 for info in &mut listed {
@@ -324,7 +307,7 @@ impl<B: Backend> Loopback<B> {
         let info = self.backend.supervisor().and_then(|supervisor| {
             supervisor.list().into_iter().find(|row| row.thread_id == request.thread_id)
         }).ok_or("スレッドが見つかりません")?;
-        let switches = hisyocode_core::provider_switch::load(&home);
+        let switches = hisyocode_core::providers::provider_switch::load(&home);
         let key = switches.resolve_anchor(&ThreadKey::of_agent(&info));
         if method == "agent.pinThread" {
             let pin = match request.pin.ok_or("invalid request")? {
@@ -434,7 +417,7 @@ impl<B: Backend> Loopback<B> {
         let home = self.backend.phone_home();
         let policy = AutoSettlePolicy {
             enabled: home.as_ref().is_none_or(|home| {
-                hisyocode_core::settings_layers::resolve_in(home, None).auto_settle.value
+                hisyocode_core::settings::settings_layers::resolve_in(home, None).auto_settle.value
             }),
             ..AutoSettlePolicy::default()
         };
@@ -834,7 +817,7 @@ fn capabilities(id: String) -> RpcResponse {
 static UPDATE_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub(crate) fn app_update(id: String) -> RpcResponse {
-    use hisyocode_core::release_update;
+    use hisyocode_core::update::release_update;
     *UPDATE_ERROR.lock().unwrap() = None;
     if release_update::development() {
         return fail(id, release_update::UNSUPPORTED);

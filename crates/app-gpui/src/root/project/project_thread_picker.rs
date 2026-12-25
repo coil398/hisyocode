@@ -2,7 +2,7 @@ use gpui::{AnyElement, ScrollStrategy, UniformListScrollHandle, uniform_list};
 use hisyocode_core::{
     agent_projects::AgentProject,
     sys::{local_clock, local_date},
-    work_split::UuidString,
+    project::work_split::UuidString,
 };
 
 use super::*;
@@ -124,7 +124,7 @@ impl RootView {
             let location = self.live.session_location(active);
             let in_project_folder = cwd.as_deref().is_some_and(|cwd| {
                 project.folders.iter().any(|folder| folder.remote.is_none() && folder.location == location
-                    && hisyocode_core::workspaces::folder_contains(&folder.path, cwd, &location))
+                    && hisyocode_core::project::workspaces::folder_contains(&folder.path, cwd, &location))
             });
             Some(Row {
                 key,

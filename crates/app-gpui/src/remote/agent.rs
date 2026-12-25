@@ -64,7 +64,7 @@ impl RemoteAgent {
         let (mut agent, effective) = match route {
             Route::Url { origin, .. } => (Self::new(origin, ""), route.clone()),
             Route::Ssh { alias, server_port, .. } => {
-                let effective = hisyocode_core::ssh_config::resolve(alias)
+                let effective = hisyocode_core::remote::ssh_config::resolve(alias)
                     .map_or_else(|| route.clone(), |host| Route::ssh(&host, *server_port));
                 let (origin, tunnel) = SshTunnel::open(alias, *server_port)?;
                 let mut agent = Self::new(origin, "");
@@ -103,7 +103,7 @@ impl RemoteAgent {
 
     fn uses_signed_auth(&self) -> bool {
         self.pinned.is_some() || self.tunnel.is_some()
-            || matches!(self.route, Some(Route::Url { kind: hisyocode_core::links::UrlRouteKind::Relay, .. }))
+            || matches!(self.route, Some(Route::Url { kind: hisyocode_core::text::links::UrlRouteKind::Relay, .. }))
     }
 
     pub(crate) fn route(&self) -> Option<&Route> {
@@ -358,7 +358,7 @@ impl RemoteAgent {
         Ok((Box::new(shell), title))
     }
 
-    pub(crate) fn session_prompts(&self, thread: &ThreadId) -> Result<hisyocode_core::session_prompts::Prompts, String> {
+    pub(crate) fn session_prompts(&self, thread: &ThreadId) -> Result<hisyocode_core::session::session_prompts::Prompts, String> {
         self.call("agent.sessionPrompts", json!({"threadId": thread}))
     }
 
@@ -452,8 +452,8 @@ impl RemoteAgent {
         })
     }
 
-    pub(super) fn desktop_background(home: &std::path::Path) -> Result<hisyocode_core::links::BackgroundEndpoint, String> {
-        use hisyocode_core::{links, resident};
+    pub(super) fn desktop_background(home: &std::path::Path) -> Result<hisyocode_core::text::links::BackgroundEndpoint, String> {
+        use hisyocode_core::{text::links, remote::resident};
         let mut endpoint = links::background_endpoint_at(home)?;
         if endpoint.is_none() {
             static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -475,8 +475,8 @@ impl RemoteAgent {
         endpoint.ok_or_else(|| "バックグラウンドサーバーに接続できませんでした".into())
     }
 
-    pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
-        let remote = hisyocode_core::links::remotes()?.into_iter().find(|remote| remote.id == id)
+    pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
+        let remote = hisyocode_core::text::links::remotes()?.into_iter().find(|remote| remote.id == id)
             .ok_or("つないだ PC が見つかりません")?;
         // Choose a reachable route with a read-only probe before sending the tool call.
         let mut error = String::new();

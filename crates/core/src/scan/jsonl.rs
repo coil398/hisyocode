@@ -125,7 +125,7 @@ pub(super) fn parse_jsonl_mode(path: &Path, runtime: &str, modified: u128, now: 
     let mut terminal_first_cwd: Option<String> = None;
     let mut terminal_first_entrypoint_seen = false;
     let mut title: Option<String> = None;
-    let mut claude_title = crate::provider_titles::ClaudeTitle::default();
+    let mut claude_title = crate::providers::provider_titles::ClaudeTitle::default();
     let mut model = String::new();
     let mut last_text = String::new();
     let mut first_human = String::new();
@@ -728,8 +728,8 @@ pub(super) fn parse_jsonl_mode(path: &Path, runtime: &str, modified: u128, now: 
     if runtime == "claude" {
         title = claude_title.title().map(str::to_owned).or(title);
     } else if runtime == "codex" {
-        title = crate::provider_titles::codex_index_dir(path)
-            .and_then(|dir| crate::provider_titles::codex_title(dir, &session_id))
+        title = crate::providers::provider_titles::codex_index_dir(path)
+            .and_then(|dir| crate::providers::provider_titles::codex_title(dir, &session_id))
             .or(title);
     }
     let name = if let Some(parent) = claude_parent {
@@ -1112,12 +1112,12 @@ pub(super) fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: 
         .unwrap_or("");
     let stored_title = v.get("title").or(v.get("name")).or(v.get("summary")).and_then(Value::as_str);
     let title_from_provider = if runtime == "opencode" {
-        stored_title.and_then(crate::provider_titles::opencode_title).is_some()
+        stored_title.and_then(crate::providers::provider_titles::opencode_title).is_some()
     } else {
-        stored_title.and_then(crate::provider_titles::usable).is_some()
+        stored_title.and_then(crate::providers::provider_titles::usable).is_some()
     };
     let title = stored_title
-        .and_then(crate::provider_titles::usable)
+        .and_then(crate::providers::provider_titles::usable)
         .map(str::to_owned)
         .or_else(|| basename(cwd))
         .or_else(|| basename(&path.to_string_lossy()))?;

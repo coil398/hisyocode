@@ -614,8 +614,8 @@ impl RootView {
             .and_then(|index| self.list.sessions[index].location.as_ref())
             .unwrap_or(&at.location);
         let model_choices = self.models.get(provider, location);
-        let permissions = hisyocode_core::mode_filter::allowed(
-            hisyocode_core::mode_filter::declared_for(provider).as_deref(),
+        let permissions = hisyocode_core::providers::mode_filter::allowed(
+            hisyocode_core::providers::mode_filter::declared_for(provider).as_deref(),
         );
         let available = |session: &Session| {
             let key = ThreadKey::of(session);

@@ -14,7 +14,7 @@ pub struct FolderChoice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewThreadChoice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<crate::work_split::UuidString>,
+    pub project: Option<crate::project::work_split::UuidString>,
     #[serde(default, alias = "codex_profile", skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,
     pub location: crate::agent::location::Location,
@@ -321,8 +321,8 @@ impl Default for NotifyPrefs {
 }
 
 impl NotifyPrefs {
-    pub fn allows(&self, kind: crate::notify::Kind, seen: bool) -> bool {
-        use crate::notify::Kind;
+    pub fn allows(&self, kind: crate::desktop::notify::Kind, seen: bool) -> bool {
+        use crate::desktop::notify::Kind;
         match kind {
             Kind::Completed => match self.completed {
                 CompletedNotify::Always => true,
@@ -416,7 +416,7 @@ pub struct UiPrefs {
     #[serde(default)]
     pub cache_compact: CacheCompactPrefs,
     #[serde(default)]
-    pub finish_archive: crate::finish_judge::Prefs,
+    pub finish_archive: crate::automation::finish_judge::Prefs,
     /// Claude の自動圧縮。オフなら hisyocode が起動する Claude にだけ止める設定を渡す。
     #[serde(default = "claude_auto_compact_by_default")]
     pub claude_auto_compact: bool,
@@ -552,14 +552,14 @@ impl UiPrefs {
                 .filter(|choice| choice.provider.as_ref().is_some_and(|id| id.as_str() == provider))
                 .map(|choice| &choice.permission)
         })?;
-        let allowed = crate::mode_filter::allowed(crate::mode_filter::declared_for(provider).as_deref());
+        let allowed = crate::providers::mode_filter::allowed(crate::providers::mode_filter::declared_for(provider).as_deref());
         allowed.contains(mode).then(|| mode.clone())
     }
 
     /// そのプロバイダーで明示的に最後に選んだ承認方法。今は選べないものは返さない。
     pub fn picked_permission(&self, provider: &str) -> Option<crate::session::PermissionMode> {
         let mode = self.last_permissions.get(provider)?;
-        let allowed = crate::mode_filter::allowed(crate::mode_filter::declared_for(provider).as_deref());
+        let allowed = crate::providers::mode_filter::allowed(crate::providers::mode_filter::declared_for(provider).as_deref());
         allowed.contains(mode).then(|| mode.clone())
     }
 

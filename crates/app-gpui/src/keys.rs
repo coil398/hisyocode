@@ -225,14 +225,14 @@ pub fn approval_deny_label() -> String {
     format!("拒否  {}", plus_backspace())
 }
 
-pub use hisyocode_core::keybindings::{UserBinding, UserKeys};
+pub use hisyocode_core::settings::keybindings::{UserBinding, UserKeys};
 
 pub fn load(home: &Path) -> UserKeys {
-    hisyocode_core::keybindings::load(home)
+    hisyocode_core::settings::keybindings::load(home)
 }
 
 pub fn save(home: &Path, keys: &UserKeys) -> Result<(), String> {
-    hisyocode_core::keybindings::save(home, keys)
+    hisyocode_core::settings::keybindings::save(home, keys)
 }
 
 pub fn lookup_in_for(home: &Path, keys: &str, focus: &str) -> Option<String> {
@@ -245,7 +245,7 @@ pub(crate) fn assigned_command<'a>(user: &'a UserKeys, keys: &str, focus: &str) 
     if let Some(binding) = user.bindings.iter().find(|binding| {
         normalize(&binding.keys) == normalized
             && (focus.is_empty()
-                || hisyocode_core::keybindings::when_matches(binding.when.as_deref(), focus))
+                || hisyocode_core::settings::keybindings::when_matches(binding.when.as_deref(), focus))
     }) {
         return (!binding.command.trim().is_empty()).then_some(binding.command.as_str());
     }
@@ -561,7 +561,7 @@ fn describe_bindings(home: &Path, default_limit: usize, display: bool) -> Vec<(&
 }
 
 pub fn reset(home: &Path) -> Result<(), String> {
-    hisyocode_core::keybindings::reset(home)
+    hisyocode_core::settings::keybindings::reset(home)
 }
 
 #[cfg(test)]

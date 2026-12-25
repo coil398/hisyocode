@@ -24,7 +24,7 @@ impl RootView {
 
     /// `fresh` は、すでに状態が分かっている行も調べ直す。
     fn extend_provider_status_inner(&mut self, fresh: bool, cx: &mut Context<Self>) {
-        use hisyocode_core::provider_status;
+        use hisyocode_core::providers::provider_status;
         for location in self.provider_locations() {
             for (name, kind) in provider_status::providers() {
                 let known = self.settings.provider_status.iter()
@@ -71,7 +71,7 @@ impl RootView {
     }
 
     pub(crate) fn login_provider_at(&mut self, name: &str, location: hisyocode_core::agent::location::Location, cx: &mut Context<Self>) -> Result<(), String> {
-        let kind = hisyocode_core::provider_login::from_name(name).ok_or("プロバイダーが分かりません")?;
+        let kind = hisyocode_core::providers::provider_login::from_name(name).ok_or("プロバイダーが分かりません")?;
         self.start_provider_login(name, location.clone(), false)?;
         self.poll_provider_auth(kind, location, 40, cx);
         Ok(())
@@ -79,8 +79,8 @@ impl RootView {
 
     /// 未導入の AI をこの場所へ入れ、そのままログインまで進める。
     pub(crate) fn install_provider_at(&mut self, name: &str, location: hisyocode_core::agent::location::Location, cx: &mut Context<Self>) -> Result<(), String> {
-        let kind = hisyocode_core::provider_login::from_name(name).ok_or("プロバイダーが分かりません")?;
-        let label = hisyocode_core::provider_login::login_cmd(kind).label.replace("のログイン", "のインストール");
+        let kind = hisyocode_core::providers::provider_login::from_name(name).ok_or("プロバイダーが分かりません")?;
+        let label = hisyocode_core::providers::provider_login::login_cmd(kind).label.replace("のログイン", "のインストール");
         let cwd = self.active_cwd().unwrap_or_else(hisyocode_core::sys::home_dir);
         let place = location.clone();
         let key = format!("install:{}:{}", name.to_ascii_lowercase(), match &location {
@@ -88,7 +88,7 @@ impl RootView {
             Location::Wsl { distro } => distro,
         });
         self.start_login_worker(move || {
-            let launch = hisyocode_core::provider_install::launch(kind, &place, &cwd)?;
+            let launch = hisyocode_core::providers::provider_install::launch(kind, &place, &cwd)?;
             Self::open_login_terminal(key, &label, launch, &[], false)
         })?;
         self.poll_provider_auth(kind, location, 120, cx);
@@ -96,18 +96,18 @@ impl RootView {
     }
 
     /// ログイン端末の裏で、導入とログインの状態を見に行く。
-    fn poll_provider_auth(&mut self, kind: hisyocode_core::provider_login::ProviderLogin, probe_location: Location, attempts: usize, cx: &mut Context<Self>) {
-        self.poll_provider_auth_target(kind, probe_location, hisyocode_core::provider_status::AuthState::Authenticated, attempts, cx);
+    fn poll_provider_auth(&mut self, kind: hisyocode_core::providers::provider_login::ProviderLogin, probe_location: Location, attempts: usize, cx: &mut Context<Self>) {
+        self.poll_provider_auth_target(kind, probe_location, hisyocode_core::providers::provider_status::AuthState::Authenticated, attempts, cx);
     }
 
-    fn poll_provider_auth_target(&mut self, kind: hisyocode_core::provider_login::ProviderLogin, probe_location: Location, target: hisyocode_core::provider_status::AuthState, attempts: usize, cx: &mut Context<Self>) {
+    fn poll_provider_auth_target(&mut self, kind: hisyocode_core::providers::provider_login::ProviderLogin, probe_location: Location, target: hisyocode_core::providers::provider_status::AuthState, attempts: usize, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             for _ in 0..attempts {
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
                 let Some(seq) = this.update(cx, |root, _| root.settings.next_provider_status_seq()).ok() else { break; };
                 let probe_location = probe_location.clone();
                 let status = cx.background_executor().spawn(async move {
-                    hisyocode_core::provider_status::probe(kind, &probe_location)
+                    hisyocode_core::providers::provider_status::probe(kind, &probe_location)
                 }).await;
                 let reached = status.auth == target;
                 let _ = this.update(cx, |root, cx| {
@@ -122,7 +122,7 @@ impl RootView {
         }).detach();
     }
 
-    pub(in crate::root) fn apply_provider_status_seq(&mut self, status: hisyocode_core::provider_status::ProviderStatus, seq: u64) {
+    pub(in crate::root) fn apply_provider_status_seq(&mut self, status: hisyocode_core::providers::provider_status::ProviderStatus, seq: u64) {
         let key = provider_updates::terminal_key(&status.provider, &status.location);
         if self.settings.provider_status_applied_seq.get(&key).is_some_and(|applied| seq < *applied) { return; }
         self.settings.provider_status_applied_seq.insert(key, seq);
@@ -141,13 +141,13 @@ impl RootView {
     }
 
     pub(crate) fn start_provider_login(&mut self, name: &str, location: Location, announce: bool) -> Result<(), String> {
-        use hisyocode_core::provider_login;
+        use hisyocode_core::providers::provider_login;
         let kind = provider_login::from_name(name).ok_or("プロバイダーが分かりません")?;
         let name = name.to_ascii_lowercase();
         self.start_provider_terminal("login", &name, location, provider_login::login_cmd(kind), announce)
     }
 
-    fn start_provider_terminal(&mut self, prefix: &str, name: &str, location: Location, cmd: hisyocode_core::provider_login::LoginCmd, announce: bool) -> Result<(), String> {
+    fn start_provider_terminal(&mut self, prefix: &str, name: &str, location: Location, cmd: hisyocode_core::providers::provider_login::LoginCmd, announce: bool) -> Result<(), String> {
         let name = name.to_ascii_lowercase();
         let prefix = prefix.to_owned();
         let cwd = self.active_cwd();
@@ -155,11 +155,11 @@ impl RootView {
             let (launch, loc) = match &location {
                 Location::Native => {
                     let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    (hisyocode_core::provider_login::native_launch(&cmd, cwd)?, "native".to_string())
+                    (hisyocode_core::providers::provider_login::native_launch(&cmd, cwd)?, "native".to_string())
                 }
                 Location::Wsl { distro } => {
                     let cwd = cwd.as_ref().map_or_else(|| hisyocode_core::agent::location::wsl_home(distro).unwrap_or_else(|_| "/".into()), |path| path.to_string_lossy().into_owned());
-                    (hisyocode_core::provider_login::wsl_launch(distro, &cwd, &cmd)?, distro.clone())
+                    (hisyocode_core::providers::provider_login::wsl_launch(distro, &cwd, &cmd)?, distro.clone())
                 }
             };
             Self::open_login_terminal(format!("{prefix}:{name}:{loc}"), cmd.label, launch, &[], announce)
@@ -167,20 +167,20 @@ impl RootView {
     }
 
     pub(crate) fn logout_provider_at(&mut self, name: &str, location: Location, cx: &mut Context<Self>) -> Result<(), String> {
-        let kind = hisyocode_core::provider_login::from_name(name).ok_or("プロバイダーが分かりません")?;
-        if hisyocode_core::provider_login::logout_interactive(kind) {
-            let display_name = hisyocode_core::provider_status::providers().find(|(_, provider)| *provider == kind).map(|(display, _)| display).ok_or("プロバイダーが分かりません")?;
+        let kind = hisyocode_core::providers::provider_login::from_name(name).ok_or("プロバイダーが分かりません")?;
+        if hisyocode_core::providers::provider_login::logout_interactive(kind) {
+            let display_name = hisyocode_core::providers::provider_status::providers().find(|(_, provider)| *provider == kind).map(|(display, _)| display).ok_or("プロバイダーが分かりません")?;
             let key = provider_updates::terminal_key(display_name, &location);
             self.settings.provider_logout_errors.remove(&key);
-            let cmd = hisyocode_core::provider_login::logout_cmd(kind);
+            let cmd = hisyocode_core::providers::provider_login::logout_cmd(kind);
             self.start_provider_terminal("logout", name, location.clone(), cmd, false)?;
             if let Some(pending) = &self.pending_login {
                 self.settings.provider_logout_terminals.insert(pending.terminal.id, (kind, location.clone()));
             }
-            self.poll_provider_auth_target(kind, location, hisyocode_core::provider_status::AuthState::Unauthenticated, 40, cx);
+            self.poll_provider_auth_target(kind, location, hisyocode_core::providers::provider_status::AuthState::Unauthenticated, 40, cx);
             return Ok(());
         }
-        let display_name = hisyocode_core::provider_status::providers().find(|(_, provider)| *provider == kind).map(|(display, _)| display).ok_or("プロバイダーが分かりません")?;
+        let display_name = hisyocode_core::providers::provider_status::providers().find(|(_, provider)| *provider == kind).map(|(display, _)| display).ok_or("プロバイダーが分かりません")?;
         let key = provider_updates::terminal_key(display_name, &location);
         self.settings.provider_logout_errors.remove(&key);
         *self.settings.provider_logging_out.entry(key.clone()).or_default() += 1;
@@ -188,11 +188,11 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             let logout_place = place.clone();
             let result = cx.background_executor().spawn(async move {
-                hisyocode_core::provider_status::logout(kind, &logout_place)
+                hisyocode_core::providers::provider_status::logout(kind, &logout_place)
             }).await;
             let seq = this.update(cx, |root, _| root.settings.next_provider_status_seq()).ok();
             let status = cx.background_executor().spawn(async move {
-                hisyocode_core::provider_status::probe(kind, &place)
+                hisyocode_core::providers::provider_status::probe(kind, &place)
             }).await;
             let _ = this.update(cx, |root, cx| {
                 if let Some(count) = root.settings.provider_logging_out.get_mut(&key) {
@@ -215,7 +215,7 @@ impl RootView {
         for (kind, location) in reprobes {
             let seq = self.settings.next_provider_status_seq();
             cx.spawn(async move |this, cx| {
-                let status = cx.background_executor().spawn(async move { hisyocode_core::provider_status::probe(kind, &location) }).await;
+                let status = cx.background_executor().spawn(async move { hisyocode_core::providers::provider_status::probe(kind, &location) }).await;
                 let _ = this.update(cx, |root, cx| {
                     root.apply_provider_status_seq(status, seq);
                     model_catalog::request_refresh(true);
@@ -240,8 +240,8 @@ impl RootView {
 
 impl RootView {
     pub(in crate::root) fn probe_providers(&mut self) -> Result<(), String> {
-        self.manual_command("providers.probe", || Ok(hisyocode_core::provider_probe::probe_all()), |root, probes| {
-            let summary = hisyocode_core::provider_probe::summary(&probes);
+        self.manual_command("providers.probe", || Ok(hisyocode_core::providers::provider_probe::probe_all()), |root, probes| {
+            let summary = hisyocode_core::providers::provider_probe::summary(&probes);
             root.fill.note(format!("プロバイダーのバージョン: {summary}"));
             root.last_probes = Some(summary);
             root.palette.close();
@@ -251,7 +251,7 @@ impl RootView {
 
     pub(in crate::root) fn load_thread_account_profile(&mut self, key: &ThreadKey) {
         let Some(session) = self.sidebar_session(key) else { return };
-        if !hisyocode_core::account_profiles::supported(session_list::runtime_name(&session.agent))
+        if !hisyocode_core::providers::account_profiles::supported(session_list::runtime_name(&session.agent))
             || self.live.thread_info(&session.id.0).is_some()
         {
             return;

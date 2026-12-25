@@ -19,7 +19,7 @@ pub(super) fn conflicts_with_text_kind(kind: &ItemKind, entry: &TurnItem) -> boo
 }
 
 pub(super) fn separates_stream(stream: DeltaStream, entry: &TurnItem) -> bool {
-    crate::tool_view::is_tool(entry)
+    crate::session::tool_view::is_tool(entry)
         || match entry {
             TurnItem::UserMessage { .. } => stream != DeltaStream::UserMessage,
             TurnItem::AssistantMessage { .. } => stream != DeltaStream::Message,
@@ -101,7 +101,7 @@ pub(super) fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, 
             context.cwd = Some(cwd.clone());
         }
     }
-    if crate::tool_view::is_tool(&turn.items[slot]) {
+    if crate::session::tool_view::is_tool(&turn.items[slot]) {
         use crate::agent::FileToolAction;
         let previous = turn.tool_updates.get(&slot);
         let operation = match kind {
@@ -138,7 +138,7 @@ pub(super) fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, 
 
 pub(super) fn record_work_item_id(turn: &mut Turn, slot: usize, seq: u64, part: usize) {
     let item = &turn.items[slot];
-    if crate::tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. }) {
+    if crate::session::tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. }) {
         turn.event_ids.work_items.entry(slot).or_insert((seq, part));
     }
 }
@@ -146,7 +146,7 @@ pub(super) fn record_work_item_id(turn: &mut Turn, slot: usize, seq: u64, part: 
 pub(super) fn push_event_item(turn: &mut Turn, event: &ThreadEvent, item: TurnItem) {
     let slot = turn.items.len();
     if let AgentEvent::OutputImages { item_id, images, tool: true, .. } = &event.event {
-        if images.len() == 1 && matches!(images[0].source, crate::conversation_image::ImageSource::Reference(_)) {
+        if images.len() == 1 && matches!(images[0].source, crate::session::conversation_image::ImageSource::Reference(_)) {
             turn.event_ids.image_items.insert(slot, item_id.clone());
         }
     }

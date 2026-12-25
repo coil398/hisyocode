@@ -56,7 +56,7 @@ pub fn start_thread(
     if supervised {
         // Claude の SessionStart フックが終わるまでは、承認方法の制御要求に応答しない。
         let sent = if supervisor.is_resident() {
-            let send_id = crate::work_split::UuidString::new_v4().to_string();
+            let send_id = crate::project::work_split::UuidString::new_v4().to_string();
             let after = supervisor
                 .last_event_seq(&id)
                 .map_err(|error| AgentError::SupervisorOutcomeUnknown {
@@ -245,7 +245,7 @@ pub fn previous_permission(
                         .filter(|name| !name.trim().is_empty())
                         == account
                     && meta.cwd.as_deref().is_some_and(|folder| {
-                        crate::workspaces::same_folder(folder, &cwd, location)
+                        crate::project::workspaces::same_folder(folder, &cwd, location)
                     });
                 if !same {
                     return None;

@@ -1,6 +1,6 @@
 use std::{borrow::Cow, ops::Range, sync::Arc};
 
-use hisyocode_core::conversation_image::ConversationImage;
+use hisyocode_core::session::conversation_image::ConversationImage;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::transcript::link::Target;
@@ -341,7 +341,7 @@ fn inline<'a>(
             style.code = true;
             text
         }
-        Event::InlineMath(text) => hisyocode_core::math::plain(&text).into(),
+        Event::InlineMath(text) => hisyocode_core::text::math::plain(&text).into(),
         Event::DisplayMath(text) => {
             spans.push(Span {
                 text: text.into_string(),
@@ -538,7 +538,7 @@ fn table<'a>(events: &mut impl Iterator<Item = Event<'a>>) -> Vec<Vec<Arc<Line>>
                 let mut cells = Vec::new();
                 for mut span in inlines(events, TagEnd::TableCell, Style::default(), 0) {
                     if span.math {
-                        span.text = hisyocode_core::math::plain(&span.text);
+                        span.text = hisyocode_core::text::math::plain(&span.text);
                     }
                     push_lines(&mut cells, span);
                 }
@@ -581,7 +581,7 @@ fn index_blocks(blocks: &mut [Block], plain: &mut String) {
             }
             Block::Math { text, range } => {
                 let start = plain.len();
-                plain.push_str(&hisyocode_core::math::plain(text));
+                plain.push_str(&hisyocode_core::text::math::plain(text));
                 *range = start..plain.len();
                 plain.push('\n');
             }

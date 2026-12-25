@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use hisyocode_core::{drafts::{DraftFile, SavedDraft, load_drafts, save_drafts}, threads::ThreadKey};
+use hisyocode_core::{queue::drafts::{DraftFile, SavedDraft, load_drafts, save_drafts}, threads::ThreadKey};
 
 use super::{Attachment, PromptStash, RootView};
 

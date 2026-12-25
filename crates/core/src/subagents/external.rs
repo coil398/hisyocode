@@ -11,7 +11,7 @@ use regex::Regex;
 
 use super::Status;
 use crate::agent::location::{self, Location};
-use crate::provider_paths::ProviderPaths;
+use crate::providers::provider_paths::ProviderPaths;
 use crate::scan::{self, Agent};
 use crate::session::{CommandEnd, Session, Timestamp, Turn, TurnItem, TurnStatus};
 
@@ -24,14 +24,14 @@ pub(crate) fn output_images(
     command: &str,
     cwd: Option<&Path>,
     home: &Path,
-) -> Vec<crate::conversation_image::ConversationImage> {
+) -> Vec<crate::session::conversation_image::ConversationImage> {
     if !command.contains("open") {
         return Vec::new();
     }
     shell::open_images(command, cwd.map(Path::to_owned), home)
         .into_iter()
         .map(|path| {
-            crate::conversation_image::ConversationImage::reference(&path.to_string_lossy(), "")
+            crate::session::conversation_image::ConversationImage::reference(&path.to_string_lossy(), "")
         })
         .collect()
 }
@@ -579,7 +579,7 @@ impl Reader {
         self.claims
             .retain(|source, claim| claim.owner != owner || used.contains(source));
 
-        let prefs = crate::model_prefs::load_from(home);
+        let prefs = crate::providers::model_prefs::load_from(home);
         let mut rows: Vec<_> = matches
             .into_iter()
             .zip(states)
@@ -748,7 +748,7 @@ impl Reader {
         &mut self,
         candidate: &Candidate,
         rates: Option<&crate::usage::Rates>,
-        prefs: &crate::model_prefs::ModelPrefs,
+        prefs: &crate::providers::model_prefs::ModelPrefs,
         report_id: Option<&str>,
     ) -> Option<Child> {
         let file_stamp = |path: &Path| fs::metadata(path)
@@ -791,10 +791,10 @@ impl Reader {
             .title
             .as_deref()
             .and_then(first_line)
-            .or_else(|| crate::titles::suggest(&session))
+            .or_else(|| crate::session::titles::suggest(&session))
             .unwrap_or_else(|| candidate.id.clone());
         let model = session.model.model.clone();
-        let quote = crate::usage_history::ThreadBreakdown::from_session(
+        let quote = crate::usage::usage_history::ThreadBreakdown::from_session(
             &session,
             candidate.source.provider(),
             prefs,

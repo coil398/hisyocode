@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{AnyElement, ClickEvent, Context, div, rgb};
-use hisyocode_core::git_flow::{self, Action, BlameLine, Commit, FlowState};
-use hisyocode_core::project_git::FileDiff;
+use hisyocode_core::git::git_flow::{self, Action, BlameLine, Commit, FlowState};
+use hisyocode_core::git::project_git::FileDiff;
 use hisyocode_core::terminal::ProjectDirectory;
 
 use super::{RootView, Theme, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
@@ -401,7 +401,7 @@ impl RootView {
                     .child(button("git-sync", "同期", Action::Sync, cx))))
             .when(!conflicts.is_empty(), |bar| bar.child(div().flex().flex_col()
                 .children(conflicts.iter().enumerate().map(|(index, path)| {
-                    let label = hisyocode_core::project_files::relative_label(path);
+                    let label = hisyocode_core::project::project_files::relative_label(path);
                     let open = path.clone();
                     toolbar_button(("git-conflict", index), &label, "ファイルを開く", theme)
                         .justify_start().w_full().text_color(rgb(theme.danger))
@@ -481,7 +481,7 @@ impl RootView {
                 Some((_, Err(error))) => div().px(theme::SP_2).py(theme::SP_1).text_size(theme::TEXT_XS)
                     .text_color(rgb(theme.danger)).child(error.clone()).into_any_element(),
                 Some((_, Ok(files))) => div().flex().flex_col().children(files.iter().enumerate().map(|(index, file)| {
-                    let name = hisyocode_core::project_files::relative_label(&file.path);
+                    let name = hisyocode_core::project::project_files::relative_label(&file.path);
                     div().id(("commit-file", index)).border_t_1().border_color(rgb(theme.line))
                         .child(div().flex().items_center().gap_1().px(theme::SP_2).py(theme::SP_1)
                             .child(ui::icon(Icon::FileDiff, theme::SP_3, theme.fg[1]))
@@ -514,7 +514,7 @@ pub(in crate::root) fn key_of(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hisyocode_core::project_git::{Hunk, Line};
+    use hisyocode_core::git::project_git::{Hunk, Line};
 
     fn diff(path: &str, added: &[&str]) -> FileDiff {
         FileDiff {

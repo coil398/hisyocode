@@ -3,10 +3,10 @@ use super::*;
 impl RootView {
     pub(in crate::root) fn diff_comment_cwd(&self) -> Result<std::path::PathBuf, String> {
         let project = self.terminal_project()?;
-        hisyocode_core::project_files::filesystem_root(&project)
+        hisyocode_core::project::project_files::filesystem_root(&project)
     }
 
-    pub(in crate::root) fn cached_diff_comments(&self) -> &[hisyocode_core::diff_comments::DiffComment] {
+    pub(in crate::root) fn cached_diff_comments(&self) -> &[hisyocode_core::git::diff_comments::DiffComment] {
         let frame = self.frame_data();
         if self.diff_comment_cwd().ok().as_ref() == frame.comment_cwd.as_ref() {
             &frame.comments
@@ -23,7 +23,7 @@ impl RootView {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         self.serial_command(name, move || {
             update(&home, &cwd)?;
-            let comments = hisyocode_core::diff_comments::list(&home, &cwd);
+            let comments = hisyocode_core::git::diff_comments::list(&home, &cwd);
             Ok((cwd, comments))
         }, move |root, result| {
             let (cwd, comments) = result?;
@@ -41,14 +41,14 @@ impl RootView {
     }
 
     pub(in crate::root) fn add_diff_comment(&mut self) -> Result<(), String> {
-        use hisyocode_core::diff_comments;
+        use hisyocode_core::git::diff_comments;
         let raw = self.palette_query();
         let cwd = self.diff_comment_cwd()?;
         let (file, line, end, side, excerpt, body) = if let Some(target) = self.diff_comment_target() {
             if self.terminal_project().as_ref() != Ok(&target.project) {
                 return Err("作業場所が変わりました".into());
             }
-            (hisyocode_core::project_files::relative_label(&target.path), target.start_line,
+            (hisyocode_core::project::project_files::relative_label(&target.path), target.start_line,
                 target.end_line, target.side, target.excerpt.clone(), raw)
         } else {
             let (spec, body) = raw.split_once(char::is_whitespace).ok_or("本文を入力してください")?;
@@ -74,7 +74,7 @@ impl RootView {
         let cwd = self.diff_comment_cwd()?;
         let id = self.palette_query();
         self.update_diff_comments("diff.comment.remove", cwd, move |home, cwd| {
-            hisyocode_core::diff_comments::remove(home, cwd, &id)
+            hisyocode_core::git::diff_comments::remove(home, cwd, &id)
         }, None)?;
         self.palette.close();
         Ok(())
@@ -83,25 +83,25 @@ impl RootView {
     pub(in crate::root) fn clear_diff_comments(&mut self) -> Result<(), String> {
         let cwd = self.diff_comment_cwd()?;
         self.update_diff_comments("diff.comment.clear", cwd, |home, cwd| {
-            hisyocode_core::diff_comments::clear(home, cwd).map(|_| ())
+            hisyocode_core::git::diff_comments::clear(home, cwd).map(|_| ())
         }, None)?;
         self.palette.close();
         Ok(())
     }
 
-    fn project_diff_comments(&self, cwd: &std::path::Path) -> Vec<hisyocode_core::diff_comments::DiffComment> {
+    fn project_diff_comments(&self, cwd: &std::path::Path) -> Vec<hisyocode_core::git::diff_comments::DiffComment> {
         if self.desktop_services {
             self.cached_diff_comments().to_vec()
         } else {
             let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-            hisyocode_core::diff_comments::list(&home, cwd)
+            hisyocode_core::git::diff_comments::list(&home, cwd)
         }
     }
 
     pub fn diff_comment_lines(&self) -> Vec<String> {
         let Ok(cwd) = self.diff_comment_cwd() else { return Vec::new() };
         self.project_diff_comments(&cwd).iter().map(|item| {
-            format!("{} {} {}", item.id, hisyocode_core::diff_comments::location_label(item), item.body)
+            format!("{} {} {}", item.id, hisyocode_core::git::diff_comments::location_label(item), item.body)
         }).collect()
     }
 
@@ -111,9 +111,9 @@ impl RootView {
             self.frame_data().comments.clone()
         } else {
             let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-            hisyocode_core::diff_comments::list(&home, &cwd)
+            hisyocode_core::git::diff_comments::list(&home, &cwd)
         };
-        let prompt = hisyocode_core::diff_comments::format_batch_prompt(&comments).ok_or("コメントがありません")?;
+        let prompt = hisyocode_core::git::diff_comments::format_batch_prompt(&comments).ok_or("コメントがありません")?;
         Ok((DiffCommentBatch { cwd, comments, started: Instant::now() }, prompt))
     }
 
@@ -183,7 +183,7 @@ impl RootView {
             self.project_git.comments_revision += 1;
         }
         self.update_diff_comments("diff.comment.sent", cwd, move |home, cwd| {
-            hisyocode_core::diff_comments::remove_sent(home, cwd, &comments)
+            hisyocode_core::git::diff_comments::remove_sent(home, cwd, &comments)
         }, Some(notice))
     }
 }

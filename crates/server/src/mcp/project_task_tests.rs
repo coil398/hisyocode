@@ -80,11 +80,11 @@ impl Fixture {
             "name":format!("hisyocode_project_{name}"),"arguments":args
         }});
         let scope = if name == "status" { Scope::Read } else { Scope::Supervised };
-        let auth = crate::mcp_auth::Authorization::memory();
+        let auth = crate::mcp::mcp_auth::Authorization::memory();
         let remote: RemoteCall = Arc::new(|_, _, _, _| panic!("project tool was forwarded"));
         let (status, value) = rpc(
             Some(&self.supervisor), self.home.path(), scope, request.to_string().as_bytes(),
-            Some(&remote), crate::mcp_settings::Context {
+            Some(&remote), crate::mcp::mcp_settings::Context {
                 auth: &auth, sidebar: None, now: std::time::SystemTime::now(),
             }, None, || true, Some(caller),
         ).unwrap();

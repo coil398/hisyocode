@@ -178,7 +178,7 @@ impl RootView {
                     TurnItem::Error { class: ErrorClass::UsageLimit, message } => Some(message),
                     _ => None,
                 }))
-                .and_then(|message| hisyocode_core::limit_actions::reset_from_message(message))
+                .and_then(|message| hisyocode_core::providers::limit_actions::reset_from_message(message))
                 .filter(|&reset| reset > completed_at_ms);
             let (reset_at_ms, estimated) = match reset_at_ms.or(message_reset_at_ms) {
                 Some(reset_at_ms) => (reset_at_ms, false),
@@ -537,7 +537,7 @@ impl RootView {
                                 );
                                 options.model = model;
                                 if params.permission_mode != permission
-                                    || hisyocode_core::mode_filter::declared_for(provider.as_str()).is_some()
+                                    || hisyocode_core::providers::mode_filter::declared_for(provider.as_str()).is_some()
                                 {
                                     options.permission_mode = Some(permission);
                                 }

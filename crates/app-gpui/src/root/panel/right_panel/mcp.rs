@@ -81,7 +81,7 @@ pub(super) struct McpPanel {
     source: Option<McpSource>,
     live: Option<McpLive>,
     rows: Fetched<Vec<SessionServer>>,
-    cli: Fetched<Vec<hisyocode_core::provider_status::CliMcpServer>>,
+    cli: Fetched<Vec<hisyocode_core::providers::provider_status::CliMcpServer>>,
     runtime: Fetched<Vec<McpServerStatus>>,
     reconnecting: Option<(String, McpAction)>,
     /// ログインを始めたサーバー。
@@ -177,7 +177,7 @@ fn render_mcp_row(
 
 impl RootView {
     #[cfg(test)]
-    pub(super) fn set_cli_mcp_for_test(&mut self, servers: Vec<hisyocode_core::provider_status::CliMcpServer>) {
+    pub(super) fn set_cli_mcp_for_test(&mut self, servers: Vec<hisyocode_core::providers::provider_status::CliMcpServer>) {
         self.right_panel.mcp = McpPanel { source: self.mcp_target().map(|(source, _)| source), ..Default::default() };
         let state = &mut self.right_panel.mcp;
         state.cli.last = Some(servers);
@@ -290,7 +290,7 @@ impl RootView {
                             .and_then(|agent| agent.session_mcp(&thread.thread))), None)
                     }
                     McpSource::Cli { provider, location, cwd, .. } => {
-                        (None, Some(hisyocode_core::provider_status::mcp_list(&location, &provider, cwd.as_deref())))
+                        (None, Some(hisyocode_core::providers::provider_status::mcp_list(&location, &provider, cwd.as_deref())))
                     }
                 }
             }).await;
@@ -336,7 +336,7 @@ impl RootView {
                         .map_err(|error| format!("MCP を再接続できませんでした（{error}）")),
                     McpAction::Login => client.authenticate_mcp(&thread, &name).and_then(|url| {
                         let Some(url) = url else { return Ok(()) };
-                        let url = hisyocode_core::thread_details::browser_url(&url)
+                        let url = hisyocode_core::session::thread_details::browser_url(&url)
                             .ok_or("ログイン URL を開けませんでした")?;
                         hisyocode_core::sys::open_url(&url)
                     }).map_err(|error| format!("MCP のログインを始められませんでした（{error}）")),

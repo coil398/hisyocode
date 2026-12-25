@@ -66,7 +66,7 @@ fn language_translates_palette_commands_and_keeps_thread_titles() {
     }
     assert_eq!(ui_label(UiLanguage::En, "MCP サーバーを追加"), "Add MCP server");
     assert_eq!(ui_label(UiLanguage::En, "定期実行を管理"), "Manage schedules");
-    assert_eq!(hisyocode_core::i18n::schedule_weekday(UiLanguage::En, hisyocode_core::schedule::Weekday::Sun), "Sun");
+    assert_eq!(hisyocode_core::i18n::schedule_weekday(UiLanguage::En, hisyocode_core::automation::schedule::Weekday::Sun), "Sun");
     let sessions = [session("conversation", "設定", "message")];
     let items = collect_with_unread_state("設定", &sessions, 0, None, &BTreeSet::new(), UiLanguage::En, |_| None);
     assert!(items.iter().any(|item| item.id == "settings.open" && item.label == "Settings"));

@@ -105,7 +105,7 @@ fn supervisor_payloads_round_trip_through_json() {
             source: crate::mcp_selection::Source::Hisyocode, name: "example".into(),
         }),
     });
-    round_trip(crate::resources::AgentProcess {
+    round_trip(crate::desktop::resources::AgentProcess {
         pid: 10, provider: provider(), thread: ThreadId("h-process".into()),
         title: Some("会話".into()), native_session_id: Some("native".into()),
         location: Location::Wsl { distro: "Ubuntu".into() }, guest_pid: Some(20),
@@ -215,8 +215,8 @@ fn exited_history_hides_only_threads_without_a_prompt() {
 fn provider_switch_supervisor_records_only_the_user_title() {
     let (_, supervisor) = boot(FakeScript::new("native-switch-title"));
     let id = supervisor.start(&provider(), params()).unwrap();
-    let prompt = crate::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
-    let prompt = crate::plan_doc::wrap_planning_prompt(&prompt);
+    let prompt = crate::providers::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
+    let prompt = crate::session::plan_doc::wrap_planning_prompt(&prompt);
     supervisor.send(&id, &prompt).unwrap();
     let thread = supervisor.list().into_iter().find(|thread| thread.thread_id == id).unwrap();
     assert_eq!(thread.prompt_title.as_deref(), Some("続けてください"));
@@ -733,7 +733,7 @@ fn agy_usage_tsv_has_used_percent_windows_and_optional_resets() {
     );
     let windows: Vec<_> = output.lines().filter_map(parse_agy_limit).map(|window| {
         if window.label.starts_with("Claude・GPT") {
-            assert_eq!(crate::usage_history::limit_display(&window, 1_795_948_419_000).reset, None);
+            assert_eq!(crate::usage::usage_history::limit_display(&window, 1_795_948_419_000).reset, None);
         }
         (window.label, window.used_percent, window.window_minutes, window.resets_at_ms)
     }).collect();
@@ -900,9 +900,9 @@ fn fork_snapshot_restores_history_title_native_id_and_location() {
     }
     let thread = sup.fork_owned(&home, &provider, params, source.clone(), "出発点（分岐）".into(), None).unwrap();
     let fork = sup.events_since(&thread, 0).unwrap().events;
-    let inherited = crate::usage_history::inherited_prefix(&fork, &history);
-    let (_, parent_usage) = crate::usage_history::from_events(&source.0, None, &history, 0);
-    let (_, fork_usage) = crate::usage_history::from_events(&thread.0, None, &fork, inherited);
+    let inherited = crate::usage::usage_history::inherited_prefix(&fork, &history);
+    let (_, parent_usage) = crate::usage::usage_history::from_events(&source.0, None, &history, 0);
+    let (_, fork_usage) = crate::usage::usage_history::from_events(&thread.0, None, &fork, inherited);
     assert_eq!(parent_usage.tokens().input, 42);
     assert_eq!(fork_usage.tokens().input, 0);
     let reopened = event_replay::replay(&home, &thread.0).unwrap();

@@ -1,7 +1,7 @@
 #[path = "../../test_home.rs"]
 mod test_home;
 
-use hisyocode_core::{pi, secretary};
+use hisyocode_core::{secretary::pi, secretary};
 use std::fs;
 
 #[test]

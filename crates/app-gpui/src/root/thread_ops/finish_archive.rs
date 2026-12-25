@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use gpui::{Context, Window};
 use hisyocode_core::{
-    finish_judge::{self, Provider},
-    notify::{Activity, Kind},
+    automation::finish_judge::{self, Provider},
+    desktop::notify::{Activity, Kind},
     session::{Session, TurnItem},
     threads::{self, Placement, ThreadKey},
     ui_prefs::Marker,
@@ -677,7 +677,7 @@ mod tests {
         use super::super::LivePanel;
         use hisyocode_core::{
             agent::{FakeScript, ProviderId},
-            worktrees,
+            git::worktrees,
         };
 
         for reply in [false, true] {

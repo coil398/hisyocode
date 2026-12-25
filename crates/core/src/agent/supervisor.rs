@@ -20,14 +20,14 @@ use super::{
     RateLimitSnapshot, RateWindow, SessionStatus, SlashCommand,
     StartParams, ThreadEvent, ThreadId, UsageState, EVENT_RING,
 };
-use crate::account_transfer::{self, Conversation};
+use crate::providers::account_transfer::{self, Conversation};
 use crate::agent_projects::{self, Delivered, Member, memory};
 use crate::event_replay::{self, ThreadMeta};
 use crate::events::{self, Retention};
-use crate::provider_login::{self, ProviderLogin};
+use crate::providers::provider_login::{self, ProviderLogin};
 use crate::session::{PermissionMode, Session, Timestamp};
 use crate::threads::ThreadKey;
-use crate::work_split::UuidString;
+use crate::project::work_split::UuidString;
 use serde::{Deserialize, Serialize};
 
 pub mod rpc;
@@ -194,12 +194,12 @@ impl SessionRec {
         }
     }
 
-    fn process(&self) -> Option<crate::resources::AgentProcess> {
+    fn process(&self) -> Option<crate::desktop::resources::AgentProcess> {
         if self.status.is_exited() {
             return None;
         }
         let (pid, guest_pid) = self.live.process_ids()?;
-        Some(crate::resources::AgentProcess {
+        Some(crate::desktop::resources::AgentProcess {
             pid,
             guest_pid,
             provider: self.provider.clone(),

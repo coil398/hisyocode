@@ -178,7 +178,7 @@ struct DesktopPublication {
 impl Drop for DesktopPublication {
     fn drop(&mut self) {
         if !self.keep_until_exit {
-            hisyocode_core::links::unpublish_background_remote(&self.home);
+            hisyocode_core::text::links::unpublish_background_remote(&self.home);
         }
     }
 }
@@ -204,7 +204,7 @@ where
     F: Fn() -> B + Send + Sync,
 {
     run_with_mcp(launch, issuer, backend, stop, out, on_listen,
-        crate::mcp_auth::Authorization::persisted(&hisyocode_core::sys::home_dir()))
+        crate::mcp::mcp_auth::Authorization::persisted(&hisyocode_core::sys::home_dir()))
 }
 
 pub fn run_with_mcp<I, B, W, F>(
@@ -214,7 +214,7 @@ pub fn run_with_mcp<I, B, W, F>(
     stop: &AtomicBool,
     out: &mut W,
     on_listen: impl FnOnce(&ws::Server<I, B>),
-    mcp_auth: crate::mcp_auth::Authorization,
+    mcp_auth: crate::mcp::mcp_auth::Authorization,
 ) -> Result<(), &'static str>
 where
     I: Issuer + Send + 'static,
@@ -235,7 +235,7 @@ where
         let home = hisyocode_core::sys::home_dir();
         let generation = std::env::var("HISYOCODE_DESKTOP_GENERATION")
             .map_err(|_| "desktop background is not enabled")?;
-        if hisyocode_core::resident::desktop_generation(&home).as_deref() != Some(generation.as_str()) {
+        if hisyocode_core::remote::resident::desktop_generation(&home).as_deref() != Some(generation.as_str()) {
             return Err("desktop background is not enabled");
         }
         Some((home, generation))
@@ -244,7 +244,7 @@ where
     };
     let clock: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(SystemTime::now);
     let background_link = if desktop_background {
-        Some(hisyocode_core::links::background_credential().map_err(|_| "could not issue desktop credentials")?)
+        Some(hisyocode_core::text::links::background_credential().map_err(|_| "could not issue desktop credentials")?)
     } else {
         None
     };
@@ -263,7 +263,7 @@ where
     let mut background = match background_link {
         Some((_, secret)) => {
             let home = hisyocode_core::sys::home_dir();
-            if let Err(error) = hisyocode_core::links::publish_background_remote(&home, server.local_addr(), secret) {
+            if let Err(error) = hisyocode_core::text::links::publish_background_remote(&home, server.local_addr(), secret) {
                 hisyocode_core::dlog::err("server.desktop_background", &error);
                 return Err("could not publish the desktop background connection");
             }
@@ -282,10 +282,10 @@ where
         let _ = out.flush();
         on_listen(&server);
         let (notices_tx, notices_rx) = std::sync::mpsc::channel();
-        let activities = std::sync::Arc::new(std::sync::Mutex::new(crate::phone_push::ActivityStates::new()));
+        let activities = std::sync::Arc::new(std::sync::Mutex::new(crate::phone::phone_push::ActivityStates::new()));
         let push_activities = activities.clone();
         scope.spawn(move || {
-            let mut push = crate::phone_push::Sender::default();
+            let mut push = crate::phone::phone_push::Sender::default();
             let home = hisyocode_core::sys::home_dir();
             while !stop.load(Ordering::Relaxed) {
                 let notices = match notices_rx.recv_timeout(Duration::from_secs(2)) {
@@ -303,7 +303,7 @@ where
                 while !stop.load(Ordering::Relaxed) {
                     #[cfg(not(target_os = "macos"))]
                     if let Some((home, generation)) = &desktop_generation {
-                        if hisyocode_core::resident::desktop_generation(home).as_ref() != Some(generation) {
+                        if hisyocode_core::remote::resident::desktop_generation(home).as_ref() != Some(generation) {
                             stop.store(true, Ordering::SeqCst);
                             break;
                         }

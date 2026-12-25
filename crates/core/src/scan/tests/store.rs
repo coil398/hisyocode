@@ -235,7 +235,7 @@ fn claude_successful_open_command_adds_only_image_outputs() {
 #[test]
 fn cursor_desktop_discovers_wal_history_and_opens_the_selected_conversation() {
     let home = tempfile::tempdir().unwrap();
-    let db = crate::sys::cursor_config_dirs(home.path())[0].join(crate::plugins::CURSOR_DESKTOP_DB);
+    let db = crate::sys::cursor_config_dirs(home.path())[0].join(crate::settings::plugins::CURSOR_DESKTOP_DB);
     fs::create_dir_all(db.parent().unwrap()).unwrap();
     let mut writer = rusqlite::Connection::open(&db).unwrap();
     writer.execute_batch(

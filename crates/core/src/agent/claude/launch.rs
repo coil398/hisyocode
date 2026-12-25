@@ -21,7 +21,7 @@ pub(in crate::agent) fn start_claude(
     resume_at: Option<&str>,
 ) -> Result<Box<dyn Live>, AgentError> {
     let home = crate::sys::home_dir();
-    let profile = crate::account_profiles::selected(&home, &params.location, "claude", params.account_profile.as_deref())?;
+    let profile = crate::providers::account_profiles::selected(&home, &params.location, "claude", params.account_profile.as_deref())?;
     let endpoint = crate::mcp_selection::agent_endpoint(&params);
     let mut mcp = crate::mcp_selection::claude_launch(
         &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
@@ -31,7 +31,7 @@ pub(in crate::agent) fn start_claude(
     add_auto_compact_arg(&mut mcp.args, auto_compact);
     let spec = launch_spec(&params, resume_at, &mcp, profile.as_ref(), HostOs::current())?;
     if let Some(profile) = &profile {
-        use crate::provider_status::{cached_account_status, AuthState};
+        use crate::providers::provider_status::{cached_account_status, AuthState};
         // 状態確認がタイムアウトしただけ (Unknown) なら起動を止めない。
         if cached_account_status("claude", &params.location, profile) == AuthState::Unauthenticated {
             let name = params.account_profile.as_deref().expect("選択中のアカウント名");
@@ -75,9 +75,9 @@ pub(crate) fn native_transcript(
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("Claude の会話 ID を確認できません".into());
     }
-    let projects = match crate::account_profiles::selected(home, location, "claude", profile).map_err(|err| err.to_string())? {
+    let projects = match crate::providers::account_profiles::selected(home, location, "claude", profile).map_err(|err| err.to_string())? {
         Some(profile) => profile.host.join("projects"),
-        None => crate::provider_paths::ProviderPaths::resolve(home, location)
+        None => crate::providers::provider_paths::ProviderPaths::resolve(home, location)
             .map_err(|err| err.to_string())?.claude().join("projects"),
     };
     let normalized = cwd.map(|cwd| {
@@ -377,7 +377,7 @@ pub(super) fn launch_spec(
     params: &StartParams,
     resume_at: Option<&str>,
     mcp: &crate::mcp_selection::ClaudeLaunch,
-    profile: Option<&crate::account_profiles::ProfilePaths>,
+    profile: Option<&crate::providers::account_profiles::ProfilePaths>,
     host: HostOs,
 ) -> Result<super::super::location::LaunchSpec, AgentError> {
     if let (Some(resume), Some(fork)) = (&params.resume_native_id, &params.fork_from_native_id) {
@@ -426,7 +426,7 @@ pub(super) fn launch_spec(
 
 pub(crate) fn native_claude_command(args: Vec<String>) -> (String, Vec<String>) {
     #[cfg(windows)]
-    if let Some((path, mut prefix)) = crate::provider_login::native_cli("claude") {
+    if let Some((path, mut prefix)) = crate::providers::provider_login::native_cli("claude") {
         prefix.extend(args);
         return (path.to_string_lossy().into_owned(), prefix);
     }
@@ -637,7 +637,7 @@ pub(super) fn version_of(path: &std::path::Path) -> Result<String, String> {
 }
 
 pub(super) fn version_of_args(path: &std::path::Path, prefix: &[String]) -> Result<String, String> {
-    crate::provider_probe::cached_version(path, prefix, || run_version(path, prefix))
+    crate::providers::provider_probe::cached_version(path, prefix, || run_version(path, prefix))
 }
 
 pub(super) fn run_version(path: &std::path::Path, prefix: &[String]) -> Result<String, String> {

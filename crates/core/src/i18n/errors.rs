@@ -49,7 +49,7 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
     let end = message.find(['\n', ':', '：']).unwrap_or(message.len());
     let (summary, details) = message.split_at(end);
     for error in [
-        crate::browser_automation::SAVE_SITES_FAILED,
+        crate::desktop::browser_automation::SAVE_SITES_FAILED,
         "スクリーンショットを開けませんでした",
     ] {
         if summary == error {

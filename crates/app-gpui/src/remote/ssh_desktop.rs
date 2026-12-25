@@ -12,7 +12,7 @@ impl Drop for SshTunnel {
 }
 
 pub(super) fn ssh_command(alias: &str, local_port: u16, server_port: u16, log: &Path) -> Result<std::process::Command, String> {
-    if !hisyocode_core::ssh_config::valid_alias(alias) || server_port == 0 {
+    if !hisyocode_core::remote::ssh_config::valid_alias(alias) || server_port == 0 {
         return Err("SSH の接続先を確認できませんでした".into());
     }
     let mut command = hisyocode_core::sys::cmd("ssh");
@@ -121,7 +121,7 @@ pub(crate) struct DesktopBackground {
     pub(super) agent: Option<RemoteAgent>,
     pub(super) server_version: Option<String>,
     pub(super) shutdown_requested: bool,
-    pub(super) replacing: Option<hisyocode_core::links::BackgroundEndpoint>,
+    pub(super) replacing: Option<hisyocode_core::text::links::BackgroundEndpoint>,
     pub(super) mcp_endpoint: Option<hisyocode_core::mcp_selection::Endpoint>,
     pub(super) mcp_pending: bool,
     pub(super) closed: bool,
@@ -161,11 +161,11 @@ impl DesktopBackground {
 
     pub(crate) fn stop(&mut self, home: &std::path::Path) -> Result<(), String> {
         self.closed = true;
-        hisyocode_core::resident::remove_desktop(home)
+        hisyocode_core::remote::resident::remove_desktop(home)
     }
 
     pub(super) fn connect(&mut self, home: &std::path::Path) -> Result<RemoteAgent, String> {
-        use hisyocode_core::resident;
+        use hisyocode_core::remote::resident;
         if self.closed {
             return Err("接続を終了しました".into());
         }

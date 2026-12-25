@@ -58,7 +58,7 @@ pub(super) fn emit_user_prompt(events: &Sender<AgentEvent>, turn_id: &str, block
         .filter_map(|block| block.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>().join("\n");
     if !text.is_empty() {
-        let text = crate::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&text));
+        let text = crate::providers::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&text));
         let _ = events.send(AgentEvent::Item {
             turn_id: turn_id.to_owned(), item_id, phase: ItemPhase::Completed,
             kind: ItemKind::UserMessage,
@@ -376,7 +376,7 @@ fn emit_chunk(
             }
         });
     if stream == DeltaStream::Message {
-        let images = crate::conversation_image::content_images(&update["content"]);
+        let images = crate::session::conversation_image::content_images(&update["content"]);
         if !images.is_empty() {
             let _ = events.send(AgentEvent::OutputImages {
                 turn_id: turn_id.to_string(), item_id: item_id.clone(), images, tool: false,
@@ -441,12 +441,12 @@ fn emit_tool(turn_id: String, update: &Value, started: bool, events: &Sender<Age
         exit_code: None,
         outcome: (status == "failed").then_some(ItemOutcome::Failed),
     });
-    let mut images = crate::conversation_image::content_images(&update["content"]);
+    let mut images = crate::session::conversation_image::content_images(&update["content"]);
     if images.is_empty() {
-        images = crate::conversation_image::content_images(&update["rawOutput"]["content"]);
+        images = crate::session::conversation_image::content_images(&update["rawOutput"]["content"]);
     }
     if phase == ItemPhase::Completed {
-        if let Some(event) = crate::conversation_preview::tool_event(&turn_id, &item_id, update) {
+        if let Some(event) = crate::session::conversation_preview::tool_event(&turn_id, &item_id, update) {
             let _ = events.send(event);
         }
     }

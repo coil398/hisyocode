@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use crate::{theme, ui::{self, ButtonVariant, Icon}};
 use gpui::{AnyElement, ClickEvent, Context, ListAlignment, ListState, StyledText, div, list, px, rgb};
-use hisyocode_core::checkpoint;
+use hisyocode_core::git::checkpoint;
 use hisyocode_core::session::{AgentKind, Session, SessionId, TurnItem};
-use hisyocode_core::diff_comments::{self, CommentSide, DiffComment};
-use hisyocode_core::diff_review::{self, FindingSeverity, FindingSide, ReviewDepth, ReviewFinding};
-use hisyocode_core::git_flow;
-use hisyocode_core::project_git::{self, Branches, DiffScope, DiffSearchHit, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
+use hisyocode_core::git::diff_comments::{self, CommentSide, DiffComment};
+use hisyocode_core::git::diff_review::{self, FindingSeverity, FindingSide, ReviewDepth, ReviewFinding};
+use hisyocode_core::git::git_flow;
+use hisyocode_core::git::project_git::{self, Branches, DiffScope, DiffSearchHit, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::watch::ProjectWatcher;
@@ -161,7 +161,7 @@ fn complete_review(
     home: &Path, agent: &AgentKind, location: &hisyocode_core::agent::location::Location,
     account: Option<&str>, prompt: &str, seconds: u64, limit: u64, fast_model: bool,
 ) -> Result<String, &'static str> {
-    hisyocode_core::titles::TitleCli.complete_with_fast_model(home, agent, location, account, prompt, seconds, limit, fast_model)
+    hisyocode_core::session::titles::TitleCli.complete_with_fast_model(home, agent, location, account, prompt, seconds, limit, fast_model)
 }
 
 fn scoped_selection(mode: DiffMode, choice: Option<&DiffChoice>) -> Option<DiffScope> {
@@ -684,7 +684,7 @@ impl RootView {
         }).peekable();
         if selected.peek().is_none() { return Err("差分を渡せませんでした".into()); }
         let title = only.map_or_else(|| state.mode.label().to_owned(), |(path, _)| {
-            hisyocode_core::project_files::relative_label(path)
+            hisyocode_core::project::project_files::relative_label(path)
         });
         let mut missing = Vec::new();
         let mut excerpt = side_diff_excerpt(selected.filter_map(|file| match state.patch(file) {

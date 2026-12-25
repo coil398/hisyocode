@@ -320,7 +320,7 @@ impl Paths {
     fn claude_system(&self) -> Option<PathBuf> {
         match &self.location {
             Location::Native => {
-                crate::session_hooks::system_directory(crate::session_hooks::Provider::Claude)
+                crate::session::session_hooks::system_directory(crate::session::session_hooks::Provider::Claude)
             }
             Location::Wsl { .. } => self.host_path("/etc/claude-code"),
         }
@@ -632,7 +632,7 @@ impl CodexConfig {
 
     fn add(&mut self, source: Source, path: &Path, config: toml::Table) {
         if let Some(definitions) = config.get("mcp_servers").and_then(toml::Value::as_table) {
-            let canonical = crate::codex_config_file::destination(path).ok();
+            let canonical = crate::providers::codex_config_file::destination(path).ok();
             for name in definitions.keys() {
                 let server = Server { source, name: name.clone() };
                 self.inventory.insert(server.clone());
@@ -696,8 +696,8 @@ impl CodexConfig {
                         continue;
                     }
                     let path = dir.join(".codex/config.toml");
-                    if crate::codex_config_file::destination(&path).ok()
-                        != crate::codex_config_file::destination(&user_path).ok()
+                    if crate::providers::codex_config_file::destination(&path).ok()
+                        != crate::providers::codex_config_file::destination(&user_path).ok()
                     {
                         load(&mut out, Source::Project, &path);
                     }
@@ -786,7 +786,7 @@ pub fn session_servers(
     let prefs = crate::ui_prefs::load(home).mcp;
     // 名前付きアカウントの起動と同じ設定フォルダと、アプリに登録した定義を読む。
     let id = match provider { Provider::Claude => "claude", Provider::Codex => "codex" };
-    let profile = crate::account_profiles::selected(home, location, id, account).map_err(|error| error.to_string())?;
+    let profile = crate::providers::account_profiles::selected(home, location, id, account).map_err(|error| error.to_string())?;
     let added = if let Some(profile) = profile {
         match provider {
             Provider::Claude => paths.claude_config = Some(profile.host),

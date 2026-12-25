@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use gpui::{AnyElement, Context};
-use hisyocode_core::sidebar_plugins::{self, PluginDescriptor};
+use hisyocode_core::settings::sidebar_plugins::{self, PluginDescriptor};
 
 use super::{hermes, RootView, Theme};
 use crate::ui::ProviderAsset;

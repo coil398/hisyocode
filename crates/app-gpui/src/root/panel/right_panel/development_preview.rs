@@ -1,6 +1,6 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, ClickEvent, Context, div};
-use hisyocode_core::{browser_automation as browser, project_actions, threads::ThreadKey};
+use hisyocode_core::{desktop::browser_automation as browser, project::project_actions, threads::ThreadKey};
 
 use crate::webview::preview_protocol::{self as protocol, Message, Observation, Script};
 use crate::ui::{self, ButtonVariant};

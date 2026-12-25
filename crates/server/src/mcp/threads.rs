@@ -62,7 +62,7 @@ pub(super) struct WorkSplitDraft {
     pub(super) thread_id: String,
     pub(super) request: String,
     #[serde(flatten)]
-    pub(super) proposal: hisyocode_core::work_split::Proposal,
+    pub(super) proposal: hisyocode_core::project::work_split::Proposal,
 }
 
 #[derive(Deserialize)]
@@ -118,7 +118,7 @@ pub(super) struct ThreadSettings {
 fn thread_settings(
     supervisor: &Supervisor, home: &Path, meta: &ThreadMeta, saved: Option<&hisyocode_core::threads::ThreadMeta>,
 ) -> ThreadSettings {
-    use hisyocode_core::account_profiles::{self, AccountHome};
+    use hisyocode_core::providers::account_profiles::{self, AccountHome};
     let location = meta.location.clone().unwrap_or_default();
     let account_name = account_profiles::supported(&meta.agent).then(|| {
         let labels = AccountHome::for_location(home, &location)
@@ -157,7 +157,7 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
     let override_workspace =
         args.workspace_folder
             .as_ref()
-            .map(|folder| hisyocode_core::workspaces::Workspace {
+            .map(|folder| hisyocode_core::project::workspaces::Workspace {
                 id: 1,
                 folder: folder.clone(),
                 location: args.workspace_location.clone().unwrap_or_default(),
@@ -244,7 +244,7 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
 }
 
 pub(super) fn read(
-    supervisor: &Supervisor, home: &Path, args: Read, sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
+    supervisor: &Supervisor, home: &Path, args: Read, sidebar: Option<&crate::phone::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
     // 1ターンが大きいこともあるので、少しずつ読んで上限で止める。
     const CHUNK: usize = 10;
@@ -410,7 +410,7 @@ pub(super) fn set_thread_permission(
     let permission_mode = args.permission_mode;
     let mode = PermissionMode::from(permission_mode);
     check_permission_scope(scope, &mode, caller_mode)?;
-    let allowed = hisyocode_core::mode_filter::allowed(hisyocode_core::mode_filter::declared_for(&provider).as_deref());
+    let allowed = hisyocode_core::providers::mode_filter::allowed(hisyocode_core::providers::mode_filter::declared_for(&provider).as_deref());
     if !allowed.contains(&mode) {
         return Err("このスレッドでは選べない承認方法です".into());
     }
@@ -474,7 +474,7 @@ pub(super) fn launch(
         None,
         launcher,
     ).map_err(|error| error.to_string())?;
-    hisyocode_core::account_profiles::remember_launch(
+    hisyocode_core::providers::account_profiles::remember_launch(
         home, spec.provider.as_str(), &spec.location, spec.account.as_deref(),
     );
     Ok(json!({"thread_id":id,"after_seq":0,"account":spec.account}))
@@ -489,8 +489,8 @@ pub(super) fn resolve_launch(
     inherit_previous: bool,
 ) -> Result<tasks::TaskLaunch, String> {
     let provider = ProviderId(args.provider.clone());
-    let allowed_permissions = hisyocode_core::mode_filter::allowed(
-        hisyocode_core::mode_filter::declared_for(&provider.0).as_deref(),
+    let allowed_permissions = hisyocode_core::providers::mode_filter::allowed(
+        hisyocode_core::providers::mode_filter::declared_for(&provider.0).as_deref(),
     );
     let chosen_permission = args.permission_mode.map(PermissionMode::from).or_else(|| caller_mode.cloned())
         .map(|mode| if allowed_permissions.contains(&mode) { mode } else { PermissionMode::Supervised });
@@ -520,7 +520,7 @@ pub(super) fn resolve_launch(
     if cwd.as_os_str().is_empty() || args.prompt.trim().is_empty() {
         return Err("フォルダとメッセージを入力".into());
     }
-    let additional_folders = if hisyocode_core::workspaces::supports_additional_folders(&provider.0)
+    let additional_folders = if hisyocode_core::project::workspaces::supports_additional_folders(&provider.0)
     {
         additional_folders
     } else {
@@ -536,7 +536,7 @@ pub(super) fn resolve_launch(
         }
         meta.account_profile
     } else {
-        hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
+        hisyocode_core::providers::account_profiles::launch_choice(home, &provider.0, &location)
     };
     // 指定も呼び出し元もなければ、同じ対象で前回動いたスレッドの承認方法を引き継ぐ。権限の範囲は超えない。
     let permission = chosen_permission.unwrap_or_else(|| {

@@ -734,7 +734,7 @@ fn auto_candidate(key: &ThreadKey, updated_at: Option<Timestamp>) -> AutoPlaceme
 
 #[test]
 fn closed_pr_manual_restore_and_processed_state_survive_disk_until_next_close() {
-    use crate::prlink::{LinkKind, PrLink, PrState};
+    use crate::git::prlink::{LinkKind, PrLink, PrState};
     let home = tempfile::tempdir().unwrap();
     let key = ThreadKey("codex/h-closed".into());
     let mut store = MetaStore::default();
@@ -779,7 +779,7 @@ fn closed_pr_manual_restore_and_processed_state_survive_disk_until_next_close() 
 
 #[test]
 fn reopened_threads_can_settle_again_after_idle_merge_or_close() {
-    use crate::prlink::{LinkKind, PrLink, PrState};
+    use crate::git::prlink::{LinkKind, PrLink, PrState};
     use crate::ui_prefs::ClosedPrAction;
 
     let policy = AutoSettlePolicy { enabled: true, idle_days: 7 };
@@ -909,9 +909,9 @@ fn auto_placement_rechecks_latest_exclusions_under_the_lease() {
     assert_eq!(MetaStore::load(home.path()).unwrap(), store);
 }
 
-fn placement_pr(number: u64, state: crate::prlink::PrState) -> crate::prlink::PrLink {
-    crate::prlink::PrLink {
-        kind: crate::prlink::LinkKind::Pr, state, number,
+fn placement_pr(number: u64, state: crate::git::prlink::PrState) -> crate::git::prlink::PrLink {
+    crate::git::prlink::PrLink {
+        kind: crate::git::prlink::LinkKind::Pr, state, number,
         url: format!("https://example.org/pull/{number}"), title: None,
     }
 }
@@ -930,7 +930,7 @@ fn linking_open_pr_does_not_restart_archive_after_manual_restore() {
     store.unarchive(key.clone(), now + 1);
     store.save(home.path()).unwrap();
 
-    let undo = store.link(key.clone(), placement_pr(1, crate::prlink::PrState::Open), now + 2);
+    let undo = store.link(key.clone(), placement_pr(1, crate::git::prlink::PrState::Open), now + 2);
     MetaStore::save_edits(home.path(), &[(undo, store.threads.get(&key).cloned())], false).unwrap();
     let saved = MetaStore::load(home.path()).unwrap();
     assert_eq!(saved.threads[&key].kept_at, Some(now + 1));
@@ -940,7 +940,7 @@ fn linking_open_pr_does_not_restart_archive_after_manual_restore() {
 
 #[test]
 fn open_pr_can_auto_settle_on_merge_after_idle_settle_and_manual_restore() {
-    use crate::prlink::PrState;
+    use crate::git::prlink::PrState;
 
     let home = tempfile::tempdir().unwrap();
     let mut session = bare(AgentKind::Codex, "idle-restore");
@@ -969,7 +969,7 @@ fn open_pr_can_auto_settle_on_merge_after_idle_settle_and_manual_restore() {
 
 #[test]
 fn auto_settle_rechecks_merged_pr_on_disk_before_clearing_pin() {
-    use crate::prlink::PrState;
+    use crate::git::prlink::PrState;
 
     let home = tempfile::tempdir().unwrap();
     let mut session = bare(AgentKind::Codex, "merge-race");
@@ -992,7 +992,7 @@ fn auto_settle_rechecks_merged_pr_on_disk_before_clearing_pin() {
 
 #[test]
 fn a_new_pr_reenables_auto_settle_after_manual_restore() {
-    use crate::prlink::{LinkKind, PrLink, PrState};
+    use crate::git::prlink::{LinkKind, PrLink, PrState};
 
     let home = tempfile::tempdir().unwrap();
     let mut session = bare(AgentKind::Codex, "next-pr");
@@ -1050,7 +1050,7 @@ fn sidebar_pin_uses_effective_placement() {
 
 #[test]
 fn closed_pr_policy_respects_all_links_placement_and_opt_out() {
-    use crate::prlink::{LinkKind, PrLink, PrState};
+    use crate::git::prlink::{LinkKind, PrLink, PrState};
     use crate::ui_prefs::ClosedPrAction::{Archive, Keep, Settle};
     let now = 30 * DAY;
     let mut store = MetaStore::default();
@@ -1132,12 +1132,12 @@ fn merged_pr_is_due_even_if_still_fresh() {
     let mut store = MetaStore::default();
     store.link(
         key.clone(),
-        crate::prlink::PrLink {
-            kind: crate::prlink::LinkKind::Pr,
+        crate::git::prlink::PrLink {
+            kind: crate::git::prlink::LinkKind::Pr,
             number: 1,
             url: "https://github.com/example-repo/app/pull/1".into(),
             title: Some("fix".into()),
-            state: crate::prlink::PrState::Merged,
+            state: crate::git::prlink::PrState::Merged,
         },
         now,
     );
@@ -1315,7 +1315,7 @@ fn labels_are_trimmed_deduplicated_and_undoable() {
 
 #[test]
 fn sort_orders_active_threads_by_last_message_or_creation() {
-    use crate::sidebar_layout::ThreadSort;
+    use crate::settings::sidebar_layout::ThreadSort;
     let mut old = bare(AgentKind::Codex, "old");
     old.started_at = Some(1);
     old.updated_at = Some(90);
@@ -1332,7 +1332,7 @@ fn sort_orders_active_threads_by_last_message_or_creation() {
 
 #[test]
 fn sort_orders_settled_threads_too() {
-    use crate::sidebar_layout::ThreadSort;
+    use crate::settings::sidebar_layout::ThreadSort;
     let mut a = bare(AgentKind::Codex, "a");
     a.started_at = Some(1);
     a.updated_at = Some(90);
@@ -1351,7 +1351,7 @@ fn sort_orders_settled_threads_too() {
 
 #[test]
 fn streaming_replies_do_not_reorder_running_threads() {
-    use crate::sidebar_layout::ThreadSort;
+    use crate::settings::sidebar_layout::ThreadSort;
     let row = |id: &str, cwd: &str, spoke: u64| {
         let mut session = with_status(bare(AgentKind::Codex, id), TurnStatus::Running);
         session.cwd = Some(PathBuf::from(cwd));
@@ -1450,8 +1450,8 @@ fn two_running_apps_do_not_roll_each_other_back() {
     let home = tempfile::tempdir().unwrap();
     let (a_key, b_key) = (ThreadKey("claude/a".into()), ThreadKey("claude/b".into()));
     let mut seed = MetaStore::default();
-    seed.begin_title(a_key.clone(), crate::titles::Stage::Initial, 1);
-    seed.begin_title(b_key.clone(), crate::titles::Stage::Initial, 1);
+    seed.begin_title(a_key.clone(), crate::session::titles::Stage::Initial, 1);
+    seed.begin_title(b_key.clone(), crate::session::titles::Stage::Initial, 1);
     seed.save(home.path()).unwrap();
     let mut first = MetaStore::load(home.path()).unwrap();
     let mut second = MetaStore::load(home.path()).unwrap();

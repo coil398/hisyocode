@@ -118,7 +118,7 @@ fn scoped_ui_field(id: &str, prefs: &UiPrefs) -> Option<(&'static str, Value, Ve
         "finish-archive-judge" => Some((
             "select",
             json!(prefs.finish_archive.judge),
-            crate::finish_judge::Provider::ALL.into_iter().map(|provider| {
+            crate::automation::finish_judge::Provider::ALL.into_iter().map(|provider| {
                 Choice::new(json!(provider).as_str().unwrap(), provider.label())
             }).collect(),
         )),
@@ -156,7 +156,7 @@ fn scoped_ui_field(id: &str, prefs: &UiPrefs) -> Option<(&'static str, Value, Ve
         "notify-sound" => Some((
             "select",
             json!(prefs.notify_sound),
-            choices(crate::notify::sound_choices()),
+            choices(crate::desktop::notify::sound_choices()),
         )),
         "hibernate-after" => Some(("number", json!(prefs.hibernate_minutes), Vec::new())),
         "cache-compact-claude-ttl" => Some((
@@ -322,7 +322,7 @@ impl Snapshot<'_> {
             .unwrap_or((saved_theme.trim(), ""));
         let preset = if preset.is_empty() { mode } else { preset };
         let project = self.project.as_ref();
-        let app_update = crate::release_update::load_prefs(self.home);
+        let app_update = crate::update::release_update::load_prefs(self.home);
         let mut shared: BTreeMap<String, Field> = self
             .categories()
             .into_iter()
@@ -337,7 +337,7 @@ impl Snapshot<'_> {
         {
             for group in page.groups() {
                 let Group::Settings(_, settings) = group else {
-                    let builtins = crate::sidebar_plugins::all_builtins();
+                    let builtins = crate::settings::sidebar_plugins::all_builtins();
                     for builtin in builtins {
                         let id = format!("plugin.{}", builtin.id);
                         if let Some(field) = shared.remove(&id) {
@@ -426,7 +426,7 @@ impl Snapshot<'_> {
                         "os-notify" => (
                             "status",
                             ReadOnly,
-                            json!(crate::extra::get_in(self.home).notify),
+                            json!(crate::secretary::extra::get_in(self.home).notify),
                             Some(STATUS),
                         ),
                         "editor" => (
@@ -444,7 +444,7 @@ impl Snapshot<'_> {
                         "workspace.toggleGrouping" => (
                             "status",
                             ReadOnly,
-                            crate::workspaces::Workspaces::load(self.home)
+                            crate::project::workspaces::Workspaces::load(self.home)
                                 .map_or(Value::Null, |ws| json!(ws.grouped())),
                             Some(STATUS),
                         ),
@@ -463,17 +463,17 @@ impl Snapshot<'_> {
                         "model-visibility" => (
                             "status",
                             ReadOnly,
-                            json!(crate::model_prefs::load_from(self.home).hidden),
+                            json!(crate::providers::model_prefs::load_from(self.home).hidden),
                             Some(STATUS),
                         ),
                         "model-prices" => (
                             "status",
                             ReadOnly,
-                            json!(crate::model_prefs::load_from(self.home).prices),
+                            json!(crate::providers::model_prefs::load_from(self.home).prices),
                             Some(STATUS),
                         ),
                         "keys.list" => {
-                            let keys = crate::keybindings::load(self.home);
+                            let keys = crate::settings::keybindings::load(self.home);
                             (
                                 "status",
                                 ReadOnly,
@@ -514,7 +514,7 @@ impl Snapshot<'_> {
                             Some(STATUS),
                         ),
                         "login-startup" => {
-                            let resident = crate::resident::status(self.home);
+                            let resident = crate::remote::resident::status(self.home);
                             (
                                 "status",
                                 DesktopOnly,
@@ -555,7 +555,7 @@ impl Snapshot<'_> {
                         "diff-comments" if project.is_some() => (
                             "status",
                             ReadOnly,
-                            json!({"count": crate::diff_comments::list(self.home, project.unwrap().path).len()}),
+                            json!({"count": crate::git::diff_comments::list(self.home, project.unwrap().path).len()}),
                             Some(STATUS),
                         ),
                         "project.identity" | "project-providers" if aggregate => {
@@ -664,7 +664,7 @@ mod tests {
         for invalid in [json!("auto_review"), json!("invalid"), json!(true), Value::Null] {
             assert!(snapshot.mcp_set(id, invalid).is_err());
         }
-        assert_eq!(crate::project_meta::get(&crate::project_meta::load(home.path()), &path)
+        assert_eq!(crate::project::project_meta::get(&crate::project::project_meta::load(home.path()), &path)
             .unwrap().default_permission, Some(crate::session::PermissionMode::AutoReview));
         assert_eq!(snapshot.mcp_set(id, json!("inherit")).unwrap().value, json!("inherit"));
         let unscoped = Snapshot { project: None, ..snapshot };
@@ -700,12 +700,12 @@ mod tests {
 
     #[test]
     fn finish_archive_preferences_are_writable_without_exposing_keys() {
-        use crate::finish_judge::Provider;
+        use crate::automation::finish_judge::Provider;
 
         let home = tempfile::tempdir().unwrap();
         let snapshot = Snapshot { home: home.path(), project: None, providers: &[], models: &Default::default() };
         let mut desktop: UiPrefs = serde_json::from_str("{}").unwrap();
-        assert_eq!(desktop.finish_archive, crate::finish_judge::Prefs::default());
+        assert_eq!(desktop.finish_archive, crate::automation::finish_judge::Prefs::default());
         Provider::Google.save_key(home.path(), "fixture-credential").unwrap();
         assert!(snapshot.mcp_set("finish-archive-key", json!("replacement")).is_err());
         assert_eq!(snapshot.mcp_set("features.toggleFinishArchive", json!(true)).unwrap().value, json!(true));

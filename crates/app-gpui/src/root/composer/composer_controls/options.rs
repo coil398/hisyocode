@@ -105,9 +105,9 @@ impl RootView {
             .flatten()
             .map(|(provider, _)| provider);
         let project = project_label_path(&self.new_thread.cwd);
-        let mut ids: Vec<_> = hisyocode_core::provider_status::providers()
+        let mut ids: Vec<_> = hisyocode_core::providers::provider_status::providers()
             .map(|(name, kind)| {
-                use hisyocode_core::provider_login::ProviderLogin;
+                use hisyocode_core::providers::provider_login::ProviderLogin;
                 ProviderId(match kind {
                     ProviderLogin::Agy => "agy".into(),
                     ProviderLogin::Sakana => "sakana".into(),
@@ -171,7 +171,7 @@ impl RootView {
             tab.disabled.is_none() && Some(&tab.id) == self.new_thread.provider.as_ref()
         });
         let named_account = self.new_thread.account_profile.is_some()
-            && self.new_thread.provider.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str()))
+            && self.new_thread.provider.as_ref().is_some_and(|id| hisyocode_core::providers::account_profiles::supported(id.as_str()))
             && self.new_thread.remote.is_none();
         if named_account || self.new_thread.link_provider || (self.new_thread.provider.is_some() && self.composer.model.is_some()) {
             return selected.map(|tab| tab.id.clone());
@@ -479,8 +479,8 @@ impl RootView {
     pub(crate) fn composer_permissions(&self) -> Vec<PermissionMode> {
         let declared = self
             .composer_provider()
-            .and_then(|id| hisyocode_core::mode_filter::declared_for(id.as_str()));
-        hisyocode_core::mode_filter::allowed(declared.as_deref())
+            .and_then(|id| hisyocode_core::providers::mode_filter::declared_for(id.as_str()));
+        hisyocode_core::providers::mode_filter::allowed(declared.as_deref())
     }
 
     fn slash_permission_target(&self) -> Option<&(ThreadKey, ProviderId, PermissionMode)> {
@@ -494,8 +494,8 @@ impl RootView {
 
     pub(super) fn permission_menu_modes(&self) -> Vec<PermissionMode> {
         let declared = self.permission_menu_provider()
-            .and_then(|provider| hisyocode_core::mode_filter::declared_for(provider.as_str()));
-        hisyocode_core::mode_filter::allowed(declared.as_deref())
+            .and_then(|provider| hisyocode_core::providers::mode_filter::declared_for(provider.as_str()));
+        hisyocode_core::providers::mode_filter::allowed(declared.as_deref())
     }
 
     pub(super) fn permission_menu_current(&self) -> PermissionMode {
@@ -504,7 +504,7 @@ impl RootView {
 
     pub(super) fn permission_menu_enabled(&self) -> bool {
         self.slash_permission_target().map_or_else(|| self.can_change_permission(), |(_, provider, _)| {
-            hisyocode_core::mode_filter::declared_for(provider.as_str()).is_some()
+            hisyocode_core::providers::mode_filter::declared_for(provider.as_str()).is_some()
         })
     }
 
@@ -530,7 +530,7 @@ impl RootView {
         self.new_composer()
             || self
                 .thread_provider_location()
-                .is_some_and(|(id, _)| hisyocode_core::mode_filter::declared_for(id.as_str()).is_some())
+                .is_some_and(|(id, _)| hisyocode_core::providers::mode_filter::declared_for(id.as_str()).is_some())
     }
 
     pub(crate) fn set_composer_permission(&mut self, mode: PermissionMode) {
@@ -585,7 +585,7 @@ impl RootView {
             return None;
         }
         let path = Self::local_settings_path(std::path::Path::new(&self.new_thread.cwd), &self.composer_location())?;
-        hisyocode_core::project_meta::get(&self.frame_data().projects, &path)?
+        hisyocode_core::project::project_meta::get(&self.frame_data().projects, &path)?
             .default_permission.clone().filter(|mode| self.composer_permissions().contains(mode))
     }
 
@@ -695,9 +695,9 @@ impl RootView {
     }
 
     /// いま選んでいる設定を、名前を付けたプリセットにする。
-    pub(crate) fn preset_from_choice(&self, name: &str) -> hisyocode_core::presets::Preset {
+    pub(crate) fn preset_from_choice(&self, name: &str) -> hisyocode_core::settings::presets::Preset {
         let speed = self.fresh_speed().or(self.composer.service_tier);
-        hisyocode_core::presets::Preset {
+        hisyocode_core::settings::presets::Preset {
             name: name.into(),
             cwd: self.active_cwd().map(|path| path.display().to_string()).unwrap_or_default(),
             provider: self.composer_provider().map(|id| id.0).unwrap_or_default(),
@@ -710,11 +710,11 @@ impl RootView {
     }
 
     /// 新しいスレッドの入力欄へプリセットの設定を一度に反映する。
-    pub(crate) fn apply_preset_choice(&mut self, preset: &hisyocode_core::presets::Preset) {
+    pub(crate) fn apply_preset_choice(&mut self, preset: &hisyocode_core::settings::presets::Preset) {
         self.new_thread.link_provider = false;
         self.new_thread.link_model = false;
         if !preset.cwd.is_empty() {
-            let _ = hisyocode_core::presets::touch_folder(&hisyocode_core::sys::home_dir(), &preset.cwd);
+            let _ = hisyocode_core::settings::presets::touch_folder(&hisyocode_core::sys::home_dir(), &preset.cwd);
             self.set_fresh_folder(preset.cwd.clone());
         }
         if !preset.provider.is_empty() && self.composer_provider().map(|id| id.0) != Some(preset.provider.clone()) {

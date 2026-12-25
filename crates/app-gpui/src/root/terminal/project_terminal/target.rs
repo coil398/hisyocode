@@ -60,10 +60,10 @@ impl CheckpointFolders {
         if cwd.as_os_str().is_empty() { return Vec::new(); }
         let config = self.configured_at.clone().or_else(|| {
             ProjectDirectory::new(cwd, location.clone()).ok()
-                .and_then(|project| hisyocode_core::project_files::filesystem_root(&project).ok())
+                .and_then(|project| hisyocode_core::project::project_files::filesystem_root(&project).ok())
         });
         unique_folders(std::iter::once(cwd.to_owned()).chain(self.additional.iter().cloned())
-            .chain(config.into_iter().flat_map(|path| hisyocode_core::project_repos::configured_roots(&path)))
+            .chain(config.into_iter().flat_map(|path| hisyocode_core::project::project_repos::configured_roots(&path)))
             .filter_map(|path| ProjectDirectory::with_default_location(&path, location.clone()).ok()
                 .map(|dir| if dir.location == *location { dir.cwd } else { path })), location)
     }
@@ -73,13 +73,13 @@ fn unique_folders(paths: impl IntoIterator<Item = PathBuf>, location: &Location)
     let mut unique: Vec<PathBuf> = Vec::new();
     for path in paths {
         let duplicate = unique.iter().any(|other| other == &path
-            || hisyocode_core::workspaces::same_folder(&other.to_string_lossy(), &path.to_string_lossy(), location));
+            || hisyocode_core::project::workspaces::same_folder(&other.to_string_lossy(), &path.to_string_lossy(), location));
         if !duplicate { unique.push(path); }
     }
     unique
 }
 
-pub(in crate::root) fn repo_targets(paths: Vec<PathBuf>) -> Vec<hisyocode_core::checkpoint::RepoTarget> {
+pub(in crate::root) fn repo_targets(paths: Vec<PathBuf>) -> Vec<hisyocode_core::git::checkpoint::RepoTarget> {
     fn basename(path: &Path) -> String {
         // リモート側の区切り文字はこの PC と違うことがある。
         path.to_string_lossy().trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()
@@ -97,7 +97,7 @@ pub(in crate::root) fn repo_targets(paths: Vec<PathBuf>) -> Vec<hisyocode_core::
         let label = if short_labels.iter().filter(|other| *other == label).count() == 1 {
             label.clone()
         } else { repo.display().to_string() };
-        hisyocode_core::checkpoint::RepoTarget { repo, label }
+        hisyocode_core::git::checkpoint::RepoTarget { repo, label }
     }).collect()
 }
 
@@ -187,7 +187,7 @@ impl RootView {
     }
 
     pub(in crate::root) fn project_repo_config_path(&self) -> Option<PathBuf> {
-        hisyocode_core::project_files::filesystem_root(&self.primary_project().ok()?).ok()
+        hisyocode_core::project::project_files::filesystem_root(&self.primary_project().ok()?).ok()
     }
 
     pub(crate) fn checkpoint_folders(&self, key: Option<&super::super::ThreadKey>, cwd: &Path) -> CheckpointFolders {
@@ -195,13 +195,13 @@ impl RootView {
         let Some(workspace) = workspace.filter(|workspace| workspace.remote.is_none()) else {
             return CheckpointFolders::default();
         };
-        let additional = if workspace.additional_folders.iter().any(|path| hisyocode_core::workspaces::same_folder(path, &cwd.to_string_lossy(), &workspace.location)) {
+        let additional = if workspace.additional_folders.iter().any(|path| hisyocode_core::project::workspaces::same_folder(path, &cwd.to_string_lossy(), &workspace.location)) {
             workspace.folders().map(PathBuf::from).collect()
         } else {
             workspace.additional_folders.iter().map(PathBuf::from).collect()
         };
         let configured_at = Self::local_project(Path::new(&workspace.folder), workspace.location.clone()).ok()
-            .and_then(|project| hisyocode_core::project_files::filesystem_root(&project).ok());
+            .and_then(|project| hisyocode_core::project::project_files::filesystem_root(&project).ok());
         CheckpointFolders { configured_at, additional }
     }
 
@@ -210,7 +210,7 @@ impl RootView {
         if self.displaying_web_plugin() { return candidates; }
         let mut add = |target: ProjectTarget| {
             if !candidates.iter().any(|candidate| candidate.key() == target.key()
-                || candidate.location() == target.location() && hisyocode_core::workspaces::same_folder(
+                || candidate.location() == target.location() && hisyocode_core::project::workspaces::same_folder(
                     &candidate.cwd().to_string_lossy(), &target.cwd().to_string_lossy(), target.location(),
                 ))
             {

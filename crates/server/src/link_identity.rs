@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use hisyocode_core::links::Link;
+use hisyocode_core::text::links::Link;
 use ring::{digest, hmac, rand::{SecureRandom, SystemRandom}};
 use serde::{Deserialize, Serialize};
 

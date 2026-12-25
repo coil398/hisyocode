@@ -81,8 +81,8 @@ pub(super) fn start_cross_pc(
     let cwd = tree
         .as_ref()
         .map_or_else(|| project.cwd.clone(), |tree| tree.cwd.clone());
-    let declared = hisyocode_core::mode_filter::declared_for(req.provider.as_str());
-    let permission_mode = hisyocode_core::mode_filter::allowed(declared.as_deref())
+    let declared = hisyocode_core::providers::mode_filter::declared_for(req.provider.as_str());
+    let permission_mode = hisyocode_core::providers::mode_filter::allowed(declared.as_deref())
         .into_iter()
         .find(|mode| *mode == permission)
         .unwrap_or(PermissionMode::Supervised);
@@ -90,7 +90,7 @@ pub(super) fn start_cross_pc(
         project: None,
         side_session: false,
         account_profile: if remote.is_none() && req.provider.as_str() == "claude" {
-            hisyocode_core::account_profiles::last_claude(home, &project.location)
+            hisyocode_core::providers::account_profiles::last_claude(home, &project.location)
         } else {
             None
         },

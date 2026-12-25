@@ -55,7 +55,7 @@ fn mcp_tab_renders_cli_servers_with_the_shared_server_row(cx: &mut gpui::TestApp
         let mut root = RootView::with_sessions(vec![session]);
         root.list.select(0);
         root.show_panel_tab(PanelTab::Mcp);
-        root.set_cli_mcp_for_test(vec![hisyocode_core::provider_status::CliMcpServer {
+        root.set_cli_mcp_for_test(vec![hisyocode_core::providers::provider_status::CliMcpServer {
             name: "fixture-cli-server".into(),
             transport: Some("stdio".into()),
             target: Some("fixture-mcp --stdio".into()),
@@ -148,15 +148,15 @@ fn hooks_tab_paints_wsl_user_and_project_hooks_when_the_background_read_finishes
         codex.agent = AgentKind::Codex;
         codex.cwd = Some(host.path().to_owned());
         let mut root = RootView::with_sessions(vec![wsl_session("wsl-hooks"), codex]);
-        root.models.entries.push(hisyocode_core::model_catalog::ModelList {
+        root.models.entries.push(hisyocode_core::providers::model_catalog::ModelList {
             provider: "codex".into(),
             location: Location::Native,
-            models: vec![hisyocode_core::model_catalog::Model {
+            models: vec![hisyocode_core::providers::model_catalog::Model {
                 id: "test".into(),
                 name: "Test".into(),
                 ..Default::default()
             }],
-            state: hisyocode_core::model_catalog::ModelState::Ready,
+            state: hisyocode_core::providers::model_catalog::ModelState::Ready,
             failure: None,
             fetched_at_ms: None,
         });
@@ -298,7 +298,7 @@ fn browser_tab_keeps_servers_after_a_failed_read_and_redraws_only_on_changes(cx:
 
 #[gpui::test]
 fn panel_contents_survive_hiding_and_reconnecting_but_not_a_thread_switch(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::session_prompts::{ContextBreakdown, ContextBreakdownSource, ContextCategory};
+    use hisyocode_core::session::session_prompts::{ContextBreakdown, ContextBreakdownSource, ContextCategory};
     let home = tempfile::tempdir().unwrap();
     let mut agy_thread = session("agy", "Antigravity", TurnStatus::Completed);
     agy_thread.agent = AgentKind::Other("agy".into());

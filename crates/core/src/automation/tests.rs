@@ -468,8 +468,8 @@ fn command_context_is_stdin_and_folder_permission_is_checked_at_execution() {
 
 #[test]
 fn pr_watch_restart_deduplicates_each_failure_and_groups_unseen_checks() {
-    use crate::pr_open::{Check, CheckState, PrStatus};
-    use crate::pr_watch::PrWatch;
+    use crate::git::pr_open::{Check, CheckState, PrStatus};
+    use crate::git::pr_watch::PrWatch;
 
     let (home, store, mut rule) = fixture(vec![Step::Gate]);
     rule.trigger = Trigger::PrCheckFailed;
@@ -520,8 +520,8 @@ fn pr_watch_restart_deduplicates_each_failure_and_groups_unseen_checks() {
 #[test]
 fn pr_events_dispatch_to_matching_project_and_trigger() {
     use crate::{
-        pr_open::{Check, CheckState, PrStatus},
-        pr_watch::WatchEvent,
+        git::pr_open::{Check, CheckState, PrStatus},
+        git::pr_watch::WatchEvent,
     };
     let (home, store, mut rule) = fixture(vec![Step::Gate]);
     rule.trigger = Trigger::CiFailed;

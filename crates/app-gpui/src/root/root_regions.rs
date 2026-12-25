@@ -1,6 +1,6 @@
 use super::*;
 use gpui::{AnyElement, AnyView, Entity, WeakEntity};
-use hisyocode_core::{defaults::Defaults, project_meta, ui_prefs::UiLanguage, workspaces::Workspaces};
+use hisyocode_core::{providers::defaults::Defaults, project::project_meta, ui_prefs::UiLanguage, project::workspaces::Workspaces};
 
 // Compare the inputs to SidebarRequest and the phone sidebar by reference before
 // cloning either snapshot. Session and remote revisions come from their owners.
@@ -11,11 +11,11 @@ pub(super) struct SidebarInputs {
     live: Vec<ThreadInfo>,
     pending: Vec<(ThreadId, ApprovalRequest)>,
     mode: ListMode,
-    sort: hisyocode_core::sidebar_layout::ThreadSort,
+    sort: hisyocode_core::settings::sidebar_layout::ThreadSort,
     filter: SidebarFilter,
     workspaces: Workspaces,
     agent_projects: Arc<projects::Projects>,
-    fresh_projects: BTreeMap<ThreadKey, hisyocode_core::work_split::UuidString>,
+    fresh_projects: BTreeMap<ThreadKey, hisyocode_core::project::work_split::UuidString>,
     projects: project_meta::Store,
     project_order: Vec<String>,
     meta: threads::MetaStore,
@@ -47,7 +47,7 @@ impl SidebarInputs {
         root.fresh_launches.iter().filter_map(|(key, launch)| Some((key, launch.workspace?)))
     }
 
-    fn fresh_projects(root: &RootView) -> impl Iterator<Item = (&ThreadKey, &hisyocode_core::work_split::UuidString)> {
+    fn fresh_projects(root: &RootView) -> impl Iterator<Item = (&ThreadKey, &hisyocode_core::project::work_split::UuidString)> {
         root.fresh_launches.iter().filter_map(|(key, launch)| Some((key, launch.project.as_ref()?)))
     }
 

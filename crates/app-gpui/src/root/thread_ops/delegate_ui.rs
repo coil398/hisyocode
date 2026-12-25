@@ -8,8 +8,8 @@ use hisyocode_core::agent::{
     StartParams,
     delegate::{DelegateError, DelegateRequest, Delegated, RemoteDelegation, WorktreeChoice},
 };
-use hisyocode_core::{dlog, transfer};
-use hisyocode_server::agent_rpc::RemoteDirectory;
+use hisyocode_core::{dlog, remote::transfer};
+use hisyocode_server::rpc::agent_rpc::RemoteDirectory;
 
 use super::fanout_ui::Destination;
 use super::text_input::{InputField, input_field};

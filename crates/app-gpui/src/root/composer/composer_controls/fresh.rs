@@ -37,8 +37,8 @@ impl RootView {
     pub(in crate::root) fn open_link_draft(&mut self, draft: &deep_link::Draft, remote: Option<String>) -> Result<(), String> {
         let panel = remote.as_ref().and_then(|id| self.remotes.iter().find(|peer| peer.remote.id == *id));
         let provider = draft.provider.as_ref().map(|provider| {
-            let known = hisyocode_core::provider_status::providers().any(|(name, kind)| {
-                use hisyocode_core::provider_login::ProviderLogin;
+            let known = hisyocode_core::providers::provider_status::providers().any(|(name, kind)| {
+                use hisyocode_core::providers::provider_login::ProviderLogin;
                 match kind {
                     ProviderLogin::Agy => provider == "agy",
                     ProviderLogin::Sakana => provider == "sakana",
@@ -88,10 +88,10 @@ impl RootView {
                 } else if provider.as_str() == "claude" {
                     self.fresh_claude_account()
                 } else if self.new_thread.remote.is_none() {
-                    hisyocode_core::account_profiles::launch_choice_from(
+                    hisyocode_core::providers::account_profiles::launch_choice_from(
                         &self.frame_data().defaults.clone(),
                         &self.fill.prefs,
-                        &hisyocode_core::account_profiles::last_launches(&self.refresh_home()),
+                        &hisyocode_core::providers::account_profiles::last_launches(&self.refresh_home()),
                         provider.as_str(),
                         &location,
                     )
@@ -150,7 +150,7 @@ impl RootView {
             self.list.selected_session().and_then(|session| session.cwd.as_ref())
                 .map_or_else(|| self.live.cwd.clone(), |path| path.display().to_string())
         };
-        if hisyocode_core::worktrees::is_scratch_path_str(&cwd) {
+        if hisyocode_core::git::worktrees::is_scratch_path_str(&cwd) {
             cwd.clear();
         }
         let prefs = &self.fill.prefs;
@@ -166,7 +166,7 @@ impl RootView {
                 use_saved_model = saved.is_some();
                 if let Some(last) = prefs.last_folder.as_ref().filter(|last| {
                     last.remote.as_deref() == host
-                        && &last.location == place && !hisyocode_core::worktrees::is_scratch_path_str(&last.cwd)
+                        && &last.location == place && !hisyocode_core::git::worktrees::is_scratch_path_str(&last.cwd)
                 }) {
                     cwd.clone_from(&last.cwd);
                 }
@@ -205,7 +205,7 @@ impl RootView {
     }
 
     pub(super) fn fresh_claude_account(&self) -> Option<String> {
-        self.new_thread.remote.is_none().then(|| hisyocode_core::account_profiles::last_claude(
+        self.new_thread.remote.is_none().then(|| hisyocode_core::providers::account_profiles::last_claude(
             &self.refresh_home(), &self.composer_location(),
         )).flatten()
     }
@@ -235,9 +235,9 @@ impl RootView {
                 self.new_thread.account_profile = self.fresh_claude_account();
             } else if self.new_thread.remote.is_none() && self.composer_location() == Location::Native {
                 if let Some(provider) = provider {
-                    self.new_thread.account_profile = hisyocode_core::account_profiles::launch_choice_from(
+                    self.new_thread.account_profile = hisyocode_core::providers::account_profiles::launch_choice_from(
                         &defaults, &self.fill.prefs,
-                        &hisyocode_core::account_profiles::last_launches(&self.refresh_home()),
+                        &hisyocode_core::providers::account_profiles::last_launches(&self.refresh_home()),
                         provider.as_str(), &self.composer_location(),
                     );
                 }
@@ -245,7 +245,7 @@ impl RootView {
         }
     }
 
-    pub(in crate::root) fn open_project_thread(&mut self, id: hisyocode_core::work_split::UuidString) -> Result<(), String> {
+    pub(in crate::root) fn open_project_thread(&mut self, id: hisyocode_core::project::work_split::UuidString) -> Result<(), String> {
         let folder = self.agent_projects.get(&id).and_then(|project| project.local_folders().next()).cloned();
         self.open_new_thread()?;
         if let Some(folder) = folder {
@@ -260,7 +260,7 @@ impl RootView {
     }
 
     pub(in crate::root) fn select_fresh_project(
-        &mut self, project: Option<hisyocode_core::work_split::UuidString>, coordinator: bool,
+        &mut self, project: Option<hisyocode_core::project::work_split::UuidString>, coordinator: bool,
     ) {
         self.new_thread.project = project;
         self.new_thread.ordinary = !coordinator;
@@ -352,7 +352,7 @@ impl RootView {
 
     pub(super) fn remember_fresh_folder(&mut self) {
         if self.new_thread.cwd.trim().is_empty()
-            || hisyocode_core::worktrees::is_scratch_path_str(&self.new_thread.cwd)
+            || hisyocode_core::git::worktrees::is_scratch_path_str(&self.new_thread.cwd)
         {
             return;
         }
@@ -440,7 +440,7 @@ impl RootView {
 
     pub(in crate::root) fn composer_additional_folders(&self, provider: &ProviderId, cwd: &str) -> Vec<String> {
         self.current_workspace()
-            .filter(|_| hisyocode_core::workspaces::supports_additional_folders(&provider.0))
+            .filter(|_| hisyocode_core::project::workspaces::supports_additional_folders(&provider.0))
             .map(|workspace| workspace.folders()
                 .filter(|folder| !same_folder(folder, cwd, &workspace.location))
                 .map(str::to_owned)
@@ -452,7 +452,7 @@ impl RootView {
         let workspace = self.workspaces.get(self.new_thread.workspace?)?;
         let provider = self.composer_provider()?;
         if workspace.additional_folders.is_empty()
-            || hisyocode_core::workspaces::supports_additional_folders(provider.as_str())
+            || hisyocode_core::project::workspaces::supports_additional_folders(provider.as_str())
         {
             return None;
         }
@@ -495,7 +495,7 @@ impl RootView {
             } else {
                 self.new_thread.account_profile.clone().filter(|_| {
                     self.new_thread.provider.as_ref() == Some(&provider) && self.new_thread.remote.is_none()
-                        && hisyocode_core::account_profiles::supported(provider.as_str())
+                        && hisyocode_core::providers::account_profiles::supported(provider.as_str())
                 })
             },
             cwd: if cwd.is_empty() { PathBuf::new() } else { PathBuf::from(cwd) },

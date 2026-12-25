@@ -14,7 +14,7 @@ fn real_agy_log_replays_progress_and_preserves_reasoning_after_completion() {
     let turn = &session.turns[0];
     assert_eq!(turn.status, TurnStatus::Running);
     assert!(matches!(turn.items.first(), Some(TurnItem::Reasoning { .. })));
-    assert!(crate::tool_view::is_tool(&turn.items[1]));
+    assert!(crate::session::tool_view::is_tool(&turn.items[1]));
     let reasoning = turn.items.iter().filter_map(|item| match item {
         TurnItem::Reasoning { text } => Some(text.as_str()),
         _ => None,
@@ -35,8 +35,8 @@ fn real_agy_log_replays_progress_and_preserves_reasoning_after_completion() {
         _ => None,
     }).collect::<String>();
     assert_eq!(messages.concat(), expected_messages);
-    assert_eq!(crate::tool_view::activity_counts(turn), (73, 106));
-    assert_eq!(crate::tool_view::current_activity(turn, 0..turn.items.len()).unwrap().text, "oauth.rs を編集中");
+    assert_eq!(crate::session::tool_view::activity_counts(turn), (73, 106));
+    assert_eq!(crate::session::tool_view::current_activity(turn, 0..turn.items.len()).unwrap().text, "oauth.rs を編集中");
 
     let completed = replay(base.path(), id).unwrap();
     assert_eq!(completed.turns.len(), 1);
@@ -258,7 +258,7 @@ pub(super) fn ev(seq: u64, event: AgentEvent) -> ThreadEvent {
 
 #[test]
 fn codex_owned_images_follow_view_ids_across_windows_and_late_results() {
-    use crate::conversation_image::{ConversationImage, ImageSource};
+    use crate::session::conversation_image::{ConversationImage, ImageSource};
     use std::io::Write;
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();

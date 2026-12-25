@@ -328,7 +328,7 @@ fn side_session_first_slash_question_reads_the_working_diff_without_a_panel_cach
     assert_eq!(last_side_prompt(&mut root, "もう一度確認して"), "もう一度確認して");
 
     let project = root.terminal_project().unwrap();
-    let diff = hisyocode_core::project_git::refresh(&project, true, &[])
+    let diff = hisyocode_core::git::project_git::refresh(&project, true, &[])
         .unwrap().unwrap().diff.unwrap().unwrap();
     assert!(diff.files.iter().any(|file| file.untracked && file.hunks.is_empty()));
     root.project_git.project = Some(root.project_target().unwrap());
@@ -404,7 +404,7 @@ fn side_session_new_thread_hides_the_previous_thread_still_starting() {
 
 #[test]
 fn side_session_attaches_working_diff_once_and_passes_selected_diff() {
-    use hisyocode_core::project_git::{FileDiff, Hunk, Line};
+    use hisyocode_core::git::project_git::{FileDiff, Hunk, Line};
 
     let dir = tempfile::tempdir().unwrap();
     let mut root = fake_root();
@@ -495,8 +495,8 @@ fn side_choices_flow_into_start_params() {
     let provider = root.side_providers()[0].clone();
     root.choose_side_provider(provider.clone());
     root.new_side_session();
-    let permission = hisyocode_core::mode_filter::allowed(
-        hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
+    let permission = hisyocode_core::providers::mode_filter::allowed(
+        hisyocode_core::providers::mode_filter::declared_for(provider.as_str()).as_deref(),
     )[0].clone();
     root.fill.prefs.side.providers.insert(provider.as_str().into(), hisyocode_core::ui_prefs::SideProviderChoice {
         model: Some("side-model-choice".into()),
@@ -542,8 +542,8 @@ fn side_permission_changes_are_saved_for_the_started_thread() {
     root.side.draft = "start".into();
     root.send_side_session().unwrap();
     let key = root.side.key().expect("thread started");
-    let permission = hisyocode_core::mode_filter::allowed(
-        hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
+    let permission = hisyocode_core::providers::mode_filter::allowed(
+        hisyocode_core::providers::mode_filter::declared_for(provider.as_str()).as_deref(),
     )[0].clone();
     root.set_side_permission(permission.clone());
     assert_eq!(root.thread_turn_options(&key).permission_mode, Some(permission));

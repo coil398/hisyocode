@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use hisyocode_core::agent::{ProviderId, RateLimitSnapshot};
 #[cfg(test)]
 use hisyocode_core::agent::UsageState;
-use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+use hisyocode_core::desktop::announce::{TurnNotice, TurnNoticeKind};
 use hisyocode_core::session::{PlanStep, Session};
 use hisyocode_core::threads::ThreadKey;
 
@@ -25,7 +25,7 @@ pub struct FillState {
     pub detail_cards: Option<String>,
     pub pin_drag: Option<String>,
     pub prefs: hisyocode_core::ui_prefs::UiPrefs,
-    pub sidebar: hisyocode_core::sidebar_layout::SidebarLayout,
+    pub sidebar: hisyocode_core::settings::sidebar_layout::SidebarLayout,
     /// 詳細カードを作ったときのスレッド。選択が変わったら出さない。
     pub cards_for: Option<String>,
     pub announced_sel: Option<String>,
@@ -46,7 +46,7 @@ impl Default for FillState {
             detail_cards: None,
             pin_drag: None,
             prefs: hisyocode_core::ui_prefs::UiPrefs::default(),
-            sidebar: hisyocode_core::sidebar_layout::SidebarLayout::default(),
+            sidebar: hisyocode_core::settings::sidebar_layout::SidebarLayout::default(),
             cards_for: None,
             announced_sel: None,
             turn_announcements: BTreeMap::new(),
@@ -64,7 +64,7 @@ impl FillState {
     pub(crate) fn load_from(home: &Path) -> Self {
         let mut this = Self::default();
         this.prefs = hisyocode_core::ui_prefs::load(home);
-        this.sidebar = hisyocode_core::sidebar_layout::load(home);
+        this.sidebar = hisyocode_core::settings::sidebar_layout::load(home);
         this
     }
 
@@ -76,7 +76,7 @@ impl FillState {
     pub(crate) fn announce_error(&mut self, error: &str) {
         self.announce(hisyocode_core::i18n::format_error(
             self.prefs.language,
-            &hisyocode_core::announce::error(error),
+            &hisyocode_core::desktop::announce::error(error),
         ));
     }
 
@@ -227,7 +227,7 @@ impl RootView {
         let selection = (self.fill.announced_sel.as_ref() != selected.as_ref().map(|key| &key.0))
             .then(|| self.displayed_turn())
             .flatten()
-            .map(|(title, status)| format!("{}。{}", hisyocode_core::announce::thread_selected(title), status.text()));
+            .map(|(title, status)| format!("{}。{}", hisyocode_core::desktop::announce::thread_selected(title), status.text()));
         self.fill.announced_sel = selected.as_ref().map(|key| key.0.clone());
         let mut selected_message = None;
 
@@ -434,7 +434,7 @@ impl RootView {
     fn snooze_until_reset(&mut self) -> Result<(), String> {
         let now = self.sidebar.now_ms;
         let until = self.selected_limit_snapshots()
-            .filter_map(|snapshot| hisyocode_core::limit_actions::snooze_until_reset(&snapshot.windows, now).ok())
+            .filter_map(|snapshot| hisyocode_core::providers::limit_actions::snooze_until_reset(&snapshot.windows, now).ok())
             .min().ok_or("リセット時刻がありません")?;
         let key = self.selected_key().ok_or("未選択")?;
         self.sidebar.snooze_until(&self.list.sessions, &key, until)?;
@@ -481,17 +481,17 @@ impl RootView {
             self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
         }) {
             let mut repos = Vec::new();
-            for repo in hisyocode_core::project_repos::list(&cwd) {
+            for repo in hisyocode_core::project::project_repos::list(&cwd) {
                 if repo.excluded {
                     repos.push(format!("- {}（除外）", repo.path.display()));
                     continue;
                 }
-                let changes = hisyocode_core::checkpoint::working_changes(&repo.path);
+                let changes = hisyocode_core::git::checkpoint::working_changes(&repo.path);
                 if !changes.is_empty() {
                     repos.push(format!(
                         "- {}: {}",
                         repo.path.display(),
-                        hisyocode_core::turn_diff::format_working(&changes)
+                        hisyocode_core::git::turn_diff::format_working(&changes)
                     ));
                 }
             }
@@ -520,7 +520,7 @@ impl RootView {
         let name = if name.is_empty() { "default" } else { name };
         let mut preset = self.preset_from_choice(name);
         preset.instructions = instructions.unwrap_or_else(|| {
-            hisyocode_core::presets::list(&home())
+            hisyocode_core::settings::presets::list(&home())
                 .into_iter()
                 .find(|row| row.name == name)
                 .map(|row| row.instructions)
@@ -528,14 +528,14 @@ impl RootView {
         });
         self.manual_command("preferences.preset.save", move || {
             let name = preset.name.clone();
-            hisyocode_core::presets::upsert(&home(), preset)?;
+            hisyocode_core::settings::presets::upsert(&home(), preset)?;
             Ok(name)
         }, |root, name| { root.fill.note(format!("プリセットを保存しました: {name}")); Ok(()) })
     }
 
     fn apply_preset(&mut self) -> Result<(), String> {
         let name = query(self);
-        let preset = hisyocode_core::presets::list(&home())
+        let preset = hisyocode_core::settings::presets::list(&home())
             .into_iter()
             .find(|row| row.name == name.trim())
             .ok_or("プリセットがありません")?;
@@ -550,7 +550,7 @@ impl RootView {
         let raw = query(self);
         let mut parts = raw.split_whitespace();
         let provider = parts.next().ok_or("プロバイダーがありません")?;
-        let mut rule = hisyocode_core::limit_fallback::Rule { provider: provider.into(), ..Default::default() };
+        let mut rule = hisyocode_core::providers::limit_fallback::Rule { provider: provider.into(), ..Default::default() };
         for part in parts {
             let (key, value) = part.split_once('=').ok_or("key=value の形で入力してください")?;
             let values = value.split(',').map(str::trim).filter(|item| !item.is_empty());
@@ -560,17 +560,17 @@ impl RootView {
                 _ => return Err("項目がありません".into()),
             }
         }
-        if !rule.accounts.is_empty() && !hisyocode_core::account_profiles::supported(provider) {
+        if !rule.accounts.is_empty() && !hisyocode_core::providers::account_profiles::supported(provider) {
             return Err("このプロバイダーではアカウントを替えられません".into());
         }
         let cleared = rule.accounts.is_empty() && rule.models.is_empty();
-        hisyocode_core::limit_fallback::set(&home(), rule)?;
+        hisyocode_core::providers::limit_fallback::set(&home(), rule)?;
         self.fill.note(if cleared { format!("予備を解除しました: {provider}") } else { format!("予備を保存しました: {provider}") });
         Ok(())
     }
 
     fn list_limit_fallbacks(&mut self) -> Result<(), String> {
-        let rules = hisyocode_core::limit_fallback::list(&home());
+        let rules = hisyocode_core::providers::limit_fallback::list(&home());
         if rules.is_empty() {
             return Ok(());
         }
@@ -585,7 +585,7 @@ impl RootView {
     }
 
     fn list_presets(&mut self) -> Result<(), String> {
-        let list = hisyocode_core::presets::list(&home());
+        let list = hisyocode_core::settings::presets::list(&home());
         if list.is_empty() {
             return Ok(());
         }
@@ -598,7 +598,7 @@ impl RootView {
     }
 
     fn list_recent_folders(&mut self) -> Result<(), String> {
-        let folders = hisyocode_core::presets::recent_folders(&home());
+        let folders = hisyocode_core::settings::presets::recent_folders(&home());
         if folders.is_empty() {
             return Ok(());
         }
@@ -610,7 +610,7 @@ impl RootView {
     fn pick_folder(&mut self) -> Result<(), String> {
         let raw = query(self);
         let path = if raw.trim().is_empty() {
-            hisyocode_core::presets::recent_folders(&home())
+            hisyocode_core::settings::presets::recent_folders(&home())
                 .into_iter()
                 .next()
                 .ok_or("フォルダがありません")?
@@ -621,7 +621,7 @@ impl RootView {
             return Err("フォルダがありません".into());
         }
         self.open_folder_path(Path::new(&path))?;
-        hisyocode_core::presets::touch_folder(&home(), &path)?;
+        hisyocode_core::settings::presets::touch_folder(&home(), &path)?;
         self.fill.note(format!("フォルダを選びました: {path}"));
         Ok(())
     }
@@ -631,11 +631,11 @@ impl RootView {
     }
 
     fn show_defaults(&mut self) -> Result<(), String> {
-        let defaults = hisyocode_core::defaults::load(&home());
+        let defaults = hisyocode_core::providers::defaults::load(&home());
         self.report_defaults(defaults)
     }
 
-    fn report_defaults(&mut self, defaults: hisyocode_core::defaults::Defaults) -> Result<(), String> {
+    fn report_defaults(&mut self, defaults: hisyocode_core::providers::defaults::Defaults) -> Result<(), String> {
         self.fill.note(format!(
             "既定 · モデル {} / 思考量 {} / サービス区分 {} / 承認方法 {}",
             self.models.display_name_for_id(&defaults.model),
@@ -649,7 +649,7 @@ impl RootView {
     fn set_defaults(&mut self) -> Result<(), String> {
         let raw = query(self);
         self.manual_command("preferences.defaults.edit", move || hisyocode_core::settings_catalog::update(|| {
-            let mut defaults = hisyocode_core::defaults::load(&home());
+            let mut defaults = hisyocode_core::providers::defaults::load(&home());
             // `model=opus tier=flex effort=high permission=supervised`
             for part in raw.split_whitespace() {
                 if let Some((key, value)) = part.split_once('=') {
@@ -662,7 +662,7 @@ impl RootView {
                     }
                 }
             }
-            hisyocode_core::defaults::save(&home(), &defaults)?;
+            hisyocode_core::providers::defaults::save(&home(), &defaults)?;
             Ok(defaults)
         }), Self::report_defaults)
     }
@@ -769,8 +769,8 @@ impl RootView {
         let mut next: Option<u64> = None;
         for snapshot in self.selected_limit_snapshots() {
             missing = false;
-            if let Some(reset) = hisyocode_core::limit_actions::earliest_reset_ms(&snapshot.windows, 0) {
-                if hisyocode_core::limit_actions::resume_at_reset_ready(reset, now) {
+            if let Some(reset) = hisyocode_core::providers::limit_actions::earliest_reset_ms(&snapshot.windows, 0) {
+                if hisyocode_core::providers::limit_actions::resume_at_reset_ready(reset, now) {
                     ready = true;
                 } else {
                     next = Some(next.map_or(reset, |cur| cur.min(reset)));
@@ -788,7 +788,7 @@ impl RootView {
         }
         let session = self.list.selected_session().cloned().ok_or("未選択")?;
         self.resume_owned_session(&session)?;
-        self.fill.note(hisyocode_core::announce::resumed());
+        self.fill.note(hisyocode_core::desktop::announce::resumed());
         Ok(())
     }
 
@@ -832,7 +832,7 @@ impl RootView {
         }
         self.refresh_git_status();
         if let Some(git) = &self.git_status {
-            lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
+            lines.push(hisyocode_core::git::turn_diff::format_working(&git.changes));
         }
         if lines.is_empty() {
             return Err("差分がありません".into());
@@ -849,12 +849,12 @@ impl RootView {
     pub(crate) fn branch_compare_summary(&mut self) -> Result<String, String> {
         self.refresh_git_status_pub();
         let git = self.git_status.as_ref().ok_or("リポジトリがありません")?;
-        let mut lines = vec![hisyocode_core::turn_diff::format_ahead_behind(git.ahead_behind)];
-        lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
+        let mut lines = vec![hisyocode_core::git::turn_diff::format_ahead_behind(git.ahead_behind)];
+        lines.push(hisyocode_core::git::turn_diff::format_working(&git.changes));
         if let Some(cwd) = self.active_cwd().filter(|_| {
             self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
         }) {
-            let seen = hisyocode_core::file_seen::list(&home(), &cwd.display().to_string());
+            let seen = hisyocode_core::text::file_seen::list(&home(), &cwd.display().to_string());
             if !seen.is_empty() {
                 lines.push(format!("既読 {} 件", seen.len()));
                 for path in seen.iter().take(8) {
@@ -872,7 +872,7 @@ impl RootView {
         if rel.is_empty() {
             return Err("パスがありません".into());
         }
-        hisyocode_core::file_seen::mark(&home(), &cwd.display().to_string(), rel)?;
+        hisyocode_core::text::file_seen::mark(&home(), &cwd.display().to_string(), rel)?;
         self.fill.note(format!("既読にしました: {rel}"));
         Ok(())
     }
@@ -880,13 +880,13 @@ impl RootView {
     fn unmark_seen(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         let rel = query(self);
-        hisyocode_core::file_seen::unmark(&home(), &cwd.display().to_string(), rel.trim())?;
+        hisyocode_core::text::file_seen::unmark(&home(), &cwd.display().to_string(), rel.trim())?;
         self.fill.note(format!("既読を外しました: {}", rel.trim()));
         Ok(())
     }
 
     fn show_review_guide(&mut self) -> Result<(), String> {
-        let text = hisyocode_core::review_guide::text().to_string();
+        let text = hisyocode_core::git::review_guide::text().to_string();
         self.fill.review_guide = Some(text.clone());
         self.fill.note(text);
         Ok(())
@@ -896,16 +896,16 @@ impl RootView {
         let raw = query(self);
         let mut parts = raw.split_whitespace();
         let provider_name = parts.next().unwrap_or_default();
-        let kind = hisyocode_core::provider_login::from_name(provider_name)
+        let kind = hisyocode_core::providers::provider_login::from_name(provider_name)
             .or_else(|| {
                 self.list
                     .selected_session()
                     .and_then(|session| match session.agent {
                         hisyocode_core::session::AgentKind::Claude => {
-                            Some(hisyocode_core::provider_login::ProviderLogin::Claude)
+                            Some(hisyocode_core::providers::provider_login::ProviderLogin::Claude)
                         }
                         hisyocode_core::session::AgentKind::Codex => {
-                            Some(hisyocode_core::provider_login::ProviderLogin::Codex)
+                            Some(hisyocode_core::providers::provider_login::ProviderLogin::Codex)
                         }
                         _ => None,
                     })
@@ -916,24 +916,24 @@ impl RootView {
             _ => hisyocode_core::agent::location::Location::Native,
         };
         let provider_name = match kind {
-            hisyocode_core::provider_login::ProviderLogin::Claude => "claude",
-            hisyocode_core::provider_login::ProviderLogin::Codex => "codex",
-            hisyocode_core::provider_login::ProviderLogin::OpenCode => "opencode",
-            hisyocode_core::provider_login::ProviderLogin::Agy => "agy",
-            hisyocode_core::provider_login::ProviderLogin::Grok => "grok",
-            hisyocode_core::provider_login::ProviderLogin::Sakana => "sakana",
-            hisyocode_core::provider_login::ProviderLogin::Cursor => "cursor",
-            hisyocode_core::provider_login::ProviderLogin::Devin => "devin",
+            hisyocode_core::providers::provider_login::ProviderLogin::Claude => "claude",
+            hisyocode_core::providers::provider_login::ProviderLogin::Codex => "codex",
+            hisyocode_core::providers::provider_login::ProviderLogin::OpenCode => "opencode",
+            hisyocode_core::providers::provider_login::ProviderLogin::Agy => "agy",
+            hisyocode_core::providers::provider_login::ProviderLogin::Grok => "grok",
+            hisyocode_core::providers::provider_login::ProviderLogin::Sakana => "sakana",
+            hisyocode_core::providers::provider_login::ProviderLogin::Cursor => "cursor",
+            hisyocode_core::providers::provider_login::ProviderLogin::Devin => "devin",
         };
         self.start_provider_login(provider_name, location, true)
     }
 
     fn list_instances(&mut self) -> Result<(), String> {
-        let store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
+        let store = hisyocode_core::update::instances::InstanceStore::load(&home()).unwrap_or_default();
         self.report_instances(store)
     }
 
-    fn report_instances(&mut self, store: hisyocode_core::instances::InstanceStore) -> Result<(), String> {
+    fn report_instances(&mut self, store: hisyocode_core::update::instances::InstanceStore) -> Result<(), String> {
         if store.items.is_empty() {
             return Ok(());
         }
@@ -958,10 +958,10 @@ impl RootView {
         // `copilot`、または `id=mine command=my-agent args=serve,--stdio label=Mine`
         let raw = query(self);
         let raw = raw.trim();
-        let agent = if let Some(known) = hisyocode_core::acp_agents::from_catalog(raw) {
+        let agent = if let Some(known) = hisyocode_core::providers::acp_agents::from_catalog(raw) {
             known
         } else {
-            let mut agent = hisyocode_core::acp_agents::AcpAgent { id: String::new(), label: String::new(), command: String::new(), args: Vec::new() };
+            let mut agent = hisyocode_core::providers::acp_agents::AcpAgent { id: String::new(), label: String::new(), command: String::new(), args: Vec::new() };
             for part in raw.split_whitespace() {
                 let (key, value) = part.split_once('=').ok_or("key=value の形で入力してください")?;
                 match key {
@@ -975,20 +975,20 @@ impl RootView {
             agent
         };
         let label = if agent.label.is_empty() { agent.id.clone() } else { agent.label.clone() };
-        hisyocode_core::acp_agents::upsert(&home(), agent)?;
+        hisyocode_core::providers::acp_agents::upsert(&home(), agent)?;
         self.fill.note(format!("{label} を登録しました。アプリを再起動してください"));
         Ok(())
     }
 
     fn remove_acp_agent(&mut self) -> Result<(), String> {
         let id = query(self);
-        hisyocode_core::acp_agents::remove(&home(), id.trim())?;
+        hisyocode_core::providers::acp_agents::remove(&home(), id.trim())?;
         self.fill.note(format!("{} の登録を外しました", id.trim()));
         Ok(())
     }
 
     fn list_acp_agents(&mut self) -> Result<(), String> {
-        let agents = hisyocode_core::acp_agents::list(&home());
+        let agents = hisyocode_core::providers::acp_agents::list(&home());
         if agents.is_empty() {
             return Ok(());
         }
@@ -1031,7 +1031,7 @@ impl RootView {
         if label.is_empty() {
             label = id.clone();
         }
-        let instance = hisyocode_core::instances::ProviderInstance {
+        let instance = hisyocode_core::update::instances::ProviderInstance {
             id,
             provider,
             label,
@@ -1040,7 +1040,7 @@ impl RootView {
             extra_env,
         };
         self.manual_command("preferences.instance.save", move || {
-            let mut store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
+            let mut store = hisyocode_core::update::instances::InstanceStore::load(&home()).unwrap_or_default();
             store.upsert(instance).map_err(|e| e.to_string())?;
             store.save(&home()).map_err(|e| e.to_string())?;
             Ok(store)
@@ -1050,7 +1050,7 @@ impl RootView {
     fn remove_instance(&mut self) -> Result<(), String> {
         let id = query(self);
         self.manual_command("preferences.instance.remove", move || {
-            let mut store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
+            let mut store = hisyocode_core::update::instances::InstanceStore::load(&home()).unwrap_or_default();
             if !store.remove(id.trim()) {
                 return Err("インスタンスがありません".into());
             }
@@ -1088,7 +1088,7 @@ impl RootView {
         } else {
             PathBuf::from(raw.trim())
         };
-        let text = hisyocode_core::file_view::open_in_editor(&path, &self.fill.prefs.editor)?;
+        let text = hisyocode_core::text::file_view::open_in_editor(&path, &self.fill.prefs.editor)?;
         self.fill.note(text);
         Ok(())
     }
@@ -1100,7 +1100,7 @@ impl RootView {
         }
         self.manual_command("work.add", move || {
             let (title, body) = raw.split_once(' ').unwrap_or((raw.as_str(), ""));
-            Ok(hisyocode_core::work::add(title.trim(), body).id)
+            Ok(hisyocode_core::secretary::work::add(title.trim(), body).id)
         }, |root, id| { root.fill.note(format!("ジョブを作りました: {id}")); Ok(()) })
     }
 
@@ -1108,18 +1108,18 @@ impl RootView {
         let raw = query(self);
         self.manual_command("work.assign", move || {
             let (job_id, agent_id) = raw.split_once(' ').ok_or("形式は job agent")?;
-            hisyocode_core::work::assign(job_id.trim(), agent_id.trim()).map(|_| ())
+            hisyocode_core::secretary::work::assign(job_id.trim(), agent_id.trim()).map(|_| ())
         }, |root, ()| { root.fill.note("ジョブを割り当てました"); Ok(()) })
     }
 
     fn done_job(&mut self) -> Result<(), String> {
         let id = query(self);
-        self.manual_command("work.done", move || hisyocode_core::work::done(id.trim()).map(|_| ()),
+        self.manual_command("work.done", move || hisyocode_core::secretary::work::done(id.trim()).map(|_| ()),
             |root, ()| { root.fill.note("ジョブを完了にしました"); Ok(()) })
     }
 
     fn list_jobs(&mut self) -> Result<(), String> {
-        let jobs = hisyocode_core::work::list();
+        let jobs = hisyocode_core::secretary::work::list();
         if jobs.is_empty() {
             return Ok(());
         }
@@ -1132,13 +1132,13 @@ impl RootView {
     }
 
     pub(super) fn usage_by_model_text(&self) -> String {
-        let format = |summary: &hisyocode_core::usage_history::ModelSummary| hisyocode_core::usage_dash::format(summary, |model| {
+        let format = |summary: &hisyocode_core::usage::usage_history::ModelSummary| hisyocode_core::usage::usage_dash::format(summary, |model| {
             self.models.display_name_for_id(model).to_owned()
         });
         if let Some(summary) = self.saved_usage_summary() {
             format(summary)
         } else {
-            format(&hisyocode_core::usage_dash::by_model(&self.list.sessions))
+            format(&hisyocode_core::usage::usage_dash::by_model(&self.list.sessions))
         }
     }
 
@@ -1151,7 +1151,7 @@ impl RootView {
     }
 
     fn show_env_settings(&mut self) -> Result<(), String> {
-        let text = hisyocode_core::env_settings::format(&hisyocode_core::env_settings::load(&home()));
+        let text = hisyocode_core::settings::env_settings::format(&hisyocode_core::settings::env_settings::load(&home()));
         self.fill.env_settings = Some(text.clone());
         self.fill.note(text);
         Ok(())
@@ -1161,8 +1161,8 @@ impl RootView {
         let raw = query(self);
         self.manual_command("preferences.environment.save", move || {
             let (key, value) = raw.split_once(' ').ok_or("形式は key value")?;
-            hisyocode_core::env_settings::set(&home(), key.trim(), value)?;
-            Ok(hisyocode_core::env_settings::format(&hisyocode_core::env_settings::load(&home())))
+            hisyocode_core::settings::env_settings::set(&home(), key.trim(), value)?;
+            Ok(hisyocode_core::settings::env_settings::format(&hisyocode_core::settings::env_settings::load(&home())))
         }, |root, text| {
             root.fill.env_settings = Some(text.clone());
             root.fill.note(text);
@@ -1172,7 +1172,7 @@ impl RootView {
 
     fn resize_sidebar(&mut self, delta: i32) -> Result<(), String> {
         let width = (self.fill.sidebar.width as i32 + delta).max(0) as u32;
-        self.fill.sidebar.width = hisyocode_core::sidebar_layout::clamp_width(width);
+        self.fill.sidebar.width = hisyocode_core::settings::sidebar_layout::clamp_width(width);
         self.save_sidebar_width()?;
         self.fill.note(format!("サイドバー幅 {}", self.fill.sidebar.width));
         Ok(())
@@ -1218,7 +1218,7 @@ impl RootView {
 
     pub(crate) fn cycle_allowed_permission(&mut self) -> Result<(), String> {
         let allowed = self.composer_permissions();
-        let mode = hisyocode_core::mode_filter::cycle(self.current_permission(), &allowed);
+        let mode = hisyocode_core::providers::mode_filter::cycle(self.current_permission(), &allowed);
         self.set_composer_permission(mode);
         let provider = self.composer_provider();
         let provider = provider.as_ref().map(ProviderId::as_str);

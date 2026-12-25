@@ -10,7 +10,7 @@ impl RootView {
         let last_activity = session.turns.iter().rev().find_map(|turn| {
             let has_response = turn.usage.is_some() || turn.items.iter().any(|item| {
                 matches!(item, TurnItem::AssistantMessage { .. } | TurnItem::Reasoning { .. })
-                    || hisyocode_core::tool_view::is_tool(item)
+                    || hisyocode_core::session::tool_view::is_tool(item)
             });
             turn.completed_at.filter(|_| has_response)
         })?;

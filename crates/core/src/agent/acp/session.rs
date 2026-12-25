@@ -231,9 +231,9 @@ pub(super) fn acp_blocks(parts: &[PromptPart], images: bool) -> Result<Vec<Value
 pub(super) fn planning_blocks(blocks: &[Value]) -> Vec<Value> {
     let mut prompt = blocks.to_vec();
     if let Some(block) = prompt.iter_mut().find(|block| block["type"] == "text") {
-        block["text"] = json!(crate::plan_doc::wrap_planning_prompt(block["text"].as_str().unwrap_or_default()));
+        block["text"] = json!(crate::session::plan_doc::wrap_planning_prompt(block["text"].as_str().unwrap_or_default()));
     } else {
-        prompt.insert(0, json!({"type": "text", "text": crate::plan_doc::wrap_planning_prompt("")}));
+        prompt.insert(0, json!({"type": "text", "text": crate::session::plan_doc::wrap_planning_prompt("")}));
     }
     prompt
 }

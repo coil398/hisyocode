@@ -400,7 +400,7 @@ fn executable(p: &Path) -> bool {
 pub fn has_bin(bin: &str) -> bool {
     #[cfg(windows)]
     {
-        return crate::provider_login::program_path(bin).is_some();
+        return crate::providers::provider_login::program_path(bin).is_some();
     }
     #[cfg(not(windows))]
     {

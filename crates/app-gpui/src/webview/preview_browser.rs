@@ -1,6 +1,6 @@
 //! Foreground WebView driver for the browser request queue.
 
-use hisyocode_core::browser_automation as browser;
+use hisyocode_core::desktop::browser_automation as browser;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod native {

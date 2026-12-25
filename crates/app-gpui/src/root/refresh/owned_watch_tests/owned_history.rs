@@ -97,7 +97,7 @@ fn composer_send_to_first_bubble(cx: &mut gpui::TestAppContext) {
 #[test]
 fn owned_watcher_replays_parallel_batches_and_publishes_updates_and_deletions() {
     use hisyocode_core::agent::TurnOutcome;
-    use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+    use hisyocode_core::desktop::announce::{TurnNotice, TurnNoticeKind};
 
     let home = tempfile::tempdir().unwrap();
     let ids: Vec<_> = (0..8).map(|index| ThreadId(format!("h-parallel-{index}"))).collect();
@@ -243,7 +243,7 @@ fn readers_share_one_history_while_detail_is_reading() {
 #[test]
 fn watcher_reports_each_notice_once_when_detail_reads_first() {
     use hisyocode_core::agent::TurnOutcome;
-    use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+    use hisyocode_core::desktop::announce::{TurnNotice, TurnNoticeKind};
     let thread = SharedThread::new("h-watcher-detail-notices");
     assert!(thread.watch(None).is_empty());
     let notice = |seq, kind| (
@@ -290,7 +290,7 @@ fn deselected_history_drops_its_window_when_the_reader_finishes() {
 #[test]
 fn announce_watcher_retains_turn_events_when_snapshots_are_coalesced() {
     use hisyocode_core::agent::TurnOutcome;
-    use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+    use hisyocode_core::desktop::announce::{TurnNotice, TurnNoticeKind};
     let home = tempfile::tempdir().unwrap();
     let id = ThreadId("h-announcement".into());
     let append = |seq, event| event_replay::append(home.path(), &ThreadEvent {
@@ -363,7 +363,7 @@ fn scrolling_owned_history_loads_old_turns_and_evicts_them_on_return(cx: &mut gp
     let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
     let activity = list.unread_activity[0].1.unwrap();
     assert_eq!(activity.marker(), (120, 120));
-    assert_eq!(activity.kind, hisyocode_core::notify::Kind::Completed);
+    assert_eq!(activity.kind, hisyocode_core::desktop::notify::Kind::Completed);
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(list.sessions);
         root.list.select(0);
@@ -858,7 +858,7 @@ fn new_turns_do_not_evict_the_turns_on_screen(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn stored_images_reserve_their_height_before_decoding(cx: &mut gpui::TestAppContext) {
     use base64::Engine as _;
-    use hisyocode_core::conversation_image::{ConversationImage, ImageSource};
+    use hisyocode_core::session::conversation_image::{ConversationImage, ImageSource};
 
     let mut log = GrowingThread::new("h-image-height");
     let encoded = |width, height| {

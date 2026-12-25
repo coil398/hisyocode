@@ -46,7 +46,7 @@ fn message_action_opens_matching_new_thread_with_quote(cx: &mut gpui::TestAppCon
         let key = ThreadKey::of(&root.list.sessions[0]);
         root.sidebar.store.threads.entry(key.clone()).or_default().permission_mode =
             Some(hisyocode_core::session::PermissionMode::AutoEdits);
-        root.workspaces.workspaces.push(hisyocode_core::workspaces::Workspace {
+        root.workspaces.workspaces.push(hisyocode_core::project::workspaces::Workspace {
             id: 1,
             name: "元のワークスペース".into(),
             folder: "/tmp".into(),
@@ -81,7 +81,7 @@ fn message_action_opens_matching_new_thread_with_quote(cx: &mut gpui::TestAppCon
 
 #[gpui::test]
 fn middle_thumbnail_opens_the_displayed_file_even_after_overwrite(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::conversation_image::ConversationImage;
+    use hisyocode_core::session::conversation_image::ConversationImage;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chart.png");
@@ -124,7 +124,7 @@ fn middle_thumbnail_opens_the_displayed_file_even_after_overwrite(cx: &mut gpui:
 
 #[gpui::test]
 fn conversation_image_lightbox_opens_steps_and_dismisses(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::conversation_image::ConversationImage;
+    use hisyocode_core::session::conversation_image::ConversationImage;
 
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut row = session("images", "画像", TurnStatus::Completed);
@@ -173,7 +173,7 @@ fn conversation_image_lightbox_opens_steps_and_dismisses(cx: &mut gpui::TestAppC
 
 #[gpui::test]
 fn transcript_latest_blocks_overlapping_image_click_but_allows_scroll(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::conversation_image::ConversationImage;
+    use hisyocode_core::session::conversation_image::ConversationImage;
 
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut row = session("latest-image", "画像付き会話", TurnStatus::Completed);
@@ -425,7 +425,7 @@ fn user_message_shows_attached_image_thumbnail_and_opens_preview_on_click(
     draw(cx);
     view.read_with(cx, |root, _| {
         let file = root.file_view().expect("image preview opened");
-        assert_eq!(file.kind, hisyocode_core::file_view::Kind::Image);
+        assert_eq!(file.kind, hisyocode_core::text::file_view::Kind::Image);
         assert_eq!(file.path, png_path);
     });
     let _ = std::fs::remove_file(&png_path);
@@ -547,7 +547,7 @@ fn markdown_file_link_opens_its_target_line(cx: &mut gpui::TestAppContext) {
     let dir = std::env::temp_dir();
     let path = dir.join("markdown-link-target.rs");
     std::fs::write(&path, (1..=180).map(|i| format!("// line {i}\n")).collect::<String>()).unwrap();
-    let expected_path = hisyocode_core::checkpoint::strip_verbatim(path.canonicalize().unwrap());
+    let expected_path = hisyocode_core::git::checkpoint::strip_verbatim(path.canonicalize().unwrap());
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut session = session("file-link", "リンク", TurnStatus::Completed);
         session.cwd = Some(dir);

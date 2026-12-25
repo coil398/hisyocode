@@ -2,7 +2,7 @@
 
 use crate::{
     agent::{AgentEvent, ProviderId, ThreadEvent, TurnOutcome, bound},
-    project_actions, schedule,
+    project::project_actions, 
     session::{ApprovalKind, PermissionMode, TurnItem},
     terminal::ProjectDirectory,
     threads::ThreadKey,
@@ -17,6 +17,10 @@ use std::{
     time::Duration,
 };
 use subtle::ConstantTimeEq;
+
+pub mod background_keys;
+pub mod finish_judge;
+pub mod schedule;
 
 const WAIT: Duration = Duration::from_millis(100);
 const MAX_ACTIVE: usize = 256;
@@ -383,7 +387,7 @@ impl Store {
     pub fn worker_lease(&self, now: u64, connected: impl Fn(&Conversation) -> bool) -> Result<Option<Lease>, String> {
         let home = self.0.parent().and_then(Path::parent).expect("automation store home");
         let lease = self.0.with_file_name("automation-worker.lease");
-        let file = match crate::schedule::try_store_lease(&lease)? {
+        let file = match crate::automation::schedule::try_store_lease(&lease)? {
             Some(file) => file,
             None => return Ok(None),
         };
@@ -544,12 +548,12 @@ impl Store {
         event: Event,
         delivery: &PrDelivery,
     ) -> Result<usize, String> {
-        let target = crate::diff_comments::project_key(cwd);
+        let target = crate::git::diff_comments::project_key(cwd);
         let matches = |rule: &Rule| {
             rule.enabled
                 && rule.trigger == event.trigger
                 && project_actions::config_root(&rule.project_directory())
-                    .is_ok_and(|root| crate::diff_comments::project_key(&root) == target)
+                    .is_ok_and(|root| crate::git::diff_comments::project_key(&root) == target)
         };
         if !self.rules()?.iter().any(&matches) {
             return Ok(0);
@@ -930,11 +934,11 @@ pub enum PrDelivery {
 }
 
 pub fn pr_events(
-    status: &crate::pr_open::PrStatus,
-    change: &crate::pr_watch::WatchEvent,
+    status: &crate::git::pr_open::PrStatus,
+    change: &crate::git::pr_watch::WatchEvent,
     at_ms: u64,
 ) -> Vec<(Event, PrDelivery)> {
-    use crate::pr_watch::WatchEvent;
+    use crate::git::pr_watch::WatchEvent;
     let event = |trigger, context| Event {
         trigger,
         at_ms,
@@ -949,7 +953,7 @@ pub fn pr_events(
                     .filter(|check| trigger == Trigger::PrCheckFailed || check.run_id.is_some())
                     .map(|check| {
                         let job_url = check.url.as_deref()
-                            .filter(|url| crate::github::actions_job_id(url).is_some());
+                            .filter(|url| crate::git::github::actions_job_id(url).is_some());
                         let key = if let Some(url) = job_url {
                             serde_json::json!(["url", url])
                         } else {

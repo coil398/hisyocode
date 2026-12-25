@@ -17,8 +17,8 @@ use crate::backend::Backend;
 use crate::http::{self, HttpRequest};
 use crate::link_identity::{UsedNonces, AUTH_SCHEME};
 use crate::pairing::{Issuer, OsIssuer, Pairing, PairingCode, RedeemError, Ticket, TokenScope};
-use crate::phone_auth::DeviceKind;
-use crate::phone_rpc::Phone;
+use crate::phone::phone_auth::DeviceKind;
+use crate::phone::phone_rpc::Phone;
 use crate::{Loopback, RpcRequest, RpcResponse};
 
 mod pair_fails;
@@ -58,18 +58,18 @@ struct Shared<I, B> {
     pair: Mutex<PairState<I>>,
     guest_fails: Mutex<PairFails>,
     link_nonces: UsedNonces,
-    desktop_link: Option<hisyocode_core::links::Link>,
+    desktop_link: Option<hisyocode_core::text::links::Link>,
     desktop_work: Arc<Mutex<DesktopWork>>,
     automation_rate: Mutex<crate::automation_http::IngressRate>,
     rpc: mpsc::SyncSender<Job<B>>,
     phone_list: Arc<(Mutex<PhoneList>, Condvar)>,
-    phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
+    phone_sidebar: Option<crate::phone::phone_sidebar::PhoneSidebar>,
     phone_home: Option<PathBuf>,
-    phone_images: crate::phone_images::PhoneImages,
+    phone_images: crate::phone::phone_images::PhoneImages,
     supervisor: Option<hisyocode_core::agent::Supervisor>,
     remotes: Option<crate::mcp::RemoteCall>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
-    mcp_auth: crate::mcp_auth::Authorization,
+    mcp_auth: crate::mcp::mcp_auth::Authorization,
     phone_invite: PhoneInviteSlot,
     phone_moves: Mutex<Vec<PhoneMove>>,
 }
@@ -249,7 +249,7 @@ where
         backend: B,
         clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     ) -> Result<Self, &'static str> {
-        Self::bind_with_mcp(addr, issuer, backend, clock, crate::mcp_auth::Authorization::memory())
+        Self::bind_with_mcp(addr, issuer, backend, clock, crate::mcp::mcp_auth::Authorization::memory())
     }
 
     pub fn bind_with_mcp(
@@ -257,7 +257,7 @@ where
         issuer: I,
         backend: B,
         clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
-        mcp_auth: crate::mcp_auth::Authorization,
+        mcp_auth: crate::mcp::mcp_auth::Authorization,
     ) -> Result<Self, &'static str> {
         Self::bind_with_links(addr, issuer, backend, clock, mcp_auth, None)
     }
@@ -265,8 +265,8 @@ where
     pub fn bind_with_links(
         addr: SocketAddr, issuer: I, backend: B,
         clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
-        mcp_auth: crate::mcp_auth::Authorization,
-        desktop_link: Option<hisyocode_core::links::Link>,
+        mcp_auth: crate::mcp::mcp_auth::Authorization,
+        desktop_link: Option<hisyocode_core::text::links::Link>,
     ) -> Result<Self, &'static str> {
         if !address_allowed(addr) || (desktop_link.is_some() && !addr.ip().is_loopback()) {
             return Err(REFUSED_ADDRESS);
@@ -301,7 +301,7 @@ where
             phone_list: Arc::default(),
             phone_sidebar: backend.phone_sidebar(),
             phone_home: backend.phone_home(),
-            phone_images: crate::phone_images::PhoneImages::default(),
+            phone_images: crate::phone::phone_images::PhoneImages::default(),
             supervisor: backend.supervisor().map(|supervisor| supervisor.handle()),
             remotes: backend.mcp_remotes(),
             clock,
@@ -366,7 +366,7 @@ where
         lock(&self.shared.pair).pairing.redeem(code, (self.shared.clock)())
     }
 
-    pub(crate) fn phone_tick(&self) -> (Vec<crate::phone_push::Notice>, crate::phone_push::ActivityStates) {
+    pub(crate) fn phone_tick(&self) -> (Vec<crate::phone::phone_push::Notice>, crate::phone::phone_push::ActivityStates) {
         let Ok(_request) = self.shared.desktop_request(&self.stop) else {
             return Default::default();
         };
@@ -511,22 +511,22 @@ where
     let Ok(request_guard) = shared.desktop_request(stop) else { return };
     if crate::automation_http::handles(&request.path) {
         crate::automation_http::serve(&mut stream, &request, shared.phone_home.as_deref(),
-            &shared.automation_rate, crate::guest_web::rate_limit_peer(peer, &request), (shared.clock)());
+            &shared.automation_rate, crate::phone::guest_web::rate_limit_peer(peer, &request), (shared.clock)());
         return;
     }
-    if crate::guest_web::handles(&request.path) {
-        crate::guest_web::serve(&mut stream, &request, shared.phone_home.as_deref(),
-            crate::guest_web::rate_limit_peer(peer, &request), &shared.guest_fails, || (shared.clock)(), |link| {
-                shared.call(move |loopback, _| crate::guest_web::thread(&loopback.backend, &link))
+    if crate::phone::guest_web::handles(&request.path) {
+        crate::phone::guest_web::serve(&mut stream, &request, shared.phone_home.as_deref(),
+            crate::phone::guest_web::rate_limit_peer(peer, &request), &shared.guest_fails, || (shared.clock)(), |link| {
+                shared.call(move |loopback, _| crate::phone::guest_web::thread(&loopback.backend, &link))
                     .ok_or_else(|| BACKEND_UNAVAILABLE.to_owned())?
             });
         return;
     }
     let protected = request.is_websocket_upgrade() || request.path == PAIR_PATH
         || request.path == "/rpc" || request.path.starts_with("/phone")
-        || crate::mcp_http::handles(&request.path);
+        || crate::mcp::mcp_http::handles(&request.path);
     if protected {
-        use hisyocode_core::guest_links::is_guest_credential;
+        use hisyocode_core::remote::guest_links::is_guest_credential;
         let guest_cookie = request.header("cookie").is_some_and(|cookies| {
             cookies.split(';').filter_map(|cookie| cookie.trim().split_once('='))
                 .any(|(_, token)| is_guest_credential(token))
@@ -537,12 +537,12 @@ where
             .map(|(_, token)| token);
         let guest_bearer = bearer.is_some_and(is_guest_credential);
         if guest_cookie || guest_bearer {
-            crate::guest_web::unauthorized(&mut stream);
+            crate::phone::guest_web::unauthorized(&mut stream);
             return;
         }
     }
-    if crate::mcp_http::handles(&request.path) {
-        crate::mcp_http::serve(&mut stream, &request, peer, &shared.mcp_auth,
+    if crate::mcp::mcp_http::handles(&request.path) {
+        crate::mcp::mcp_http::serve(&mut stream, &request, peer, &shared.mcp_auth,
             shared.supervisor.as_ref(), shared.remotes.as_ref(), shared.phone_sidebar.as_ref(), || (shared.clock)(), || !stop.load(Ordering::Relaxed));
         return;
     }
@@ -573,8 +573,8 @@ where
                 }
                 let header = |name: &str| upgrade.headers().get(name).and_then(|value| value.to_str().ok());
                 let token = bearer(upgrade).map(|token| (token, DeviceKind::App)).or_else(|| {
-                    crate::phone_web::secure_origin(header("origin"), header("host"), header("sec-fetch-site"))?;
-                    Some((crate::phone_web::token(header("cookie")?)?, DeviceKind::Web))
+                    crate::phone::phone_web::secure_origin(header("origin"), header("host"), header("sec-fetch-site"))?;
+                    Some((crate::phone::phone_web::token(header("cookie")?)?, DeviceKind::Web))
                 }).ok_or_else(|| reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED))?;
                 if phone_device(shared_for_auth.phone_home.as_deref(), token.0, token.1).is_none() {
                     return Err(reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED));
@@ -688,13 +688,13 @@ fn linked_id<I, B>(shared: &Shared<I, B>, request: &HttpRequest) -> Option<Strin
         return None;
     }
     let token = request.header("authorization")?.strip_prefix("Bearer ")?;
-    hisyocode_core::links::verify(token).ok().flatten()
+    hisyocode_core::text::links::verify(token).ok().flatten()
 }
 
-fn links_for_listener<I, B>(shared: &Shared<I, B>) -> Option<Vec<hisyocode_core::links::Link>> {
+fn links_for_listener<I, B>(shared: &Shared<I, B>) -> Option<Vec<hisyocode_core::text::links::Link>> {
     match shared.desktop_link.as_ref() {
         Some(link) => Some(vec![link.clone()]),
-        None => hisyocode_core::links::list().ok(),
+        None => hisyocode_core::text::links::list().ok(),
     }
 }
 
@@ -772,7 +772,7 @@ fn write_method(method: &str) -> bool {
             | "app.update"
             | crate::DESKTOP_SHUTDOWN_WHEN_IDLE
             | crate::SUPERVISOR_CALL
-    ) || crate::phone_rpc::PHONE_WRITES.contains(&method)
+    ) || crate::phone::phone_rpc::PHONE_WRITES.contains(&method)
 }
 
 fn on_request<I, B: Backend + 'static>(
@@ -805,7 +805,7 @@ fn update_linked_app<I, B>(shared: &Shared<I, B>, id: String) -> RpcResponse {
 }
 
 fn delegate_rpc(supervisor: Option<&hisyocode_core::agent::Supervisor>, request: RpcRequest) -> RpcResponse {
-    crate::agent_rpc::dispatch(supervisor, request.id, &request.method, request.body)
+    crate::rpc::agent_rpc::dispatch(supervisor, request.id, &request.method, request.body)
 }
 
 fn call_loopback<I, B: Backend + 'static>(shared: &Shared<I, B>, request: RpcRequest) -> RpcResponse {

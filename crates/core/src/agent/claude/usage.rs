@@ -135,7 +135,7 @@ pub(in crate::agent) fn probe_rate_limits(
     account: Option<&str>,
 ) -> Result<Option<RateLimitSnapshot>, &'static str> {
     let home = crate::sys::home_dir();
-    let profile = crate::account_profiles::selected(&home, location, "claude", account)
+    let profile = crate::providers::account_profiles::selected(&home, location, "claude", account)
         .map_err(|_| "rate_launch_failed")?;
     let args: Vec<String> = [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",

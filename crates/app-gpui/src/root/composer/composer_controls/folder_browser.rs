@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{FutureExt, ScrollHandle, Task};
 use hisyocode_core::agent::location::{location_cwd, windows_view, wsl_home, HostOs};
 use hisyocode_core::{dlog, sys};
-use hisyocode_server::agent_rpc::FolderRow;
+use hisyocode_server::rpc::agent_rpc::FolderRow;
 
 use crate::remote;
 

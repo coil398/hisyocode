@@ -7,8 +7,8 @@ use hisyocode_core::{
     agent::{location::Location, AgentEvent, ThreadEvent, ThreadId},
     event_replay::{self, ThreadMeta},
     scan,
-    session_hooks::{self, Filesystems, Provider},
-    session_prompts::{self, Query},
+    session::session_hooks::{self, Filesystems, Provider},
+    session::session_prompts::{self, Query},
 };
 
 #[test]

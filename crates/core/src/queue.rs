@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::threads::ThreadKey;
 
+pub mod drafts;
+pub mod pending;
+pub mod resume_work;
+
 const CORRUPT: &str = "corrupt queue file";
 const IO: &str = "queue file";
 const MAX_CHARS: usize = 20_000;

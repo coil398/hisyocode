@@ -576,11 +576,11 @@ fn pr_and_project_hits_and_deleted_are_skipped() {
     store.link(
         ThreadKey::of(&sessions[0]),
         PrLink {
-            kind: crate::prlink::LinkKind::Pr,
+            kind: crate::git::prlink::LinkKind::Pr,
             number: 12,
             url: "https://github.com/example-repo/pull/12".into(),
             title: Some("fix typo".into()),
-            state: crate::prlink::PrState::Open,
+            state: crate::git::prlink::PrState::Open,
         },
         1,
     );

@@ -1,7 +1,7 @@
 //! ライブ利用量の表示と計算。
 
 use crate::agent::RateWindow;
-use crate::model_prefs::ModelPrefs;
+use crate::providers::model_prefs::ModelPrefs;
 use crate::session::{ReportedUsage, TokenUsage};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+pub mod usage_dash;
+pub mod usage_history;
 
 /// LiteLLM の公開料金表から、料金計算に必要な値だけを保持する。
 #[derive(Default, Debug, PartialEq)]
@@ -387,7 +390,7 @@ pub(crate) struct ClaudeCompactSettings {
 impl ClaudeCompactSettings {
     pub(crate) fn load(cwd: Option<&Path>) -> Self {
         let home = crate::sys::home_dir();
-        let paths = crate::provider_paths::ProviderPaths::native(&home);
+        let paths = crate::providers::provider_paths::ProviderPaths::native(&home);
         let config_dir = paths.claude();
         let mut paths = Vec::new();
         if let Some(cwd) = cwd {
@@ -622,7 +625,7 @@ pub fn window_label(window: &RateWindow) -> &str {
 
 /// 「週間 6.0% 使用（リセット あと 5 日）」。
 pub fn window_summary(window: &RateWindow, now_ms: u64) -> String {
-    let display = crate::usage_history::limit_display(window, now_ms);
+    let display = crate::usage::usage_history::limit_display(window, now_ms);
     let mut text = format!("{} {} 使用", window_label(window), display.percent);
     if let Some(reset) = display.reset {
         text.push_str(&format!("（リセット {reset}）"));

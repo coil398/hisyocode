@@ -29,7 +29,7 @@ fn a_launched_thread_is_not_a_controlled_child() {
 
 #[gpui::test]
 fn delegate_restarted_local_child_resolves_native_key(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::{agent::{delegate::{RemoteDelegation, save_remote_delegation}, ProviderId}, links::Remote};
+    use hisyocode_core::{agent::{delegate::{RemoteDelegation, save_remote_delegation}, ProviderId}, text::links::Remote};
 
     let home = tempfile::tempdir().unwrap();
     let thread = ThreadId("h-0000000000000045".into());
@@ -148,17 +148,17 @@ fn fixture_with_live(
 #[test]
 fn archive_closed_pr_waits_for_a_delegated_child_on_another_pc() {
     use hisyocode_core::agent::{ProviderId, delegate::RemoteDelegation};
-    use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
+    use hisyocode_core::git::prlink::{LinkKind, PrLink, PrState};
     let row = session("parent", "親", TurnStatus::Completed);
     let key = ThreadKey::of(&row);
     let mut root = RootView::with_sessions(vec![row]);
     let (peer, ids, _) = fixture(FakeScript::new("remote-native"), &[None]);
-    root.set_remotes(vec![hisyocode_core::links::Remote {
+    root.set_remotes(vec![hisyocode_core::text::links::Remote {
         id: "peer".into(), name: "Peer".into(), origin: "http://127.0.0.1:1".into(), token: "test".into(),
         routes: Vec::new(),
     }]);
     root.remotes[0].state = crate::remote::RemoteState::Unreachable {
-        backoff: hisyocode_core::reconnect::Backoff::default(), next_try_ms: 0,
+        backoff: hisyocode_core::remote::reconnect::Backoff::default(), next_try_ms: 0,
     };
     root.remotes[0].panel.threads = peer.live.threads.clone();
     root.fill.prefs.closed_pr_action = hisyocode_core::ui_prefs::ClosedPrAction::Settle;
@@ -191,7 +191,7 @@ fn child_controls_follow_cross_pc_links_and_remote_grandchildren() {
     use hisyocode_core::agent::{ProviderId, delegate::RemoteDelegation};
     let (mut root, ids, _) = fixture(FakeScript::new("local-native"), &[None, None]);
     let (remote_fixture, remote_ids, _) = fixture(FakeScript::new("remote-native"), &[None, Some(0), None]);
-    root.set_remotes(vec![hisyocode_core::links::Remote {
+    root.set_remotes(vec![hisyocode_core::text::links::Remote {
         id: "peer".into(), name: "Peer".into(), origin: "http://127.0.0.1:1".into(), token: "test".into(),
         routes: Vec::new(),
     }]);
@@ -570,7 +570,7 @@ fn remote_card_and_followup_send_to_child_without_switching(cx: &mut gpui::TestA
     let (local, ids, _) = fixture(FakeScript::new("remote-fixture-native"), &[None, Some(0), Some(1)]);
     let mut root = RootView::with_sessions(Vec::new());
     root.term_base = Some(home.path().into());
-    root.set_remotes(vec![hisyocode_core::links::Remote {
+    root.set_remotes(vec![hisyocode_core::text::links::Remote {
         id: "peer".into(),
         name: "Peer".into(),
         origin,
@@ -663,7 +663,7 @@ fn remote_card_and_followup_send_to_child_without_switching(cx: &mut gpui::TestA
                             };
                             (
                                 id.0.clone(),
-                                hisyocode_server::agent_rpc::AgentEventsResult::Window(
+                                hisyocode_server::rpc::agent_rpc::AgentEventsResult::Window(
                                     hisyocode_core::agent::EventWindow {
                                         events,
                                         truncated: false,
@@ -1475,7 +1475,7 @@ fn approval_and_reply_failures_are_shown_on_the_parent() {
 
 #[test]
 fn local_graph_combines_turn_links_and_provider_segments_and_excludes_transfers() {
-    use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
     let mut parent = session("parent", "親", TurnStatus::Completed);
     let mut segment = session("segment", "切り替え先", TurnStatus::Completed);
     let mut child = session("child", "子", TurnStatus::Completed);

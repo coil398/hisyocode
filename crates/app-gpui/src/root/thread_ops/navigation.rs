@@ -316,7 +316,7 @@ impl RootView {
 
     pub(in crate::root) fn report_deep_link_error(&mut self, error: Option<String>) {
         if let Some(error) = error.as_ref() {
-            self.fill.announce(hisyocode_core::announce::error(error));
+            self.fill.announce(hisyocode_core::desktop::announce::error(error));
         }
         self.last_error = error;
     }
@@ -324,7 +324,7 @@ impl RootView {
     pub(in crate::root) fn copy_thread_ref(&mut self) -> Result<(), String> {
         let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
         let key = ThreadKey::of(session);
-        let mention = hisyocode_core::thread_ref::format_mention(&key.0);
+        let mention = hisyocode_core::session::thread_ref::format_mention(&key.0);
         self.last_copied = Some(key.0.clone());
         self.fill.clipboard = Some(mention);
         self.fill.note("スレッド参照をコピーしました");

@@ -1,6 +1,6 @@
 use crate::session::{AgentKind, Session, TurnItem, TurnStatus};
 use crate::threads::{self, MetaStore, ThreadKey};
-use crate::prlink::PrLink;
+use crate::git::prlink::PrLink;
 
 const RANK_TITLE: u32 = 400;
 const RANK_PR: u32 = 350;

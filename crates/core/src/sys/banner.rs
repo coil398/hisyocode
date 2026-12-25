@@ -20,7 +20,7 @@ const CLICK_RESULT: &str = "default";
 
 #[cfg(target_os = "macos")]
 fn sound_for(kind: &str) -> Option<String> {
-    let chosen = crate::notify::sound();
+    let chosen = crate::desktop::notify::sound();
     match chosen.as_str() {
         "none" => None,
         "" => Some(
@@ -57,7 +57,7 @@ pub fn banner(kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn banner_args(subtitle: &str, body: &str, with_action: bool) -> Vec<String> {
     let mut args = Vec::new();
-    match crate::notify::sound().as_str() {
+    match crate::desktop::notify::sound().as_str() {
         "" => {}
         "none" => args.extend(["-h".to_owned(), "boolean:suppress-sound:true".to_owned()]),
         name => args.extend(["-h".to_owned(), format!("string:sound-name:{name}")]),
@@ -129,8 +129,8 @@ pub(crate) fn banner_with_activation(
     activate: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    if crate::mac_notify::available() {
-        return crate::mac_notify::post(subtitle, body, sound_for(kind), Some(Box::new(activate)));
+    if crate::desktop::mac_notify::available() {
+        return crate::desktop::mac_notify::post(subtitle, body, sound_for(kind), Some(Box::new(activate)));
     }
     if !click_supported() {
         return banner(kind, subtitle, body);
@@ -263,7 +263,7 @@ pub(crate) fn banner_with_activation(
     const CALLBACK: u32 = WM_APP + 1;
     let title = format!("HISYOCODE · {subtitle}");
     let body = body.to_owned();
-    let silent = crate::notify::sound() == "none";
+    let silent = crate::desktop::notify::sound() == "none";
     // 送信結果を返し、クリックは通知スレッドで待つ。
     let (submitted, result) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new().name("os-notification".into()).spawn(move || {

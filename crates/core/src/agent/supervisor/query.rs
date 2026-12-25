@@ -15,7 +15,7 @@ impl Supervisor {
             .collect()
     }
 
-    pub fn agent_processes(&self) -> Vec<crate::resources::AgentProcess> {
+    pub fn agent_processes(&self) -> Vec<crate::desktop::resources::AgentProcess> {
         if let Backend::Resident(resident) = self.backend.as_ref() {
             return resident.state().snapshot.agent_processes.clone();
         }

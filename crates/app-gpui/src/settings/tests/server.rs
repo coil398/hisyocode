@@ -4,9 +4,9 @@ use super::*;
 fn provider_logout_finished_queues_reprobe() {
     let mut settings = Settings::new();
     let location = hisyocode_core::agent::location::Location::Native;
-    settings.provider_logout_terminals.insert(7, (hisyocode_core::provider_login::ProviderLogin::OpenCode, location.clone()));
+    settings.provider_logout_terminals.insert(7, (hisyocode_core::providers::provider_login::ProviderLogin::OpenCode, location.clone()));
     assert!(settings.provider_logout_finished(7));
-    assert_eq!(settings.provider_logout_reprobes, vec![(hisyocode_core::provider_login::ProviderLogin::OpenCode, location)]);
+    assert_eq!(settings.provider_logout_reprobes, vec![(hisyocode_core::providers::provider_login::ProviderLogin::OpenCode, location)]);
     assert!(!settings.provider_logout_finished(7));
 }
 
@@ -192,7 +192,7 @@ fn a_failed_address_read_keeps_the_previous_addresses() {
 
 #[gpui::test]
 fn checking_providers_again_keeps_the_known_status(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::{agent::location::Location, provider_status::{AuthState, ProviderStatus}};
+    use hisyocode_core::{agent::location::Location, providers::provider_status::{AuthState, ProviderStatus}};
     // 実在しない場所を調べさせ、手元の CLI を動かさない。
     let location = Location::Wsl { distro: "hisyocode-test".into() };
     let view = cx.new(|_| {
@@ -333,7 +333,7 @@ fn select_lan_restarts_server_with_the_new_address() {
 
 #[test]
 fn own_mcp_tokens_survive_a_restart_until_they_are_revoked() {
-    use hisyocode_server::mcp_auth::{Authorization, Scope};
+    use hisyocode_server::mcp::mcp_auth::{Authorization, Scope};
 
     let home = tempfile::tempdir().unwrap();
     let now = std::time::SystemTime::now();
@@ -464,7 +464,7 @@ fn running_agents_keep_their_mcp_tokens_when_the_app_restarts() {
     use hisyocode_core::agent::{location::Location, FakeAdapter, FakeScript, ProviderId, StartParams};
     use hisyocode_core::session::PermissionMode;
     let home = tempfile::tempdir().unwrap();
-    let auth = hisyocode_server::mcp_auth::Authorization::persisted(home.path());
+    let auth = hisyocode_server::mcp::mcp_auth::Authorization::persisted(home.path());
     let ids = || auth.grants(std::time::SystemTime::now()).unwrap().into_iter().map(|grant| grant.id).collect::<Vec<_>>();
     let idle = Supervisor::new(vec![]);
     Settings::offer_own_mcp(&auth, &idle, 1).unwrap();

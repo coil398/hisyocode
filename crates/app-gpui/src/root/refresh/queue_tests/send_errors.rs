@@ -563,7 +563,7 @@ fn switching_threads_dismisses_old_banners_and_ignores_background_announcements(
     root.last_error = Some("ファイルではありません".into());
     root.expanded_error = root.last_error.clone();
     root.fill.note("前の操作結果");
-    root.fill.announce(hisyocode_core::announce::sent());
+    root.fill.announce(hisyocode_core::desktop::announce::sent());
 
     root.select_key(&key);
     assert!(root.shown_error().is_some());

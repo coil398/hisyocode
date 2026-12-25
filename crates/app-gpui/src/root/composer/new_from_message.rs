@@ -12,7 +12,7 @@ impl RootView {
             .and_then(|session| session.cwd.as_ref())
             .or_else(|| self.list.selected_session().and_then(|session| session.cwd.as_ref()))
             .map(|cwd| cwd.display().to_string()).ok_or("フォルダがありません")?;
-        let cwd = if hisyocode_core::worktrees::is_scratch_path_str(&cwd) {
+        let cwd = if hisyocode_core::git::worktrees::is_scratch_path_str(&cwd) {
             String::new()
         } else {
             cwd

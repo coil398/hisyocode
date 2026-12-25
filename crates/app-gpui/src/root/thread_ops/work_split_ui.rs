@@ -9,7 +9,7 @@ use hisyocode_core::{
         delegate::{self, saved_first_reply, FirstReplyResult, RemoteDelegation},
         AgentEvent, ItemKind, ThreadEvent,
     },
-    work_split::{self, Assignment, Plan, Proposal, State, Step, UuidString},
+    project::work_split::{self, Assignment, Plan, Proposal, State, Step, UuidString},
 };
 
 use super::fanout_ui::Destination;

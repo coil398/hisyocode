@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use gpui::{AnyElement, MouseButton};
 use hisyocode_core::agent::{Availability, ProviderInfo};
-use hisyocode_core::project_git::Branches;
-use hisyocode_core::provider_switch::SwitchChain;
+use hisyocode_core::git::project_git::Branches;
+use hisyocode_core::providers::provider_switch::SwitchChain;
 use hisyocode_core::session::PermissionMode;
-use hisyocode_core::transfer::{self, CreatedWorktree, WorkingTreeChanges, WorkingTreeSummary};
-use hisyocode_server::agent_rpc::RemoteDirectory;
+use hisyocode_core::remote::transfer::{self, CreatedWorktree, WorkingTreeChanges, WorkingTreeSummary};
+use hisyocode_server::rpc::agent_rpc::RemoteDirectory;
 
 use super::*;
 use crate::remote::RemoteStartError;
@@ -46,7 +46,7 @@ impl Computer {
                 .project_git(project, false, &[])?
                 .map(|refresh| refresh.branches))
         } else {
-            hisyocode_core::project_git::branches(&local_directory(project)?)
+            hisyocode_core::git::project_git::branches(&local_directory(project)?)
         }
     }
 
@@ -313,7 +313,7 @@ enum StartedTransfer {
         computer: String,
         name: String,
         thread: ThreadId,
-        route: Option<hisyocode_core::links::Route>,
+        route: Option<hisyocode_core::text::links::Route>,
     },
 }
 
@@ -328,7 +328,7 @@ fn start_transfer(
     let mut project = dialog.project();
     if target.remote.is_none() {
         let normalized = local_directory(&project)?;
-        if !hisyocode_core::project_files::filesystem_root(&normalized)?.is_dir() {
+        if !hisyocode_core::project::project_files::filesystem_root(&normalized)?.is_dir() {
             return Err(TransferError::Rejected(
                 "移動先の作業フォルダを開けませんでした".into(),
             ));
@@ -463,8 +463,8 @@ fn start_transfer(
             }
             None => 0,
         };
-        let declared = hisyocode_core::mode_filter::declared_for(dialog.target_provider.as_str());
-        let permission = hisyocode_core::mode_filter::allowed(declared.as_deref())
+        let declared = hisyocode_core::providers::mode_filter::declared_for(dialog.target_provider.as_str());
+        let permission = hisyocode_core::providers::mode_filter::allowed(declared.as_deref())
             .into_iter()
             .find(|mode| *mode == permission)
             .unwrap_or(PermissionMode::Supervised);

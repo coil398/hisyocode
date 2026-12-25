@@ -431,7 +431,7 @@ fn markup_with_too_many_openings_falls_back_before_parsing() {
         "<svg>{}<rect width='2' height='2'/></svg>",
         "<b><i><p></b>".repeat(2700)
     );
-    assert!(source.len() <= hisyocode_core::conversation_preview::MAX_BYTES);
+    assert!(source.len() <= hisyocode_core::session::conversation_preview::MAX_BYTES);
     let start = std::time::Instant::now();
     assert!(!markup_within_limit(&source));
     assert!(html(&source, true).is_none());

@@ -17,7 +17,7 @@ pub(crate) fn render_rows(
     entrances: Option<(&BTreeMap<TranscriptAppearance, std::time::Instant>, bool)>,
     find_scroll: Option<gpui::ScrollHandle>,
     auto_resume: Option<(&AutoResume, u64)>,
-    turn_attributions: Option<&[hisyocode_core::provider_switch::TurnAttribution]>,
+    turn_attributions: Option<&[hisyocode_core::providers::provider_switch::TurnAttribution]>,
     message_focus: Option<&TranscriptRow>,
     message_scroll: Option<gpui::ScrollHandle>,
     approval_review_thread: Option<&str>,
@@ -307,7 +307,7 @@ fn append_turn_item<E: ParentElement>(
                 || (mine && text.trim().is_empty()));
             // 会話を巻き戻す公式の手順があるプロバイダーだけ「ここから編集」を出す。
             let editable = mine && !pending && !session.id.0.starts_with('@')
-                && hisyocode_core::rollback::official_method(runtime_name(&session.agent)).is_some();
+                && hisyocode_core::git::rollback::official_method(runtime_name(&session.agent)).is_some();
             let source = message.filter(|m| m.source.as_ref() == text)
                 .map_or_else(|| Arc::<str>::from(text.as_str()), |m| m.source.clone());
             let plain = message.map_or_else(|| source.clone(), |m| m.document.plain.clone());
@@ -750,7 +750,7 @@ impl PreparedAttachment {
     fn from_path(path: &Path, resolved: Option<PathBuf>) -> Self {
         let name = path.file_name()
             .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
-        let is_image = hisyocode_core::file_view::is_image(resolved.as_deref().unwrap_or(path));
+        let is_image = hisyocode_core::text::file_view::is_image(resolved.as_deref().unwrap_or(path));
         Self { name, resolved, is_image }
     }
 }
@@ -1221,8 +1221,8 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
 }
 
 fn command_text(command: &str, exit_code: Option<i32>, output: &Option<String>, end: hisyocode_core::session::CommandEnd) -> String {
-    let status = hisyocode_core::tool_view::command_status(exit_code, end);
-    hisyocode_core::tool_view::full_text(command, &status, output)
+    let status = hisyocode_core::session::tool_view::command_status(exit_code, end);
+    hisyocode_core::session::tool_view::full_text(command, &status, output)
 }
 
 pub(crate) fn file_change_text(path: &Path, additions: Option<u32>, deletions: Option<u32>) -> String {
@@ -1244,17 +1244,17 @@ pub(crate) fn display_math(text: &str, theme: crate::theme::Theme) -> gpui::Div 
         .flex()
         .justify_center()
         .w_full()
-        .child(math_view(&hisyocode_core::math::parse_tex(text), theme))
+        .child(math_view(&hisyocode_core::text::math::parse_tex(text), theme))
 }
 
-fn math_view(expr: &hisyocode_core::math::MathExpr, theme: crate::theme::Theme) -> gpui::Div {
+fn math_view(expr: &hisyocode_core::text::math::MathExpr, theme: crate::theme::Theme) -> gpui::Div {
     math_nodes(expr, theme)
         .font_family(crate::theme::font_mono())
         .text_color(rgb(theme.fg[0]))
 }
 
-fn math_nodes(expr: &hisyocode_core::math::MathExpr, theme: crate::theme::Theme) -> gpui::Div {
-    use hisyocode_core::math::MathExpr;
+fn math_nodes(expr: &hisyocode_core::text::math::MathExpr, theme: crate::theme::Theme) -> gpui::Div {
+    use hisyocode_core::text::math::MathExpr;
     let color = rgb(theme.fg[0]);
     let leaf = |s: &str, italic: bool| {
         let mut el = div().text_color(color).child(SharedString::from(s.to_string()));
@@ -1343,15 +1343,15 @@ fn math_nodes(expr: &hisyocode_core::math::MathExpr, theme: crate::theme::Theme)
 }
 
 pub(crate) fn markdown_visible_text(text: &str) -> String {
-    use hisyocode_core::markdown::Block;
+    use hisyocode_core::text::markdown::Block;
     let mut out = String::new();
-    for block in hisyocode_core::markdown::parse(text) {
+    for block in hisyocode_core::text::markdown::parse(text) {
         if !out.is_empty() {
             out.push('\n');
         }
         match block {
             Block::Heading { text, .. } | Block::Paragraph(text) => {
-                out.push_str(&hisyocode_core::markdown::plain_with_math(&text));
+                out.push_str(&hisyocode_core::text::markdown::plain_with_math(&text));
             }
             Block::List(items) => {
                 for (i, item) in items.iter().enumerate() {
@@ -1359,7 +1359,7 @@ pub(crate) fn markdown_visible_text(text: &str) -> String {
                         out.push('\n');
                     }
                     out.push('・');
-                    out.push_str(&hisyocode_core::markdown::plain_with_math(item));
+                    out.push_str(&hisyocode_core::text::markdown::plain_with_math(item));
                 }
             }
             Block::OrderedList(items) => {
@@ -1369,18 +1369,18 @@ pub(crate) fn markdown_visible_text(text: &str) -> String {
                     }
                     out.push_str(&number);
                     out.push(' ');
-                    out.push_str(&hisyocode_core::markdown::plain_with_math(&item));
+                    out.push_str(&hisyocode_core::text::markdown::plain_with_math(&item));
                 }
             }
             Block::Code { text, .. } => out.push_str(&text),
-            Block::Math { text, .. } => out.push_str(&hisyocode_core::math::plain(&text)),
+            Block::Math { text, .. } => out.push_str(&hisyocode_core::text::math::plain(&text)),
         }
     }
     out
 }
 
 fn plan_text(steps: &[PlanStep]) -> String {
-    hisyocode_core::plan_card::format(steps)
+    hisyocode_core::session::plan_card::format(steps)
 }
 
 fn error_text(class: &ErrorClass, message: &str) -> String {

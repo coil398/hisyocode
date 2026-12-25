@@ -25,7 +25,7 @@ fn reasoning_stays_between_tools_when_a_provider_reuses_the_item_id() {
         TurnItem::Reasoning { text: first }, TurnItem::Command { .. },
         TurnItem::Reasoning { text: second }, TurnItem::OtherTool { .. },
     ] if first == "まず調べる。" && second == "続けて読む。"));
-    assert_eq!(crate::tool_view::current_activity(turn, 0..4).unwrap().text, "package.json を読んでいる");
+    assert_eq!(crate::session::tool_view::current_activity(turn, 0..4).unwrap().text, "package.json を読んでいる");
 }
 
 fn shared_acp_delta(stream: DeltaStream, text: &str) -> AgentEvent {
@@ -86,9 +86,9 @@ fn work_block_times_match_live_replay_and_history_restore() {
     history.set_window(0..1).unwrap();
     let restored = history.snapshot(None).0;
     assert_eq!(restored.turns[0].item_times, live.turns[0].item_times);
-    assert_eq!(crate::tool_view::work_log_timing(&live.turns[0], 0..1), crate::tool_view::WorkLogTiming::Elapsed("0:04".into()));
-    assert_eq!(crate::tool_view::work_log_timing(&restored.turns[0], 0..1), crate::tool_view::WorkLogTiming::Elapsed("0:04".into()));
-    assert_eq!(crate::tool_view::work_log_timing(&restored.turns[0], 2..3), crate::tool_view::WorkLogTiming::Elapsed("0:02".into()));
+    assert_eq!(crate::session::tool_view::work_log_timing(&live.turns[0], 0..1), crate::session::tool_view::WorkLogTiming::Elapsed("0:04".into()));
+    assert_eq!(crate::session::tool_view::work_log_timing(&restored.turns[0], 0..1), crate::session::tool_view::WorkLogTiming::Elapsed("0:04".into()));
+    assert_eq!(crate::session::tool_view::work_log_timing(&restored.turns[0], 2..3), crate::session::tool_view::WorkLogTiming::Elapsed("0:02".into()));
 }
 
 #[test]
@@ -403,9 +403,9 @@ fn assistant_message_final_item_strips_split_prefix_and_keeps_uninterrupted_chun
 
 #[test]
 fn output_image_splits_message_deltas_without_losing_stream_prefixes() {
-    let image = || crate::conversation_image::ConversationImage {
+    let image = || crate::session::conversation_image::ConversationImage {
         label: "shot.png".into(),
-        source: crate::conversation_image::ImageSource::Base64("iVBORw0KGgo=".into()),
+        source: crate::session::conversation_image::ImageSource::Base64("iVBORw0KGgo=".into()),
     };
     let delta = |text: &str| AgentEvent::Delta {
         turn_id: "t".into(),

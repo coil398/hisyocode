@@ -23,7 +23,7 @@ fn guest_connect(client: &reqwest::blocking::Client, origin: &str, token: &str) 
 
 #[test]
 fn guest_link_isolated_from_other_threads_and_device_routes() {
-    use hisyocode_core::{guest_links::{self, Lifetime}, provider_switch, session::{Turn, TurnItem, TurnStatus}, threads::ThreadKey};
+    use hisyocode_core::{remote::guest_links::{self, Lifetime}, providers::provider_switch, session::{Turn, TurnItem, TurnStatus}, threads::ThreadKey};
     use serde_json::json;
     let row = |id, title, agent, items| {
         let mut session = fixture_session(id, title, agent);
@@ -56,7 +56,7 @@ fn guest_link_isolated_from_other_threads_and_device_routes() {
     });
     let home = tempfile::tempdir().unwrap();
     provider_switch::save(home.path(), &switches).unwrap();
-    let device = crate::phone_auth::issue(home.path(), "Device".into(), "Host".into(), DeviceKind::Web).unwrap();
+    let device = crate::phone::phone_auth::issue(home.path(), "Device".into(), "Host".into(), DeviceKind::Web).unwrap();
     let mut backend = MemoryBackend::new();
     backend.phone_home = Some(home.path().to_owned());
     for row in [shared, segment, unrelated] {
@@ -86,7 +86,7 @@ fn guest_link_isolated_from_other_threads_and_device_routes() {
     assert_eq!(rpc("guest.thread", json!({"threadId": "private"})).status(), 400);
     assert_eq!(rpc("sessions.list", json!({})).status(), 400);
     assert_eq!(guest_post(&client, &origin, "/guest/rpc", json!({ "method": "guest.thread", "body": {} }))
-        .header("cookie", crate::phone_web::cookie(&device.token, false))
+        .header("cookie", crate::phone::phone_web::cookie(&device.token, false))
         .header("x-hisyocode-guest-session", &session).send().unwrap().status(), 401);
     let lease = std::fs::OpenOptions::new().read(true).write(true)
         .open(home.path().join(".hisyocode/guest-links.lease")).unwrap();
@@ -126,7 +126,7 @@ fn guest_link_isolated_from_other_threads_and_device_routes() {
 
 #[test]
 fn guest_reply_only_enters_review_and_revocation_stops_existing_session() {
-    use hisyocode_core::guest_links::{self, Lifetime};
+    use hisyocode_core::remote::guest_links::{self, Lifetime};
     use serde_json::json;
     let home = tempfile::tempdir().unwrap();
     let mut backend = MemoryBackend::new();
@@ -163,7 +163,7 @@ fn guest_reply_only_enters_review_and_revocation_stops_existing_session() {
 
 #[test]
 fn guest_storage_failure_preserves_session_and_failure_budget() {
-    use hisyocode_core::guest_links::{self, Lifetime};
+    use hisyocode_core::remote::guest_links::{self, Lifetime};
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
@@ -203,7 +203,7 @@ fn guest_storage_failure_preserves_session_and_failure_budget() {
 
 #[test]
 fn guest_thread_metadata_failure_returns_503_and_recovers() {
-    use hisyocode_core::guest_links::{self, Lifetime};
+    use hisyocode_core::remote::guest_links::{self, Lifetime};
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
@@ -231,7 +231,7 @@ fn guest_thread_metadata_failure_returns_503_and_recovers() {
 
 #[test]
 fn guest_simultaneous_exchanges_keep_both_browser_sessions() {
-    use hisyocode_core::guest_links::{self, Lifetime};
+    use hisyocode_core::remote::guest_links::{self, Lifetime};
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
@@ -288,7 +288,7 @@ fn guest_prefix_on_regular_device_token_does_not_block_phone_auth() {
     for request in [
         client.post(&endpoint).bearer_auth(&token),
         client.post(&endpoint).header("origin", format!("http://{}", server.local_addr()))
-            .header("cookie", crate::phone_web::cookie(&token, false)),
+            .header("cookie", crate::phone::phone_web::cookie(&token, false)),
     ] {
         let response = request.body(body.clone()).send().unwrap();
         assert_eq!(response.status(), 200);
@@ -299,7 +299,7 @@ fn guest_prefix_on_regular_device_token_does_not_block_phone_auth() {
 
 #[test]
 fn guest_proxy_clients_have_independent_failure_budgets() {
-    use hisyocode_core::guest_links::{self, Lifetime};
+    use hisyocode_core::remote::guest_links::{self, Lifetime};
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
@@ -324,7 +324,7 @@ fn guest_proxy_clients_have_independent_failure_budgets() {
 
 #[test]
 fn guest_auth_throttles_before_locking_the_store() {
-    use hisyocode_core::guest_links::{self, Lifetime};
+    use hisyocode_core::remote::guest_links::{self, Lifetime};
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
@@ -363,7 +363,7 @@ fn guest_auth_throttles_before_locking_the_store() {
 #[test]
 #[ignore = "requires Node.js and Playwright WebKit"]
 fn webkit_guest_conversation_and_reply() {
-    use hisyocode_core::{guest_links::{self, Lifetime}, session::{Turn, TurnItem, TurnStatus}};
+    use hisyocode_core::{remote::guest_links::{self, Lifetime}, session::{Turn, TurnItem, TurnStatus}};
     let home = tempfile::tempdir().unwrap();
     let mut backend = MemoryBackend::new();
     backend.phone_home = Some(home.path().to_owned());

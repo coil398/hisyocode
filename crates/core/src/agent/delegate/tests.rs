@@ -51,9 +51,9 @@ fn delegate_accounts_follow_provider_and_execution_location() {
     params.account_profile = Some("remote-work".into());
     let claude = ProviderId("claude".into());
     let codex = ProviderId("codex".into());
-    let accounts = crate::account_profiles::AccountHome::for_location(home.path(), &Location::Native).unwrap();
+    let accounts = crate::providers::account_profiles::AccountHome::for_location(home.path(), &Location::Native).unwrap();
     accounts.create("claude", "local-work").unwrap();
-    crate::account_profiles::remember_claude(home.path(), &Location::Native, Some("local-work")).unwrap();
+    crate::providers::account_profiles::remember_claude(home.path(), &Location::Native, Some("local-work")).unwrap();
 
     assert_eq!(delegated_account(home.path(), &claude, &wsl, Some((&claude, &params))).as_deref(), Some("remote-work"));
     assert_eq!(delegated_account(home.path(), &claude, &Location::Native, Some((&claude, &params))).as_deref(), Some("local-work"));
@@ -242,10 +242,10 @@ fn worktree_setup_runs_only_for_a_new_worktree() {
     assert!(git(&["-C", repo.to_str().unwrap(), "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "initial", "--allow-empty"]).status.success());
     std::fs::write(repo.join(".worktreeinclude"), "included.txt\n").unwrap();
     std::fs::write(repo.join("included.txt"), "copied").unwrap();
-    let action = crate::project_actions::add(&repo, "mark", "sh", vec!["-c".into(), "touch action-ran".into()]).unwrap();
-    crate::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
+    let action = crate::project::project_actions::add(&repo, "mark", "sh", vec!["-c".into(), "touch action-ran".into()]).unwrap();
+    crate::project::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
     let source = ProjectDirectory::new(&repo, Location::Native).unwrap();
-    crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+    crate::project::project_actions::set_permission(tmp.path(), &source, true).unwrap();
 
     let (worktree, _, created, report) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &repo, "task", Some("issue-61-test".into()), None).unwrap();
     assert!(created);
@@ -270,10 +270,10 @@ fn setup_from_linked_worktree_uses_main_checkout_includes_and_permission() {
     assert!(git(&repo, &["config", "user.name", "Test"]).status.success()); assert!(git(&repo, &["config", "user.email", "test@example.org"]).status.success());
     std::fs::write(repo.join("tracked"), "tracked").unwrap(); assert!(git(&repo, &["add", "tracked"]).status.success()); assert!(git(&repo, &["commit", "-qm", "init"]).status.success());
     std::fs::write(repo.join(".worktreeinclude"), "included.txt\n").unwrap(); std::fs::write(repo.join("included.txt"), "included").unwrap();
-    let action = crate::project_actions::add(&repo, "main-action", "sh", vec!["-c".into(), "touch main-action-ran".into()]).unwrap();
-    crate::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
-    let source = ProjectDirectory::new(&repo, Location::Native).unwrap(); crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
-    let linked = crate::worktrees::create_worktree(&repo, "linked", &tmp.path().join(".hisyocode")).unwrap();
+    let action = crate::project::project_actions::add(&repo, "main-action", "sh", vec!["-c".into(), "touch main-action-ran".into()]).unwrap();
+    crate::project::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
+    let source = ProjectDirectory::new(&repo, Location::Native).unwrap(); crate::project::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+    let linked = crate::git::worktrees::create_worktree(&repo, "linked", &tmp.path().join(".hisyocode")).unwrap();
     let (new, _, _, report) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &linked, "task", Some("from-linked".into()), None).unwrap();
     assert!(report.setup.unwrap().copied_files.contains(&PathBuf::from("included.txt")));
     assert_eq!(std::fs::read_to_string(new.join("included.txt")).unwrap(), "included");
@@ -300,9 +300,9 @@ fn setup_from_monorepo_subfolder_uses_its_action_and_permission_and_target() {
     } else {
         ("sh", vec!["-c".into(), "pwd > action-cwd".into()])
     };
-    let action = crate::project_actions::add(&sub, "sub-action", program, args).unwrap();
-    crate::project_actions::set_when(&sub, &action.id, Some("worktree")).unwrap();
-    let source = ProjectDirectory::new(&sub, Location::Native).unwrap(); crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+    let action = crate::project::project_actions::add(&sub, "sub-action", program, args).unwrap();
+    crate::project::project_actions::set_when(&sub, &action.id, Some("worktree")).unwrap();
+    let source = ProjectDirectory::new(&sub, Location::Native).unwrap(); crate::project::project_actions::set_permission(tmp.path(), &source, true).unwrap();
     let (new, _, _, _) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &sub, "task", Some("from-subfolder".into()), None).unwrap();
     let target = new.join("packages/app");
     let actual = std::fs::read_to_string(target.join("action-cwd")).unwrap();
@@ -327,10 +327,10 @@ fn setup_through_repo_and_subfolder_symlinks_copies_includes_and_runs_action() {
     std::fs::write(repo.join("root-only.txt"), "root").unwrap();
     std::fs::write(sub.join(".worktreeinclude"), "sub-only.txt\n").unwrap();
     std::fs::write(sub.join("sub-only.txt"), "subfolder").unwrap();
-    let action = crate::project_actions::add(&sub, "sub-action", "sh", vec!["-c".into(), "cat sub-only.txt > action-ran".into()]).unwrap();
-    crate::project_actions::set_when(&sub, &action.id, Some("worktree")).unwrap();
+    let action = crate::project::project_actions::add(&sub, "sub-action", "sh", vec!["-c".into(), "cat sub-only.txt > action-ran".into()]).unwrap();
+    crate::project::project_actions::set_when(&sub, &action.id, Some("worktree")).unwrap();
     let source = ProjectDirectory::new(&sub, Location::Native).unwrap();
-    crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+    crate::project::project_actions::set_permission(tmp.path(), &source, true).unwrap();
 
     for (cwd, branch) in [(repo_link.join("packages/app"), "via-repo"), (sub_link, "via-subfolder")] {
         let (worktree, _, created, report) = prepare_worktree_with_setup_in(
@@ -372,10 +372,10 @@ fn delegate_failed_launch_removes_only_new_worktree_and_branch() {
 fn delegate_detailed_in_returns_worktree_setup_failure_with_log() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, _) = monorepo(tmp.path());
-    let action = crate::project_actions::add(&repo, "fail setup", "sh", vec!["-c".into(), "echo setup-broken >&2; exit 7".into()]).unwrap();
-    crate::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
+    let action = crate::project::project_actions::add(&repo, "fail setup", "sh", vec!["-c".into(), "echo setup-broken >&2; exit 7".into()]).unwrap();
+    crate::project::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
     let source = ProjectDirectory::new(&repo, Location::Native).unwrap();
-    crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+    crate::project::project_actions::set_permission(tmp.path(), &source, true).unwrap();
     let adapter = Arc::new(super::super::FakeAdapter::new(super::super::FakeScript::new("fake")));
     let sup = Supervisor::new(vec![adapter]);
     let parent = start_parent(&sup);
@@ -436,7 +436,7 @@ fn child_worktree_removal_rechecks_changes_and_keeps_the_branch() {
     std::fs::write(repo.cwd.join(".gitignore"), "ignored\n").unwrap();
     git(&repo, &["add", "file", ".gitignore"]).unwrap();
     commit(&repo);
-    let path = crate::worktrees::create_worktree(&repo.cwd, "hisyocode/child", &base).unwrap();
+    let path = crate::git::worktrees::create_worktree(&repo.cwd, "hisyocode/child", &base).unwrap();
     let child = ProjectDirectory::new(&path, Location::Native).unwrap();
     let status = || read_child_worktree(&child, &base).unwrap().unwrap().0;
     assert!(is_child_worktree_path(&child.cwd));

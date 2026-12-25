@@ -292,11 +292,11 @@ fn cache_compaction_stays_running_until_its_turn_ends() {
         let session = session_from_events("h-1", None, &events[..end]);
         assert_eq!(session.compacting_since, Some(started), "after {end} events");
         assert_eq!(session.turns[0].status, TurnStatus::Completed);
-        assert!(crate::tool_view::compaction_running(session.compacting_since, &session.turns[0], 0));
+        assert!(crate::session::tool_view::compaction_running(session.compacting_since, &session.turns[0], 0));
     }
     let done = session_from_events("h-1", None, &events);
     assert_eq!(done.compacting_since, None);
-    assert!(!crate::tool_view::compaction_running(done.compacting_since, &done.turns[0], 0));
+    assert!(!crate::session::tool_view::compaction_running(done.compacting_since, &done.turns[0], 0));
 
     let mut stopped = session_from_events("h-1", None, &events[..4]);
     finish_status(|| Ok(None), &mut stopped, None);
@@ -498,7 +498,7 @@ use std::path::{Path, PathBuf};
 #[test]
 fn replays_attachment_and_each_changed_path_and_updates_the_same_subagent() {
     use crate::subagents::Status::{Completed, Running};
-    use crate::thread_details::{artifacts, ArtifactSource};
+    use crate::session::thread_details::{artifacts, ArtifactSource};
     let files = AgentEvent::Item {
         turn_id: "one".into(), item_id: "patch".into(), phase: ItemPhase::Completed,
         kind: ItemKind::FileChange, text: "a.txt\nb.txt".into(), exit_code: None, outcome: None,
@@ -805,7 +805,7 @@ fn old_completed_command_is_unknown_not_exit_zero() {
             assert_eq!(command, "ls");
             assert_eq!(*exit_code, None);
             assert_eq!(*end, CommandEnd::Finished);
-            let view = crate::tool_view::command_view(command, *exit_code, &None, *end, false);
+            let view = crate::session::tool_view::command_view(command, *exit_code, &None, *end, false);
             assert!(!view.live);
             assert!(!view.summary.contains("exit 0"), "{}", view.summary);
         }
@@ -824,7 +824,7 @@ fn new_command_events_keep_exit_code_rejection_and_failure() {
         TurnItem::Command { exit_code, end, .. } => {
             assert_eq!(*exit_code, Some(0));
             assert_eq!(*end, CommandEnd::Finished);
-            let view = crate::tool_view::command_view("ls", *exit_code, &None, *end, false);
+            let view = crate::session::tool_view::command_view("ls", *exit_code, &None, *end, false);
             assert!(view.summary.contains("exit 0"));
         }
         other => panic!("{other:?}"),
@@ -841,7 +841,7 @@ fn new_command_events_keep_exit_code_rejection_and_failure() {
         TurnItem::Command { exit_code, end, .. } => {
             assert_eq!(*exit_code, Some(1));
             assert_eq!(*end, CommandEnd::Failed);
-            let view = crate::tool_view::command_view("ls", *exit_code, &None, *end, false);
+            let view = crate::session::tool_view::command_view("ls", *exit_code, &None, *end, false);
             assert!(view.summary.contains("失敗 (1)"), "{}", view.summary);
         }
         other => panic!("{other:?}"),
@@ -880,7 +880,7 @@ fn new_command_events_keep_exit_code_rejection_and_failure() {
         TurnItem::Command { exit_code, end, .. } => {
             assert_eq!(*exit_code, None);
             assert_eq!(*end, CommandEnd::Rejected);
-            let view = crate::tool_view::command_view("ls", *exit_code, &None, *end, false);
+            let view = crate::session::tool_view::command_view("ls", *exit_code, &None, *end, false);
             assert!(view.summary.contains("拒否"));
             assert!(!view.summary.contains("exit 0"));
         }

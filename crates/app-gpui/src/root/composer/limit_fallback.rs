@@ -4,8 +4,8 @@ use super::*;
 use hisyocode_core::{
     agent::LocatedLimit,
     agent_projects::{self, accounts},
-    limit_fallback::{self, Rule, Step},
-    usage_history::LimitCache,
+    providers::limit_fallback::{self, Rule, Step},
+    usage::usage_history::LimitCache,
 };
 
 /// 切り替え済みの印。成功したターンが続いたら消す。
@@ -150,7 +150,7 @@ impl RootView {
                 self.continue_after_fallback(&key, &session, &thread, format!("モデル {id}"))
             }
             Step::Account(name) => {
-                if !hisyocode_core::account_profiles::supported(&provider) {
+                if !hisyocode_core::providers::account_profiles::supported(&provider) {
                     return Err("このプロバイダーではアカウントを替えられません".into());
                 }
                 let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
@@ -166,7 +166,7 @@ impl RootView {
                     let (_, params, native) = supervisor.start_meta_current(&work_thread)
                         .map_err(|error| error.to_string())?.ok_or("このスレッドはアプリから操作できません")?;
                     let native_id = native.ok_or("会話 ID がありません")?;
-                    let conversation = hisyocode_core::account_transfer::Conversation {
+                    let conversation = hisyocode_core::providers::account_transfer::Conversation {
                         provider: &provider, location: &params.location, cwd: &params.cwd, native_id: &native_id,
                     };
                     supervisor.switch_account(&base, &work_thread, conversation, params.account_profile.as_deref(), target).map_err(|error| error.to_string())

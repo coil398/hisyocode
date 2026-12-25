@@ -55,45 +55,45 @@ fn provider_login_runs_in_the_owned_terminal() {
 fn apply_provider_status_updates_authentication_state() {
     let mut root = RootView::new();
     let location = Location::Native;
-    root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::provider_status::ProviderStatus {
+    root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
-        auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        auth: hisyocode_core::providers::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
     })));
-    root.apply_provider_status_seq(hisyocode_core::provider_status::ProviderStatus {
+    root.apply_provider_status_seq(hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Claude".into(), location, installed: Some(true), version: Some("1".into()),
-        auth: hisyocode_core::provider_status::AuthState::Unauthenticated, message: "未ログイン".into(),
+        auth: hisyocode_core::providers::provider_status::AuthState::Unauthenticated, message: "未ログイン".into(),
     }, 2);
-    assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth, hisyocode_core::provider_status::AuthState::Unauthenticated);
+    assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth, hisyocode_core::providers::provider_status::AuthState::Unauthenticated);
 }
 
 #[test]
 fn apply_provider_status_rejects_older_result() {
     let mut root = RootView::new();
     let location = Location::Native;
-    root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::provider_status::ProviderStatus {
+    root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
-        auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        auth: hisyocode_core::providers::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
     })));
-    let status = |auth| hisyocode_core::provider_status::ProviderStatus {
+    let status = |auth| hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
         auth, message: "状態".into(),
     };
-    root.apply_provider_status_seq(status(hisyocode_core::provider_status::AuthState::Unauthenticated), 5);
-    root.apply_provider_status_seq(status(hisyocode_core::provider_status::AuthState::Authenticated), 4);
-    assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth, hisyocode_core::provider_status::AuthState::Unauthenticated);
+    root.apply_provider_status_seq(status(hisyocode_core::providers::provider_status::AuthState::Unauthenticated), 5);
+    root.apply_provider_status_seq(status(hisyocode_core::providers::provider_status::AuthState::Authenticated), 4);
+    assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth, hisyocode_core::providers::provider_status::AuthState::Unauthenticated);
 }
 
 #[test]
 fn apply_provider_status_replaces_confirmed_missing_provider() {
     let mut root = RootView::new();
     let location = Location::Native;
-    root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::provider_status::ProviderStatus {
+    root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
-        auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        auth: hisyocode_core::providers::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
     })));
-    root.apply_provider_status_seq(hisyocode_core::provider_status::ProviderStatus {
+    root.apply_provider_status_seq(hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Claude".into(), location, installed: Some(false), version: None,
-        auth: hisyocode_core::provider_status::AuthState::Unknown, message: "未導入".into(),
+        auth: hisyocode_core::providers::provider_status::AuthState::Unknown, message: "未導入".into(),
     }, 1);
     let status = root.settings.provider_status[0].2.as_ref().unwrap();
     assert_eq!(status.installed, Some(false));
@@ -104,22 +104,22 @@ fn apply_provider_status_replaces_confirmed_missing_provider() {
 fn logout_probe_sequence_is_allocated_after_intervening_refresh() {
     let mut root = RootView::new();
     let location = Location::Native;
-    root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::provider_status::ProviderStatus {
+    root.settings.provider_status.push(("Claude", location.clone(), Some(hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
-        auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        auth: hisyocode_core::providers::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
     })));
     let refresh_seq = root.settings.next_provider_status_seq();
-    root.apply_provider_status_seq(hisyocode_core::provider_status::ProviderStatus {
+    root.apply_provider_status_seq(hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Claude".into(), location: location.clone(), installed: Some(true), version: Some("1".into()),
-        auth: hisyocode_core::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
+        auth: hisyocode_core::providers::provider_status::AuthState::Authenticated, message: "ログイン中".into(),
     }, refresh_seq);
     let logout_probe_seq = root.settings.next_provider_status_seq();
-    root.apply_provider_status_seq(hisyocode_core::provider_status::ProviderStatus {
+    root.apply_provider_status_seq(hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Claude".into(), location, installed: Some(true), version: Some("1".into()),
-        auth: hisyocode_core::provider_status::AuthState::Unauthenticated, message: "未ログイン".into(),
+        auth: hisyocode_core::providers::provider_status::AuthState::Unauthenticated, message: "未ログイン".into(),
     }, logout_probe_seq);
     assert!(logout_probe_seq > refresh_seq);
-    assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth, hisyocode_core::provider_status::AuthState::Unauthenticated);
+    assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth, hisyocode_core::providers::provider_status::AuthState::Unauthenticated);
 }
 
 #[cfg(unix)]

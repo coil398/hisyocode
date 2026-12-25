@@ -96,24 +96,24 @@ fn claude_assistant_markdown_keeps_breaks() {
     assert!(text.contains("## 方針\n"), "{text}");
     assert!(text.contains("- ミドルウェアを追加\n"), "{text}");
     assert!(text.contains("```rust\nfn limit() {}\n```"), "{text}");
-    let blocks = crate::markdown::parse(text);
+    let blocks = crate::text::markdown::parse(text);
     assert!(
         matches!(
             blocks.first(),
-            Some(crate::markdown::Block::Heading { level: 2, text }) if text == "方針"
+            Some(crate::text::markdown::Block::Heading { level: 2, text }) if text == "方針"
         ),
         "{blocks:?}"
     );
     assert!(
         blocks
             .iter()
-            .any(|block| matches!(block, crate::markdown::Block::List(_))),
+            .any(|block| matches!(block, crate::text::markdown::Block::List(_))),
         "{blocks:?}"
     );
     assert!(
         blocks.iter().any(|block| matches!(
             block,
-            crate::markdown::Block::Code { lang, text }
+            crate::text::markdown::Block::Code { lang, text }
                 if lang.as_deref() == Some("rust") && text.contains("fn limit()")
         )),
         "{blocks:?}"

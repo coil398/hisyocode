@@ -42,7 +42,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
     let control = match id {
         "os-notify" => {
             let value = if features.notify {
-                hisyocode_core::notify::os_problem().unwrap_or_else(|| localize("オン").into())
+                hisyocode_core::desktop::notify::os_problem().unwrap_or_else(|| localize("オン").into())
             } else {
                 localize("オフ").into()
             };
@@ -255,7 +255,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
         "notify.toggleFailed" => toggle(cx, id, label, root.fill.prefs.notify.failed, theme, id).into_any_element(),
         "notify-sound" => {
             let choices = crate::ui::segment_control("settings-notify-sound", theme);
-            choices.row(hisyocode_core::notify::sound_choices().iter().map(|&(value, label)| {
+            choices.row(hisyocode_core::desktop::notify::sound_choices().iter().map(|&(value, label)| {
                 choices.item(SharedString::from(format!("notify-sound-{value}")), localize(label), root.fill.prefs.notify_sound == value, true)
                     .debug_selector(move || format!("notify-sound-{value}"))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_notify_sound(value, cx)))
@@ -297,7 +297,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
         "composer.toggleAutoCompact" => toggle(cx, id, label, root.fill.prefs.claude_auto_compact, theme, id).into_any_element(),
         "features.toggleFinishArchive" => toggle(cx, id, label, root.fill.prefs.finish_archive.enabled, theme, id).into_any_element(),
         "finish-archive-judge" => {
-            use hisyocode_core::finish_judge::Provider;
+            use hisyocode_core::automation::finish_judge::Provider;
             let selected = root.fill.prefs.finish_archive.judge;
             if selected == Provider::Google {
                 subtitle = localize("無料枠では送った内容が Google の製品改善に使われます").to_owned();
@@ -403,12 +403,12 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
             .into_any_element(),
         "auto-archive-after" => div().id("settings-auto-archive-after").flex().items_center().gap_2()
             .child(chip(lang, cx, "archive-after-decrease", "−", theme, "features.decreaseArchiveAfter"))
-            .child(div().min_w(px(72.)).text_center().child(localize_duration(hisyocode_core::extra::archive_after_label(features.auto_archive_hours), lang)))
+            .child(div().min_w(px(72.)).text_center().child(localize_duration(hisyocode_core::secretary::extra::archive_after_label(features.auto_archive_hours), lang)))
             .child(chip(lang, cx, "archive-after-increase", "＋", theme, "features.increaseArchiveAfter"))
             .into_any_element(),
         "provider-status" => {
             use crate::root::provider_updates::{terminal_key, UpdateProgress, UpdateRow};
-            use hisyocode_core::provider_update::is_newer;
+            use hisyocode_core::providers::provider_update::is_newer;
             let mut any_outdated = false;
             let updating = settings.provider_updates.values().any(UpdateRow::pending);
             let checking = settings.provider_status_loading > 0;
@@ -466,8 +466,8 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
                     "opencode" => "https://opencode.ai/docs/",
                     _ => "",
                 };
-                let can_install = hisyocode_core::provider_login::from_name(&provider)
-                    .is_some_and(|kind| hisyocode_core::provider_install::installable(kind, &location));
+                let can_install = hisyocode_core::providers::provider_login::from_name(&provider)
+                    .is_some_and(|kind| hisyocode_core::providers::provider_install::installable(kind, &location));
                 let (install_location, install_provider) = (location.clone(), provider.clone());
                 let version = version.map(str::to_owned);
                 div().flex().flex_col().flex_shrink_0()
@@ -715,11 +715,11 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
         }
         "project-default-permission" => {
             let selected = root.settings_project_path().as_deref()
-                .and_then(|cwd| hisyocode_core::project_meta::get(&frame.projects, cwd))
+                .and_then(|cwd| hisyocode_core::project::project_meta::get(&frame.projects, cwd))
                 .and_then(|meta| meta.default_permission.as_ref());
             let choices = ui::segment_control("settings-project-permission", theme);
             choices.row(std::iter::once(None).chain(
-                hisyocode_core::mode_filter::declared_for("codex").unwrap_or_default().into_iter().map(Some),
+                hisyocode_core::providers::mode_filter::declared_for("codex").unwrap_or_default().into_iter().map(Some),
             ).map(|mode| {
                 let label = mode.as_ref().map_or("全体の既定", |mode| crate::composer::permission_label(None, mode));
                 choices.item(label, ui_label(lang, label), selected == mode.as_ref(), true)
@@ -734,7 +734,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
             let selected = frame.default_permission.as_ref().unwrap_or(&PermissionMode::Supervised);
             let choices = ui::segment_control("settings-permission", theme);
             choices
-                .row(hisyocode_core::mode_filter::ALL.into_iter().map(|mode| {
+                .row(hisyocode_core::providers::mode_filter::ALL.into_iter().map(|mode| {
                     let label = crate::composer::permission_label(None, &mode);
                     choices
                         .item(label, ui_label(lang, label), *selected == mode, true)
@@ -927,7 +927,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
             .child(lan_ip_row(settings, theme, cx))
             .into_any_element(),
         "phone-apns" => {
-            let configured = hisyocode_server::phone_push::configured(&hisyocode_core::sys::home_dir());
+            let configured = hisyocode_server::phone::phone_push::configured(&hisyocode_core::sys::home_dir());
             div().flex().gap_1()
                 .child(control_button("phone-apns-import", ui_label(lang, "APNs 設定を開く"), false, theme)
                     .on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
@@ -937,7 +937,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
                         cx.spawn(async move |this, cx| {
                             let result = match paths.await {
                                 Ok(Ok(Some(paths))) => cx.background_executor().spawn(async move {
-                                    paths.first().and_then(|path| hisyocode_server::phone_push::import(
+                                    paths.first().and_then(|path| hisyocode_server::phone::phone_push::import(
                                         &hisyocode_core::sys::home_dir(), path).err())
                                 }).await,
                                 Ok(Err(_)) => Some("APNs 設定を開けません".into()),
@@ -948,7 +948,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
                     })))
                 .when(configured, |row| row.child(control_button("phone-apns-disable", ui_label(lang, "解除"), false, theme)
                     .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
-                        root.last_error = hisyocode_server::phone_push::disable(&hisyocode_core::sys::home_dir()).err();
+                        root.last_error = hisyocode_server::phone::phone_push::disable(&hisyocode_core::sys::home_dir()).err();
                         cx.notify();
                     }))))
                 .into_any_element()
@@ -1176,7 +1176,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
             .child(root.app_update_buttons(theme, cx))
             .into_any_element(),
         "update-channel" => {
-            use hisyocode_core::release_update::{Channel, Prefs};
+            use hisyocode_core::update::release_update::{Channel, Prefs};
             let current = root.app_update_prefs();
             let choices = ui::segment_control("settings-update-channel", theme);
             choices
@@ -1191,7 +1191,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
                 .into_any_element()
         }
         "update-apply" => {
-            use hisyocode_core::release_update::{Apply, Prefs};
+            use hisyocode_core::update::release_update::{Apply, Prefs};
             let current = root.app_update_prefs();
             let choices = ui::segment_control("settings-update-apply", theme);
             choices
@@ -1244,7 +1244,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
             chip(lang, cx, "settings-export", ui_label(lang, "書き出す"), theme, "diagnostics.export").into_any_element()
         }
         "project.identity" => {
-            let meta = root.settings_cwd().and_then(|cwd| hisyocode_core::project_meta::get(&frame.projects, cwd));
+            let meta = root.settings_cwd().and_then(|cwd| hisyocode_core::project::project_meta::get(&frame.projects, cwd));
             let pin = if meta.is_some_and(|meta| meta.pin) { ("project.unpin", settings_catalog::project_pin(true)) } else { ("project.pin", settings_catalog::project_pin(false)) };
             let archive = if meta.is_some_and(|meta| meta.archived) { ("project.unarchive", settings_catalog::project_archive(true)) } else { ("project.archive", settings_catalog::project_archive(false)) };
             commands(lang, cx, &[("project.setName", settings_catalog::PROJECT_NAME), ("project.setIcon", settings_catalog::PROJECT_ICON), pin, archive], theme).into_any_element()
@@ -1452,7 +1452,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
                 }
                 flag.value
             } else {
-                hisyocode_core::settings_layers::LayerPatch::from(features).get(key).unwrap()
+                hisyocode_core::settings::settings_layers::LayerPatch::from(features).get(key).unwrap()
             };
             toggle(cx, command, label, on, theme, command).into_any_element()
         }

@@ -4,7 +4,7 @@ mod view;
 
 use crate::agent::SlashCommand;
 use crate::dlog;
-use crate::reconnect::Backoff;
+use crate::remote::reconnect::Backoff;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -195,7 +195,7 @@ pub enum Update<T = DetailDisplay> {
     Status(Status),
     Capabilities(Capabilities),
     Sessions(Vec<SessionRow>),
-    Activity { id: String, activity: crate::notify::Activity, request_id: Option<String> },
+    Activity { id: String, activity: crate::desktop::notify::Activity, request_id: Option<String> },
     TurnStarted { id: String, at: u64, seq: u64 },
     Detail(Box<T>),
     Created { id: String, generation: u64 },
@@ -943,11 +943,11 @@ impl<'a, T> Peer<'a, T> {
         Ok(())
     }
 
-    fn activity(&mut self, id: &str, kind: crate::notify::Kind, request_id: Option<String>) {
+    fn activity(&mut self, id: &str, kind: crate::desktop::notify::Kind, request_id: Option<String>) {
         self.activity_seq += 1;
         self.update(Update::Activity {
             id: id.to_owned(),
-            activity: crate::notify::Activity { at: view::now_ms(), seq: self.activity_seq, kind },
+            activity: crate::desktop::notify::Activity { at: view::now_ms(), seq: self.activity_seq, kind },
             request_id,
         });
     }
@@ -1056,7 +1056,7 @@ impl<'a, T> Peer<'a, T> {
                     .as_str()
                     .or_else(|| payload["session_id"].as_str());
                 if let Some(id) = id {
-                    use crate::notify::Kind;
+                    use crate::desktop::notify::Kind;
                     let activity = match kind {
                         "message.delta" | "message.interim"
                             if payload["already_streamed"] != true
@@ -1105,9 +1105,9 @@ impl<'a, T> Peer<'a, T> {
                         self.refresh_list = true;
                         let session = detail.id.clone();
                         self.activity(&session, if method.starts_with("clarify") {
-                            crate::notify::Kind::Question
+                            crate::desktop::notify::Kind::Question
                         } else {
-                            crate::notify::Kind::Approval
+                            crate::desktop::notify::Kind::Approval
                         }, request_id);
                         return Ok(());
                     }

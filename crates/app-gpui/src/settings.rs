@@ -12,15 +12,15 @@ use std::time::{Duration, Instant};
 
 use hisyocode_core::{
     agent::{Supervisor, location::Location},
-    deepseek_config::{self, ApiKeyStatus, DeepSeekConfig},
-    i18n::{format_error, ui_label, ui_label_str}, model_prefs::ModelPrefs,
-    session::PermissionMode, ui_prefs::UiLanguage, usage_history::ModelSummary,
+    providers::deepseek_config::{self, ApiKeyStatus, DeepSeekConfig},
+    i18n::{format_error, ui_label, ui_label_str}, providers::model_prefs::ModelPrefs,
+    session::PermissionMode, ui_prefs::UiLanguage, usage::usage_history::ModelSummary,
 };
-use hisyocode_core::sidebar_plugins::{PluginDescriptor, PluginKind};
+use hisyocode_core::settings::sidebar_plugins::{PluginDescriptor, PluginKind};
 use hisyocode_server::backend::CoreBackend;
 use hisyocode_server::launch::{self, Env};
 use hisyocode_server::pairing::OsIssuer;
-use hisyocode_server::phone_auth::{self, Device, DeviceKind};
+use hisyocode_server::phone::phone_auth::{self, Device, DeviceKind};
 use hisyocode_server::ws::PhoneInvite;
 
 use gpui::prelude::*;
@@ -150,7 +150,7 @@ pub struct Settings {
     pub provider_status: Vec<(
         &'static str,
         hisyocode_core::agent::location::Location,
-        Option<hisyocode_core::provider_status::ProviderStatus>,
+        Option<hisyocode_core::providers::provider_status::ProviderStatus>,
     )>,
     pub(super) accounts: Vec<crate::root::provider_accounts::AccountList>,
     pub(super) account_form: Option<crate::root::provider_accounts::AccountForm>,
@@ -161,8 +161,8 @@ pub struct Settings {
     pub(crate) provider_checking: BTreeSet<String>,
     pub(crate) provider_updates: BTreeMap<String, crate::root::provider_updates::UpdateRow>,
     pub(crate) provider_logging_out: BTreeMap<String, usize>,
-    pub(super) provider_logout_terminals: BTreeMap<usize, (hisyocode_core::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)>,
-    pub(super) provider_logout_reprobes: Vec<(hisyocode_core::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)>,
+    pub(super) provider_logout_terminals: BTreeMap<usize, (hisyocode_core::providers::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)>,
+    pub(super) provider_logout_reprobes: Vec<(hisyocode_core::providers::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)>,
     pub(crate) provider_status_seq: u64,
     pub(crate) provider_status_applied_seq: BTreeMap<String, u64>,
     pub(crate) provider_logout_errors: BTreeMap<String, String>,
@@ -170,7 +170,7 @@ pub struct Settings {
     pub(crate) provider_checked: Option<std::time::Instant>,
     pub provider_status_loaded: bool,
     server: Option<Server>,
-    pub(crate) phone_sidebar: hisyocode_server::phone_sidebar::PhoneSidebar,
+    pub(crate) phone_sidebar: hisyocode_server::phone::phone_sidebar::PhoneSidebar,
     server_transition: Option<ServerTransition>,
     pairing_file: PathBuf,
 }
@@ -215,7 +215,7 @@ impl Settings {
         }
     }
 
-    pub(super) fn provider_logout_discard(&mut self, terminal: usize) -> Option<(hisyocode_core::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)> {
+    pub(super) fn provider_logout_discard(&mut self, terminal: usize) -> Option<(hisyocode_core::providers::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)> {
         self.provider_logout_terminals.remove(&terminal)
     }
 
@@ -293,7 +293,7 @@ impl Settings {
             selected_lan,
             status: "停止中".into(),
             addr: None,
-            connection_revision: (phone_auth::revision(), hisyocode_core::links::revision()),
+            connection_revision: (phone_auth::revision(), hisyocode_core::text::links::revision()),
             phone_requested: false,
             phone_invite: None,
             connection_details: false,
@@ -454,17 +454,17 @@ fn load_theme_pref(path: &Path) -> (ThemeMode, ThemePreset) {
         .unwrap_or((ThemeMode::Dark, ThemePreset::Default))
 }
 
-fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus) -> (String, bool, bool) {
+fn provider_status_view(status: &hisyocode_core::providers::provider_status::ProviderStatus) -> (String, bool, bool) {
     let label = match status.installed {
         Some(false) => "",
         _ => match status.auth {
-            hisyocode_core::provider_status::AuthState::Authenticated => "ログイン中",
-            hisyocode_core::provider_status::AuthState::Unauthenticated => "未ログイン",
-            hisyocode_core::provider_status::AuthState::Unknown => "",
+            hisyocode_core::providers::provider_status::AuthState::Authenticated => "ログイン中",
+            hisyocode_core::providers::provider_status::AuthState::Unauthenticated => "未ログイン",
+            hisyocode_core::providers::provider_status::AuthState::Unknown => "",
         },
     };
-    let show_login = status.installed != Some(false) && status.auth != hisyocode_core::provider_status::AuthState::Authenticated;
-    let show_logout = status.installed == Some(true) && status.auth != hisyocode_core::provider_status::AuthState::Unauthenticated;
+    let show_login = status.installed != Some(false) && status.auth != hisyocode_core::providers::provider_status::AuthState::Authenticated;
+    let show_logout = status.installed == Some(true) && status.auth != hisyocode_core::providers::provider_status::AuthState::Unauthenticated;
     (label.into(), show_login, show_logout)
 }
 
@@ -502,8 +502,8 @@ pub(crate) enum UsageInput {
 }
 
 impl UsageInput {
-    pub(crate) fn load(self, _models: &hisyocode_core::model_catalog::ModelCatalog) -> String {
-        use hisyocode_core::usage_dash;
+    pub(crate) fn load(self, _models: &hisyocode_core::providers::model_catalog::ModelCatalog) -> String {
+        use hisyocode_core::usage::usage_dash;
         let summary = match self {
             Self::Pending => return "集計中…".to_owned(),
             Self::Saved(summary) => summary,
@@ -537,14 +537,14 @@ pub(crate) struct PanelData {
     phone_devices: Result<Vec<Device>, String>,
     service_supported: bool,
     project_cwd: Option<PathBuf>,
-    repositories: Vec<hisyocode_core::project_repos::RepoEntry>,
+    repositories: Vec<hisyocode_core::project::project_repos::RepoEntry>,
     comment_lines: Vec<String>,
-    project_actions: Vec<hisyocode_core::project_actions::ProjectAction>,
+    project_actions: Vec<hisyocode_core::project::project_actions::ProjectAction>,
     worktree_includes: Vec<String>,
     worktree_include_exists: bool,
     actions_allowed: bool,
-    service: hisyocode_core::resident::Status,
-    pub(crate) links: Vec<hisyocode_core::links::Link>,
+    service: hisyocode_core::remote::resident::Status,
+    pub(crate) links: Vec<hisyocode_core::text::links::Link>,
 }
 
 impl Default for PanelData {
@@ -561,7 +561,7 @@ impl Default for PanelData {
             worktree_includes: Vec::new(),
             worktree_include_exists: false,
             actions_allowed: false,
-            service: hisyocode_core::resident::Status::unregistered(),
+            service: hisyocode_core::remote::resident::Status::unregistered(),
             links: Vec::new(),
         }
     }
@@ -570,9 +570,9 @@ impl Default for PanelData {
 impl PanelData {
     pub(crate) fn load(
         home: &Path, request: PanelRequest, prefs: Arc<ModelPrefs>, usage_summary: String,
-        prior_qr: Option<Arc<qr::Qr>>, measured: Option<Measured>, prior_links: Vec<hisyocode_core::links::Link>,
+        prior_qr: Option<Arc<qr::Qr>>, measured: Option<Measured>, prior_links: Vec<hisyocode_core::text::links::Link>,
     ) -> Self {
-        use hisyocode_core::{diff_comments, project_actions};
+        use hisyocode_core::{git::diff_comments, project::project_actions};
         let _span = hisyocode_core::dlog::slow("settings.page.load");
         let cwd = request.cwd.as_deref();
         let qr = prior_qr.or_else(|| request.share_url.as_deref().and_then(|url| {
@@ -592,9 +592,9 @@ impl PanelData {
         let mut data = Self {
             preferences: prefs,
             key_groups: crate::keys::display_groups(home),
-            service_supported: hisyocode_core::resident::detect().is_some(),
-            service: hisyocode_core::resident::status(home),
-            links: hisyocode_core::links::list().unwrap_or_else(|error| {
+            service_supported: hisyocode_core::remote::resident::detect().is_some(),
+            service: hisyocode_core::remote::resident::status(home),
+            links: hisyocode_core::text::links::list().unwrap_or_else(|error| {
                 hisyocode_core::dlog::err("settings.links", &error);
                 prior_links
             }),
@@ -604,10 +604,10 @@ impl PanelData {
             data.phone_devices = phone_auth::list(home);
         }
         if let Some(cwd) = request.repo_config_cwd.as_deref() {
-            if hisyocode_core::checkpoint::git_context(cwd).is_some()
-                || !hisyocode_core::project_repos::load(cwd).roots.is_empty()
+            if hisyocode_core::git::checkpoint::git_context(cwd).is_some()
+                || !hisyocode_core::project::project_repos::load(cwd).roots.is_empty()
             {
-                data.repositories = hisyocode_core::project_repos::list(cwd);
+                data.repositories = hisyocode_core::project::project_repos::list(cwd);
             }
         }
         if let Some(cwd) = cwd {
@@ -617,8 +617,8 @@ impl PanelData {
             data.actions_allowed = request.action_project.as_ref()
                 .is_some_and(|project| project_actions::permission(home, project) == Ok(Some(true)));
             data.project_actions = project_actions::load(cwd).actions;
-            data.worktree_includes = hisyocode_core::worktrees::load_worktree_include(cwd);
-            data.worktree_include_exists = hisyocode_core::worktrees::worktree_include_path(cwd).exists();
+            data.worktree_includes = hisyocode_core::git::worktrees::load_worktree_include(cwd);
+            data.worktree_include_exists = hisyocode_core::git::worktrees::worktree_include_path(cwd).exists();
 
         }
         data.request = Some(request);
@@ -830,7 +830,7 @@ fn resolved_toggle_on(root: &RootView, command: &'static str) -> bool {
         .as_ref()
         .and_then(|resolved| resolved.get(key))
         .map(|flag| flag.value)
-        .or_else(|| hisyocode_core::settings_layers::LayerPatch::from(&frame.features).get(key))
+        .or_else(|| hisyocode_core::settings::settings_layers::LayerPatch::from(&frame.features).get(key))
         .unwrap_or(false)
 }
 
@@ -856,7 +856,7 @@ fn compaction_customized(root: &RootView) -> bool {
         || root.fill.prefs.cache_compact != hisyocode_core::ui_prefs::CacheCompactPrefs::default()
         || resolved_toggle_on(root, "features.toggleAutoCompact")
         || root.frame_data().features.auto_compact
-        || root.frame_data().features.auto_compact_threshold != hisyocode_core::extra::compact_threshold()
+        || root.frame_data().features.auto_compact_threshold != hisyocode_core::secretary::extra::compact_threshold()
 }
 
 fn reset_compaction(root: &mut RootView) -> Result<(), String> {
@@ -864,7 +864,7 @@ fn reset_compaction(root: &mut RootView) -> Result<(), String> {
     root.fill.prefs.cache_compact = hisyocode_core::ui_prefs::CacheCompactPrefs::default();
     root.save_ui_preferences()?;
     if resolved_toggle_on(root, "features.toggleAutoCompact")
-        || root.frame_data().features.auto_compact_threshold != hisyocode_core::extra::compact_threshold()
+        || root.frame_data().features.auto_compact_threshold != hisyocode_core::secretary::extra::compact_threshold()
     {
         root.reset_compaction_features()?;
     }
@@ -875,16 +875,16 @@ fn reset_compaction(root: &mut RootView) -> Result<(), String> {
 /// 自動圧縮をユーザー層・フォルダ層ともにオフ、使用率を既定へ戻す。
 /// フォルダ層は、上書きがあるときだけ消し、新たな上書きは作らない。
 pub(crate) fn reset_compaction_features_in(home: &Path, dirs: &[PathBuf]) -> Result<(), String> {
-    use hisyocode_core::settings_layers::{self, Layer};
+    use hisyocode_core::settings::settings_layers::{self, Layer};
     for dir in dirs {
         if dir.is_dir() && settings_layers::load_patch(&settings_layers::project_path(dir)).auto_compact.is_some() {
             settings_layers::write_layer(home, Some(dir), Layer::Project, "compact", None)?;
         }
     }
-    let mut features = hisyocode_core::extra::get_in(home);
+    let mut features = hisyocode_core::secretary::extra::get_in(home);
     features.auto_compact = false;
-    features.auto_compact_threshold = hisyocode_core::extra::compact_threshold();
-    hisyocode_core::extra::save_in(home, features).map(|_| ())
+    features.auto_compact_threshold = hisyocode_core::secretary::extra::compact_threshold();
+    hisyocode_core::secretary::extra::save_in(home, features).map(|_| ())
 }
 
 fn row_available(root: &RootView, row: SettingsRow, searching: bool) -> bool {
@@ -909,7 +909,7 @@ fn row_available(root: &RootView, row: SettingsRow, searching: bool) -> bool {
         "listen-address" => !settings.lan_ips.is_empty(),
         "phone-devices" => !data.phone_devices.as_ref().is_ok_and(Vec::is_empty),
         "login-startup" => data.service_supported,
-        "update-channel" | "update-apply" => hisyocode_core::release_update::supported(),
+        "update-channel" | "update-apply" => hisyocode_core::update::release_update::supported(),
         "project.identity" | "repository" | "project-actions" | "worktree-include" | "schedule" | "automation" | "issues" | "settings.resetProject" =>
             root.settings_project_path().is_some(),
         "diff-comments" => project_loaded && !data.comment_lines.is_empty(),

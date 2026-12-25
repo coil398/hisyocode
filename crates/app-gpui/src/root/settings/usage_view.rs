@@ -15,11 +15,11 @@ use hisyocode_core::agent::{
 use hisyocode_core::session::{AgentKind, ModelSelection, Session, TokenUsage};
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{format_exact_tokens, Forecast, format_usage_tokens, format_usage_usd, quote_usage};
-use hisyocode_core::usage_history::{
+use hisyocode_core::usage::usage_history::{
     self, day_label, AgyCache, Day, LimitCache, ModelSummary, Project, ThreadUsage, Totals,
     ForkPrefix, StampedUsage, UsageFileStamp, UsageLog, UsageReport, UsageThread,
 };
-use hisyocode_core::{account_profiles, dlog, event_replay, events, model_prefs, sys, workspaces::Workspaces};
+use hisyocode_core::{providers::account_profiles, dlog, event_replay, events, providers::model_prefs, sys, project::workspaces::Workspaces};
 
 use super::{Focus, RootView};
 use crate::live::{location_label, provider_label, LivePanel};
@@ -218,7 +218,7 @@ impl Source {
         }
     }
 
-    fn project(&self, workspaces: &hisyocode_core::workspaces::Workspaces) -> Project {
+    fn project(&self, workspaces: &hisyocode_core::project::workspaces::Workspaces) -> Project {
         if let Some(workspace) = workspaces.membership(
             &self.key,
             self.cwd.as_deref(),
@@ -331,7 +331,7 @@ impl LocalUsageCache {
                         .then(|| session.id.0.clone());
                     session.id.0.clone_from(id);
                     if session.title.is_none() {
-                        session.title = hisyocode_core::titles::suggest(&session);
+                        session.title = hisyocode_core::session::titles::suggest(&session);
                     }
                     let mut source = Source::from_session(
                         &session, ThreadKey::of(&session), stamped_usage.after_prefix(0),
@@ -849,7 +849,7 @@ impl RootView {
                     .when(!collapsed, |controls| controls.flex_1().min_w_0())
                     .child(settings)
                     .child(usage)
-                    .when(self.fill.prefs.show_resources && hisyocode_core::resources::Sampler::SUPPORTED, |controls| {
+                    .when(self.fill.prefs.show_resources && hisyocode_core::desktop::resources::Sampler::SUPPORTED, |controls| {
                         controls.child(self.resource_footer(collapsed, theme, cx))
                     }),
             )

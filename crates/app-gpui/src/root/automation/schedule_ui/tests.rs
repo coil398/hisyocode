@@ -60,7 +60,7 @@ fn schedule_busy_conversation_defers_automatic_and_queues_manual() {
     let mut root = RootView::with_sessions(vec![anchor, active]);
     root.list.select(0);
     root.term_base = Some(home.path().to_owned());
-    use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
     root.provider_switch.store.chains.insert(
         key.clone(),
         SwitchChain {
@@ -185,7 +185,7 @@ fn schedule_busy_conversation_defers_automatic_and_queues_manual() {
 
 #[test]
 fn schedule_busy_pending_switch_leaves_later_action_runnable() {
-    use hisyocode_core::provider_switch::{PendingSwitch, SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{PendingSwitch, SwitchChain, SwitchSegment};
 
     let home = tempfile::tempdir().unwrap();
     let cwd = home.path().join("project");
@@ -235,7 +235,7 @@ fn schedule_busy_pending_switch_leaves_later_action_runnable() {
 fn scheduled_idle_pending_switch_queues_for_pending_provider_automatically_and_manually() {
     use crate::live::LocalAgent;
     use hisyocode_core::agent::FakeAdapter;
-    use hisyocode_core::provider_switch::{PendingSwitch, SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{PendingSwitch, SwitchChain, SwitchSegment};
     let home = tempfile::tempdir().unwrap();
     let cwd = home.path().join("pending");
     std::fs::create_dir(&cwd).unwrap();

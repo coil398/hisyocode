@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn diff_comment_batch_sends_once_to_existing_thread_and_keeps_comments_on_rejection() {
     use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind};
-    use hisyocode_core::diff_comments;
+    use hisyocode_core::git::diff_comments;
 
     let home = tempfile::tempdir().unwrap();
     let cwd = home.path().join("project");
@@ -73,7 +73,7 @@ fn diff_comment_batch_sends_once_to_existing_thread_and_keeps_comments_on_reject
 #[test]
 fn diff_comment_batch_starts_selected_provider_and_preserves_fresh_draft() {
     use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind};
-    use hisyocode_core::diff_comments;
+    use hisyocode_core::git::diff_comments;
 
     let home = tempfile::tempdir().unwrap();
     let cwd = home.path().join("project");
@@ -121,7 +121,7 @@ fn schedule_automatic_actions_respect_folder_permission_across_reopens() {
     std::fs::create_dir_all(&project).unwrap();
     let action = project_actions::add(&project, "確認", "echo", vec!["ok".into()]).unwrap();
     project_actions::set_when(&project, &action.id, Some("settle")).unwrap();
-    let job = hisyocode_core::schedule::add(&home, &project, &action.id, 1, 0).unwrap();
+    let job = hisyocode_core::automation::schedule::add(&home, &project, &action.id, 1, 0).unwrap();
     let open = || {
         let mut row = session("folder-action", "確認", TurnStatus::Completed);
         row.cwd = Some(project.clone());
@@ -143,8 +143,8 @@ fn schedule_automatic_actions_respect_folder_permission_across_reopens() {
     root.palette.query = action.id.clone();
     assert!(root.start_project_action().is_err());
     assert!(root.running_actions.is_empty() && root.last_action.is_none());
-    assert!(hisyocode_core::schedule::history(&home, &project).unwrap().runs.is_empty());
-    assert_eq!(hisyocode_core::schedule::load(&home, &project).jobs[0].next_ms, job.next_ms);
+    assert!(hisyocode_core::automation::schedule::history(&home, &project).unwrap().runs.is_empty());
+    assert_eq!(hisyocode_core::automation::schedule::load(&home, &project).jobs[0].next_ms, job.next_ms);
     root.allow_project_actions().unwrap();
     root.confirm_pending().unwrap();
     let mut root = open();

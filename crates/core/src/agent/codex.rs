@@ -126,7 +126,7 @@ impl Adapter for CodexAdapter {
 
     fn probe(&self) -> Availability {
         #[cfg(windows)]
-        if let Some((path, prefix)) = crate::provider_login::native_cli("codex") {
+        if let Some((path, prefix)) = crate::providers::provider_login::native_cli("codex") {
             return match version_of_args(&path, &prefix) {
                 Ok(version) => Availability::Ready { version },
                 Err(reason) => Availability::Broken { reason },
@@ -180,14 +180,14 @@ struct PendingApproval {
 }
 
 #[derive(Default)]
-struct TierCatalog(std::sync::OnceLock<Vec<crate::model_catalog::Model>>);
+struct TierCatalog(std::sync::OnceLock<Vec<crate::providers::model_catalog::Model>>);
 
 impl TierCatalog {
     fn apply(&self, rpc: &RpcClient, body: &mut Value, model: Option<&str>, speed: Option<super::CodexSpeed>) {
         let Some(speed) = speed else { return };
         let id = speed.tier_id().filter(|_| {
             if self.0.get().is_none() {
-                if let Ok(models) = crate::model_catalog::codex_model_list(rpc) {
+                if let Ok(models) = crate::providers::model_catalog::codex_model_list(rpc) {
                     let _ = self.0.set(models);
                 }
             }

@@ -6,7 +6,7 @@ pub(in crate::root) struct WatchedPull {
     pub(super) generation: u64,
     pub(super) next_tick: u64,
     pub(super) polling: bool,
-    pub(super) watch: hisyocode_core::pr_watch::PrWatch,
+    pub(super) watch: hisyocode_core::git::pr_watch::PrWatch,
     pub(super) undelivered: Vec<PrDelivery>,
 }
 
@@ -16,7 +16,7 @@ impl WatchedPull {
             generation,
             next_tick: 0,
             polling: false,
-            watch: hisyocode_core::pr_watch::PrWatch::new(cwd, number),
+            watch: hisyocode_core::git::pr_watch::PrWatch::new(cwd, number),
             undelivered: Vec::new(),
         }
     }
@@ -134,7 +134,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             let selected_project = selected.clone();
             let loaded = cx.background_executor().spawn(async move {
-                let paths = hisyocode_core::schedule::registered_projects(&home);
+                let paths = hisyocode_core::automation::schedule::registered_projects(&home);
                 let projects = paths.as_ref().into_iter().flatten()
                     .filter_map(|entry| ProjectDirectory::new(&entry.cwd, entry.location.clone()).ok())
                     .filter(|project| project_actions::config_root(project).is_ok_and(|path| path.is_dir()))
@@ -218,13 +218,13 @@ impl RootView {
             let home = home.clone();
             cx.spawn(async move |this, cx| {
                 let (watch, closed, notice, os_enabled, events) = cx.background_executor().spawn(async move {
-                    use hisyocode_core::notify::Kind;
-                    use hisyocode_core::pr_watch::WatchEvent;
+                    use hisyocode_core::desktop::notify::Kind;
+                    use hisyocode_core::git::pr_watch::WatchEvent;
                     let _span = hisyocode_core::dlog::slow("gh.pr.watch.poll");
                     let number = watch.number;
-                    let status = hisyocode_core::pr_open::status(&watch.cwd, Some(number));
+                    let status = hisyocode_core::git::pr_open::status(&watch.cwd, Some(number));
                     let closed = status.as_ref().ok().and_then(|status| {
-                        use hisyocode_core::prlink::PrState;
+                        use hisyocode_core::git::prlink::PrState;
                         let state = match status.state.as_str() {
                             "CLOSED" => PrState::Closed,
                             "MERGED" => PrState::Merged,
@@ -254,7 +254,7 @@ impl RootView {
                             ),
                         ),
                     });
-                    let os_enabled = notice.is_some() && notify && hisyocode_core::notify::os_enabled();
+                    let os_enabled = notice.is_some() && notify && hisyocode_core::desktop::notify::os_enabled();
                     (watch, closed, notice, os_enabled, events)
                 }).await;
                 let accepted = this.update(cx, |root, _| {
@@ -290,7 +290,7 @@ impl RootView {
                 if let Ok(Some((kind, text))) = notice {
                     cx.background_executor()
                         .spawn(async move {
-                            use hisyocode_core::notify::{self, OsSink};
+                            use hisyocode_core::desktop::notify::{self, OsSink};
                             notify::post(true, &mut OsSink, kind, &text);
                         })
                         .detach();
@@ -304,15 +304,15 @@ impl RootView {
         &mut self,
         key: &(PathBuf, u64),
         generation: u64,
-        watch: hisyocode_core::pr_watch::PrWatch,
-        closed: Option<(String, hisyocode_core::prlink::PrState)>,
+        watch: hisyocode_core::git::pr_watch::PrWatch,
+        closed: Option<(String, hisyocode_core::git::prlink::PrState)>,
     ) -> bool {
         let Some(current) = self.pr_watches.get_mut(key).filter(|current| current.generation == generation) else {
             return false;
         };
         if let Some((url, state)) = closed {
             self.pr_watches.remove(key);
-            use hisyocode_core::prlink::LinkKind;
+            use hisyocode_core::git::prlink::LinkKind;
             let updates: Vec<_> = self.sidebar.store.threads.iter().filter_map(|(key, meta)| {
                 let mut link = meta.links.iter().find(|link| link.kind == LinkKind::Pr && link.url == url && link.state != state)?.clone();
                 link.state = state;
@@ -383,12 +383,12 @@ impl RootView {
 }
 
 pub(in crate::root) fn git_status(cwd: &Path) -> GitStatusView {
-    let ctx = hisyocode_core::checkpoint::git_context(cwd);
+    let ctx = hisyocode_core::git::checkpoint::git_context(cwd);
     GitStatusView {
         branch: ctx.as_ref().and_then(|ctx| ctx.branch.clone()),
         worktree: ctx.and_then(|ctx| ctx.worktree),
-        changes: hisyocode_core::checkpoint::working_changes(cwd),
-        ahead_behind: hisyocode_core::checkpoint::ahead_behind(cwd),
+        changes: hisyocode_core::git::checkpoint::working_changes(cwd),
+        ahead_behind: hisyocode_core::git::checkpoint::ahead_behind(cwd),
     }
 }
 
@@ -403,11 +403,11 @@ impl RootView {
             let locations = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Err(error) = hisyocode_core::pi::seed() {
+                    if let Err(error) = hisyocode_core::secretary::pi::seed() {
                         hisyocode_core::dlog::err("secretary.seed", &error);
                     }
                     if let Some(supervisor) = supervisor {
-                        if let Err(error) = hisyocode_core::worker::start_secretary_queue(supervisor) {
+                        if let Err(error) = hisyocode_core::secretary::worker::start_secretary_queue(supervisor) {
                             hisyocode_core::dlog::err("secretary.queue.start", &error.to_string());
                         }
                     }
@@ -508,7 +508,7 @@ impl RootView {
                 let project = hisyocode_core::terminal::ProjectDirectory::new(&cwd, location.clone())?;
                 let Some(branch) = hisyocode_core::agent::delegate::child_worktree_status(&project)?
                     .and_then(|status| status.branch) else { return Ok(None) };
-                if hisyocode_core::project_git::is_published(&project, &branch)
+                if hisyocode_core::git::project_git::is_published(&project, &branch)
                     || !hisyocode_core::generate::is_provisional_branch(&home, &branch, input.first_request()) {
                     return Ok(None);
                 }
@@ -522,7 +522,7 @@ impl RootView {
                 if name == branch {
                     return Ok(None);
                 }
-                hisyocode_core::project_git::rename_branch(&project, &branch, &name).map(Some)
+                hisyocode_core::git::project_git::rename_branch(&project, &branch, &name).map(Some)
             }).await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.branch_renaming = false;
@@ -646,19 +646,19 @@ impl RootView {
                 .spawn(async move {
                     let features = settings_layers::resolve_in(&home, cwd.as_deref());
                     let mut after = before.clone();
-                    hisyocode_core::prlink::refresh(
+                    hisyocode_core::git::prlink::refresh(
                         sessions.iter().map(|(key, session)| (key.clone(), session)),
                         &mut after,
                         features.auto_pr_link.value,
                         now,
-                        &hisyocode_core::prlink::SystemGh,
+                        &hisyocode_core::git::prlink::SystemGh,
                     );
                     if let Some(supervisor) = &supervisor {
                         if let Err(error) = supervisor.prune_events(&home, now, hisyocode_core::events::Retention::default()) {
                             hisyocode_core::dlog::err("events.prune", &error);
                         }
                     }
-                    let mut resolved = hisyocode_core::extra::get_in(&home);
+                    let mut resolved = hisyocode_core::secretary::extra::get_in(&home);
                     features.apply_to(&mut resolved);
                     (before, after, resolved)
                 })
@@ -691,9 +691,9 @@ impl RootView {
         self.local_jobs.push(("provider_switch.pr_link", Box::new(move || {
             let features = settings_layers::resolve_in(&home, session.cwd.as_deref());
             let mut after = before.clone();
-            hisyocode_core::prlink::refresh(
+            hisyocode_core::git::prlink::refresh(
                 [(anchor.clone(), &session)], &mut after, features.auto_pr_link.value,
-                now, &hisyocode_core::prlink::SystemGh,
+                now, &hisyocode_core::git::prlink::SystemGh,
             );
             Ok(Box::new(move |root| {
                 root.apply_pr_link_refresh(&before, after);

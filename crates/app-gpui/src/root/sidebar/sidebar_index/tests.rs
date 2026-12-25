@@ -72,7 +72,7 @@ fn launched_threads_nest_across_folders_and_roll_up_their_status() {
 
 #[test]
 fn launched_threads_follow_a_switched_parent() {
-    use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
     let session = |id: &str, agent| {
         let mut session = crate::root::test_session(id, id, TurnStatus::Completed);
         session.agent = agent;
@@ -151,7 +151,7 @@ fn mcp_archive_uses_desktop_sidebar_and_persists_placement() {
     let mut root = RootView::with_sessions(vec![session]);
     root.sidebar = crate::sidebar::Sidebar::load_from(home.path().to_owned());
     root.sidebar.start_background_saves();
-    root.settings.phone_sidebar = hisyocode_server::phone_sidebar::PhoneSidebar::default();
+    root.settings.phone_sidebar = hisyocode_server::phone::phone_sidebar::PhoneSidebar::default();
     let sidebar = root.settings.phone_sidebar.clone();
     let request_key = key.clone();
     let request = std::thread::spawn(move || sidebar.edit_mcp_archive(request_key, false));
@@ -174,7 +174,7 @@ fn mcp_archive_returns_running_warning_without_archiving() {
     let mut root = RootView::with_sessions(vec![session]);
     root.sidebar = crate::sidebar::Sidebar::load_from(home.path().to_owned());
     root.sidebar.start_background_saves();
-    root.settings.phone_sidebar = hisyocode_server::phone_sidebar::PhoneSidebar::default();
+    root.settings.phone_sidebar = hisyocode_server::phone::phone_sidebar::PhoneSidebar::default();
     let sidebar = root.settings.phone_sidebar.clone();
     let request_key = key.clone();
     let request = std::thread::spawn(move || sidebar.edit_mcp_archive(request_key, false));

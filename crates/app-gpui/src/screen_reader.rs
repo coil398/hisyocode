@@ -1,7 +1,7 @@
 #[derive(Debug, Default)]
 pub(super) struct ScreenReader {
     #[cfg(all(not(test), any(target_os = "linux", windows)))]
-    speech: Option<hisyocode_core::screen_reader::Speech>,
+    speech: Option<hisyocode_core::desktop::screen_reader::Speech>,
     #[cfg(test)]
     pub(super) sent: Vec<String>,
     #[cfg(test)]
@@ -25,7 +25,7 @@ impl ScreenReader {
             #[cfg(any(target_os = "linux", windows))]
             {
                 if self.speech.is_none() {
-                    self.speech = hisyocode_core::screen_reader::Speech::start();
+                    self.speech = hisyocode_core::desktop::screen_reader::Speech::start();
                 }
                 if let Some(speech) = &self.speech {
                     for (key, text) in messages {

@@ -200,7 +200,7 @@ fn preview_yields_to_app_dialogs_and_backdrops() {
     use crate::root::{ComposerMenu, PendingConfirm, ProviderId, SidebarContext, SidebarMenu};
     use crate::root::link_menu::{LinkItem, MenuTarget};
     use hisyocode_core::session::TurnItem;
-    use hisyocode_server::mcp_auth::{PendingApproval, Scope};
+    use hisyocode_server::mcp::mcp_auth::{PendingApproval, Scope};
 
     let folder = tempfile::tempdir().unwrap();
     let cases: &[(&str, fn(&mut RootView))] = &[
@@ -264,7 +264,7 @@ fn preview_yields_to_app_dialogs_and_backdrops() {
 
 #[gpui::test]
 fn preview_hides_when_an_image_is_opened_or_annotated(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::{conversation_image::ConversationImage, session::TurnItem};
+    use hisyocode_core::{session::conversation_image::ConversationImage, session::TurnItem};
 
     let folder = tempfile::tempdir().unwrap();
     let image = folder.path().join("image.png");

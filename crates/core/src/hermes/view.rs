@@ -86,7 +86,7 @@ impl SessionRow {
             .last()
             .map(|item| {
                 let (operation, target) = tool_operation(item);
-                crate::tool_view::Activity::new(operation, target, true).text
+                crate::session::tool_view::Activity::new(operation, target, true).text
             });
     }
 
@@ -1060,7 +1060,7 @@ mod tests {
 
     #[test]
     fn reasoning_and_tool_activity_survive_live_replay_and_history() {
-        use crate::tool_view::{activity_counts, current_activity};
+        use crate::session::tool_view::{activity_counts, current_activity};
         let mut detail = Detail::new("session".into());
         let replay = json!({"events":[
             {"type":"message.start","execution_generation":2,"payload":{"text":"調べて"}},
@@ -1109,8 +1109,8 @@ mod tests {
         detail.event("reasoning.delta", &json!({"text":"次の作業"}));
         let session = detail.session(None);
         let turn = &session.turns[0];
-        assert!(matches!(crate::tool_view::work_log_timing(turn, 0..1), crate::tool_view::WorkLogTiming::Elapsed(_)));
-        assert!(matches!(crate::tool_view::work_log_timing(turn, 2..3), crate::tool_view::WorkLogTiming::RunningSince(_)));
+        assert!(matches!(crate::session::tool_view::work_log_timing(turn, 0..1), crate::session::tool_view::WorkLogTiming::Elapsed(_)));
+        assert!(matches!(crate::session::tool_view::work_log_timing(turn, 2..3), crate::session::tool_view::WorkLogTiming::RunningSince(_)));
     }
 
     #[test]

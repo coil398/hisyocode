@@ -118,7 +118,7 @@ pub(super) fn call_project_task(
                         let account = if target == &provider {
                             params.account_profile.clone()
                         } else {
-                            hisyocode_core::account_profiles::launch_choice(home, target.as_str(), location)
+                            hisyocode_core::providers::account_profiles::launch_choice(home, target.as_str(), location)
                         };
                         default = [account.unwrap_or_default()];
                         &default
@@ -198,7 +198,7 @@ pub(super) fn call_project_task(
             });
             let additional_folders = project.local_folders()
                 .filter(|entry| entry.location == location
-                    && !hisyocode_core::workspaces::same_folder(
+                    && !hisyocode_core::project::workspaces::same_folder(
                         &entry.path, &folder.to_string_lossy(), &location,
                     ))
                 .map(|entry| entry.path.clone())

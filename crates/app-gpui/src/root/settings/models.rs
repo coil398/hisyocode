@@ -25,7 +25,7 @@ impl RootView {
         }
         let id = uuid::Uuid::new_v4().to_string();
         self.update_deepseek_config(|config| {
-            let mut backend = hisyocode_core::deepseek_config::DeepSeekBackendConfig {
+            let mut backend = hisyocode_core::providers::deepseek_config::DeepSeekBackendConfig {
                 name, ..Default::default()
             };
             if let Some(active) = config.active_backend_config() {
@@ -43,7 +43,7 @@ impl RootView {
     pub(in crate::root) fn remove_deepseek_backend(&mut self) -> Result<(), String> {
         let id = self.settings.deepseek_edit_id().to_owned();
         self.update_deepseek_config(|config| {
-            if hisyocode_core::deepseek_config::BACKENDS.iter().any(|(preset, _)| *preset == id) {
+            if hisyocode_core::providers::deepseek_config::BACKENDS.iter().any(|(preset, _)| *preset == id) {
                 return Err("追加した接続先を選んでください".into());
             }
             config.backends.remove(&id);
@@ -58,7 +58,7 @@ impl RootView {
     }
 
     pub(in crate::root) fn set_deepseek_price(&mut self) -> Result<(), String> {
-        use hisyocode_core::deepseek_config::ApiPrice;
+        use hisyocode_core::providers::deepseek_config::ApiPrice;
 
         let value = self.palette_query();
         let invalid = || "入力と出力の単価を、0 以上の数値で入力してください".to_string();
@@ -92,15 +92,15 @@ impl RootView {
         Ok(())
     }
 
-    pub(in crate::root) fn update_deepseek_config(&mut self, edit: impl FnOnce(&mut hisyocode_core::deepseek_config::DeepSeekConfig) -> Result<(), String>) -> Result<(), String> {
+    pub(in crate::root) fn update_deepseek_config(&mut self, edit: impl FnOnce(&mut hisyocode_core::providers::deepseek_config::DeepSeekConfig) -> Result<(), String>) -> Result<(), String> {
         let home = self.deepseek_home();
-        let mut config = hisyocode_core::deepseek_config::load(&home)?;
+        let mut config = hisyocode_core::providers::deepseek_config::load(&home)?;
         edit(&mut config)?;
-        hisyocode_core::deepseek_config::save(&home, &config)?;
+        hisyocode_core::providers::deepseek_config::save(&home, &config)?;
         self.settings.deepseek_key_status = config.backend_key_statuses(&home, &Location::Native);
         self.settings.deepseek_config = config;
-        hisyocode_core::model_catalog::refresh_deepseek_from_config(&home);
-        self.models = hisyocode_core::model_catalog::snapshot(None).unwrap_or_default();
+        hisyocode_core::providers::model_catalog::refresh_deepseek_from_config(&home);
+        self.models = hisyocode_core::providers::model_catalog::snapshot(None).unwrap_or_default();
         self.settings.data_generation += 1;
         Ok(())
     }
@@ -114,7 +114,7 @@ impl RootView {
 
     pub(in crate::root) fn set_deepseek_base_url(&mut self) -> Result<(), String> {
         let value = self.palette_query();
-        hisyocode_core::deepseek_config::chat_completions_url(&value)?;
+        hisyocode_core::providers::deepseek_config::chat_completions_url(&value)?;
         let id = self.settings.deepseek_edit_id().to_owned();
         self.update_deepseek_config(|config| {
             config.backends.get_mut(&id).ok_or("DeepSeek の接続先がありません")?.base_url = value;

@@ -210,7 +210,7 @@ impl RootView {
         let cwd = self.active_cwd().unwrap_or_else(|| home.clone());
         let project = hisyocode_core::terminal::ProjectDirectory::new(&cwd, self.composer_location());
         self.schedule_attachment(cx, move || {
-            let read = project.and_then(|project| hisyocode_core::github::read_link(&project, &url));
+            let read = project.and_then(|project| hisyocode_core::git::github::read_link(&project, &url));
             match read.and_then(|link| Attachment::save_text(&home, &format!("{}.md", link.label), &link.text)) {
                 Ok(attachment) => AttachmentResult { attachments: vec![attachment], clear_error: true, ..Default::default() },
                 Err(error) => AttachmentResult {

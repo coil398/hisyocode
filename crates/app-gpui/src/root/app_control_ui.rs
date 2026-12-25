@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use gpui::{div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, Div, IntoElement, ParentElement, Pixels, Stateful, Styled, Window};
 use hisyocode_core::{
-    app_control::{self, Controller, Target},
+    desktop::app_control::{self, Controller, Target},
     i18n::ui_label,
     sys,
 };
@@ -498,7 +498,7 @@ pub(super) mod tests {
     use super::*;
     use gpui::{px, size, Modifiers, TestAppContext};
     use hisyocode_core::{
-        app_control::{Action, Bounds, Driver, Observation},
+        desktop::app_control::{Action, Bounds, Driver, Observation},
         ui_prefs::UiLanguage,
     };
 

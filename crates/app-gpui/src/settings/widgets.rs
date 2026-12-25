@@ -146,7 +146,7 @@ fn group_filter(id: &str, root: &RootView, theme: Theme, cx: &mut Context<RootVi
 pub(super) fn model_visibility_groups(
     root: &RootView, prefs: &ModelPrefs, theme: Theme, cx: &mut Context<RootView>,
 ) -> Vec<gpui::Div> {
-    use hisyocode_core::{agent::ProviderId, model_prefs::FavoriteModel};
+    use hisyocode_core::{agent::ProviderId, providers::model_prefs::FavoriteModel};
     let mut groups = Vec::new();
     for entry in &root.models.entries {
         if entry.models.is_empty() { continue; }

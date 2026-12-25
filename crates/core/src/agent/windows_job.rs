@@ -83,7 +83,7 @@ pub(super) fn spawn(spec: &LaunchSpec, remove: &[&str]) -> io::Result<Child> {
         let root = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
         std::path::PathBuf::from(root).join("System32/wsl.exe")
     } else {
-        crate::provider_login::program_path(&spec.program).ok_or(io::ErrorKind::NotFound)?
+        crate::providers::provider_login::program_path(&spec.program).ok_or(io::ErrorKind::NotFound)?
     };
     let program = wide(program.as_os_str())?;
     let mut command = wide(OsStr::new(&crate::terminal::windows_command_line(

@@ -2,7 +2,7 @@
 
 use gpui::prelude::*;
 use gpui::{div, rgb, AnyElement, ClickEvent, Context, Div, FontWeight};
-use hisyocode_core::github::{self, Data, ProjectBoard, ProjectItem, Query, Repository, StatusOption};
+use hisyocode_core::git::github::{self, Data, ProjectBoard, ProjectItem, Query, Repository, StatusOption};
 
 use super::github_panel::actions;
 use super::{RootView, Theme};

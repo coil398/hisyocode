@@ -41,19 +41,19 @@ impl RootView {
 }
 
 impl RootView {
-    fn service_spec(&self) -> Result<hisyocode_core::resident::Spec, String> {
+    fn service_spec(&self) -> Result<hisyocode_core::remote::resident::Spec, String> {
         let program = crate::settings::find_server_bin()
             .ok_or_else(|| "hisyocode-server が見つかりません".to_string())?;
-        Ok(hisyocode_core::resident::Spec::new(
+        Ok(hisyocode_core::remote::resident::Spec::new(
             program,
-            hisyocode_core::resident::DEFAULT_BIND.to_string(),
+            hisyocode_core::remote::resident::DEFAULT_BIND.to_string(),
             crate::settings::default_pairing_file(),
         ))
     }
 
     pub(in crate::root) fn install_service(&mut self) -> Result<(), String> {
         let spec = self.service_spec()?;
-        let status = hisyocode_core::resident::install(&hisyocode_core::sys::home_dir(), &spec)?;
+        let status = hisyocode_core::remote::resident::install(&hisyocode_core::sys::home_dir(), &spec)?;
         if !self.settings.open || self.settings.page() != crate::settings::Page::Connection {
             self.fill.note(status.message.clone());
         }
@@ -63,7 +63,7 @@ impl RootView {
     }
 
     pub(in crate::root) fn remove_service(&mut self) -> Result<(), String> {
-        let status = hisyocode_core::resident::remove(&hisyocode_core::sys::home_dir())?;
+        let status = hisyocode_core::remote::resident::remove(&hisyocode_core::sys::home_dir())?;
         if !self.settings.open || self.settings.page() != crate::settings::Page::Connection {
             self.fill.note(format!("常駐: {}", status.message));
         }
@@ -73,7 +73,7 @@ impl RootView {
     }
 
     pub(in crate::root) fn refresh_service(&mut self) -> Result<(), String> {
-        let status = hisyocode_core::resident::status(&hisyocode_core::sys::home_dir());
+        let status = hisyocode_core::remote::resident::status(&hisyocode_core::sys::home_dir());
         self.fill.note(format!("常駐: {}", status.message));
         self.last_service = Some(status);
         self.palette.close();
@@ -82,7 +82,7 @@ impl RootView {
 
     pub fn service_label(&self) -> String {
         self.last_service.as_ref().map_or_else(
-            || hisyocode_core::resident::status(&hisyocode_core::sys::home_dir()).label(),
+            || hisyocode_core::remote::resident::status(&hisyocode_core::sys::home_dir()).label(),
             |status| status.message.clone(),
         )
     }

@@ -18,17 +18,17 @@ fn state_file_reads_wait_for_saves_in_submission_order() {
 
 #[test]
 fn old_pr_poll_cannot_close_a_restarted_watch() {
-    use hisyocode_core::pr_watch::PrWatch;
+    use hisyocode_core::git::pr_watch::PrWatch;
     let mut root = RootView::new();
     let key = (PathBuf::from("project"), 7);
     let old = WatchedPull::new(key.0.clone(), key.1, 1);
     root.pr_watches.insert(key.clone(), old);
     let old = root.pr_watches.remove(&key).unwrap().watch;
     root.pr_watches.insert(key.clone(), WatchedPull::new(key.0.clone(), key.1, 2));
-    assert!(!root.finish_pr_watch(&key, 1, old, Some(("u".into(), hisyocode_core::prlink::PrState::Closed))));
+    assert!(!root.finish_pr_watch(&key, 1, old, Some(("u".into(), hisyocode_core::git::prlink::PrState::Closed))));
     assert!(root.pr_watches.contains_key(&key));
     let current = PrWatch::new(key.0.clone(), key.1);
-    assert!(root.finish_pr_watch(&key, 2, current, Some(("u".into(), hisyocode_core::prlink::PrState::Closed))));
+    assert!(root.finish_pr_watch(&key, 2, current, Some(("u".into(), hisyocode_core::git::prlink::PrState::Closed))));
     assert!(!root.pr_watches.contains_key(&key));
 }
 
@@ -85,7 +85,7 @@ fn automation_pr_delivery_retries_when_queue_lease_or_write_fails() {
 
 #[test]
 fn archive_pr_watch_persists_closed_and_merged_links_and_settles_the_conversation() {
-    use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
+    use hisyocode_core::git::prlink::{LinkKind, PrLink, PrState};
     use hisyocode_core::ui_prefs::ClosedPrAction;
 
     for (state, action) in [(PrState::Closed, ClosedPrAction::Settle), (PrState::Merged, ClosedPrAction::Keep)] {
@@ -189,7 +189,7 @@ fn auto_resume_uses_codex_reset_time_from_usage_limit_error() {
     let entry = root.queue.auto_resume[&key];
     assert!(!entry.estimated);
     assert!(entry.reset_at_ms > entry.completed_at_ms);
-    assert_eq!(entry.reset_at_ms, hisyocode_core::limit_actions::reset_from_message(
+    assert_eq!(entry.reset_at_ms, hisyocode_core::providers::limit_actions::reset_from_message(
         "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Oct 25th, 2026 5:41 AM."
     ).unwrap());
 }
@@ -725,7 +725,7 @@ fn queue_flush_sends_front_on_the_next_tick_after_reconnect(cx: &mut gpui::TestA
 
 #[test]
 fn workspace_background_queue_checkpoints_only_the_receiving_threads_repos() {
-    use hisyocode_core::{checkpoint, workspaces::Workspace};
+    use hisyocode_core::{git::checkpoint, project::workspaces::Workspace};
 
     let home = tempfile::tempdir().unwrap();
     let (mut root, key, events) = queued_root(TurnStatus::Completed);

@@ -55,7 +55,7 @@ impl RootView {
             let agent = remote.agent();
             let thread = thread.clone();
             let key = remote.key(&thread);
-            let end_plan = (accepted && hisyocode_core::plan_doc::is_exit_plan(approval)).then(|| key.clone());
+            let end_plan = (accepted && hisyocode_core::session::plan_doc::is_exit_plan(approval)).then(|| key.clone());
             return self.submit_approval(key, approval_id, None, end_plan, None, move |id| agent.approve(&thread, id, decision));
         }
         if !self.desktop_services {
@@ -68,7 +68,7 @@ impl RootView {
             {
                 return self.answer_user_input();
             }
-            let end_plan = if accepted && hisyocode_core::plan_doc::is_exit_plan(&request) {
+            let end_plan = if accepted && hisyocode_core::session::plan_doc::is_exit_plan(&request) {
                 self.selected_key()
             } else { None };
             if self.desktop_services {
@@ -158,7 +158,7 @@ impl RootView {
     }
 }
 
-pub(super) fn action_summary(out: &hisyocode_core::project_actions::ActionOutput) -> String {
+pub(super) fn action_summary(out: &hisyocode_core::project::project_actions::ActionOutput) -> String {
     let first = out
         .stdout
         .lines()

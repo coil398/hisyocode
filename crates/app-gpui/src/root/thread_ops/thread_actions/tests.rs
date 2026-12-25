@@ -1,7 +1,7 @@
 use super::*;
 use crate::root::InputField;
 use super::super::{Focus, LivePanel, RollbackFilePreview, RollbackScope};
-use hisyocode_core::checkpoint::{DiffStat, RepoRestoreStatus};
+use hisyocode_core::git::checkpoint::{DiffStat, RepoRestoreStatus};
 use hisyocode_core::session::TurnStatus;
 
 fn git_repo() -> tempfile::TempDir {
@@ -27,7 +27,7 @@ fn rollback_fixture(provider: &str) -> (tempfile::TempDir, tempfile::TempDir, Ro
 
 fn rollback_fixture_in(provider: &str, linked: bool) -> (tempfile::TempDir, tempfile::TempDir, RootView) {
     use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind, ItemPhase, StartParams, TurnOutcome};
-    use hisyocode_core::{checkpoint, event_replay};
+    use hisyocode_core::{git::checkpoint, event_replay};
     let repo = git_repo();
     let home = tempfile::tempdir().unwrap();
     let worktree = if linked {
@@ -139,14 +139,14 @@ fn rollback_dialog_updates_previews_and_ignores_stale_results(cx: &mut gpui::Tes
 
 #[gpui::test]
 fn rollback_shows_and_restores_multiple_repositories(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::checkpoint;
+    use hisyocode_core::git::checkpoint;
     let (repo, _home, mut root) = rollback_fixture("codex");
     let extra = git_repo();
     let worktree = repo.path().join("linked");
     let session = root.list.selected_session().unwrap();
     let key = ThreadKey::of(session);
     let paths = [worktree.clone(), extra.path().to_owned()];
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         id: 54, name: "複数リポジトリ".into(), folder: worktree.display().to_string(),
         additional_folders: vec![extra.path().display().to_string()], location: Location::Native, remote: None,
     });
@@ -225,7 +225,7 @@ fn rollback_restores_desktop_worktree_checkpoints_from_first_and_second_send(cx:
         Adapter, AgentError, AgentEvent, ApprovalDecision, Availability, Capabilities,
         ItemKind, ItemPhase, Live, StartParams, TurnOutcome,
     };
-    use hisyocode_core::{checkpoint, event_replay, project_git};
+    use hisyocode_core::{git::checkpoint, event_replay, git::project_git};
     use std::sync::{Arc, mpsc::Sender};
     use std::time::{Duration, Instant};
 
@@ -287,7 +287,7 @@ fn rollback_restores_desktop_worktree_checkpoints_from_first_and_second_send(cx:
     root.open_new_thread().unwrap();
     root.set_fresh_location(None, Location::Native);
     root.set_fresh_folder(repo.path().display().to_string());
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         name: "複数リポジトリ".into(), folder: repo.path().display().to_string(),
         additional_folders: vec![extra.path().display().to_string()], ..Default::default()
     });
@@ -407,14 +407,14 @@ fn rollback_conversation_only_preserves_worktree_files() {
     assert!(refs.status.success());
     let refs = String::from_utf8(refs.stdout).unwrap();
     for (turn, at) in turns {
-        let reference = hisyocode_core::checkpoint::ref_name(&hisyocode_core::session::SessionId(thread.clone()), turn);
+        let reference = hisyocode_core::git::checkpoint::ref_name(&hisyocode_core::session::SessionId(thread.clone()), turn);
         assert!(!refs.contains(&format!("{reference}-phone-{at}")));
     }
 }
 
 #[test]
 fn rollback_keeps_conversation_when_an_extra_repo_fails_and_can_retry() {
-    use hisyocode_core::{checkpoint, event_replay, workspaces::Workspace};
+    use hisyocode_core::{git::checkpoint, event_replay, project::workspaces::Workspace};
     let (repo, home, mut root) = rollback_fixture("codex");
     let extra = git_repo();
     let main = repo.path().join("linked");
@@ -461,7 +461,7 @@ fn rollback_edit_from_turn_restores_files_before_truncating() {
     let (repo, home, mut root) = rollback_fixture("codex");
     let mut session = root.list.selected_session().unwrap().clone();
     let id = session.id.0.clone();
-    hisyocode_core::checkpoint::load_turn_baselines(&mut session);
+    hisyocode_core::git::checkpoint::load_turn_baselines(&mut session);
     root.list.set_detail(session);
     root.edit_from_turn(1).unwrap();
     assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &id), ["one"]);
@@ -477,7 +477,7 @@ fn rollback_combined_skips_an_extra_repo_without_a_checkpoint() {
     let session = root.list.selected_session().unwrap();
     let id = session.id.0.clone();
     let key = ThreadKey::of(session);
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         folder: main.display().to_string(), additional_folders: vec![extra.path().display().to_string()],
         ..Default::default()
     });
@@ -516,7 +516,7 @@ fn rollback_combined_stops_before_revert_when_an_extra_folder_is_missing() {
     let session = root.list.selected_session().unwrap();
     let id = session.id.0.clone();
     let key = ThreadKey::of(session);
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         folder: main.display().to_string(), additional_folders: vec![missing.display().to_string()],
         ..Default::default()
     });
@@ -539,7 +539,7 @@ fn rollback_edit_from_phone_turn_in_main_repo_keeps_files() {
     let (repo, home, mut root) = rollback_fixture_in("codex", false);
     let mut session = root.list.selected_session().unwrap().clone();
     let id = session.id.0.clone();
-    hisyocode_core::checkpoint::load_turn_baselines(&mut session);
+    hisyocode_core::git::checkpoint::load_turn_baselines(&mut session);
     assert!(session.turns[1].checkpoint.as_ref().unwrap().git_ref.contains("-phone-"));
     root.list.set_detail(session);
 
@@ -840,7 +840,7 @@ fn copy_submenu_offers_title_ref_id_folder_and_links() {
     assert_eq!(root.thread_copy_text(&key, "copy.title").unwrap().0, "コピー対象");
     assert_eq!(root.thread_copy_text(&key, "copy.id").unwrap().0, "copy");
     assert_eq!(root.thread_copy_text(&key, "copy.ref").unwrap().0,
-        hisyocode_core::thread_ref::format_mention(&key.0));
+        hisyocode_core::session::thread_ref::format_mention(&key.0));
     assert_eq!(root.thread_copy_text(&key, "copy.cwd").unwrap().0, std::env::temp_dir().display().to_string());
     assert_eq!(root.thread_copy_text(&key, "copy.lastLink").unwrap().0, "https://example.com/b");
     assert_eq!(root.thread_copy_text(&key, "copy.links").unwrap().0, "https://example.com/b\nhttps://example.com/a");
@@ -1070,10 +1070,10 @@ fn failed_fork_worktree_setup_keeps_failure_log_and_removes_new_worktree() {
     let repo = git_repo();
     let home = tempfile::tempdir().unwrap();
     let project = hisyocode_core::terminal::ProjectDirectory::new(repo.path(), Location::Native).unwrap();
-    hisyocode_core::project_actions::add(repo.path(), "失敗", "sh", vec!["-c".into(), "exit 7".into()]).unwrap();
-    let action = hisyocode_core::project_actions::load(repo.path()).actions.into_iter().next().unwrap();
-    hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
-    hisyocode_core::project_actions::set_permission(home.path(), &project, true).unwrap();
+    hisyocode_core::project::project_actions::add(repo.path(), "失敗", "sh", vec!["-c".into(), "exit 7".into()]).unwrap();
+    let action = hisyocode_core::project::project_actions::load(repo.path()).actions.into_iter().next().unwrap();
+    hisyocode_core::project::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+    hisyocode_core::project::project_actions::set_permission(home.path(), &project, true).unwrap();
     let mut row = super::super::tests::session("missing-parent", "Parent", TurnStatus::Completed);
     row.cwd = Some(repo.path().to_owned());
     row.location = Some(Location::Native);
@@ -1101,11 +1101,11 @@ fn failed_fork_worktree_setup_from_subfolder_removes_root_and_keeps_log() {
     }
     let home = tempfile::tempdir().unwrap();
     let project = hisyocode_core::terminal::ProjectDirectory::new(repo.path(), Location::Native).unwrap();
-    let action = hisyocode_core::project_actions::add(
+    let action = hisyocode_core::project::project_actions::add(
         repo.path(), "準備エラー", "sh", vec!["-c".into(), "touch partial; echo setup-broken >&2; exit 7".into()],
     ).unwrap();
-    hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
-    hisyocode_core::project_actions::set_permission(home.path(), &project, true).unwrap();
+    hisyocode_core::project::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+    hisyocode_core::project::project_actions::set_permission(home.path(), &project, true).unwrap();
     let mut row = super::super::tests::session("fork-subfolder", "Parent", TurnStatus::Completed);
     row.cwd = Some(sub);
     row.location = Some(Location::Native);
@@ -1121,8 +1121,8 @@ fn failed_fork_worktree_setup_from_subfolder_removes_root_and_keeps_log() {
     let failure = root.last_worktree_setup_failure.as_ref().unwrap();
     assert_eq!(error, failure.summary);
     assert_eq!(failure.exit_code, Some(7));
-    let expected = hisyocode_core::worktrees::worktree_path(
-        &home.path().join(".hisyocode"), &hisyocode_core::worktrees::repo_name(repo.path()).unwrap(), branch,
+    let expected = hisyocode_core::git::worktrees::worktree_path(
+        &home.path().join(".hisyocode"), &hisyocode_core::git::worktrees::repo_name(repo.path()).unwrap(), branch,
     ).unwrap();
     assert_eq!(failure.worktree_path, expected);
     assert!(!expected.exists());
@@ -1139,11 +1139,11 @@ fn delegate_worktree_setup_failure_can_be_opened_from_palette() {
     let repo = git_repo();
     let home = tempfile::tempdir().unwrap();
     let project = hisyocode_core::terminal::ProjectDirectory::new(repo.path(), Location::Native).unwrap();
-    let action = hisyocode_core::project_actions::add(
+    let action = hisyocode_core::project::project_actions::add(
         repo.path(), "子スレッドの準備エラー", "sh", vec!["-c".into(), "exit 7".into()],
     ).unwrap();
-    hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
-    hisyocode_core::project_actions::set_permission(home.path(), &project, true).unwrap();
+    hisyocode_core::project::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+    hisyocode_core::project::project_actions::set_permission(home.path(), &project, true).unwrap();
     let mut script = FakeScript::new("native-delegate");
     script.provider_id = Some("codex".into());
     let mut live = crate::live::LivePanel::fake(script);

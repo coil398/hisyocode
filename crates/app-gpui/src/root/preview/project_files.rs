@@ -11,7 +11,7 @@ use gpui::{
     MouseButton, MouseMoveEvent, Pixels, ScrollStrategy,
     UniformListScrollHandle, Window,
 };
-use hisyocode_core::project_files::{self, ContentHit, Entry, GitFiles, GitStatus, SearchIndex};
+use hisyocode_core::project::project_files::{self, ContentHit, Entry, GitFiles, GitStatus, SearchIndex};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
@@ -1226,14 +1226,14 @@ impl RootView {
         let theme = Theme::current();
         let rel = project_files::relative_label(path);
         let mark = self.active_cwd().is_some_and(|cwd| {
-            !hisyocode_core::file_seen::list(&hisyocode_core::sys::home_dir(), &cwd.display().to_string()).contains(&rel)
+            !hisyocode_core::text::file_seen::list(&hisyocode_core::sys::home_dir(), &cwd.display().to_string()).contains(&rel)
         });
         let directory = self.project_files.active.as_ref().is_some_and(|tree| {
             tree.rows.iter().any(|row| row.path == path && row.directory)
         });
         let html_path = (!directory
             && !self.displaying_web_plugin()
-            && hisyocode_core::file_view::kind_for(path) == hisyocode_core::file_view::Kind::Html)
+            && hisyocode_core::text::file_view::kind_for(path) == hisyocode_core::text::file_view::Kind::Html)
             .then(|| self.project_files.active.as_ref()?.root.as_ref().ok()?.as_ref().map(|root| root.join(path)))
             .flatten();
         ui::popover_surface(theme)

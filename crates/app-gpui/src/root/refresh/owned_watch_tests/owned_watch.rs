@@ -829,7 +829,7 @@ fn check_merged_pr_auto_settle(cx: &mut gpui::TestAppContext, live_lags: bool) {
 
 #[gpui::test]
 fn phone_settings_and_transcript_detail_refresh_the_open_desktop(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::{model_catalog::ModelCatalog, settings_catalog::Snapshot};
+    use hisyocode_core::{providers::model_catalog::ModelCatalog, settings_catalog::Snapshot};
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();

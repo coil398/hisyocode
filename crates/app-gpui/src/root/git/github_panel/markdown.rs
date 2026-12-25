@@ -222,7 +222,7 @@ pub(super) fn line_highlights(
             }
             if line.links.iter().any(|(range, target)| {
                 matches!(target, crate::transcript::link::Target::Web(url)
-                    if hisyocode_core::thread_details::browser_url(url).is_some())
+                    if hisyocode_core::session::thread_details::browser_url(url).is_some())
                     && boundary(range.start) <= start
                     && boundary(range.end) >= end
             }) {
@@ -250,7 +250,7 @@ fn render_markdown_line(
         .iter()
         .filter_map(|(range, target)| match target {
             crate::transcript::link::Target::Web(url) => {
-                hisyocode_core::thread_details::browser_url(url).map(|url| (range.clone(), url))
+                hisyocode_core::session::thread_details::browser_url(url).map(|url| (range.clone(), url))
             }
             crate::transcript::link::Target::File { .. } => None,
         })

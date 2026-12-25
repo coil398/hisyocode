@@ -297,7 +297,7 @@ impl Supervisor {
             }
         }
         let prompt_title = fork.as_ref().map(|(title, _)| title.clone())
-            .or_else(|| params.initial_prompt.as_deref().and_then(crate::titles::from_prompt));
+            .or_else(|| params.initial_prompt.as_deref().and_then(crate::session::titles::from_prompt));
         let restored = matches!(launch_id, LaunchId::Restored(..));
         let fresh = params.resume_native_id.is_none() && params.fork_from_native_id.is_none();
         if let Some(project) = &mut params.project {
@@ -317,7 +317,7 @@ impl Supervisor {
             }
             Some((member, delivery_changed, inherited))
         });
-        let launch = crate::transfer::WorktreeLaunch::begin(&params);
+        let launch = crate::remote::transfer::WorktreeLaunch::begin(&params);
         let location = params.location.clone();
         let stored = params.clone();
         let (tx, rx) = mpsc::channel();
@@ -413,7 +413,7 @@ impl Supervisor {
             for record in history {
                 // The inherited Started records delimit processes during replay. The
                 // provider's new Started record follows the snapshot.
-                if crate::usage_history::inherited_by_fork(&record.event) {
+                if crate::usage::usage_history::inherited_by_fork(&record.event) {
                     deliver_at(&self.local().inner, &id, provider, record.event, record.at_ms);
                 }
             }

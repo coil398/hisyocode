@@ -445,7 +445,7 @@ impl RootView {
         let transcript = self.hermes.transcript().filter(|session| session.id.0 == id);
         let activity = transcript
             .and_then(active_turn)
-            .and_then(|turn| hisyocode_core::tool_view::current_activity(turn, 0..turn.items.len()))
+            .and_then(|turn| hisyocode_core::session::tool_view::current_activity(turn, 0..turn.items.len()))
             .map(|activity| activity.text)
             .or_else(|| row.tool_activity.clone());
         let active_started_at = transcript.and_then(active_turn).and_then(|turn| turn.started_at);

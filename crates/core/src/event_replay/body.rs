@@ -21,7 +21,7 @@ pub(super) enum Change {
     Delta(usize),
     ApprovalReview(usize),
     Push,
-    OpenImages(Box<[crate::conversation_image::ConversationImage]>),
+    OpenImages(Box<[crate::session::conversation_image::ConversationImage]>),
     PrependAttachment(usize),
     Subagent(usize),
     Hook { slot: usize, started_at: Option<Timestamp> },

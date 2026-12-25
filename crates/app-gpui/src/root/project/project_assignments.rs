@@ -3,11 +3,11 @@ use super::{composer_controls::ranked_catalog_models, fanout_ui::Destination};
 use crate::{theme, ui};
 use gpui::{ScrollStrategy, UniformListScrollHandle, uniform_list};
 use hisyocode_core::{
-    account_profiles::{self, AccountHome},
+    providers::account_profiles::{self, AccountHome},
     agent_projects::{self, ProjectRole},
-    model_catalog::{Model, ModelState},
-    usage_history::limit_display,
-    work_split::UuidString,
+    providers::model_catalog::{Model, ModelState},
+    usage::usage_history::limit_display,
+    project::work_split::UuidString,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

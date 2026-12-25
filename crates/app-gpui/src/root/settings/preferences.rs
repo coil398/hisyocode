@@ -100,7 +100,7 @@ impl RootView {
 
     pub(crate) fn set_notify_sound(&mut self, sound: &str, cx: &mut Context<Self>) {
         self.fill.prefs.notify_sound = sound.to_owned();
-        hisyocode_core::notify::set_sound(sound);
+        hisyocode_core::desktop::notify::set_sound(sound);
         if self.desktop_services {
             self.last_error = self.save_ui_preferences().err();
         }

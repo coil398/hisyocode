@@ -139,7 +139,7 @@ pub(super) struct RemoteHistory {
     pub(super) replay: EventReplay,
     pub(super) title: Option<String>,
     pub(super) approvals: BTreeMap<String, ApprovalRequest>,
-    pub(super) activity: Option<hisyocode_core::notify::Activity>,
+    pub(super) activity: Option<hisyocode_core::desktop::notify::Activity>,
 }
 
 #[derive(Default)]
@@ -154,7 +154,7 @@ pub(super) struct RemoteThreadDisplay {
     pub(super) latest_turn_id: Option<String>,
     pub(super) progress: Option<TurnProgress>,
     pub(super) plan: crate::session_list::TranscriptPlan,
-    pub(super) activity: Option<hisyocode_core::notify::Activity>,
+    pub(super) activity: Option<hisyocode_core::desktop::notify::Activity>,
 }
 
 pub(super) struct RemoteHistoryDiff {
@@ -228,7 +228,7 @@ impl RemoteHistoryWorker {
                         entry.append(&window.events, |event, accepted| {
                             // Initial and reconnect replays also include already handled resolutions.
                             if self.initialized && known && event.seq > previous_cursor {
-                                if let Some(notice) = hisyocode_core::announce::TurnNotice::from_event(&event.event) {
+                                if let Some(notice) = hisyocode_core::desktop::announce::TurnNotice::from_event(&event.event) {
                                     diff.turn_notices.push((
                                         ThreadKey(format!("@{remote_id}:{}", id.0)),
                                         (event.at_ms, event.seq),
@@ -300,7 +300,7 @@ impl RemoteHistory {
         self.replay.append(events);
         for event in events {
             observe(event, crate::live::update_pending_approvals(&mut self.approvals, &event.event));
-            if let Some(activity) = hisyocode_core::notify::Activity::from_event(event) {
+            if let Some(activity) = hisyocode_core::desktop::notify::Activity::from_event(event) {
                 self.activity = Some(activity);
             }
         }
@@ -313,7 +313,7 @@ impl RemoteHistory {
         let title = info.prompt_title.as_deref().or(self.title.as_deref());
         let mut session = self.replay.snapshot(title);
         if session.title.as_deref().is_none_or(|title| title.trim().is_empty()) {
-            session.title = hisyocode_core::titles::suggest(&session);
+            session.title = hisyocode_core::session::titles::suggest(&session);
         }
         session.id.0 = format!("@{remote_id}:{}", info.thread_id.0);
         session.location = Some(info.location.clone());
@@ -646,7 +646,7 @@ impl RemotePanel {
 
     /// この PC より古いバージョンで動いているか。
     pub(crate) fn outdated(&self) -> bool {
-        self.app_version.as_ref().is_some_and(|(version, updatable)| *updatable && hisyocode_core::release_update::is_older(version, hisyocode_core::version()))
+        self.app_version.as_ref().is_some_and(|(version, updatable)| *updatable && hisyocode_core::update::release_update::is_older(version, hisyocode_core::version()))
     }
 
     pub(crate) fn is_updating(&self) -> bool {
@@ -758,7 +758,7 @@ impl RemotePanel {
                 ThreadPin::Pin => {}
                 ThreadPin::Unpin => ordered.retain(|key| key != &state.key),
                 ThreadPin::Relative { target, after } => {
-                    hisyocode_core::sidebar_layout::move_relative(&mut ordered, &state.key, target, *after);
+                    hisyocode_core::settings::sidebar_layout::move_relative(&mut ordered, &state.key, target, *after);
                 }
             }
         }
@@ -869,7 +869,7 @@ impl RemotePanel {
         std::mem::take(&mut snapshot.history.turn_notices)
     }
 
-    pub(crate) fn unread_activity(&self, snapshot: &RemoteSnapshot) -> Vec<(ThreadKey, Option<hisyocode_core::notify::Activity>, String)> {
+    pub(crate) fn unread_activity(&self, snapshot: &RemoteSnapshot) -> Vec<(ThreadKey, Option<hisyocode_core::desktop::notify::Activity>, String)> {
         snapshot.history.changed.iter().map(|(id, display)| (
             self.key(id),
             display.activity,
@@ -931,7 +931,7 @@ impl RemotePanel {
                 self.panel.last_error = Some(err);
                 self.models.refreshing = false;
                 for entry in &mut self.models.entries {
-                    entry.state = hisyocode_core::model_catalog::ModelState::Unavailable;
+                    entry.state = hisyocode_core::providers::model_catalog::ModelState::Unavailable;
                 }
                 self.models.revision = 0;
                 return true;

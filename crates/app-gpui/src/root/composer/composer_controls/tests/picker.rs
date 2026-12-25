@@ -25,9 +25,9 @@ fn worktree_setup_failure_can_be_retried_after_the_action_is_fixed() {
     git(&["add", "README", ".worktreeinclude"]);
     git(&["commit", "-qm", "initial"]);
     let project = hisyocode_core::terminal::ProjectDirectory::new(repo.path(), hisyocode_core::agent::location::Location::Native).unwrap();
-    let action = hisyocode_core::project_actions::add(repo.path(), "準備", "sh", vec!["-c".into(), format!("test ! -f '{}/.fail'", repo.path().display())]).unwrap();
-    hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
-    hisyocode_core::project_actions::set_permission(home.path(), &project, true).unwrap();
+    let action = hisyocode_core::project::project_actions::add(repo.path(), "準備", "sh", vec!["-c".into(), format!("test ! -f '{}/.fail'", repo.path().display())]).unwrap();
+    hisyocode_core::project::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+    hisyocode_core::project::project_actions::set_permission(home.path(), &project, true).unwrap();
     std::fs::write(repo.path().join(".fail"), "fail").unwrap();
     let failure = hisyocode_core::agent::delegate::prepare_worktree_with_setup_in(
         home.path(), &project.location, repo.path(), "retry", Some("retry".into()), None,
@@ -37,10 +37,10 @@ fn worktree_setup_failure_can_be_retried_after_the_action_is_fixed() {
     assert_eq!(std::fs::read_to_string(worktree.join(".env")).unwrap(), "secret");
     std::fs::remove_file(repo.path().join(".fail")).unwrap();
     let worktree_project = hisyocode_core::terminal::ProjectDirectory::new(&worktree, project.location.clone()).unwrap();
-    hisyocode_core::worktrees::run_worktree_setup(home.path(), &project, &worktree_project).unwrap();
+    hisyocode_core::git::worktrees::run_worktree_setup(home.path(), &project, &worktree_project).unwrap();
     assert_eq!(std::fs::read_to_string(worktree.join(".env")).unwrap(), "secret");
     assert!(worktree.is_dir());
-    let _ = hisyocode_core::worktrees::remove_managed(&home.path().join(".hisyocode"), &worktree);
+    let _ = hisyocode_core::git::worktrees::remove_managed(&home.path().join(".hisyocode"), &worktree);
 }
 
 #[test]
@@ -383,10 +383,10 @@ fn account_profile_picker_sets_launch_and_saved_thread(cx: &mut gpui::TestAppCon
             assert_eq!(restored.account_profile, params.account_profile);
         });
         if provider_name == "claude" {
-            assert_eq!(hisyocode_core::account_profiles::last_claude(&home, &Location::Native).as_deref(), Some("work"));
+            assert_eq!(hisyocode_core::providers::account_profiles::last_claude(&home, &Location::Native).as_deref(), Some("work"));
             let normal = cx.debug_bounds("claude-profile-0").unwrap();
             cx.simulate_click(normal.center(), gpui::Modifiers::default());
-            assert_eq!(hisyocode_core::defaults::load(&home).providers["claude"].account.as_deref(), Some(""));
+            assert_eq!(hisyocode_core::providers::defaults::load(&home).providers["claude"].account.as_deref(), Some(""));
             assert_eq!(hisyocode_core::event_replay::load_meta(&home, "h-profile-claude").unwrap().account_profile.as_deref(), Some("work"));
         }
     }
@@ -453,7 +453,7 @@ fn provider_switch_restores_saved_account_for_the_selected_provider() {
         ultracode: false,
         permission: PermissionMode::Auto,
     });
-    root.refresh.frame.defaults.providers.insert("codex".into(), hisyocode_core::defaults::ProviderDefaults {
+    root.refresh.frame.defaults.providers.insert("codex".into(), hisyocode_core::providers::defaults::ProviderDefaults {
         account: Some("other".into()),
         ..Default::default()
     });
@@ -489,13 +489,13 @@ fn account_picker_moves_an_existing_conversation_to_another_account(cx: &mut gpu
     let home = hisyocode_core::sys::home_dir();
     let profiles = home.join(".hisyocode/claude-profiles");
     for name in ["personal", "work"] { std::fs::create_dir_all(profiles.join(name)).unwrap(); }
-    hisyocode_core::account_profiles::AccountHome::for_location(&home, &Location::Native).unwrap()
+    hisyocode_core::providers::account_profiles::AccountHome::for_location(&home, &Location::Native).unwrap()
         .set_label("claude", Some("work"), "仕事用").unwrap();
     let native = "7d1c2f4e-5a6b-4c8d-9e0f-1a2b3c4d5e6f";
     let cwd = home.join("switch-account-project");
     let project: String = cwd.to_string_lossy().chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let claude = hisyocode_core::provider_paths::ProviderPaths::native(&home).claude().to_owned();
+    let claude = hisyocode_core::providers::provider_paths::ProviderPaths::native(&home).claude().to_owned();
     let transcript = claude.join("projects").join(&project).join(format!("{native}.jsonl"));
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
@@ -1140,7 +1140,7 @@ fn fast_toggle_sets_and_rejects_unsupported_tiers() {
 
 #[test]
 fn provider_switch_routes_composer_options_to_the_active_segment() {
-    use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
 
     let home = tempfile::tempdir().unwrap();
     let anchor = super::super::super::tests::session("anchor", "会話", TurnStatus::Completed);

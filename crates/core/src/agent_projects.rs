@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{ProjectLaunch, location::Location};
 use crate::session::Timestamp;
 use crate::threads::ThreadKey;
-use crate::work_split::UuidString;
+use crate::project::work_split::UuidString;
 
 pub mod accounts;
 pub mod memory;

@@ -395,8 +395,8 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
         Update::Activity { activity, .. } => Some(activity.kind),
         _ => None,
     }).collect();
-    assert!(request_kinds.iter().filter(|kind| **kind == crate::notify::Kind::Approval).count() >= 2);
-    assert!(request_kinds.iter().filter(|kind| **kind == crate::notify::Kind::Question).count() >= 2);
+    assert!(request_kinds.iter().filter(|kind| **kind == crate::desktop::notify::Kind::Approval).count() >= 2);
+    assert!(request_kinds.iter().filter(|kind| **kind == crate::desktop::notify::Kind::Question).count() >= 2);
 
     peer.action(Action::Create { generation: 2 }, &mut selected).unwrap();
     assert_eq!(selected, Some(("new".into(), 2)));

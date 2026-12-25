@@ -198,7 +198,7 @@ impl RootView {
         let meta = self.sidebar.store.threads.get(&key);
         let named_summary = self.list.index_of(&key).and_then(|index| self.list.sessions.get(index))
             .filter(|session| session.title_from_provider);
-        if let Some(title) = hisyocode_core::titles::preferred(named_summary.unwrap_or(session), meta).filter(|title| !title.trim().is_empty()) {
+        if let Some(title) = hisyocode_core::session::titles::preferred(named_summary.unwrap_or(session), meta).filter(|title| !title.trim().is_empty()) {
             return title;
         }
         self.live.thread_info(&session.id.0).and_then(|info| info.prompt_title.as_deref())
@@ -219,13 +219,13 @@ impl RootView {
         let Some(cwd) = self.active_cwd() else {
             return fallback;
         };
-        let store = hisyocode_core::project_meta::load(&hisyocode_core::sys::home_dir());
-        hisyocode_core::project_meta::label(hisyocode_core::project_meta::get(&store, &cwd), &fallback)
+        let store = hisyocode_core::project::project_meta::load(&hisyocode_core::sys::home_dir());
+        hisyocode_core::project::project_meta::label(hisyocode_core::project::project_meta::get(&store, &cwd), &fallback)
     }
 }
 
 pub(in crate::root) fn project_label_path(path: &str) -> String {
-    if hisyocode_core::worktrees::is_scratch_path_str(path) {
+    if hisyocode_core::git::worktrees::is_scratch_path_str(path) {
         return "一時作業".into();
     }
     std::path::Path::new(path)

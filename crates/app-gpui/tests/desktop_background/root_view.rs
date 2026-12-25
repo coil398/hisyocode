@@ -11,9 +11,9 @@ use hisyocode_core::agent::{
 };
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::mcp_selection::{self, Endpoint, Provider, Source};
-use hisyocode_core::{event_replay, links};
+use hisyocode_core::{event_replay, text::links};
 use hisyocode_server::{
-    backend::MemoryBackend, mcp_auth::Authorization, pairing::OsIssuer, ws::Server,
+    backend::MemoryBackend, mcp::mcp_auth::Authorization, pairing::OsIssuer, ws::Server,
 };
 
 use super::{LivePanel, RootView, ThreadId, ThreadKey};

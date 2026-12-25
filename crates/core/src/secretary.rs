@@ -5,6 +5,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod extra;
+pub mod feedback;
+pub mod notion;
+pub(crate) mod notion_config;
+pub mod openai;
+pub mod pi;
+pub mod providers;
+pub mod skills;
+pub mod voice_conversation;
+pub mod work;
+pub mod worker;
+pub mod xai;
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct EventLine {
@@ -32,7 +45,7 @@ pub fn ensure() -> Result<PathBuf, String> {
     write_if_absent(&root.join("memories/USER.md"), USER)?;
     write_if_absent(&root.join("memories/events.jsonl"), "")?;
     write_if_absent(&root.join("chat.jsonl"), "")?;
-    crate::pi::ensure()?;
+    crate::secretary::pi::ensure()?;
     Ok(root)
 }
 
@@ -40,10 +53,10 @@ pub const WORK_SPLIT_PROPOSAL_FAILED: &str = "秘書から分割案を受け取�
 
 pub fn propose_work_split(
     request: &str, providers: &[String], lang: crate::ui_prefs::UiLanguage,
-) -> Result<crate::work_split::Proposal, String> {
-    let config = crate::plugins::load_config(&crate::sys::home_dir());
+) -> Result<crate::project::work_split::Proposal, String> {
+    let config = crate::settings::plugins::load_config(&crate::sys::home_dir());
     let preferred = config.secretary_runtime.as_deref().unwrap_or("auto");
-    let resolved = crate::providers::resolve(preferred);
+    let resolved = crate::secretary::providers::resolve(preferred);
     let model = config.secretary_model.as_deref().unwrap_or_default();
     let language = crate::i18n::t(lang, "Japanese", "English");
     let system = format!(r#"Propose a work split in {language}. Return a JSON object only:
@@ -53,11 +66,11 @@ Preserve shared constraints from the request. Use a later order if a task needs 
 Only propose the work. Do not perform the request or call tools."#, providers.join(", "));
     let input = format!("User request:\n{request}");
     let started = std::time::Instant::now();
-    let chat = || crate::providers::propose_work_split(&resolved, &system, &input, model);
-    let prefer_pi = preferred.trim() == "pi" || crate::pi::capable(&resolved);
-    let raw = if prefer_pi && crate::pi::available() {
-        let provider = if preferred.trim() == "pi" { "" } else { crate::pi::provider_flag(&resolved) };
-        crate::pi::propose_work_split(&format!("{system}\n\n{input}"), model, provider)
+    let chat = || crate::secretary::providers::propose_work_split(&resolved, &system, &input, model);
+    let prefer_pi = preferred.trim() == "pi" || crate::secretary::pi::capable(&resolved);
+    let raw = if prefer_pi && crate::secretary::pi::available() {
+        let provider = if preferred.trim() == "pi" { "" } else { crate::secretary::pi::provider_flag(&resolved) };
+        crate::secretary::pi::propose_work_split(&format!("{system}\n\n{input}"), model, provider)
             .or_else(|error| {
                 crate::dlog::kv("work_split.proposal.pi", &[("runtime", &resolved), ("outcome", "failed")]);
                 if resolved.is_empty() { Err(error) } else { chat() }
@@ -74,10 +87,10 @@ Only propose the work. Do not perform the request or call tools."#, providers.jo
     result.map_err(|_| WORK_SPLIT_PROPOSAL_FAILED.into())
 }
 
-fn parse_work_split_proposal(raw: &str, providers: &[String]) -> Result<crate::work_split::Proposal, String> {
+fn parse_work_split_proposal(raw: &str, providers: &[String]) -> Result<crate::project::work_split::Proposal, String> {
     let raw = raw.trim();
     let json = raw.strip_prefix("```json").and_then(|body| body.strip_suffix("```")).unwrap_or(raw);
-    let mut proposal: crate::work_split::Proposal = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    let mut proposal: crate::project::work_split::Proposal = serde_json::from_str(json).map_err(|error| error.to_string())?;
     for step in &mut proposal.steps {
         if !providers.contains(&step.provider.0) {
             step.provider.0 = providers.first().cloned().unwrap_or_default();

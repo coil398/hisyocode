@@ -67,7 +67,7 @@ fn model_selection_error_keeps_the_model_id_in_both_languages() {
 }
 
 use crate::settings_catalog::{Group, Page};
-use crate::sidebar_layout::ThreadSort;
+use crate::settings::sidebar_layout::ThreadSort;
 use UiLanguage::{En, Ja};
 
 #[test]
@@ -140,7 +140,7 @@ fn language_translates_document_actions_and_save_conflicts() {
         assert_eq!(ui_label(Ja, ja), ja);
         assert_eq!(ui_label(En, ja), en);
     }
-    assert_eq!(format_error(En, crate::file_view::SaveError::Conflict.message()),
+    assert_eq!(format_error(En, crate::text::file_view::SaveError::Conflict.message()),
         "Could not save because the file changed on disk");
 }
 

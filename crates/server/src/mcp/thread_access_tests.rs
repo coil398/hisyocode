@@ -46,9 +46,9 @@ fn settled(home: &Path, id: &str, turns: usize) {
 }
 
 fn request(supervisor: &Supervisor, home: &Path, caller: Option<&str>, method: &str, params: Value) -> Value {
-    let auth = crate::mcp_auth::Authorization::memory();
+    let auth = crate::mcp::mcp_auth::Authorization::memory();
     let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
-    let context = crate::mcp_settings::Context { auth: &auth, sidebar: None, now: std::time::SystemTime::now() };
+    let context = crate::mcp::mcp_settings::Context { auth: &auth, sidebar: None, now: std::time::SystemTime::now() };
     rpc(Some(supervisor), home, Scope::Full, body.as_bytes(), None, context, None, || true, caller).unwrap().1["result"].clone()
 }
 
@@ -103,7 +103,7 @@ fn reading_a_large_thread_is_split_into_pages_that_reach_every_turn() {
 #[test]
 fn reading_and_sending_do_not_load_the_whole_log() {
     use std::os::unix::fs::PermissionsExt;
-    use crate::phone_sidebar::{PhoneSidebar, SidebarSnapshot};
+    use crate::phone::phone_sidebar::{PhoneSidebar, SidebarSnapshot};
 
     let (home, supervisor) = fixture("codex", vec![turn("one", vec![], TurnOutcome::Completed)]);
     let id = start(&supervisor, home.path(), "codex", "supervised", "one");
@@ -155,7 +155,7 @@ fn a_folder_can_be_chosen_inside_a_workspace() {
     let (home, supervisor) = fixture("codex", Vec::new());
     let workspace = home.path().join("workspace");
     let mut workspaces = Workspaces::default();
-    workspaces.put(hisyocode_core::workspaces::Workspace {
+    workspaces.put(hisyocode_core::project::workspaces::Workspace {
         folder: workspace.to_string_lossy().into_owned(), additional_folders: vec!["/extra".into()], ..Default::default()
     });
     workspaces.save(home.path()).unwrap();

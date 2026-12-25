@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use gpui::{div, prelude::*, ClickEvent, Context, Window};
 use hisyocode_core::{
     agent::location::Location,
-    bundles::{self, Ai, Installed, Preview, Scope, Store},
+    settings::bundles::{self, Ai, Installed, Preview, Scope, Store},
     i18n::ui_label,
 };
 
@@ -370,7 +370,7 @@ pub(crate) fn element(
                     ),
             )
             .when_some(state.project.as_ref(), |section, folder| {
-                let folder = hisyocode_core::checkpoint::strip_verbatim(folder.clone());
+                let folder = hisyocode_core::git::checkpoint::strip_verbatim(folder.clone());
                 section.child(
                     div()
                         .flex()

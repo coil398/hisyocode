@@ -80,7 +80,7 @@ fn test_peer(
             use hisyocode_server::link_identity::{Challenge, PATH};
             if request_line.starts_with(&format!("POST {PATH} ")) {
                 let challenge: Challenge = serde_json::from_slice(&body).unwrap();
-                let link = hisyocode_core::links::Link {
+                let link = hisyocode_core::text::links::Link {
                     id: "test".into(), name: "Test".into(), created_ms: 0,
                     // SHA-256 digest of the fixture's link token.
                     digest: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
@@ -104,7 +104,7 @@ fn test_peer(
 
 #[test]
 fn remote_same_pc_delegation_records_the_route_used_at_launch() {
-    use hisyocode_core::links::Route;
+    use hisyocode_core::text::links::Route;
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
@@ -145,7 +145,7 @@ fn remote_same_pc_delegation_records_the_route_used_at_launch() {
 
 #[test]
 fn remote_failover_switches_live_routes_and_updates_work_destination() {
-    use hisyocode_core::links::{Route, UrlRouteKind};
+    use hisyocode_core::text::links::{Route, UrlRouteKind};
     use hisyocode_core::ui_prefs::UiLanguage;
     let supervisor = Supervisor::new(vec![]);
     let lan_peer = test_peer("lab", "Lab", &supervisor, |_| None);
@@ -390,7 +390,7 @@ fn delegate_cross_pc_mention_chooses_folder_and_returns_first_reply() {
     });
     root.set_remotes(vec![peer.remote.clone()]);
     root.remotes[0].state = crate::remote::RemoteState::Connected;
-    use hisyocode_core::model_catalog::{Model, ModelList, ModelState};
+    use hisyocode_core::providers::model_catalog::{Model, ModelList, ModelState};
     root.remotes[0].models.entries.push(ModelList {
         provider: "claude".into(),
         location: Location::Native,
@@ -951,9 +951,9 @@ fn delegate_local_claude_child_uses_last_account_for_remote_parent() {
     let mut script = FakeScript::new("claude-child");
     script.provider_id = Some("claude".into());
     root.live = LivePanel::fake(script);
-    let accounts = hisyocode_core::account_profiles::AccountHome::for_location(home.path(), &Location::Native).unwrap();
+    let accounts = hisyocode_core::providers::account_profiles::AccountHome::for_location(home.path(), &Location::Native).unwrap();
     accounts.create("claude", "work").unwrap();
-    hisyocode_core::account_profiles::remember_claude(home.path(), &Location::Native, Some("work")).unwrap();
+    hisyocode_core::providers::account_profiles::remember_claude(home.path(), &Location::Native, Some("work")).unwrap();
     root.set_remotes(vec![peer.remote.clone()]);
     refresh_peer(&mut root.remotes[0], 1_000);
     root.select_remote("peer".into(), parent);

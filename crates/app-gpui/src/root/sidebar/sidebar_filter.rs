@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{div, prelude::*, ClickEvent, Context, Corner, SharedString, Window};
 use hisyocode_core::session::Session;
-use hisyocode_core::sidebar_layout::ThreadSort;
+use hisyocode_core::settings::sidebar_layout::ThreadSort;
 use hisyocode_core::threads::{ThreadKey, ThreadMeta};
 
 use super::{input_field, Focus, InputField, RootView};
@@ -61,7 +61,7 @@ pub(crate) fn host_of(key: &ThreadKey) -> &str {
     if let Some(ssh) = remote.strip_prefix("ssh:") {
         if let Some((alias, port_and_thread)) = ssh.split_once(':') {
             if let Some((port, _)) = port_and_thread.split_once(':') {
-                if hisyocode_core::ssh_config::valid_alias(alias) && port.parse::<u16>().is_ok() {
+                if hisyocode_core::remote::ssh_config::valid_alias(alias) && port.parse::<u16>().is_ok() {
                     return &remote[..4 + alias.len() + 1 + port.len()];
                 }
             }
@@ -181,7 +181,7 @@ impl RootView {
         self.sidebar.sort = sort;
         self.sidebar_menu = None;
         let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        hisyocode_core::sidebar_layout::save_sort(&base, sort)
+        hisyocode_core::settings::sidebar_layout::save_sort(&base, sort)
     }
 
     /// 絞り込みの選択肢。いまのスレッドから集める。

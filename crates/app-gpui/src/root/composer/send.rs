@@ -22,7 +22,7 @@ pub(in crate::root) const JUST_DO_PROMPT: &str = "確認はいらない。止ま
 pub(in crate::root) enum LocalSendTarget {
     SwitchProvider {
         anchor: ThreadKey,
-        pending: Box<hisyocode_core::provider_switch::PendingSwitch>,
+        pending: Box<hisyocode_core::providers::provider_switch::PendingSwitch>,
         prepare_handoff: Box<dyn FnOnce() -> String + Send>,
         failed_anchor: Option<(PathBuf, hisyocode_core::event_replay::ThreadMeta, String)>,
         params: Box<StartParams>,
@@ -148,7 +148,7 @@ impl RootView {
                                 root.fill.note(error);
                             }
                             if root.displayed_key() == selected {
-                                root.fill.announce(hisyocode_core::announce::sent());
+                                root.fill.announce(hisyocode_core::desktop::announce::sent());
                             }
                             Ok(())
                         }
@@ -179,7 +179,7 @@ impl RootView {
             let now = self.sidebar.now_ms;
             let item = self.enqueue_queue_prompt(key, JUST_DO_PROMPT, Vec::new(), now)?;
             self.queue_selected = Some(item.id);
-            self.fill.announce(hisyocode_core::announce::sent());
+            self.fill.announce(hisyocode_core::desktop::announce::sent());
             return Ok(());
         }
         if self.is_selected_busy() {
@@ -189,7 +189,7 @@ impl RootView {
             self.schedule_local_send(JUST_DO_PROMPT.into(), Vec::new(), false, None, true)
         } else {
             self.send_local_prompt(JUST_DO_PROMPT, &[], "composer_send", false, None)?;
-            self.fill.announce(hisyocode_core::announce::sent());
+            self.fill.announce(hisyocode_core::desktop::announce::sent());
             Ok(())
         }
     }
@@ -479,7 +479,7 @@ impl RootView {
                 root.open_new_thread()?;
             }
             if selected && preserve_composer {
-                root.fill.announce(hisyocode_core::announce::sent());
+                root.fill.announce(hisyocode_core::desktop::announce::sent());
             }
             Ok(())
         };
@@ -673,7 +673,7 @@ impl RootView {
             }
         }
         if selected {
-            self.fill.announce(hisyocode_core::announce::sent());
+            self.fill.announce(hisyocode_core::desktop::announce::sent());
         }
     }
 
@@ -705,7 +705,7 @@ impl RootView {
             } else if let LocalSendTarget::Active { thread, .. } = &target {
                 let (_, params, _) = self.live.supervisor_handle().ok_or("送り先の会話を開けませんでした")?
                     .start_meta(thread).ok_or("送り先の会話を開けませんでした")?;
-                if params.permission_mode != permission || hisyocode_core::mode_filter::declared_for(provider.as_str()).is_some() {
+                if params.permission_mode != permission || hisyocode_core::providers::mode_filter::declared_for(provider.as_str()).is_some() {
                     options.permission_mode = Some(permission);
                 }
             }

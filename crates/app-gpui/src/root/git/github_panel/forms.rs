@@ -6,7 +6,7 @@ impl RootView {
         if self.github.draft("pr-base").is_empty() {
             if let Some(project) = self.github.repo().map(|repo| repo.project.clone()) {
                 self.run_github(
-                    move || Ok(hisyocode_core::pr_open::default_base(&project)),
+                    move || Ok(hisyocode_core::git::pr_open::default_base(&project)),
                     |root, base| {
                         if root.github.draft("pr-base").is_empty() {
                             root.github.set_draft("pr-base", base);
@@ -28,20 +28,20 @@ impl RootView {
         let session = self.list.selected_session();
         let agent = session
             .map(|session| session.agent.clone())
-            .filter(hisyocode_core::titles::supported)
+            .filter(hisyocode_core::session::titles::supported)
             .unwrap_or(hisyocode_core::session::AgentKind::Claude);
         let native_id = session.map(|session| session.id.0.clone());
         let conversation = session.map(hisyocode_core::generate::conversation_excerpt).unwrap_or_default();
         let location = project.location.clone();
         self.run_github(
             move || {
-                let mut context = hisyocode_core::pr_open::draft_context(&project, &base)?;
+                let mut context = hisyocode_core::git::pr_open::draft_context(&project, &base)?;
                 context.conversation = conversation;
                 let account = native_id
                     .and_then(|id| hisyocode_core::event_replay::load_meta(&home, &id))
                     .and_then(|meta| meta.account_profile);
                 let prompt = hisyocode_core::generate::pr_draft_prompt(&context);
-                let output = hisyocode_core::titles::TitleCli
+                let output = hisyocode_core::session::titles::TitleCli
                     .complete(&home, &agent, &location, account.as_deref(), &prompt, 90, 16 * 1024)
                     .map_err(|_| "文案を生成できませんでした".to_owned())?;
                 hisyocode_core::generate::parse_pr_draft(&output).ok_or_else(|| "文案を生成できませんでした".to_owned())
@@ -60,12 +60,12 @@ impl RootView {
         let project = repo.project;
         let title = self.github.draft("pr-title").to_owned();
         let body = self.github.draft("pr-body").to_owned();
-        let options = hisyocode_core::pr_open::CreateOptions {
+        let options = hisyocode_core::git::pr_open::CreateOptions {
             base: Some(self.github.draft("pr-base").to_owned()),
             draft: self.github.pr_draft,
         };
         self.run_github(
-            move || hisyocode_core::pr_open::create_in(&project, &title, &body, &options),
+            move || hisyocode_core::git::pr_open::create_in(&project, &title, &body, &options),
             move |root, text| {
                 root.github.invalidate_pulls(&key, None);
                 for key in ["pr-title", "pr-body"] {
@@ -150,7 +150,7 @@ impl RootView {
             )
     }
 
-    pub(super) fn thread_links(&self) -> Vec<hisyocode_core::prlink::PrLink> {
+    pub(super) fn thread_links(&self) -> Vec<hisyocode_core::git::prlink::PrLink> {
         self.list
             .selected_session()
             .and_then(|session| self.sidebar.store.threads.get(&self.thread_anchor(&hisyocode_core::threads::ThreadKey::of(session))))
@@ -158,7 +158,7 @@ impl RootView {
             .unwrap_or_default()
     }
 
-    pub(super) fn toggle_thread_link(&mut self, link: hisyocode_core::prlink::PrLink, cx: &mut Context<Self>) {
+    pub(super) fn toggle_thread_link(&mut self, link: hisyocode_core::git::prlink::PrLink, cx: &mut Context<Self>) {
         let Some(key) = self.list.selected_session().map(hisyocode_core::threads::ThreadKey::of).map(|key| self.thread_anchor(&key)) else { return };
         if self.thread_links().iter().any(|item| item.url == link.url) {
             self.sidebar.unlink_item(key, &link.url);
@@ -174,7 +174,7 @@ impl RootView {
             .into_iter()
             .enumerate()
             .map(|(index, link)| {
-                use hisyocode_core::prlink::{LinkKind, PrState};
+                use hisyocode_core::git::prlink::{LinkKind, PrState};
                 let issue = link.kind == LinkKind::Issue;
                 let label = format!("{} #{}", if issue { "Issue" } else { "PR" }, link.number);
                 let state = match link.state {

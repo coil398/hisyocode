@@ -522,7 +522,7 @@ fn phone_writes_are_classified_and_read_ticket_cannot_call_them() {
     let (server, _) = started();
     let ticket = read_ticket_for(&server);
     let mut socket = dial(server.local_addr().port(), "/", Some(bearer_header(&ticket))).unwrap();
-    for method in crate::phone_rpc::PHONE_WRITES {
+    for method in crate::phone::phone_rpc::PHONE_WRITES {
         assert!(write_method(method));
         send_text(&mut socket, &frame("write", method, serde_json::json!({})));
         assert_eq!(read_response(&mut socket).error.as_deref(), Some("read only"));
@@ -561,7 +561,7 @@ fn http_pair_requires_explicit_scope() {
 
 #[test]
 fn http_mcp_read_token_lists_and_rejects_write() {
-    use crate::mcp_auth::Scope;
+    use crate::mcp::mcp_auth::Scope;
     let _home = crate::backend::IsolatedHome::new();
     let (server, _) = started();
     let port = server.local_addr().port();
@@ -614,7 +614,7 @@ fn http_mcp_rejects_query_and_get() {
     let (server, _) = started();
     let port = server.local_addr().port();
     let shared = &server.shared;
-    let token = shared.mcp_auth.issue_bearer("test", crate::mcp_auth::Scope::Read, (shared.clock)()).unwrap();
+    let token = shared.mcp_auth.issue_bearer("test", crate::mcp::mcp_auth::Scope::Read, (shared.clock)()).unwrap();
     let get = |path| http_exchange(port, &format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
     )).0;

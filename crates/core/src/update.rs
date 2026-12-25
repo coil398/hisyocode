@@ -1,6 +1,9 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+pub mod instances;
+pub mod release_update;
+
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateResult {
@@ -105,7 +108,7 @@ fn find_repo_from(exe: Option<&Path>, home: &Path) -> Option<PathBuf> {
     {
         return Some(root.to_path_buf());
     }
-    let saved = crate::plugins::load_config(home).clone_path.map(PathBuf::from);
+    let saved = crate::settings::plugins::load_config(home).clone_path.map(PathBuf::from);
     saved.into_iter().chain([
         "hisyocode", "src/hisyocode", "code/hisyocode", "dev/hisyocode",
         "git/hisyocode", "Projects/hisyocode", "projects/hisyocode",
@@ -124,11 +127,11 @@ fn remember(root: &Path) {
     if home.as_os_str().is_empty() {
         return;
     }
-    let mut cfg = crate::plugins::load_config(&home);
+    let mut cfg = crate::settings::plugins::load_config(&home);
     let s = root.to_string_lossy().to_string();
     if cfg.clone_path.as_deref() != Some(s.as_str()) {
         cfg.clone_path = Some(s);
-        let _ = crate::plugins::save_config(&home, &cfg);
+        let _ = crate::settings::plugins::save_config(&home, &cfg);
     }
 }
 
@@ -200,10 +203,10 @@ mod tests {
             std::fs::write(path.join(".git"), "gitdir: elsewhere").unwrap();
             std::fs::write(path.join("crates/core/Cargo.toml"), "[package]\nname = 'hisyocode-core'").unwrap();
         }
-        let cfg = crate::plugins::Config {
+        let cfg = crate::settings::plugins::Config {
             clone_path: Some(saved.to_str().unwrap().into()), ..Default::default()
         };
-        crate::plugins::save_config(home.path(), &cfg).unwrap();
+        crate::settings::plugins::save_config(home.path(), &cfg).unwrap();
         let exe = source.join("target/debug/hisyocode");
         assert_eq!(find_repo_from(Some(&exe), home.path()), Some(source));
         assert_eq!(find_repo_from(None, home.path()), Some(saved.clone()));

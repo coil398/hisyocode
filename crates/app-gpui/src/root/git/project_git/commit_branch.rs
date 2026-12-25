@@ -91,7 +91,7 @@ impl RootView {
             EditTarget::File(file.path.clone(), file.untracked)
         };
         if edit == DiffEdit::Discard {
-            let mut detail = hisyocode_core::project_files::relative_label(path);
+            let mut detail = hisyocode_core::project::project_files::relative_label(path);
             if let EditTarget::Hunk(file, index) = &target {
                 detail.push('\n');
                 detail.push_str(&file.hunks[*index].header);
@@ -143,7 +143,7 @@ impl RootView {
             else { self.list.sessions.get(index).cloned() }
         })).flatten();
         let selected_provider = self.live.selected_provider_id().map(|provider| provider.0);
-        let draft_agent = session.as_ref().map(|session| session.agent.clone()).filter(hisyocode_core::titles::supported)
+        let draft_agent = session.as_ref().map(|session| session.agent.clone()).filter(hisyocode_core::session::titles::supported)
             .unwrap_or_else(|| match selected_provider.as_deref() {
                 Some("codex") => hisyocode_core::session::AgentKind::Codex,
                 Some("claude") => hisyocode_core::session::AgentKind::Claude,
@@ -194,7 +194,7 @@ impl RootView {
                             .and_then(|meta| meta.account_profile);
                         let conversation = session.map(hisyocode_core::generate::conversation_excerpt).unwrap_or_default();
                         let prompt = hisyocode_core::generate::commit_draft_prompt(&context.stat, &context.diff, &conversation);
-                        let output = hisyocode_core::titles::TitleCli
+                        let output = hisyocode_core::session::titles::TitleCli
                             .complete(&home, &agent, &project.location, account.as_deref(), &prompt, 90, 16 * 1024)
                             .map_err(|_| "文案を作成できませんでした".to_owned())?;
                         hisyocode_core::generate::parse_commit_draft(&output).ok_or_else(|| "文案を作成できませんでした".into())
@@ -377,7 +377,7 @@ impl RootView {
     /// 入力したリモートブランチかコミットを worktree の起点にする。
     pub(in crate::root) fn set_worktree_base(&mut self) -> Result<(), String> {
         let project = self.primary_project()?;
-        let base = hisyocode_core::github::resolve_start(&project, &self.palette_query())?;
+        let base = hisyocode_core::git::github::resolve_start(&project, &self.palette_query())?;
         self.new_thread.worktree_base = Some(base);
         self.palette.close();
         Ok(())

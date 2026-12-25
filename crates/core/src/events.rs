@@ -113,7 +113,7 @@ fn should_sync_event(event: &AgentEvent) -> bool {
 
 /// Store decoded bytes alongside the journal so image output does not consume the event window.
 fn store_output_images(base: &Path, event: &mut AgentEvent) -> Result<(), &'static str> {
-    use crate::conversation_image::{decode_base64, Format, ImageSource};
+    use crate::session::conversation_image::{decode_base64, Format, ImageSource};
     use sha2::{Digest, Sha256};
 
     let AgentEvent::OutputImages { images, .. } = event else { return Ok(()) };
@@ -405,8 +405,8 @@ fn cap_event(event: &AgentEvent) -> AgentEvent {
             text: bound(&text, ITEM_TEXT_MAX_BYTES),
         },
         AgentEvent::OutputPreviews { turn_id, item_id, mut previews } => {
-            previews.truncate(crate::conversation_preview::MAX_PREVIEWS);
-            previews.retain(crate::conversation_preview::Preview::valid);
+            previews.truncate(crate::session::conversation_preview::MAX_PREVIEWS);
+            previews.retain(crate::session::conversation_preview::Preview::valid);
             AgentEvent::OutputPreviews { turn_id, item_id, previews }
         }
         AgentEvent::Title { title } => AgentEvent::Title {

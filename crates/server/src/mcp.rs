@@ -10,18 +10,18 @@ use hisyocode_core::{
         ProviderId, SessionStatus, StartParams, Supervisor, ThreadEvent, ThreadId, ThreadInfo, TurnOutcome,
     },
     agent_projects::{self, accounts, memory, tasks},
-    app_control::{self, Action},
+    desktop::app_control::{self, Action},
     event_replay::{self, History, ThreadMeta, live_meta},
     session::{PermissionMode, Session, Turn, TurnItem},
     threads::ThreadKey,
-    usage_history::LimitCache,
-    work_split::UuidString,
-    workspaces::Workspaces,
+    usage::usage_history::LimitCache,
+    project::work_split::UuidString,
+    project::workspaces::Workspaces,
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
-use crate::mcp_auth::Scope;
+use crate::mcp::mcp_auth::Scope;
 
 mod project;
 mod threads;
@@ -35,6 +35,10 @@ use threads::{
     visible_thread_permission, wait, with_sender,
 };
 use tools::{TOOLS, app_tool, call_app, coordinator_tool, may_coordinate, schema};
+
+pub mod mcp_auth;
+pub(crate) mod mcp_http;
+pub(crate) mod mcp_settings;
 
 pub const VERSION: &str = "2025-11-25";
 const CURRENT: &str = "2026-07-28";
@@ -65,7 +69,7 @@ pub(crate) fn rpc(
     scope: Scope,
     body: &[u8],
     remotes: Option<&RemoteCall>,
-    settings: crate::mcp_settings::Context<'_>,
+    settings: crate::mcp::mcp_settings::Context<'_>,
     headers: Option<(Option<&str>, Option<&str>, Option<&str>)>,
     active: impl Fn() -> bool,
     caller: Option<&str>,
@@ -173,7 +177,7 @@ pub(crate) fn rpc(
                     value
                 })
             } else if matches!(tool.name, "settings_list" | "settings_set") {
-                crate::mcp_settings::call(home, tool.name, scope, args, active, settings)
+                crate::mcp::mcp_settings::call(home, tool.name, scope, args, active, settings)
             } else if tool.name.starts_with("browser_") {
                 browser_call(home, tool.name, args, &active)
             } else if let Some(supervisor) = supervisor {
@@ -240,7 +244,7 @@ pub(crate) fn rpc(
 fn browser_call(
     home: &Path, name: &str, args: Value, active: impl Fn() -> bool,
 ) -> Result<Value, String> {
-    use hisyocode_core::browser_automation::{self as browser, Action};
+    use hisyocode_core::desktop::browser_automation::{self as browser, Action};
     let desktop = browser::Browser::desktop(home).ok_or(browser::UNAVAILABLE)?;
     match name {
         "browser_state" => return Ok(json!(desktop.state())),
@@ -321,7 +325,7 @@ pub(crate) fn call_linked(
     home: &Path,
     request: Value,
     active: impl Fn() -> bool,
-    sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
+    sidebar: Option<&crate::phone::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
     let request: LinkedCall = parse(request)?;
     let tool = TOOLS
@@ -361,7 +365,7 @@ fn call_external(
     remotes: Option<&RemoteCall>,
     active: impl Fn() -> bool,
     caller: Option<&str>,
-    sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
+    sidebar: Option<&crate::phone::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
     if name.starts_with("project_") {
         return call(supervisor, home, scope, name, args, active, caller);
@@ -472,7 +476,7 @@ fn call_external(
     };
     if name == "workspace_list" {
         let computers = if remotes.is_some() {
-            hisyocode_core::links::remotes()?
+            hisyocode_core::text::links::remotes()?
                 .into_iter()
                 .map(|remote| json!({"id":remote.id,"name":remote.name}))
                 .collect()
@@ -506,9 +510,9 @@ fn call(
         "work_split_draft" => {
             let draft: WorkSplitDraft = parse(args)?;
             let parent = work_split_parent(supervisor, home, draft.thread_id.clone())?;
-            let plan = hisyocode_core::work_split::Plan::new(parent, draft.request, draft.proposal);
+            let plan = hisyocode_core::project::work_split::Plan::new(parent, draft.request, draft.proposal);
             plan.validate()?;
-            hisyocode_core::work_split::save(home, &plan)?;
+            hisyocode_core::project::work_split::save(home, &plan)?;
             Ok(json!({"plan_id":plan.id,"parent":draft.thread_id}))
         }
         "work_split_list" => {
@@ -598,7 +602,7 @@ fn call(
         "providers_list" => {
             use hisyocode_core::{
                 agent::location::{list_location_choices, HostOs},
-                model_catalog,
+                providers::model_catalog,
             };
             #[cfg(not(test))]
             model_catalog::request_refresh(false);
@@ -609,8 +613,8 @@ fn call(
                     "id":provider.id,
                     "capabilities":provider.capabilities,
                     "availability":provider.availability,
-                    "accounts":hisyocode_core::account_profiles::names(home, &id).unwrap_or_default(),
-                    "default_account":hisyocode_core::account_profiles::launch_choice(
+                    "accounts":hisyocode_core::providers::account_profiles::names(home, &id).unwrap_or_default(),
+                    "default_account":hisyocode_core::providers::account_profiles::launch_choice(
                         home, &id, &hisyocode_core::agent::location::Location::Native,
                     ),
                 })
@@ -625,7 +629,7 @@ fn call(
 
 fn work_split_values(home: &Path, parent: &ThreadKey) -> Result<Vec<Value>, String> {
     let lang = hisyocode_core::ui_prefs::load(home).language;
-    Ok(hisyocode_core::work_split::load_new(home, |_| false)?
+    Ok(hisyocode_core::project::work_split::load_new(home, |_| false)?
         .into_iter().filter(|plan| &plan.parent == parent)
         .map(|plan| json!({"summary":plan.settled().then(|| plan.summary(lang)), "plan":plan}))
         .collect())
@@ -644,7 +648,7 @@ fn archive_on_desktop(
     home: &Path,
     id: &str,
     caller: Option<&str>,
-    sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
+    sidebar: Option<&crate::phone::phone_sidebar::PhoneSidebar>,
 ) -> Result<Value, String> {
     let key = work_split_parent(supervisor, home, id.to_owned())?;
     let own_thread = lookup_caller(supervisor, caller)?
@@ -673,7 +677,7 @@ struct ThreadPages<'a> {
     home: &'a Path,
     id: &'a ThreadId,
     /// デスクトップが持つ索引。
-    shared: Option<crate::phone_sidebar::ReadHistory>,
+    shared: Option<crate::phone::phone_sidebar::ReadHistory>,
     own: Option<History>,
     /// ログがまだない起動直後のスレッド。
     unsaved: Option<Session>,
@@ -682,7 +686,7 @@ struct ThreadPages<'a> {
 impl<'a> ThreadPages<'a> {
     fn open(
         supervisor: &'a Supervisor, home: &'a Path, id: &'a ThreadId, info: Option<&ThreadInfo>,
-        sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
+        sidebar: Option<&crate::phone::phone_sidebar::PhoneSidebar>,
     ) -> Result<Self, String> {
         let unsaved = if hisyocode_core::events::log_path(home, &id.0)?.is_file() {
             None

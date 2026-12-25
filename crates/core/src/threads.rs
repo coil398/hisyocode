@@ -77,7 +77,7 @@ pub struct ThreadMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<crate::session::PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_route: Option<crate::links::Route>,
+    pub launch_route: Option<crate::text::links::Route>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,7 +90,7 @@ pub struct ThreadMeta {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "is_default_title")]
-    pub generated_title: crate::titles::Cached,
+    pub generated_title: crate::session::titles::Cached,
     /// pin された並び。小さいほど先。
     #[serde(default)]
     pub pin: Option<u32>,
@@ -115,7 +115,7 @@ pub struct ThreadMeta {
     pub launched_by: Option<ThreadKey>,
     /// 手動または自動でつないだ PR と Issue。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub links: Vec<crate::prlink::PrLink>,
+    pub links: Vec<crate::git::prlink::PrLink>,
     /// 手で外したつなぎの URL。自動のひも付けで戻さない。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlinked: Vec<String>,
@@ -237,7 +237,7 @@ impl AutoPlacementCandidate {
 }
 
 impl MetaStore {
-    pub fn begin_title(&mut self, key: ThreadKey, stage: crate::titles::Stage, now: Timestamp) -> Undo {
+    pub fn begin_title(&mut self, key: ThreadKey, stage: crate::session::titles::Stage, now: Timestamp) -> Undo {
         self.edit(key, now, |meta| {
             if meta.title.is_some() || is_deleted(Some(meta)) || meta.generated_title.attempted == Some(stage) {
                 return false;
@@ -254,7 +254,7 @@ impl MetaStore {
             }
             meta.generated_title.title = Some(title);
             if explicit {
-                meta.generated_title.attempted = Some(crate::titles::Stage::Refined);
+                meta.generated_title.attempted = Some(crate::session::titles::Stage::Refined);
             }
             true
         })
@@ -309,12 +309,12 @@ impl MetaStore {
     }
 
     /// 同じ URL のつなぎがあれば置き換え、なければ末尾に足す。
-    pub fn link(&mut self, key: ThreadKey, link: crate::prlink::PrLink, now: Timestamp) -> Undo {
+    pub fn link(&mut self, key: ThreadKey, link: crate::git::prlink::PrLink, now: Timestamp) -> Undo {
         self.edit(key, now, |meta| {
             let forgot = meta.unlinked.len();
             meta.unlinked.retain(|url| *url != link.url);
             let forgot = meta.unlinked.len() != forgot;
-            use crate::prlink::{LinkKind, PrState};
+            use crate::git::prlink::{LinkKind, PrState};
             if new_or_merged_pr(&meta.links, &link) {
                 meta.merged_pr_handled = false;
             }
@@ -377,7 +377,7 @@ impl MetaStore {
                 let mut pins: Vec<_> = self.threads.iter().filter_map(|(key, meta)| Some((meta.pin?, key.clone()))).collect();
                 pins.sort_unstable();
                 let mut ordered: Vec<_> = pins.into_iter().map(|(_, key)| key).collect();
-                if crate::sidebar_layout::move_relative(&mut ordered, &key, &target, after) {
+                if crate::settings::sidebar_layout::move_relative(&mut ordered, &key, &target, after) {
                     ordered.into_iter().enumerate().filter_map(|(index, key)| {
                         let pin = Some(u32::try_from(index).unwrap_or(u32::MAX));
                         if self.threads[&key].pin == pin {
@@ -662,7 +662,7 @@ impl MetaStore {
         Ok(result)
     }
 
-    pub fn replay_pending(base: &Path, queue: &mut crate::pending::PendingQueue, now: Timestamp) -> Result<Self, &'static str> {
+    pub fn replay_pending(base: &Path, queue: &mut crate::queue::pending::PendingQueue, now: Timestamp) -> Result<Self, &'static str> {
         let _lease = write_lease(base)?;
         let mut disk = Self::load(base)?;
         if let Err(error) = queue.flush(&mut disk, now) {
@@ -820,8 +820,8 @@ impl MetaStore {
     }
 }
 
-fn is_default_title(title: &crate::titles::Cached) -> bool {
-    title == &crate::titles::Cached::default()
+fn is_default_title(title: &crate::session::titles::Cached) -> bool {
+    title == &crate::session::titles::Cached::default()
 }
 
 /// 表示する状態が Default と同じ記録は `changed_at` だけ残さない。
@@ -918,16 +918,16 @@ pub struct Sections {
 }
 
 pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sections {
-    sections_sorted(sessions, store, now, crate::sidebar_layout::ThreadSort::Manual)
+    sections_sorted(sessions, store, now, crate::settings::sidebar_layout::ThreadSort::Manual)
 }
 
 pub fn sections_sorted(
     sessions: &[Session],
     store: &MetaStore,
     now: Timestamp,
-    sort: crate::sidebar_layout::ThreadSort,
+    sort: crate::settings::sidebar_layout::ThreadSort,
 ) -> Sections {
-    use crate::sidebar_layout::ThreadSort;
+    use crate::settings::sidebar_layout::ThreadSort;
     let mut pinned = Vec::new();
     let mut working = Vec::new();
     let mut active = Vec::new();
@@ -999,7 +999,7 @@ fn last_spoke_at(session: &Session) -> Option<Timestamp> {
 /// 作業フォルダの末尾。無いときは「その他」。
 pub fn project_label(session: &Session) -> String {
     if session.cwd.as_ref().is_some_and(|cwd| {
-        crate::worktrees::is_scratch_path_str(&cwd.to_string_lossy())
+        crate::git::worktrees::is_scratch_path_str(&cwd.to_string_lossy())
     }) {
         return "一時作業".into();
     }
@@ -1014,13 +1014,13 @@ pub fn project_label(session: &Session) -> String {
 
 /// 作業フォルダごとの通常スレッドを、新しいものから並べる。
 pub fn project_groups(sessions: &[Session], store: &MetaStore) -> Vec<(String, Vec<ThreadKey>)> {
-    project_groups_sorted(sessions, store, crate::sidebar_layout::ThreadSort::Manual)
+    project_groups_sorted(sessions, store, crate::settings::sidebar_layout::ThreadSort::Manual)
 }
 
 pub fn project_groups_sorted(
     sessions: &[Session],
     store: &MetaStore,
-    sort: crate::sidebar_layout::ThreadSort,
+    sort: crate::settings::sidebar_layout::ThreadSort,
 ) -> Vec<(String, Vec<ThreadKey>)> {
     let mut buckets: std::collections::BTreeMap<String, Vec<(u64, ThreadKey)>> =
         std::collections::BTreeMap::new();
@@ -1030,7 +1030,7 @@ pub fn project_groups_sorted(
         if meta.is_some_and(|meta| meta.side_session) || is_deleted(meta) || is_archived(meta) {
             continue;
         }
-        let at = if sort == crate::sidebar_layout::ThreadSort::Created {
+        let at = if sort == crate::settings::sidebar_layout::ThreadSort::Created {
             session.started_at.or(session.updated_at)
         } else {
             last_spoke_at(session).or(session.started_at)
@@ -1175,8 +1175,8 @@ fn auto_move_blocked(session: &Session, sessions: &[Session]) -> bool {
         || child_running(session, sessions)
 }
 
-fn new_or_merged_pr(saved: &[crate::prlink::PrLink], link: &crate::prlink::PrLink) -> bool {
-    use crate::prlink::{LinkKind, PrState};
+fn new_or_merged_pr(saved: &[crate::git::prlink::PrLink], link: &crate::git::prlink::PrLink) -> bool {
+    use crate::git::prlink::{LinkKind, PrState};
     link.kind == LinkKind::Pr && match saved.iter().find(|old| old.kind == LinkKind::Pr && old.url == link.url) {
         None => true,
         Some(old) => link.state == PrState::Merged && matches!(old.state, PrState::Open | PrState::Closed),
@@ -1188,7 +1188,7 @@ fn merged_pr_pending(meta: &ThreadMeta) -> bool {
 }
 
 fn pr_merged(meta: &ThreadMeta) -> bool {
-    use crate::prlink::{LinkKind, PrState};
+    use crate::git::prlink::{LinkKind, PrState};
     let mut prs = meta.links.iter().filter(|link| link.kind == LinkKind::Pr).peekable();
     prs.peek().is_some() && prs.all(|link| link.state == PrState::Merged)
 }
@@ -1237,7 +1237,7 @@ pub fn closed_pr_pending_after(meta: &ThreadMeta, updated_at: Option<Timestamp>)
 }
 
 pub fn pr_closed(meta: &ThreadMeta) -> bool {
-    use crate::prlink::{LinkKind, PrState};
+    use crate::git::prlink::{LinkKind, PrState};
     let mut closed = false;
     for pr in meta.links.iter().filter(|link| link.kind == LinkKind::Pr) {
         match pr.state {

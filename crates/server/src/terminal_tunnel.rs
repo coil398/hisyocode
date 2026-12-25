@@ -11,7 +11,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::CloseFrame;
 use tungstenite::{Message, WebSocket};
 
-use crate::agent_rpc::RemoteDirectory;
+use crate::rpc::agent_rpc::RemoteDirectory;
 use crate::port_tunnel::read_timeout;
 
 pub(crate) const PATH: &str = "/project-terminal";
@@ -145,7 +145,7 @@ pub(crate) fn serve<S: Read + Write>(
             serde_json::from_str(&start).map_err(|_| "フォルダのパスを確認")?;
         let project = remote.resolve()?;
         let choice = project.shell()?;
-        let env = hisyocode_core::project_ports::project_env(&hisyocode_core::sys::home_dir(), &project);
+        let env = hisyocode_core::project::project_ports::project_env(&hisyocode_core::sys::home_dir(), &project);
         let shell = spawn_shell(&choice, Some(&project.cwd), HostOs::current(), &env)?;
         let title = if matches!(choice.location, Location::Wsl { .. }) {
             choice.label

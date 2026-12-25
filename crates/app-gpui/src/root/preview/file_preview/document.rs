@@ -9,7 +9,7 @@ use gpui::{
 };
 use hisyocode_core::{
     context_chips,
-    file_view::{self, FileDraft, HtmlBlock, HtmlBlockKind, Kind, PdfPage, TextFile},
+    text::file_view::{self, FileDraft, HtmlBlock, HtmlBlockKind, Kind, PdfPage, TextFile},
     i18n::{format_error, ui_label},
     ui_prefs::UiLanguage,
 };

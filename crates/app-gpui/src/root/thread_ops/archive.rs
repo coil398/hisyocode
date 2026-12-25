@@ -2,7 +2,7 @@ use super::*;
 
 impl RootView {
     pub(in crate::root) fn set_archive_after(&mut self) -> Result<(), String> {
-        let hours = hisyocode_core::extra::parse_archive_after(&self.palette_query())
+        let hours = hisyocode_core::secretary::extra::parse_archive_after(&self.palette_query())
             .ok_or_else(|| "「3日」「12時間」のように入力".to_string())?;
         self.save_archive_after(hours)?;
         self.palette.close();
@@ -11,11 +11,11 @@ impl RootView {
 
     pub(in crate::root) fn save_archive_after(&mut self, hours: u32) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
-        let hours = hisyocode_core::extra::clamp_archive_hours(hours);
+        let hours = hisyocode_core::secretary::extra::clamp_archive_hours(hours);
         self.save_state_file("preferences.archive.save", move || hisyocode_core::settings_catalog::update(|| {
-            let mut features = hisyocode_core::extra::get_in(&home);
+            let mut features = hisyocode_core::secretary::extra::get_in(&home);
             features.auto_archive_hours = hours;
-            hisyocode_core::extra::save_in(&home, features).map(|_| ())
+            hisyocode_core::secretary::extra::save_in(&home, features).map(|_| ())
         }))?;
         self.refresh.frame.features.auto_archive_hours = hours;
         self.sidebar.auto_archive.idle_hours = hours;
@@ -48,7 +48,7 @@ impl RootView {
         &mut self,
         key: ThreadKey,
         own_thread: bool,
-        reply: hisyocode_server::phone_sidebar::EditReply,
+        reply: hisyocode_server::phone::phone_sidebar::EditReply,
     ) {
         if reply.is_expired() {
             return;
@@ -75,7 +75,7 @@ impl RootView {
         key: ThreadKey,
         own_thread: bool,
         changes: BTreeMap<ThreadKey, String>,
-        reply: hisyocode_server::phone_sidebar::EditReply,
+        reply: hisyocode_server::phone::phone_sidebar::EditReply,
     ) {
         if reply.is_expired() {
             return;
@@ -108,7 +108,7 @@ impl RootView {
     }
 
     pub(in crate::root) fn inspect_archive_changes(paths: Vec<(ThreadKey, BTreeSet<PathBuf>)>) -> BTreeMap<ThreadKey, String> {
-        use hisyocode_core::checkpoint::ArchiveGitStatus;
+        use hisyocode_core::git::checkpoint::ArchiveGitStatus;
         let mut checked = BTreeMap::new();
         paths.into_iter().filter_map(|(key, paths)| {
             let warnings = ArchiveGitStatus::warnings(paths.into_iter().map(|path| {
@@ -189,7 +189,7 @@ impl RootView {
     pub(in crate::root) fn apply_closed_pr_action(&mut self) {
         use hisyocode_core::ui_prefs::ClosedPrAction;
         let action = self.fill.prefs.closed_pr_action;
-        use hisyocode_core::prlink::{LinkKind, PrState};
+        use hisyocode_core::git::prlink::{LinkKind, PrState};
         let keys = threads::due_for_closed_pr_with(
             &self.list.sessions, &self.sidebar.store, action, self.sidebar.now_ms, |_| false,
         );
@@ -307,8 +307,8 @@ impl RootView {
             for project in projects.into_values() {
                 if project_actions::permission(&home, &project)? != Some(true) { continue; }
                 let list = project_actions::load(&project_actions::config_root(&project)?);
-                for action in hisyocode_core::project_actions::for_when(&list, "settle") {
-                    results.push(hisyocode_core::project_actions::run(&project, &action.id));
+                for action in hisyocode_core::project::project_actions::for_when(&list, "settle") {
+                    results.push(hisyocode_core::project::project_actions::run(&project, &action.id));
                 }
             }
             Ok(results)

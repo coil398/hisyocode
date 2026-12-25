@@ -146,7 +146,7 @@ fn project_thread_picker_orders_available_threads_and_adds_two(cx: &mut gpui::Te
 
 #[gpui::test]
 fn project_thread_menu_moves_the_switched_row_and_its_child(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
     let home = tempfile::tempdir().unwrap();
     let project = agent_projects::create(home.path(), "Release".into(), String::new(), String::new(), vec![]).unwrap();
     let (group, _) = Projects::group(&project);
@@ -172,7 +172,7 @@ fn project_thread_menu_moves_the_switched_row_and_its_child(cx: &mut gpui::TestA
         root.refresh.home = Some(home.path().to_owned());
         root.term_base = Some(home.path().to_owned());
         root.live = LivePanel::fake(FakeScript::new("native"));
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "Workspace".into(), folder: home.path().to_string_lossy().into_owned(), ..Default::default()
         });
         root.provider_switch.store.chains.insert(anchor.clone(), SwitchChain {
@@ -183,7 +183,7 @@ fn project_thread_menu_moves_the_switched_row_and_its_child(cx: &mut gpui::TestA
             ],
             pending: None,
         });
-        hisyocode_core::provider_switch::save(home.path(), &root.provider_switch.store).unwrap();
+        hisyocode_core::providers::provider_switch::save(home.path(), &root.provider_switch.store).unwrap();
         root.list.select(0);
         root.sync_provider_switch(None);
         root.reload_agent_projects();
@@ -404,7 +404,7 @@ fn thread_menu_replaces_the_coordinator_and_nests_its_past_launches(cx: &mut gpu
         assert!(!root.visible_sidebar_keys().contains(&key("h-child")));
 
         // AI を切り替えると、次の依頼は新しいスレッドで始まる。調整役も引き継ぐ。
-        let pending = hisyocode_core::provider_switch::PendingSwitch {
+        let pending = hisyocode_core::providers::provider_switch::PendingSwitch {
             provider: "claude".into(), model: None, effort: None, budget_bytes: 0,
             handoff_prompt: String::new(), handoff_bytes: 0, handoff_clips: 0, truncated: false,
         };
@@ -429,7 +429,7 @@ fn workspace_thread_does_not_inherit_fresh_project_but_keeps_choice(cx: &mut gpu
         root.refresh.home = Some(home.path().to_owned());
         root.list.select(0);
         root.reload_agent_projects();
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "Workspace".into(), folder: home.path().to_string_lossy().into_owned(), ..Default::default()
         });
         root.open_new_thread().unwrap();

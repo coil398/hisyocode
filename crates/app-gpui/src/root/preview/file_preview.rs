@@ -12,7 +12,7 @@ use gpui::{
     ListState, MouseButton, ObjectFit, ScrollHandle, ScrollStrategy, SharedString,
     UniformListScrollHandle, Window,
 };
-use hisyocode_core::file_view::{self, Kind};
+use hisyocode_core::text::file_view::{self, Kind};
 use hisyocode_core::threads::ThreadKey;
 
 use crate::remote::RemoteThread;
@@ -193,9 +193,9 @@ enum PreviewSource {
     Head(hisyocode_core::terminal::ProjectDirectory, PathBuf),
     Review {
         project: hisyocode_core::terminal::ProjectDirectory,
-        scope: hisyocode_core::project_git::DiffScope,
+        scope: hisyocode_core::git::project_git::DiffScope,
         path: PathBuf,
-        side: hisyocode_core::diff_review::FindingSide,
+        side: hisyocode_core::git::diff_review::FindingSide,
         snapshot_label: Option<&'static str>,
     },
 }
@@ -223,7 +223,7 @@ impl PreviewTarget {
             std::io::ErrorKind::NotFound => "ファイルがありません",
             _ => "ファイルを開けません",
         })?;
-        let path = hisyocode_core::checkpoint::strip_verbatim(path);
+        let path = hisyocode_core::git::checkpoint::strip_verbatim(path);
         if path.is_dir() {
             return Ok(Self::Directory(path));
         }
@@ -358,10 +358,10 @@ impl RootView {
 
     pub(in crate::root) fn load_diff_review_file_view(
         &mut self, project: hisyocode_core::terminal::ProjectDirectory,
-        scope: hisyocode_core::project_git::DiffScope, path: PathBuf,
-        side: hisyocode_core::diff_review::FindingSide, line: Option<usize>,
+        scope: hisyocode_core::git::project_git::DiffScope, path: PathBuf,
+        side: hisyocode_core::git::diff_review::FindingSide, line: Option<usize>,
     ) {
-        use hisyocode_core::{diff_review::FindingSide, project_git::DiffScope};
+        use hisyocode_core::{git::diff_review::FindingSide, git::project_git::DiffScope};
         let snapshot_label = match (&scope, side) {
             (_, FindingSide::Old) => Some("変更前"),
             (DiffScope::Working | DiffScope::Unstaged | DiffScope::Turn { to_commit: None, .. }, FindingSide::New) => None,
@@ -491,16 +491,16 @@ impl RootView {
                     PreviewSource::Local { path, .. } if archive_preview => PreviewTarget::load_archive_diff(&path),
                     PreviewSource::Local { path, browser } => PreviewTarget::load(&path, browser),
                     PreviewSource::Head(project, relative) => {
-                        let text = hisyocode_core::project_git::head_file(&project, &relative)?;
-                        let path = hisyocode_core::project_files::filesystem_root(&project)?.join(relative);
+                        let text = hisyocode_core::git::project_git::head_file(&project, &relative)?;
+                        let path = hisyocode_core::project::project_files::filesystem_root(&project)?.join(relative);
                         Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile::from_source(path, Kind::Text, text))))
                     }
                     PreviewSource::Review { project, scope, path, side, snapshot_label } => {
-                        let absolute = hisyocode_core::project_files::filesystem_root(&project)?.join(&path);
+                        let absolute = hisyocode_core::project::project_files::filesystem_root(&project)?.join(&path);
                         if snapshot_label.is_none() {
                             PreviewTarget::load(&absolute, false)
                         } else {
-                            let text = hisyocode_core::project_git::review_snapshot(&project, &scope, &path, side)?;
+                            let text = hisyocode_core::git::project_git::review_snapshot(&project, &scope, &path, side)?;
                             Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile::from_source(absolute, Kind::Text, text))))
                         }
                     }
@@ -724,7 +724,7 @@ impl RootView {
             return None;
         }
         let project = self.terminal_project().ok()?;
-        let cwd = hisyocode_core::project_files::filesystem_root(&project).ok()?;
+        let cwd = hisyocode_core::project::project_files::filesystem_root(&project).ok()?;
         let path = preview.file.path.strip_prefix(cwd).ok()?.to_path_buf();
         Some((project, path))
     }
@@ -735,7 +735,7 @@ impl RootView {
         if index >= preview.lines.index.ranges.len() {
             return Err("指定した行がありません".into());
         }
-        self.comment_at_line(project, path, (index + 1) as u32, hisyocode_core::diff_comments::CommentSide::New, shift,
+        self.comment_at_line(project, path, (index + 1) as u32, hisyocode_core::git::diff_comments::CommentSide::New, shift,
             |_, start, end| {
                 let ranges = &preview.lines.index.ranges;
                 let first = ranges[(start - 1) as usize].start;

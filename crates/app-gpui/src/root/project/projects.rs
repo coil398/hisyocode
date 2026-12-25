@@ -5,7 +5,7 @@ use crate::settings::control_button;
 use hisyocode_core::{
     agent::ProjectLaunch,
     agent_projects::{self, AgentProject, Member, ProjectFolder, tasks::{self, Board}},
-    work_split::UuidString,
+    project::work_split::UuidString,
 };
 
 use super::*;
@@ -317,7 +317,7 @@ impl RootView {
     pub(in crate::root) fn apply_project_folder(&mut self, location: Location, path: String) {
         if let Some(editor) = &mut self.project_editor {
             if !editor.folders.iter().any(|folder| {
-                folder.location == location && hisyocode_core::workspaces::same_folder(&folder.path, &path, &location)
+                folder.location == location && hisyocode_core::project::workspaces::same_folder(&folder.path, &path, &location)
             }) {
                 editor.folders.push(ProjectFolder { location, remote: None, path });
             }

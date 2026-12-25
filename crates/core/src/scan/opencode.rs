@@ -133,10 +133,10 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128, histo
     }
     let cwd = sql_str(row, cols, &["directory", "cwd", "project", "path"]).unwrap_or_default();
     let stored_title = sql_str(row, cols, &["title", "name", "summary"]);
-    let title_from_provider = stored_title.as_deref().and_then(crate::provider_titles::opencode_title).is_some();
+    let title_from_provider = stored_title.as_deref().and_then(crate::providers::provider_titles::opencode_title).is_some();
     let title = stored_title
         .as_deref()
-        .and_then(crate::provider_titles::opencode_title)
+        .and_then(crate::providers::provider_titles::opencode_title)
         .map(str::to_owned)
         .unwrap_or_else(|| {
             Path::new(&cwd)
@@ -579,7 +579,7 @@ fn opencode_message_usage(message: &Value) -> Option<TokenUsage> {
 pub fn complete_opencode_usage(home: &Path, session: &mut crate::session::Session) -> Result<(), String> {
     use crate::agent::location::Location;
     let location = session.location.as_ref().unwrap_or(&Location::Native);
-    let paths = crate::provider_paths::ProviderPaths::resolve(home, location)
+    let paths = crate::providers::provider_paths::ProviderPaths::resolve(home, location)
         .map_err(|error| error.to_string())?;
     let needs_usage = |session: &crate::session::Session| {
         session.turns.iter().filter(|turn| turn.usage.is_none()).count()
@@ -625,7 +625,7 @@ pub fn opencode_turn_usage(
     native_id: &str,
     since_ms: Option<u64>,
 ) -> Result<OpenCodeTurnUsage, String> {
-    let paths = crate::provider_paths::ProviderPaths::resolve(home, location)
+    let paths = crate::providers::provider_paths::ProviderPaths::resolve(home, location)
         .map_err(|error| error.to_string())?;
     let mut records = Vec::new();
     let mut last = None;

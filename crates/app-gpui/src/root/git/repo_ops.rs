@@ -10,7 +10,7 @@ impl RootView {
         self.manual_command("history.commit_message", move || {
             let session = read();
             let turn = session.turns.last().map_or(0, |turn| turn.index);
-            let (_, text) = hisyocode_core::edit::user_text(&session, turn)?;
+            let (_, text) = hisyocode_core::text::edit::user_text(&session, turn)?;
             Ok(text)
         }, |root, source| root.set_commit_message_draft(&source))
     }
@@ -38,14 +38,14 @@ impl RootView {
             let dest = if dest.is_empty() {
                 let name = url.trim_end_matches('/').trim_end_matches(".git")
                     .rsplit('/').next().unwrap_or("repo");
-                let base = hisyocode_core::plugins::load_config(&hisyocode_core::sys::home_dir())
+                let base = hisyocode_core::settings::plugins::load_config(&hisyocode_core::sys::home_dir())
                     .clone_path.filter(|value| !value.trim().is_empty()).map(std::path::PathBuf::from)
                     .or(cwd).ok_or("複製先を入力してください")?;
                 base.join(name)
             } else {
                 std::path::PathBuf::from(dest)
             };
-            hisyocode_core::git_ops::clone(&url, &dest)
+            hisyocode_core::git::git_ops::clone(&url, &dest)
         }, |root, path| {
             root.open_fresh_local_folder(path.display().to_string())?;
             root.report_repo(format!("複製しました: {}", path.display()));
@@ -63,7 +63,7 @@ impl RootView {
     pub(in crate::root) fn init_repo(&mut self) -> Result<(), String> {
         let raw = self.palette_query();
         let path = if raw.is_empty() { self.require_cwd()? } else { raw.into() };
-        self.manual_command("git.init", move || hisyocode_core::git_ops::init(&path), |root, path| {
+        self.manual_command("git.init", move || hisyocode_core::git::git_ops::init(&path), |root, path| {
             root.open_fresh_local_folder(path.display().to_string())?;
             root.report_repo(format!("リポジトリを作りました: {}", path.display()));
             root.palette.close();
@@ -74,7 +74,7 @@ impl RootView {
     pub(in crate::root) fn publish_repo(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         let url = self.palette_query();
-        self.manual_command("git.publish", move || hisyocode_core::git_ops::publish(&cwd, &url), |root, out| {
+        self.manual_command("git.publish", move || hisyocode_core::git::git_ops::publish(&cwd, &url), |root, out| {
             root.report_repo(if out.is_empty() { "公開しました".into() } else { out });
             root.palette.close();
             Ok(())
@@ -84,7 +84,7 @@ impl RootView {
     pub(in crate::root) fn add_project_repo(&mut self) -> Result<(), String> {
         let cwd = self.project_repo_config_path().ok_or("フォルダがありません")?;
         let query = self.palette_query();
-        self.save_state_file("preferences.repos.add", move || hisyocode_core::project_repos::add_root(&cwd, &query).map(|_| ()))?;
+        self.save_state_file("preferences.repos.add", move || hisyocode_core::project::project_repos::add_root(&cwd, &query).map(|_| ()))?;
         self.refresh.frame.repo_roots = None;
         self.palette.close();
         Ok(())
@@ -93,7 +93,7 @@ impl RootView {
     pub(in crate::root) fn remove_project_repo(&mut self) -> Result<(), String> {
         let cwd = self.project_repo_config_path().ok_or("フォルダがありません")?;
         let query = self.palette_query();
-        self.save_state_file("preferences.repos.remove", move || hisyocode_core::project_repos::remove_root(&cwd, &query).map(|_| ()))?;
+        self.save_state_file("preferences.repos.remove", move || hisyocode_core::project::project_repos::remove_root(&cwd, &query).map(|_| ()))?;
         self.refresh.frame.repo_roots = None;
         self.palette.close();
         Ok(())
@@ -102,7 +102,7 @@ impl RootView {
     pub(in crate::root) fn add_project_exclude(&mut self) -> Result<(), String> {
         let cwd = self.project_repo_config_path().ok_or("フォルダがありません")?;
         let query = self.palette_query();
-        self.save_state_file("preferences.repos.exclude", move || hisyocode_core::project_repos::add_exclude(&cwd, &query).map(|_| ()))?;
+        self.save_state_file("preferences.repos.exclude", move || hisyocode_core::project::project_repos::add_exclude(&cwd, &query).map(|_| ()))?;
         self.refresh.frame.repo_roots = None;
         self.palette.close();
         Ok(())
@@ -137,7 +137,7 @@ impl RootView {
 }
 
 pub(crate) fn repo_lines(cwd: &std::path::Path) -> Vec<String> {
-    hisyocode_core::project_repos::list(cwd)
+    hisyocode_core::project::project_repos::list(cwd)
         .into_iter()
         .map(|entry| {
             let mut line = display_path(&entry.path);

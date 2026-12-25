@@ -217,7 +217,7 @@ impl RootView {
             last_copied: None,
             state_writer: None,
             thread_controls: BTreeMap::new(),
-            providers: hisyocode_core::project_providers::ProjectProviders::default(),
+            providers: hisyocode_core::project::project_providers::ProjectProviders::default(),
             providers_dir: None,
             git_status: None,
             project_git: project_git::ProjectGit::default(),
@@ -298,10 +298,10 @@ pub fn open(cx: &mut App, cwd: Option<String>, urls: Rc<RefCell<Vec<String>>>) {
     let started_at = unread::now_ms();
     let load = cx.background_executor().spawn(async move {
         let _span = hisyocode_core::dlog::slow("startup.settings");
-        use hisyocode_core::{hermes::Config, project_meta, project_providers::ProjectProviders, sidebar_plugins};
-        use hisyocode_core::workspaces::{RecentFolders, Workspaces};
+        use hisyocode_core::{hermes::Config, project::project_meta, project::project_providers::ProjectProviders, settings::sidebar_plugins};
+        use hisyocode_core::project::workspaces::{RecentFolders, Workspaces};
         let home = hisyocode_core::sys::home_dir();
-        if let Err(error) = hisyocode_core::background_keys::migrate(&home) {
+        if let Err(error) = hisyocode_core::automation::background_keys::migrate(&home) {
             hisyocode_core::dlog::err("background_keys.migrate", &error);
         }
         let background_view = links::load_background_view(&home).and_then(|id| {
@@ -325,7 +325,7 @@ pub fn open(cx: &mut App, cwd: Option<String>, urls: Rc<RefCell<Vec<String>>>) {
             projects: project_meta::load(&home), queue: QueueStore::load(&home),
             providers: ProjectProviders::load(&home), live: LivePanel::desktop(),
             unread: unread::Unread::new(unread::ThreadReads::load(&home), started_at),
-            features: hisyocode_core::extra::get_in(&home),
+            features: hisyocode_core::secretary::extra::get_in(&home),
             archived_worktrees: worktrees::list_archived_worktrees(&home), home,
         }
     });
@@ -354,19 +354,19 @@ pub(super) struct StartupData {
     pub(super) background_view: Option<ThreadKey>,
     pub(super) sidebar: Sidebar,
     pub(super) project_terminals: ProjectTerminals,
-    pub(super) workspaces: Result<hisyocode_core::workspaces::Workspaces, String>,
+    pub(super) workspaces: Result<hisyocode_core::project::workspaces::Workspaces, String>,
     pub(super) agent_projects: Result<projects::Projects, String>,
     pub(super) remote_delegations: Result<(Vec<delegate::RemoteDelegation>, BTreeMap<String, String>), String>,
-    pub(super) recent_folders: Result<hisyocode_core::workspaces::RecentFolders, String>,
+    pub(super) recent_folders: Result<hisyocode_core::project::workspaces::RecentFolders, String>,
     pub(super) hermes: hisyocode_core::hermes::Config,
-    pub(super) plugins: Vec<hisyocode_core::sidebar_plugins::PluginDescriptor>,
-    pub(super) plugin_config: hisyocode_core::sidebar_plugins::SidebarPluginsConfig,
-    pub(super) projects: hisyocode_core::project_meta::Store,
+    pub(super) plugins: Vec<hisyocode_core::settings::sidebar_plugins::PluginDescriptor>,
+    pub(super) plugin_config: hisyocode_core::settings::sidebar_plugins::SidebarPluginsConfig,
+    pub(super) projects: hisyocode_core::project::project_meta::Store,
     pub(super) queue: Result<QueueStore, &'static str>,
-    pub(super) providers: hisyocode_core::project_providers::ProjectProviders,
+    pub(super) providers: hisyocode_core::project::project_providers::ProjectProviders,
     pub(super) live: LivePanel,
     pub(super) unread: unread::Unread,
-    pub(super) features: hisyocode_core::extra::Features,
+    pub(super) features: hisyocode_core::secretary::extra::Features,
 }
 
 pub(super) fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::Monitor>, started: Instant, started_at_ms: u64, cwd: Option<String>) {
@@ -389,7 +389,7 @@ pub(super) fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_di
         options,
         move |window, cx| {
             cx.set_global(Theme::current());
-            hisyocode_core::notify::set_sound(&startup.fill.prefs.notify_sound);
+            hisyocode_core::desktop::notify::set_sound(&startup.fill.prefs.notify_sound);
             cx.set_global(crate::theme::MotionPreference {
                 system: false,
                 setting: startup.fill.prefs.reduced_motion,
@@ -492,7 +492,7 @@ pub(super) fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_di
                 root.sidebar.start_background_saves();
                 root.start_browser_automation(&home);
                 root.start_desktop_services(startup.live, cx);
-                root.app_control.controller = Some(hisyocode_core::app_control::register_desktop(&home));
+                root.app_control.controller = Some(hisyocode_core::desktop::app_control::register_desktop(&home));
                 if let Some(supervisor) = root.live.supervisor_handle() {
                     root.settings.restore_connection(supervisor.handle());
                     root.start_resource_sampler(supervisor, cx);
@@ -711,7 +711,7 @@ pub(super) fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>
                     root.sync_github(cx);
                 }
                 if ticks == 1 || ticks % 10 == 0 {
-                    use hisyocode_server::phone_sidebar::{DesktopSettings, ProviderSettingStatus, UsageSettingStatus};
+                    use hisyocode_server::phone::phone_sidebar::{DesktopSettings, ProviderSettingStatus, UsageSettingStatus};
                     let providers = root.settings.provider_status.iter().filter_map(|(_, _, status)| status.as_ref()).map(|status| ProviderSettingStatus {
                         provider: status.provider.clone(), location: status.location.clone(),
                         installed: status.installed, version: status.version.clone(), auth: status.auth,

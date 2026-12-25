@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use hisyocode_core::agent::ThreadInfo;
-use hisyocode_core::{project_meta, workspaces::Workspaces};
-use hisyocode_server::phone_sidebar::{LaunchProject, SidebarGroup, SidebarSection, SidebarSnapshot, SidebarThread};
+use hisyocode_core::{project::project_meta, project::workspaces::Workspaces};
+use hisyocode_server::phone::phone_sidebar::{LaunchProject, SidebarGroup, SidebarSection, SidebarSnapshot, SidebarThread};
 
 use super::*;
 use crate::session_list::AttentionReason;
@@ -27,13 +27,13 @@ pub(in crate::root) struct SidebarIndex {
 struct PhoneView {
     unread: u64,
     models: u64,
-    defaults: hisyocode_core::defaults::Defaults,
+    defaults: hisyocode_core::providers::defaults::Defaults,
     rail: bool,
     show_working: bool,
     open_children: BTreeMap<ThreadKey, bool>,
     collapsed_sections: BTreeSet<String>,
     archive_expanded: bool,
-    project_starts: BTreeSet<(hisyocode_core::work_split::UuidString, hisyocode_core::work_split::UuidString)>,
+    project_starts: BTreeSet<(hisyocode_core::project::work_split::UuidString, hisyocode_core::project::work_split::UuidString)>,
 }
 
 #[derive(Default)]
@@ -166,14 +166,14 @@ pub(in crate::root) struct SidebarRequest {
     live: Vec<ThreadInfo>,
     pending: Vec<(ThreadId, ApprovalRequest)>,
     mode: ListMode,
-    sort: hisyocode_core::sidebar_layout::ThreadSort,
+    sort: hisyocode_core::settings::sidebar_layout::ThreadSort,
     filter: super::SidebarFilter,
     workspaces: Workspaces,
     agent_projects: Arc<projects::Projects>,
     active_segments: BTreeMap<ThreadKey, ThreadKey>,
     launchers: BTreeMap<ThreadKey, ThreadKey>,
     owned_aliases: BTreeMap<ThreadKey, ThreadKey>,
-    fresh_projects: BTreeMap<ThreadKey, hisyocode_core::work_split::UuidString>,
+    fresh_projects: BTreeMap<ThreadKey, hisyocode_core::project::work_split::UuidString>,
     projects: project_meta::Store,
     project_order: Vec<String>,
     meta: threads::MetaStore,
@@ -674,7 +674,7 @@ impl SidebarRequest {
             }
         }
         let path = cwd.map(|path| path.to_string_lossy()).unwrap_or_default();
-        let scratch = hisyocode_core::worktrees::is_scratch_path_str(&path);
+        let scratch = hisyocode_core::git::worktrees::is_scratch_path_str(&path);
         let mut name = if path.is_empty() {
             "その他".into()
         } else {
@@ -701,7 +701,7 @@ impl SidebarRequest {
             Location::Wsl { distro } => format!("wsl:{}", folder_key_part(distro)),
         };
         let trimmed = path.trim_end_matches(['/', '\\']);
-        let path = if hisyocode_core::worktrees::is_scratch_path_str(&path) {
+        let path = if hisyocode_core::git::worktrees::is_scratch_path_str(&path) {
             folder_key_part("scratch")
         } else {
             folder_key_part(if trimmed.is_empty() { &path } else { trimmed })
@@ -714,7 +714,7 @@ pub(in crate::root) fn project_sections(
     sessions: &[Session],
     meta: &threads::MetaStore,
     projects: &project_meta::Store,
-    sort: hisyocode_core::sidebar_layout::ThreadSort,
+    sort: hisyocode_core::settings::sidebar_layout::ThreadSort,
 ) -> workspaces::Sections {
     let by_key: HashMap<_, _> = sessions
         .iter()
@@ -748,7 +748,7 @@ pub(in crate::root) fn project_sections(
 
 impl RootView {
     pub(in crate::root) fn apply_phone_sidebar_edits(&mut self) -> bool {
-        use hisyocode_server::phone_sidebar::Edit;
+        use hisyocode_server::phone::phone_sidebar::Edit;
         let phone_sidebar = self.settings.phone_sidebar.clone();
         phone_sidebar.apply_edits(|key, edit, reply| {
             if !matches!(&edit, Edit::LastPermission { .. })
@@ -889,7 +889,7 @@ impl RootView {
         }).filter_map(|session| Some((session.cwd.as_deref()?, self.live.session_location(session))))
             .chain(projects.projects.iter().map(|project| (std::path::Path::new(&project.path), Location::Native)))
             .filter_map(|(cwd, location)| {
-                if hisyocode_core::worktrees::is_scratch_path_str(&cwd.to_string_lossy()) {
+                if hisyocode_core::git::worktrees::is_scratch_path_str(&cwd.to_string_lossy()) {
                     return None;
                 }
                 let meta = project_meta::get(projects, cwd);
@@ -917,7 +917,7 @@ impl RootView {
                 (task.id.clone(), (task.thread.clone(), self.project_task_activity(&project.id, task)))
             }).collect();
             let coordinator = board.coordinator.clone().map(|saved| (saved, self.board_coordinator(board)));
-            Some((project.id.clone(), hisyocode_server::phone_sidebar::ProjectBoardThreads { coordinator, tasks }))
+            Some((project.id.clone(), hisyocode_server::phone::phone_sidebar::ProjectBoardThreads { coordinator, tasks }))
         }).collect();
         SidebarSnapshot {
             sections: mirror, host_pins: index.host_pins, collapsed_sections,

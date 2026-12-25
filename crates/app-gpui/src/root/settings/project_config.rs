@@ -64,7 +64,7 @@ impl RootView {
         let which = which.to_owned();
         self.save_state_file("preferences.feature.save", move || {
             hisyocode_core::settings_catalog::update(|| {
-                hisyocode_core::settings_layers::toggle(&home, cwd.as_deref(), &which).map(|_| ())
+                hisyocode_core::settings::settings_layers::toggle(&home, cwd.as_deref(), &which).map(|_| ())
             })
         })
     }
@@ -118,7 +118,7 @@ impl RootView {
     }
 
     pub fn feature_chip_labels(&self) -> Vec<String> {
-        let resolved = hisyocode_core::settings_layers::resolve(self.active_cwd().as_deref());
+        let resolved = hisyocode_core::settings::settings_layers::resolve(self.active_cwd().as_deref());
         vec![
             resolved.auto_worktree.label("自動 worktree"),
             resolved.auto_title.label("自動タイトル"),
@@ -140,12 +140,12 @@ impl RootView {
         &self.refresh.frame
     }
 
-    pub fn resolved_features(&self) -> hisyocode_core::extra::Features {
+    pub fn resolved_features(&self) -> hisyocode_core::secretary::extra::Features {
         if self.desktop_services {
             return self.refresh.frame.features.clone();
         }
-        let mut features = hisyocode_core::extra::get();
-        hisyocode_core::settings_layers::resolve(self.active_cwd().as_deref()).apply_to(&mut features);
+        let mut features = hisyocode_core::secretary::extra::get();
+        hisyocode_core::settings::settings_layers::resolve(self.active_cwd().as_deref()).apply_to(&mut features);
         features
     }
 
@@ -176,7 +176,7 @@ impl RootView {
     pub(in crate::root) fn set_title_instructions(&mut self) -> Result<(), String> {
         let instructions = self.palette_query();
         self.save_state_file("preferences.title.save", move || {
-            hisyocode_core::titles::save_instructions(&hisyocode_core::sys::home_dir(), &instructions)
+            hisyocode_core::session::titles::save_instructions(&hisyocode_core::sys::home_dir(), &instructions)
         })?;
         self.palette.close();
         Ok(())
@@ -205,9 +205,9 @@ impl RootView {
         let cwd = self.settings_project_path().or_else(|| self.active_cwd());
         self.save_state_file("preferences.project.reset", move || {
             hisyocode_core::settings_catalog::update(|| {
-                hisyocode_core::settings_layers::reset_layer(&home, cwd.as_deref(), hisyocode_core::settings_layers::Layer::Project)
+                hisyocode_core::settings::settings_layers::reset_layer(&home, cwd.as_deref(), hisyocode_core::settings::settings_layers::Layer::Project)
                     .and_then(|()| match cwd.as_deref() {
-                        Some(cwd) => hisyocode_core::project_meta::set_default_permission(&home, cwd, None).map(|_| ()),
+                        Some(cwd) => hisyocode_core::project::project_meta::set_default_permission(&home, cwd, None).map(|_| ()),
                         None => Ok(()),
                     })
             })
@@ -227,7 +227,7 @@ impl RootView {
             .map_err(|_| "間隔を確認".to_string())?;
         let action_id = action_id.to_owned();
         let now = self.sidebar.now_ms;
-        self.manual_command("preferences.schedule.add", move || hisyocode_core::schedule::add(&home, &cwd, &action_id, mins, now),
+        self.manual_command("preferences.schedule.add", move || hisyocode_core::automation::schedule::add(&home, &cwd, &action_id, mins, now),
             |root, job| {
                 root.fill.note(format!("予定を足しました: {} を {} 分ごと", job.action_id, job.every_mins));
                 root.last_schedule = Some(format!("{} {} {}分後", job.id, job.action_id, job.every_mins));
@@ -240,7 +240,7 @@ impl RootView {
         let home = self.schedule_home();
         let cwd = project_actions::config_root(&self.action_project()?)?;
         let id = self.palette_query();
-        self.manual_command("preferences.schedule.remove", move || hisyocode_core::schedule::remove(&home, &cwd, &id),
+        self.manual_command("preferences.schedule.remove", move || hisyocode_core::automation::schedule::remove(&home, &cwd, &id),
             |root, _| { root.palette.close(); Ok(()) })
     }
 
@@ -261,7 +261,7 @@ impl RootView {
         let cwd = self.settings_project_path().ok_or("フォルダを選んでください")?;
         let home = self.term_base.clone().unwrap_or_else(|| self.refresh_home());
         self.serial_command("preferences.project.default_permission", move || {
-            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_default_permission(&home, &cwd, mode))
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project::project_meta::set_default_permission(&home, &cwd, mode))
         }, |root, result| {
             root.refresh.update_project(result?);
             Ok(())
@@ -272,7 +272,7 @@ impl RootView {
         let cwd = self.require_cwd()?;
         let name = self.palette_query();
         self.manual_command("preferences.project.name", move || {
-            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_name(&hisyocode_core::sys::home_dir(), &cwd, &name))
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project::project_meta::set_name(&hisyocode_core::sys::home_dir(), &cwd, &name))
         }, Self::apply_project_meta)
     }
 
@@ -280,25 +280,25 @@ impl RootView {
         let cwd = self.require_cwd()?;
         let icon = self.palette_query();
         self.manual_command("preferences.project.icon", move || {
-            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_icon(&hisyocode_core::sys::home_dir(), &cwd, &icon))
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project::project_meta::set_icon(&hisyocode_core::sys::home_dir(), &cwd, &icon))
         }, Self::apply_project_meta)
     }
 
     pub(in crate::root) fn set_project_pin(&mut self, pin: bool) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         self.manual_command("preferences.project.pin", move || {
-            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_pin(&hisyocode_core::sys::home_dir(), &cwd, pin))
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project::project_meta::set_pin(&hisyocode_core::sys::home_dir(), &cwd, pin))
         }, Self::apply_project_meta)
     }
 
     pub(in crate::root) fn set_project_archived(&mut self, archived: bool) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         self.manual_command("preferences.project.archive", move || {
-            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_archived(&hisyocode_core::sys::home_dir(), &cwd, archived))
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project::project_meta::set_archived(&hisyocode_core::sys::home_dir(), &cwd, archived))
         }, Self::apply_project_meta)
     }
 
-    fn apply_project_meta(&mut self, meta: hisyocode_core::project_meta::ProjectMeta) -> Result<(), String> {
+    fn apply_project_meta(&mut self, meta: hisyocode_core::project::project_meta::ProjectMeta) -> Result<(), String> {
         self.refresh.update_project(meta);
         self.palette.close();
         Ok(())

@@ -98,7 +98,7 @@ fn archive_and_pin_actions_preserve_host_pin_changes_on_palette_drop() {
 
 #[test]
 fn archive_closed_pr_keeps_processed_conversation_when_setting_changes() {
-    use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
+    use hisyocode_core::git::prlink::{LinkKind, PrLink, PrState};
     use hisyocode_core::ui_prefs::ClosedPrAction;
     let home = tempfile::tempdir().unwrap();
     let row = session("closed-pr", "会話", TurnStatus::Completed);
@@ -118,7 +118,7 @@ fn archive_closed_pr_keeps_processed_conversation_when_setting_changes() {
 
 #[test]
 fn archive_closed_pr_waits_for_running_approval_and_child_and_preserves_undo() {
-    use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
+    use hisyocode_core::git::prlink::{LinkKind, PrLink, PrState};
     use hisyocode_core::ui_prefs::ClosedPrAction;
 
     let running = session("pr-running", "作業中", TurnStatus::Running);
@@ -164,8 +164,8 @@ fn archive_closed_pr_waits_for_running_approval_and_child_and_preserves_undo() {
 
 #[test]
 fn archive_closed_pr_checks_active_provider_and_children_but_updates_the_anchor() {
-    use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
-    use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+    use hisyocode_core::git::prlink::{LinkKind, PrLink, PrState};
+    use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
     let anchor = session("pr-anchor", "元の会話", TurnStatus::Completed);
     let mut active = session("pr-active", "切り替え先", TurnStatus::Running);
     active.agent = AgentKind::Codex;
@@ -398,7 +398,7 @@ fn thread_actions_worktree_cleanup_protects_idle_threads_additional_folder() {
         service_tier: None, location: Location::Native,
     }).unwrap();
     assert!(!queue_thread_busy(supervisor.status(&thread).unwrap()));
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         folder: repo.to_str().unwrap().into(), additional_folders: vec![saved.to_str().unwrap().into()],
         ..Default::default()
     });

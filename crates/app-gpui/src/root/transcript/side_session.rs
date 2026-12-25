@@ -2,7 +2,7 @@
 
 use hisyocode_core::agent::prompt::{side_input, CONTEXT_CLOSE, CONTEXT_OPEN, DIFF_CONTEXT_CLOSE, DIFF_CONTEXT_OPEN};
 use hisyocode_core::agent::{Availability, StartParams};
-use hisyocode_core::model_catalog::{Model, ModelState};
+use hisyocode_core::providers::model_catalog::{Model, ModelState};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::{collections::HashMap, sync::{Arc, atomic::{AtomicBool, Ordering}}};
@@ -453,11 +453,11 @@ impl RootView {
             project: None,
             side_session: true,
             account_profile: if provider.as_str() == "claude" {
-                hisyocode_core::account_profiles::last_claude(&hisyocode_core::sys::home_dir(), &location)
+                hisyocode_core::providers::account_profiles::last_claude(&hisyocode_core::sys::home_dir(), &location)
             } else {
                 defaults.account.filter(|account| {
                     !account.is_empty() && location == Location::Native
-                        && hisyocode_core::account_profiles::supported(provider.as_str())
+                        && hisyocode_core::providers::account_profiles::supported(provider.as_str())
                 })
             },
             cwd,
@@ -504,8 +504,8 @@ impl RootView {
         let effort = model.as_ref()
             .and_then(|model| model.effort_or_default(base_effort.as_deref()).map(str::to_owned))
             .or(base_effort);
-        let allowed = hisyocode_core::mode_filter::allowed(
-            hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
+        let allowed = hisyocode_core::providers::mode_filter::allowed(
+            hisyocode_core::providers::mode_filter::declared_for(provider.as_str()).as_deref(),
         );
         let permission = if let Some(key) = &self.side.key {
             self.thread_turn_options(key).permission_mode
@@ -1155,8 +1155,8 @@ impl RootView {
             );
         }
 
-        let allowed = hisyocode_core::mode_filter::allowed(
-            hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
+        let allowed = hisyocode_core::providers::mode_filter::allowed(
+            hisyocode_core::providers::mode_filter::declared_for(provider.as_str()).as_deref(),
         );
         let permission_label = crate::composer::permission_label(Some(provider.as_str()), &values.permission);
         let permission_rows = allowed.iter().enumerate().map(|(index, mode)| {

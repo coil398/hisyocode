@@ -131,7 +131,7 @@ fn deep_link_opens_pending_local_and_remote_threads(cx: &mut gpui::TestAppContex
 
 #[gpui::test]
 fn deep_link_os_delivery_waits_for_a_window_and_resolves_switch_anchor(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
 
     let anchor = session("anchor", "切り替え元", TurnStatus::Completed);
     let anchor_key = ThreadKey::of(&anchor);
@@ -357,7 +357,7 @@ fn next_attention_skips_archived_and_snoozed_threads() {
 #[test]
 fn next_attention_visits_remote_pc_waiting_for_approval() {
     let mut root = RootView::with_sessions(Vec::new());
-    root.set_remotes(vec![hisyocode_core::links::Remote {
+    root.set_remotes(vec![hisyocode_core::text::links::Remote {
         id: "laptop".into(), name: "Laptop".into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
         routes: Vec::new(),
     }]);
@@ -605,7 +605,7 @@ fn terminal_tick_resumes_mcp_archive_after_app_is_temporarily_borrowed(cx: &mut 
     let mut root = RootView::with_sessions(vec![session]);
     root.sidebar = Sidebar::load_from(home.path().to_owned());
     root.sidebar.start_background_saves();
-    root.settings.phone_sidebar = hisyocode_server::phone_sidebar::PhoneSidebar::default();
+    root.settings.phone_sidebar = hisyocode_server::phone::phone_sidebar::PhoneSidebar::default();
     let sidebar = root.settings.phone_sidebar.clone();
     let monitor = ui_diagnostics::Monitor::start();
     let (view, cx) = cx.add_window_view(move |window, cx| {
@@ -635,7 +635,7 @@ fn terminal_tick_resumes_mcp_archive_after_app_is_temporarily_borrowed(cx: &mut 
 
 #[test]
 fn announce_local_outcomes_only_from_events_and_read_consecutive_turns() {
-    use hisyocode_core::announce::{TurnNotice, TurnNoticeKind::{Completed, Failed, Started}};
+    use hisyocode_core::desktop::announce::{TurnNotice, TurnNoticeKind::{Completed, Failed, Started}};
     let notice = |kind, id: &str| TurnNotice::new(kind, Some(id.into()));
     let mut root = RootView::with_sessions(vec![session("active", "作業", TurnStatus::Completed)]);
     let key = ThreadKey::of(&root.list.sessions[0]);
@@ -668,7 +668,7 @@ fn announce_local_outcomes_only_from_events_and_read_consecutive_turns() {
 #[test]
 fn announce_turn_batches_keep_distinct_turns_and_fold_duplicate_failures() {
     use hisyocode_core::agent::{AgentEvent, TurnOutcome};
-    use hisyocode_core::announce::TurnNotice;
+    use hisyocode_core::desktop::announce::TurnNotice;
 
     let start = |id: &str| AgentEvent::TurnStarted { turn_id: id.into() };
     let complete = |id: &str| AgentEvent::TurnCompleted {
@@ -718,7 +718,7 @@ fn announce_turn_batches_keep_distinct_turns_and_fold_duplicate_failures() {
 #[test]
 fn announce_intentional_stop_does_not_report_failure() {
     use hisyocode_core::agent::{AgentEvent, SessionStatus, ThreadInfo, TurnOutcome};
-    use hisyocode_core::announce::TurnNotice;
+    use hisyocode_core::desktop::announce::TurnNotice;
     let mut root = RootView::with_sessions(vec![session("active", "作業", TurnStatus::Completed)]);
     root.fill.prefs.screen_reader_announce = true;
     root.live.threads.push(ThreadInfo {
@@ -745,7 +745,7 @@ fn announce_intentional_stop_does_not_report_failure() {
 
 #[test]
 fn announce_new_running_thread_and_apply_thread_mute() {
-    use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+    use hisyocode_core::desktop::announce::{TurnNotice, TurnNoticeKind};
     let mut root = RootView::with_sessions(Vec::new());
     root.fill.prefs.screen_reader_announce = true;
     root.sync_announce();

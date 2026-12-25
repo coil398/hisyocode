@@ -140,7 +140,7 @@ impl RootView {
                                 .flex_grow().min_h_0().gap_1().overflow_y_scroll()
                                 .when(self.picker.account_target.as_ref().is_some_and(|target| target.location == location)
                                     && (self.new_composer() || self.picker.thread_account.as_ref().is_some_and(|account| Some(&account.provider) == tab.as_ref()))
-                                    && tab.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str())), |pane| {
+                                    && tab.as_ref().is_some_and(|id| hisyocode_core::providers::account_profiles::supported(id.as_str())), |pane| {
                                     let Some(provider) = tab.as_ref() else { return pane; };
                                     let Some(names) = self.picker.account_profiles.get(provider.as_str()) else { return pane; };
                                     let fresh = self.new_composer();
@@ -176,7 +176,7 @@ impl RootView {
                                                     return;
                                                 }
                                                 if provider.as_str() == "claude" {
-                                                    if let Err(error) = hisyocode_core::account_profiles::remember_claude(
+                                                    if let Err(error) = hisyocode_core::providers::account_profiles::remember_claude(
                                                         &hisyocode_core::sys::home_dir(), &root.composer_location(), name.as_deref(),
                                                     ) {
                                                         root.last_error = Some(error);

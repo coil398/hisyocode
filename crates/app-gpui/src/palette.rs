@@ -310,7 +310,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.fanoutCompare", "まとめた会話を見比べる"),
         ("thread.fanout", "複数モデルへ送る"),
         ("thread.delegate", "子スレッドに任せる"),
-        ("thread.workSplit", hisyocode_core::work_split::TITLE),
+        ("thread.workSplit", hisyocode_core::project::work_split::TITLE),
         ("composer.editFrom", "ここから編集"),
         ("composer.attachWindow", "ウィンドウを添える"),
         ("appControl.manage", "アプリ操作を管理"),
@@ -786,7 +786,7 @@ fn collect_with_unread(
             let translated = ui_label(lang, label);
             let rank = [match_rank(label, &needle), match_rank(translated, &needle), match_rank(id, &needle)]
                 .into_iter().flatten().min()?;
-            if id == "service.install" && hisyocode_core::resident::detect().is_none() {
+            if id == "service.install" && hisyocode_core::remote::resident::detect().is_none() {
                 return None;
             }
             Some((rank, command_item(id, translated, "コマンド", id.into())))
@@ -807,7 +807,7 @@ fn collect_with_unread(
     let title = |key: &ThreadKey| {
         let session = sessions_by_key[key];
         let meta = store.and_then(|store| store.threads.get(key));
-        hisyocode_core::titles::preferred(session, meta).unwrap_or_else(|| display_title(session))
+        hisyocode_core::session::titles::preferred(session, meta).unwrap_or_else(|| display_title(session))
     };
     let thread_item = |status, key: ThreadKey, group| PaletteItem {
         id: format!("thread:{}", key.0),

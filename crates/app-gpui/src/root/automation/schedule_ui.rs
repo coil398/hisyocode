@@ -1,7 +1,7 @@
 use super::*;
 use gpui::{AnyElement, Div, MouseButton, Stateful};
 use hisyocode_core::agent::PromptPart;
-use hisyocode_core::schedule::{
+use hisyocode_core::automation::schedule::{
     self, Job, JobDraft, RunOutcome, RunRecord, ScheduleSpec, TaskKind, Weekday,
 };
 use hisyocode_core::session::PermissionMode;
@@ -70,7 +70,7 @@ struct ScheduledRun {
     target_busy: bool,
     target_starting: bool,
     target_unavailable: bool,
-    pending_switch: Option<hisyocode_core::provider_switch::PendingSwitch>,
+    pending_switch: Option<hisyocode_core::providers::provider_switch::PendingSwitch>,
     default_model: Option<String>,
     observed_on_time: bool,
 }
@@ -282,7 +282,7 @@ impl ScheduleAttempt {
                 let (model, permission) = schedule_options(Some(&provider), &actual, model, permission);
                 options.model = model;
                 if params.permission_mode != permission
-                    || hisyocode_core::mode_filter::declared_for(actual.as_str()).is_some()
+                    || hisyocode_core::providers::mode_filter::declared_for(actual.as_str()).is_some()
                 {
                     options.permission_mode = Some(permission);
                 }
@@ -344,7 +344,7 @@ impl ScheduleAttempt {
             side_session: false,
             account_profile: (provider.as_str() == "claude")
                 .then(|| {
-                    hisyocode_core::account_profiles::last_claude(&self.home, &project.location)
+                    hisyocode_core::providers::account_profiles::last_claude(&self.home, &project.location)
                 })
                 .flatten(),
             cwd: tree
@@ -379,8 +379,8 @@ impl ScheduleAttempt {
 }
 
 fn schedule_permission(provider: &str, permission: PermissionMode) -> PermissionMode {
-    if hisyocode_core::mode_filter::allowed(
-        hisyocode_core::mode_filter::declared_for(provider).as_deref(),
+    if hisyocode_core::providers::mode_filter::allowed(
+        hisyocode_core::providers::mode_filter::declared_for(provider).as_deref(),
     ).contains(&permission) {
         permission
     } else {

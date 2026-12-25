@@ -1,9 +1,9 @@
 use gpui::Context;
 use hisyocode_core::agent::location::{LaunchSpec, Location};
-use hisyocode_core::provider_login::{self, ProviderLogin};
-use hisyocode_core::provider_status::ProviderStatus;
-use hisyocode_core::provider_update::PackageManager;
-use hisyocode_core::{dlog, provider_status, provider_update, sys, terminal::ProjectTerminal};
+use hisyocode_core::providers::provider_login::{self, ProviderLogin};
+use hisyocode_core::providers::provider_status::ProviderStatus;
+use hisyocode_core::providers::provider_update::PackageManager;
+use hisyocode_core::{dlog, providers::provider_status, providers::provider_update, sys, terminal::ProjectTerminal};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};

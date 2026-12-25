@@ -7,16 +7,16 @@ use std::{
 use gpui::{AnyElement, ClickEvent, Context, MouseButton};
 use hisyocode_core::{
     agent::{Availability, TurnOptions, location::{HostOs, windows_view}},
-    model_catalog::ModelCatalog,
-    multimodel::{self, FanoutEntry, FanoutGroup, FanoutStore, FanoutTarget, FanoutTargetsReq},
-    project_git::{self, DiffScope, FileDiff},
+    providers::model_catalog::ModelCatalog,
+    providers::multimodel::{self, FanoutEntry, FanoutGroup, FanoutStore, FanoutTarget, FanoutTargetsReq},
+    git::project_git::{self, DiffScope, FileDiff},
     session::{PermissionMode, TurnItem},
 };
 
 use super::*;
 use super::project_terminal::ProjectTarget;
 use crate::{live::AgentClient, theme, ui};
-use hisyocode_server::agent_rpc::RemoteDirectory;
+use hisyocode_server::rpc::agent_rpc::RemoteDirectory;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::root) struct Destination {
@@ -42,7 +42,7 @@ pub(in crate::root) struct FanoutUi {
 }
 
 impl FanoutUi {
-    pub(in crate::root) fn launch_route(&self, key: &ThreadKey) -> Option<&hisyocode_core::links::Route> {
+    pub(in crate::root) fn launch_route(&self, key: &ThreadKey) -> Option<&hisyocode_core::text::links::Route> {
         self.store.group_for_key(key)?.entries.iter()
             .find(|entry| entry.key.as_ref() == Some(key))?.launch_route.as_ref()
     }
@@ -81,7 +81,7 @@ struct FanoutSend {
     account: Option<(String, Location, String)>,
     account_source: Option<(String, Location, String)>,
     local: Arc<dyn AgentClient>,
-    remotes: BTreeMap<String, (Arc<dyn AgentClient>, String, hisyocode_core::links::Route)>,
+    remotes: BTreeMap<String, (Arc<dyn AgentClient>, String, hisyocode_core::text::links::Route)>,
 }
 
 fn send_targets(send: FanoutSend) -> FanoutGroup {
@@ -126,8 +126,8 @@ fn send_targets(send: FanoutSend) -> FanoutGroup {
                     None => &send.local,
                 };
                 let provider = ProviderId(target.provider.clone());
-                let declared = hisyocode_core::mode_filter::declared_for(provider.as_str());
-                let allowed = hisyocode_core::mode_filter::allowed(declared.as_deref());
+                let declared = hisyocode_core::providers::mode_filter::declared_for(provider.as_str());
+                let allowed = hisyocode_core::providers::mode_filter::allowed(declared.as_deref());
                 let permission = allowed
                     .into_iter()
                     .find(|mode| *mode == send.permission)
@@ -157,7 +157,7 @@ fn send_targets(send: FanoutSend) -> FanoutGroup {
                 entry.key = Some(ThreadKey(match &target.remote {
                     Some(id) => format!("@{id}:{}", thread.0),
                     None => {
-                        let prefix = match hisyocode_core::provider_switch::agent_kind(&target.provider) {
+                        let prefix = match hisyocode_core::providers::provider_switch::agent_kind(&target.provider) {
                             AgentKind::Other(name) => format!("other:{}", name.to_lowercase()),
                             agent => agent.runtime_name().to_owned(),
                         };
@@ -235,7 +235,7 @@ impl RootView {
         };
         self.submit_fanout(
             targets,
-            hisyocode_core::extra::get().auto_worktree && self.desktop_services,
+            hisyocode_core::secretary::extra::get().auto_worktree && self.desktop_services,
         )
     }
 
@@ -345,7 +345,7 @@ impl RootView {
         let home = self.refresh_home();
         let store_path = self.desktop_services.then(|| FanoutStore::path(&home));
         let supports_account =
-            default.remote.is_none() && hisyocode_core::account_profiles::supported(&default.provider);
+            default.remote.is_none() && hisyocode_core::providers::account_profiles::supported(&default.provider);
         let (account, account_source) = if supports_account && fresh {
             (
                 self.new_thread
@@ -755,7 +755,7 @@ impl RootView {
         for entry in &catalog.entries {
             if entry.location == at.location
                 && entry.failure.is_none()
-                && entry.state != hisyocode_core::model_catalog::ModelState::Loading
+                && entry.state != hisyocode_core::providers::model_catalog::ModelState::Loading
             {
                 let id = entry.provider.to_ascii_lowercase();
                 ids.insert(if id == "antigravity" { "agy".into() } else { id });
@@ -1111,7 +1111,7 @@ impl RootView {
         model: Option<&str>,
         location: &Location,
         remote: Option<&str>,
-        launch: Option<(&str, &hisyocode_core::links::Route)>,
+        launch: Option<(&str, &hisyocode_core::text::links::Route)>,
     ) -> gpui::Div {
         let at = Destination {
             location: location.clone(),

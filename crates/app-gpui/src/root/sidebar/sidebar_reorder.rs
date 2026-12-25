@@ -3,8 +3,8 @@ use std::{path::Path, sync::mpsc};
 use gpui::{div, prelude::*, rgb, Context, Div, SharedString, Stateful};
 use hisyocode_core::{
     settings_catalog,
-    sidebar_layout::{self, move_relative},
-    sidebar_plugins::{self, SidebarBlock, SidebarPluginsConfig, SidebarPosition},
+    settings::sidebar_layout::{self, move_relative},
+    settings::sidebar_plugins::{self, SidebarBlock, SidebarPluginsConfig, SidebarPosition},
 };
 
 use super::{workspaces, RootView, Theme};
@@ -293,7 +293,7 @@ impl RootView {
 #[cfg(test)]
 mod tests {
     use gpui::{point, px, size, Modifiers, MouseButton, Pixels, Point, VisualTestContext};
-    use hisyocode_core::{project_meta, workspaces::Workspace};
+    use hisyocode_core::{project::project_meta, project::workspaces::Workspace};
 
     use super::*;
     use crate::root::{ListMode, TurnStatus};

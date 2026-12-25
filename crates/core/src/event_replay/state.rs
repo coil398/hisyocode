@@ -276,9 +276,9 @@ impl ReplayState {
             }
             AgentEvent::Title { title: next } => {
                 let suitable = if *agent == AgentKind::OpenCode {
-                    crate::provider_titles::opencode_title(next)
+                    crate::providers::provider_titles::opencode_title(next)
                 } else {
-                    crate::provider_titles::usable(next)
+                    crate::providers::provider_titles::usable(next)
                 };
                 if let Some(next) = suitable {
                     *title = Some(next.to_owned());
@@ -457,7 +457,7 @@ impl ReplayState {
                 if prompt_title.is_none() && matches!(kind, ItemKind::UserMessage)
                     && crate::scan::injected_user_turn(text).is_none()
                 {
-                    *prompt_title = crate::titles::from_prompt(text);
+                    *prompt_title = crate::session::titles::from_prompt(text);
                     if title.is_none() {
                         title.clone_from(prompt_title);
                     }
@@ -550,7 +550,7 @@ impl ReplayState {
                 }
                 let key = format!("preview:{item_id}");
                 let turn = &mut turns[pos];
-                let previews: Vec<_> = previews.iter().take(crate::conversation_preview::MAX_PREVIEWS)
+                let previews: Vec<_> = previews.iter().take(crate::session::conversation_preview::MAX_PREVIEWS)
                     .filter(|preview| preview.valid()).cloned().collect();
                 let duplicate = items.get(&key).filter(|&&(p, _)| p == pos)
                     .and_then(|&(_, slot)| turn.items.get(slot))
@@ -650,7 +650,7 @@ impl ReplayState {
                     .filter(|&(owner, slot)| owner == pos && slot < turn.items.len());
                 if let Some(slot) = previous {
                     if !delta_matches_item(&turn.items[slot.1], *stream)
-                        && !(*stream == DeltaStream::CommandOutput && crate::tool_view::is_tool(&turn.items[slot.1]))
+                        && !(*stream == DeltaStream::CommandOutput && crate::session::tool_view::is_tool(&turn.items[slot.1]))
                     {
                         items.remove(key);
                     } else if matches!(stream, DeltaStream::Message | DeltaStream::Reasoning | DeltaStream::UserMessage)

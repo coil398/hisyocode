@@ -10,9 +10,9 @@ use gpui::{
     MouseDownEvent, ScrollHandle,
 };
 use hisyocode_core::agent::location::Location;
-use hisyocode_core::githost::GitHost;
-use hisyocode_core::github::{self, AutoMergeState, AutoMergeStatus, Comment, Data, IssueFilter, Pull, PullFilter, Query, Repository, Run, SelectedCheckFix, SelectedReviewFix};
-use hisyocode_core::pr_open::{
+use hisyocode_core::git::githost::GitHost;
+use hisyocode_core::git::github::{self, AutoMergeState, AutoMergeStatus, Comment, Data, IssueFilter, Pull, PullFilter, Query, Repository, Run, SelectedCheckFix, SelectedReviewFix};
+use hisyocode_core::git::pr_open::{
     self, Check, CheckState, MergeMethod, PrStack, ReviewAction, StackAction, StackMergeTarget,
     StackRebaseTarget, StackRunReport, StackStepStatus,
 };

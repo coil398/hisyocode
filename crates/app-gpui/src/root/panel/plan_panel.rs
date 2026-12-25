@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use gpui::{AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, prelude::*, rgb};
 use hisyocode_core::{
     agent::{ApprovalDecision, ApprovalRequest, TurnOptions},
-    plan_doc::{self, PlanSource, ThreadPlan},
+    session::plan_doc::{self, PlanSource, ThreadPlan},
     threads::ThreadKey,
 };
 
@@ -563,7 +563,7 @@ mod tests {
     #[test]
     fn plan_actions_ignore_web_plugins_and_unselected_live_threads() {
         let mut root = RootView::with_sessions(vec![]);
-        let plugin = hisyocode_core::sidebar_plugins::builtins().remove(0);
+        let plugin = hisyocode_core::settings::sidebar_plugins::builtins().remove(0);
         root.plugins.config.state_mut(&plugin.id).enabled = true;
         root.plugins.selected = Some(plugin.id.clone());
         root.plugins.descriptors.push(plugin);
@@ -616,7 +616,7 @@ mod tests {
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let mut root = RootView::with_sessions(vec![]);
             root.term_base = Some(home.path().into());
-            root.set_remotes(vec![hisyocode_core::links::Remote {
+            root.set_remotes(vec![hisyocode_core::text::links::Remote {
                 id: "peer".into(), name: "Peer".into(), origin, token: String::new(),
                 routes: Vec::new(),
             }]);

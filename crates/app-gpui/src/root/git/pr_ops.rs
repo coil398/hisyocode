@@ -16,13 +16,13 @@ impl RootView {
         let title = self.palette_query();
         let draft = self.composer.draft.clone();
         self.manual_command("gh.pr.create",
-            move || hisyocode_core::pr_open::create_in(&project, &title, &draft, &Default::default()), Self::report_pr)
+            move || hisyocode_core::git::pr_open::create_in(&project, &title, &draft, &Default::default()), Self::report_pr)
     }
 
     pub(in crate::root) fn list_pr_stack(&mut self) -> Result<(), String> {
         let project = self.thread_project()?;
         self.manual_command("gh.pr.stack", move || {
-            hisyocode_core::pr_open::list_stack_in(&project).map(|stacks| hisyocode_core::pr_open::format_stack(&stacks))
+            hisyocode_core::git::pr_open::list_stack_in(&project).map(|stacks| hisyocode_core::git::pr_open::format_stack(&stacks))
         }, Self::report_pr)
     }
 
@@ -32,24 +32,24 @@ impl RootView {
         }
         let project = self.thread_project()?;
         self.manual_command("gh.pr.status",
-            move || hisyocode_core::pr_open::status_in(&project, None).map(|status| status.summary()),
+            move || hisyocode_core::git::pr_open::status_in(&project, None).map(|status| status.summary()),
             Self::report_pr)
     }
 
     pub(in crate::root) fn show_pr_logs(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
-        self.manual_command("gh.pr.logs", move || hisyocode_core::pr_open::failed_logs(&cwd, None, 80), Self::report_pr)
+        self.manual_command("gh.pr.logs", move || hisyocode_core::git::pr_open::failed_logs(&cwd, None, 80), Self::report_pr)
     }
 
     pub(in crate::root) fn rerun_pr_checks(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
-        self.manual_command("gh.pr.rerun", move || hisyocode_core::pr_open::rerun_failed(&cwd, None), Self::report_pr)
+        self.manual_command("gh.pr.rerun", move || hisyocode_core::git::pr_open::rerun_failed(&cwd, None), Self::report_pr)
     }
 
     pub(in crate::root) fn watch_pr(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         self.manual_command("gh.pr.watch", move || {
-            let number = hisyocode_core::pr_open::status(&cwd, None)?.number;
+            let number = hisyocode_core::git::pr_open::status(&cwd, None)?.number;
             Ok((cwd, number))
         }, |root, key| {
             if root.pr_watches.contains_key(&key) {
@@ -65,7 +65,7 @@ impl RootView {
     pub(in crate::root) fn unwatch_pr(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         self.manual_command("gh.pr.unwatch", move || {
-            let number = hisyocode_core::pr_open::status(&cwd, None)?.number;
+            let number = hisyocode_core::git::pr_open::status(&cwd, None)?.number;
             Ok((cwd, number))
         }, |root, key| {
             if root.pr_watches.remove(&key).is_none() {
@@ -78,8 +78,8 @@ impl RootView {
     pub(in crate::root) fn list_review_threads(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         self.manual_command("gh.review.threads", move || {
-            let status = hisyocode_core::pr_open::status(&cwd, None)?;
-            let threads = hisyocode_core::pr_open::review_threads(&cwd, status.number)?;
+            let status = hisyocode_core::git::pr_open::status(&cwd, None)?;
+            let threads = hisyocode_core::git::pr_open::review_threads(&cwd, status.number)?;
             let text = if threads.is_empty() { "未解決の指摘がありません".into() } else {
                 threads.iter().enumerate().map(|(i, thread)| {
                     let line = thread.line.map(|n| n.to_string()).unwrap_or_default();
@@ -110,7 +110,7 @@ impl RootView {
         let id = self.last_review_threads[index].id.clone();
         self.manual_command("gh.review.reply", move || {
             if !cwd.is_dir() { return Err("先にレビュー指摘を表示してください".into()); }
-            hisyocode_core::pr_open::reply_thread(&cwd, &id, &body)
+            hisyocode_core::git::pr_open::reply_thread(&cwd, &id, &body)
         }, Self::finish_review_comment)
     }
 
@@ -121,7 +121,7 @@ impl RootView {
         let id = self.last_review_threads[index - 1].id.clone();
         self.manual_command("gh.review.resolve", move || {
             if !cwd.is_dir() { return Err("先にレビュー指摘を表示してください".into()); }
-            hisyocode_core::pr_open::resolve_thread(&cwd, &id)
+            hisyocode_core::git::pr_open::resolve_thread(&cwd, &id)
         }, Self::finish_review_comment)
     }
 
@@ -141,13 +141,13 @@ impl RootView {
 
     pub(in crate::root) fn review_pull_request(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
-        let action = hisyocode_core::pr_open::ReviewAction::parse(&self.palette_query())?;
+        let action = hisyocode_core::git::pr_open::ReviewAction::parse(&self.palette_query())?;
         let body = self.composer.draft.clone();
         self.manual_command("gh.pr.review", move || {
-            if !hisyocode_core::pr_open::available() {
+            if !hisyocode_core::git::pr_open::available() {
                 return Err("gh がありません".into());
             }
-            hisyocode_core::pr_open::review(&cwd, action, &body)
+            hisyocode_core::git::pr_open::review(&cwd, action, &body)
         }, Self::report_pr)
     }
 
@@ -155,7 +155,7 @@ impl RootView {
         let project = self.thread_project()?;
         let method = self.palette_query();
         self.manual_command("gh.pr.merge.prepare", move || {
-            hisyocode_core::pr_open::status_in(&project, None).map(|status| (project, status))
+            hisyocode_core::git::pr_open::status_in(&project, None).map(|status| (project, status))
         }, move |root, (project, view)| {
             root.pending_merge_project = Some(project);
             root.pending_confirm = Some(PendingConfirm {
@@ -179,7 +179,7 @@ impl RootView {
     pub(in crate::root) fn list_issues(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         self.manual_command("gh.issue.list",
-            move || hisyocode_core::issues::list(&cwd).map(|text| (cwd, text)), Self::report_issues)
+            move || hisyocode_core::git::issues::list(&cwd).map(|text| (cwd, text)), Self::report_issues)
     }
 
     pub(in crate::root) fn create_issue(&mut self) -> Result<(), String> {
@@ -187,7 +187,7 @@ impl RootView {
         let title = self.palette_query();
         let body = self.composer.draft.clone();
         self.manual_command("gh.issue.create",
-            move || hisyocode_core::issues::create(&cwd, &title, &body).map(|text| (cwd, text)), Self::report_issues)
+            move || hisyocode_core::git::issues::create(&cwd, &title, &body).map(|text| (cwd, text)), Self::report_issues)
     }
 
     pub(crate) fn project_issues(&self) -> Option<&str> {

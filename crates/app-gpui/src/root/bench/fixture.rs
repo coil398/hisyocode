@@ -1,6 +1,6 @@
 use hisyocode_core::{
     agent::{AgentEvent, DeltaStream, ItemKind, ItemPhase, ThreadEvent, ThreadId, TurnOutcome},
-    conversation_image::ConversationImage,
+    session::conversation_image::ConversationImage,
     event_replay::{self, ThreadMeta},
     events,
     queue::QueueStore,
@@ -318,7 +318,7 @@ pub(super) fn fill(mut text: String, bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hisyocode_core::conversation_image::ImageSource;
+    use hisyocode_core::session::conversation_image::ImageSource;
     use hisyocode_core::{agent::ITEM_TEXT_MAX_BYTES, queue::ThreadState};
     use image::GenericImageView;
 

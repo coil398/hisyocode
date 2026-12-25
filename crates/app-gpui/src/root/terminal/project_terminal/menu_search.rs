@@ -26,8 +26,8 @@ impl RootView {
                 let (shells, actions) = match target {
                     Some(ProjectTarget::Local(project)) => (
                         project.shells().unwrap_or_default(),
-                        hisyocode_core::project_actions::config_root(&project)
-                            .map(|root| hisyocode_core::project_actions::load(&root).actions)
+                        hisyocode_core::project::project_actions::config_root(&project)
+                            .map(|root| hisyocode_core::project::project_actions::load(&root).actions)
                             .unwrap_or_default(),
                     ),
                     Some(ProjectTarget::Remote { .. }) => (Vec::new(), Vec::new()),
@@ -71,7 +71,7 @@ impl RootView {
             return Err("この PC のフォルダを選んでください".into());
         };
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        match hisyocode_core::project_actions::permission(&home, local)? {
+        match hisyocode_core::project::project_actions::permission(&home, local)? {
             Some(true) => {
                 self.spawn_shell_tab(project, TabLaunch::Action(action), None)?;
                 self.focus = Focus::Terminal;

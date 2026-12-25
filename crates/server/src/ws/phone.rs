@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn phone_device(home: Option<&Path>, token: &str, kind: DeviceKind) -> Option<String> {
-    crate::phone_auth::authenticate(home?, token, kind)
+    crate::phone::phone_auth::authenticate(home?, token, kind)
 }
 
 pub(super) fn phone_response<I, B: Backend + 'static>(
@@ -19,7 +19,7 @@ pub(super) fn phone_response<I, B: Backend + 'static>(
     let known = request.body.as_object_mut().filter(|_| tagged).and_then(|body| body.remove("known"));
     let mut response = phone_reply(shared, token, request, kind, secure_web);
     if let Some(body) = response.body.as_mut().filter(|_| tagged) {
-        crate::phone_rpc::tag_body(body, known.as_ref().and_then(serde_json::Value::as_str));
+        crate::phone::phone_rpc::tag_body(body, known.as_ref().and_then(serde_json::Value::as_str));
     }
     response
 }
@@ -38,11 +38,11 @@ fn phone_reply<I, B: Backend + 'static>(
         return crate::fail(request.id, UNAUTHORIZED);
     };
     let result = match request.method.as_str() {
-        "phone.status" => Ok(crate::phone_rpc::status(home)),
-        "phone.webPushStatus" if secure_web => crate::web_push::status(home, &device_id),
-        "phone.webPush" if secure_web => crate::web_push::register(home, &device_id, &request.body),
+        "phone.status" => Ok(crate::phone::phone_rpc::status(home)),
+        "phone.webPushStatus" if secure_web => crate::phone::web_push::status(home, &device_id),
+        "phone.webPush" if secure_web => crate::phone::web_push::register(home, &device_id, &request.body),
         "phone.webPushStatus" | "phone.webPush" => return crate::fail(request.id, UNAUTHORIZED),
-        "phone.projectTask" => crate::phone_rpc::project_task(
+        "phone.projectTask" => crate::phone::phone_rpc::project_task(
             home, request.body, shared.supervisor.as_ref(), shared.phone_sidebar.as_ref(),
         ),
         "phone.list" => {
@@ -54,7 +54,7 @@ fn phone_reply<I, B: Backend + 'static>(
                             Ok(meta) => {
                                 let mut body = snapshot.response(now.as_millis() as u64, &meta);
                                 if let Some(project) = request.body.get("project") {
-                                    match crate::phone_rpc::project_board(
+                                    match crate::phone::phone_rpc::project_board(
                                         home, &serde_json::json!({ "id": project }), Some(&snapshot), &[],
                                         shared.supervisor.as_ref(),
                                     ) {
@@ -107,7 +107,7 @@ fn phone_reply<I, B: Backend + 'static>(
 }
 
 enum SlowPhoneOperation {
-    Archive(crate::phone_rpc::ArchiveInspection),
+    Archive(crate::phone::phone_rpc::ArchiveInspection),
     Workspace(hisyocode_core::terminal::ProjectDirectory),
 }
 
@@ -142,7 +142,7 @@ pub(super) fn phone_slow<I, B: Backend + 'static>(
     };
     match project.and_then(|operation| match operation {
         SlowPhoneOperation::Archive(inspection) => Ok(inspection.inspect()),
-        SlowPhoneOperation::Workspace(project) => crate::phone_rpc::run_slow(&project, &method, body),
+        SlowPhoneOperation::Workspace(project) => crate::phone::phone_rpc::run_slow(&project, &method, body),
     }) {
         Ok(value) => crate::json_ok(id, value),
         Err(error) => crate::fail(id, error),

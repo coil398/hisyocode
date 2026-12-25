@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{div, rgb, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement, Styled};
-use hisyocode_server::mcp_auth::{Authorization, Grant, PendingApproval, Scope};
+use hisyocode_server::mcp::mcp_auth::{Authorization, Grant, PendingApproval, Scope};
 
 use crate::{
     root::RootView,

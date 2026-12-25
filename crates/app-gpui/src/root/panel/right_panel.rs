@@ -14,13 +14,13 @@ use gpui::{
 };
 use hisyocode_core::{
     agent::location::Location,
-    file_view, project_actions, project_files, project_ports,
+    text::file_view, project::project_actions, project::project_files, project::project_ports,
     session::{Session, Timestamp, Turn, TurnItem},
-    session_hooks,
-    session_prompts::{self, InjectedPrompt, Prompts},
+    session::session_hooks,
+    session::session_prompts::{self, InjectedPrompt, Prompts},
     subagents::{self, agy},
     terminal::ProjectDirectory,
-    thread_details::{self, ArtifactSource},
+    session::thread_details::{self, ArtifactSource},
     threads::ThreadKey,
 };
 

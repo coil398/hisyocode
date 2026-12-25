@@ -1,7 +1,7 @@
 use super::*;
 
 fn web_origin(request: &HttpRequest) -> Option<bool> {
-    crate::phone_web::secure_origin(
+    crate::phone::phone_web::secure_origin(
         request.header("origin"), request.header("host"), request.header("sec-fetch-site"),
     )
 }
@@ -23,7 +23,7 @@ pub(super) fn handle_plain_http<I, B>(
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/phone") => {
             let browser = web_origin(request).and_then(|secure| {
-                Some((crate::phone_web::token(request.header("cookie")?)?, DeviceKind::Web, secure))
+                Some((crate::phone::phone_web::token(request.header("cookie")?)?, DeviceKind::Web, secure))
             });
             let (token, kind, secure_web) = request.header("authorization")
                 .and_then(|value| value.strip_prefix("Bearer "))
@@ -69,7 +69,7 @@ pub(super) fn handle_plain_http<I, B>(
             }
         }
         ("GET", path) if path.starts_with("/phone/image/") || path.starts_with("/phone/thumbnail/") => {
-            let allowed = request.header("cookie").and_then(crate::phone_web::token)
+            let allowed = request.header("cookie").and_then(crate::phone::phone_web::token)
                 .and_then(|token| phone_device(shared.phone_home.as_deref(), token, DeviceKind::Web))
                 .is_some();
             let headers = [
@@ -92,7 +92,7 @@ pub(super) fn handle_plain_http<I, B>(
                 }
             }
         }
-        ("GET", path) if crate::phone_web::serve(
+        ("GET", path) if crate::phone::phone_web::serve(
             stream, path, request.accepts_gzip(),
             shared.phone_sidebar.as_ref().and_then(|sidebar| sidebar.https_origin()).as_deref(),
         ) => {}
@@ -114,7 +114,7 @@ fn handle_phone_secure<I, B>(stream: &mut TcpStream, shared: &Shared<I, B>, requ
     let moving = serde_json::from_slice::<serde_json::Value>(&request.body)
         .is_ok_and(|body| body["move"].as_bool() == Some(true));
     let code = origin.as_ref().filter(|_| moving).and_then(|_| {
-        let token = crate::phone_web::token(request.header("cookie")?)?;
+        let token = crate::phone::phone_web::token(request.header("cookie")?)?;
         let device_id = phone_device(shared.phone_home.as_deref(), token, DeviceKind::Web)?;
         let code = OsIssuer.code();
         let text = std::str::from_utf8(code.as_bytes()).ok()?.to_owned();
@@ -205,8 +205,8 @@ fn handle_http_pair<I, B>(
             let kind = if browser_secure.is_some() { DeviceKind::Web } else { DeviceKind::App };
             let computer_name = hisyocode_core::sys::host_name();
             let (paired, invite) = match action {
-                PairAction::Phone(home, name, invite) => (crate::phone_auth::issue(home, name, computer_name, kind), invite),
-                PairAction::Move(home, device_id) => (crate::phone_auth::reissue(home, &device_id, computer_name), None),
+                PairAction::Phone(home, name, invite) => (crate::phone::phone_auth::issue(home, name, computer_name, kind), invite),
+                PairAction::Move(home, device_id) => (crate::phone::phone_auth::reissue(home, &device_id, computer_name), None),
                 _ => unreachable!(),
             };
             if let Some(invite) = invite {
@@ -215,7 +215,7 @@ fn handle_http_pair<I, B>(
             match paired {
                 Ok(paired) => {
                     if let Some(secure) = browser_secure {
-                        let cookie = crate::phone_web::cookie(&paired.token, secure);
+                        let cookie = crate::phone::phone_web::cookie(&paired.token, secure);
                         let body = serde_json::json!({
                             "deviceId": paired.device_id, "computerName": paired.computer_name,
                         });
@@ -232,7 +232,7 @@ fn handle_http_pair<I, B>(
                 }
             }
         }
-        Ok(PairAction::Link(name)) => match hisyocode_core::links::issue(&name) {
+        Ok(PairAction::Link(name)) => match hisyocode_core::text::links::issue(&name) {
             Ok((_id, token)) => {
                 let body = serde_json::json!({"ticket":token,"scope":"link"});
                 if let Ok(body) = serde_json::to_vec(&body) { let _ = http::write_response(stream, 200, "ok", JSON, &body); }
@@ -295,7 +295,7 @@ fn handle_http_rpc<I, B: Backend + 'static>(
     } else if request.method == "agent.delegate" {
         delegate_rpc(shared.supervisor.as_ref(), request)
     } else if request.method == "agent.projectGit" {
-        crate::agent_rpc::linked_git(shared.supervisor.as_ref(), request)
+        crate::rpc::agent_rpc::linked_git(shared.supervisor.as_ref(), request)
     } else {
         call_loopback(shared, request)
     };

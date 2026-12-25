@@ -510,7 +510,7 @@ fn check_remote_stop_after_reconnect(missing: bool) {
     );
     assert!(!reopened.work_splits.plans[&plan.id].settled());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    reopened.set_remotes(vec![hisyocode_core::links::Remote {
+    reopened.set_remotes(vec![hisyocode_core::text::links::Remote {
         id: "peer".into(),
         name: "Peer".into(),
         origin: format!("http://{}", listener.local_addr().unwrap()),

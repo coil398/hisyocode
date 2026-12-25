@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 pub(crate) const ID: &str = ":development-preview";
 #[cfg(test)]
-use hisyocode_core::browser_automation::BAD_URL;
+use hisyocode_core::desktop::browser_automation::BAD_URL;
 pub(crate) const BAD_CSS: &str = "CSS を適用できませんでした";
 pub(crate) const PROPERTIES: &[&str] = &[
     "color",
@@ -57,7 +57,7 @@ pub(crate) const PROPERTIES: &[&str] = &[
 ];
 
 pub(crate) fn url(raw: &str) -> Result<String, &'static str> {
-    hisyocode_core::browser_automation::web_url(raw).map(|_| raw.trim().to_owned())
+    hisyocode_core::desktop::browser_automation::web_url(raw).map(|_| raw.trim().to_owned())
 }
 
 pub(crate) type Declarations = BTreeMap<String, String>;

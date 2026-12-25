@@ -160,7 +160,7 @@ fn sidebar_and_composer_show_provider_logos(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn lucide_icons_render_and_existing_threads_keep_git_controls_in_info(cx: &mut gpui::TestAppContext) {
     use gpui::{AssetSource, Image, ImageFormat};
-    use hisyocode_core::project_git::Branches;
+    use hisyocode_core::git::project_git::Branches;
 
     let assets = crate::ui::IconAssets;
     let paths = assets.list("icons/").unwrap();
@@ -806,7 +806,7 @@ fn compact_thread_info_overlay_preserves_transcript_and_scrolls_in_short_detail(
 
 #[gpui::test]
 fn thread_info_popover_scrolls_and_runs_git_actions_with_float_off(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::project_git::Branches;
+    use hisyocode_core::git::project_git::Branches;
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut row = session("info-actions", "会話", TurnStatus::Completed);
         let cwd = std::env::temp_dir();

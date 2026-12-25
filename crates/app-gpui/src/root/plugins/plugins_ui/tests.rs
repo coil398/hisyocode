@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::px;
 use hisyocode_core::session::TurnStatus;
-use hisyocode_core::sidebar_plugins;
+use hisyocode_core::settings::sidebar_plugins;
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::workspaces::Workspace;
+use hisyocode_core::project::workspaces::Workspace;
 
 use crate::root::RootView;
 use crate::settings::Page;
@@ -968,11 +968,11 @@ fn web_plugin_accepts_link_drag_drop_and_right_click_insert(cx: &mut gpui::TestA
         root.list.set_detail(detail);
         root.seed_test_issue(
             "github.com/acme/demo",
-            hisyocode_core::github::Issue {
+            hisyocode_core::git::github::Issue {
                 number: 42,
                 title: "リンク挿入".into(),
                 labels: Vec::new(),
-                author: Some(hisyocode_core::github::User {
+                author: Some(hisyocode_core::git::github::User {
                     login: "alice".into(),
                 }),
                 updated_at: "2026-11-29T10:00:00Z".into(),

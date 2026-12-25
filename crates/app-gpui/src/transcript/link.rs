@@ -312,8 +312,8 @@ mod tests {
         let resolved = resolve_file(&path, Some(&cwd), &Location::Native, HostOs::Unix, None, None).unwrap();
         let canonical = resolved.canonicalize().unwrap();
         assert_eq!(canonical, outside.canonicalize().unwrap().join(r"a\b.txt"));
-        assert_eq!(hisyocode_core::file_view::load(&canonical).unwrap().text, "real path");
-        assert!(hisyocode_core::file_view::load_limited(&canonical, 1).is_err());
+        assert_eq!(hisyocode_core::text::file_view::load(&canonical).unwrap().text, "real path");
+        assert!(hisyocode_core::text::file_view::load_limited(&canonical, 1).is_err());
     }
 
     #[test]

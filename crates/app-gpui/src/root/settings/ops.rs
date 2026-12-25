@@ -43,7 +43,7 @@ struct WorkResumeJobs {
 impl Ops {
     /// 前回の終了時に作業中だった会話を読み込む。以後は作業中の会話を保存し続ける。
     pub(in crate::root) fn load_resume(&mut self, home: &std::path::Path) {
-        let previous = hisyocode_core::resume_work::load(home);
+        let previous = hisyocode_core::queue::resume_work::load(home);
         self.saved_working = previous.clone();
         self.resume = Some(previous);
     }
@@ -126,7 +126,7 @@ impl RootView {
             return;
         }
         let saved = working.clone();
-        match self.save_state_file("ops.working_threads", move || hisyocode_core::resume_work::save(&home, &saved)) {
+        match self.save_state_file("ops.working_threads", move || hisyocode_core::queue::resume_work::save(&home, &saved)) {
             Ok(()) => self.ops.saved_working = working,
             Err(error) => hisyocode_core::dlog::err("app.resume-work", &error),
         }
@@ -335,13 +335,13 @@ mod tests {
         root.fill.prefs.resume_work = true;
         root.ops.load_resume(dir.path());
         root.save_working_threads();
-        assert!(hisyocode_core::resume_work::load(dir.path()).is_empty());
+        assert!(hisyocode_core::queue::resume_work::load(dir.path()).is_empty());
         assert!(!dir.path().join("working.json").exists());
         root.ops.resume = None;
         root.ops.loaded = true;
         root.live.threads = vec![thread(SessionStatus::Running)];
         root.save_working_threads();
-        assert_eq!(hisyocode_core::resume_work::load(dir.path()), vec!["h-1".to_string()]);
+        assert_eq!(hisyocode_core::queue::resume_work::load(dir.path()), vec!["h-1".to_string()]);
     }
 
     #[test]
@@ -382,11 +382,11 @@ mod tests {
             root.ops.loaded = true;
             root.live.threads = vec![thread(SessionStatus::Running)];
             root.drive_ops(cx);
-            assert_eq!(hisyocode_core::resume_work::load(dir.path()), vec!["h-1".to_string()]);
+            assert_eq!(hisyocode_core::queue::resume_work::load(dir.path()), vec!["h-1".to_string()]);
             assert!(root.hold_for_work());
             root.live.threads = vec![thread(SessionStatus::Idle)];
             root.drive_ops(cx);
-            assert!(hisyocode_core::resume_work::load(dir.path()).is_empty());
+            assert!(hisyocode_core::queue::resume_work::load(dir.path()).is_empty());
         });
     }
 }

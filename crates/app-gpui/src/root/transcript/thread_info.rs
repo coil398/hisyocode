@@ -411,13 +411,13 @@ impl RootView {
             None => location_name,
         };
         let account = agent.as_ref()
-            .filter(|(id, _)| visible(ThreadInfoItem::Account) && hisyocode_core::account_profiles::supported(id))
+            .filter(|(id, _)| visible(ThreadInfoItem::Account) && hisyocode_core::providers::account_profiles::supported(id))
             .and_then(|(id, _)| match remote {
-                _ if fresh_remote => Some(hisyocode_core::account_profiles::display_name(
+                _ if fresh_remote => Some(hisyocode_core::providers::account_profiles::display_name(
                     &Default::default(), self.new_thread.account_profile.as_deref())),
                 _ if fresh => Some(self.account_label(id, self.new_thread.account_profile.as_deref())),
                 // Labels live on the other PC, so a remote thread shows the folder name.
-                Some(_) => live.map(|info| hisyocode_core::account_profiles::display_name(
+                Some(_) => live.map(|info| hisyocode_core::providers::account_profiles::display_name(
                     &Default::default(), info.account_profile.as_deref())),
                 None => session.map(|session| self.account_label(id, self.thread_account_profile(session))),
             });
@@ -435,7 +435,7 @@ impl RootView {
         };
         let editor_path = cwd.filter(|_| !remote_target && visible(ThreadInfoItem::Editor)).and_then(|cwd| {
             let project = Self::local_project(cwd, self.composer_location()).ok()?;
-            hisyocode_core::project_files::filesystem_root(&project).ok()
+            hisyocode_core::project::project_files::filesystem_root(&project).ok()
         });
         let folder_visible = visible(ThreadInfoItem::Folder) && cwd.is_some_and(|cwd| !cwd.as_os_str().is_empty());
         let mut editor = editor_path.map(|path| {
@@ -459,7 +459,7 @@ impl RootView {
                 .child(thread_info_value(cx, "thread-account", &account, crate::theme::single_line(account.clone())))))
             .when_some(cwd.filter(|_| folder_visible), |panel, cwd| {
                 let path = cwd.to_string_lossy().into_owned();
-                let folder = if hisyocode_core::worktrees::is_scratch_path_str(&cwd.to_string_lossy()) {
+                let folder = if hisyocode_core::git::worktrees::is_scratch_path_str(&cwd.to_string_lossy()) {
                     "一時作業".to_owned()
                 } else {
                     cwd.file_name().map(|name| name.to_string_lossy().into_owned())
@@ -603,7 +603,7 @@ impl RootView {
             }
         }
         let agy_tokens = breakdown.as_ref().filter(|usage| {
-            hisyocode_core::usage_history::is_agy(provider) && !usage.models.is_empty()
+            hisyocode_core::usage::usage_history::is_agy(provider) && !usage.models.is_empty()
         }).map(|usage| usage.total.token_count());
         ThreadHeaderUsage { context, agy_tokens, breakdown, turns: session.turns.len(), lines }
     }
@@ -681,8 +681,8 @@ impl RootView {
     }
 }
 
-fn thread_context_breakdown_title(data: &hisyocode_core::session_prompts::ContextBreakdown) -> &'static str {
-    use hisyocode_core::session_prompts::ContextBreakdownSource;
+fn thread_context_breakdown_title(data: &hisyocode_core::session::session_prompts::ContextBreakdown) -> &'static str {
+    use hisyocode_core::session::session_prompts::ContextBreakdownSource;
 
     match data.source {
         ContextBreakdownSource::Reported => "コンテキスト内訳",
@@ -691,11 +691,11 @@ fn thread_context_breakdown_title(data: &hisyocode_core::session_prompts::Contex
 }
 
 fn render_thread_context_breakdown(
-    data: &hisyocode_core::session_prompts::ContextBreakdown,
+    data: &hisyocode_core::session::session_prompts::ContextBreakdown,
     theme: Theme,
 ) -> gpui::Div {
     use crate::theme::{SP_1, SP_1_5, SP_2};
-    use hisyocode_core::{session_prompts::ContextBreakdownSource, usage::format_context_tokens};
+    use hisyocode_core::{session::session_prompts::ContextBreakdownSource, usage::format_context_tokens};
 
     let sum: f64 = data.categories.iter().map(|category| category.tokens as f64).sum();
     let denominator = match data.source {

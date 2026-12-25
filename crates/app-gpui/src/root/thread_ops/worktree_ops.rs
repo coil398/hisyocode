@@ -96,7 +96,7 @@ impl RootView {
         if let Some(key) = self.displayed_key().filter(|key| keys.contains(key)) {
             let root = self.worktree_home().join(".hisyocode/worktrees");
             if self.sidebar_session(&key).and_then(|session| session.cwd.as_ref())
-                .is_some_and(|path| hisyocode_core::checkpoint::strip_verbatim(path.clone()).starts_with(&root))
+                .is_some_and(|path| hisyocode_core::git::checkpoint::strip_verbatim(path.clone()).starts_with(&root))
             {
                 self.deferred_worktree_archives.entry(key).or_insert(WorktreeArchiveWait::Close);
             }
@@ -168,7 +168,7 @@ impl RootView {
     pub(in crate::root) fn saved_worktree_folders(&self, session: &Session, key: &ThreadKey) -> impl Iterator<Item = (std::path::PathBuf, Location)> + '_ {
         self.workspaces.threads.get(key).and_then(|id| self.workspaces.get(*id))
             .filter(|workspace| workspace.remote.is_none()
-                && hisyocode_core::workspaces::supports_additional_folders(session.agent.runtime_name()))
+                && hisyocode_core::project::workspaces::supports_additional_folders(session.agent.runtime_name()))
             .into_iter().flat_map(|workspace| workspace.folders().map(|folder| (folder.into(), workspace.location.clone())))
     }
 
@@ -412,7 +412,7 @@ impl RootView {
         let repo = project_actions::config_root(&self.action_project()?)?;
         let pattern = self.palette_query();
         let saved_repo = repo.clone(); let saved_pattern = pattern.clone();
-        self.save_state_file("worktree.include.add", move || hisyocode_core::worktrees::add_worktree_include(&saved_repo, &saved_pattern).map(|_| ()))?;
+        self.save_state_file("worktree.include.add", move || hisyocode_core::git::worktrees::add_worktree_include(&saved_repo, &saved_pattern).map(|_| ()))?;
         self.settings.data_generation += 1;
         self.palette.close();
         Ok(())
@@ -422,13 +422,13 @@ impl RootView {
         let repo = project_actions::config_root(&self.action_project()?)?;
         let pattern = self.palette_query();
         let saved_repo = repo.clone(); let saved_pattern = pattern.clone();
-        self.save_state_file("worktree.include.remove", move || hisyocode_core::worktrees::remove_worktree_include(&saved_repo, &saved_pattern).map(|_| ()))?;
+        self.save_state_file("worktree.include.remove", move || hisyocode_core::git::worktrees::remove_worktree_include(&saved_repo, &saved_pattern).map(|_| ()))?;
         self.settings.data_generation += 1;
         self.palette.close();
         Ok(())
     }
 
-    pub(crate) fn open_worktree_setup_failure(&mut self, failure: &hisyocode_core::worktrees::WorktreeSetupFailure) -> Result<(), String> {
+    pub(crate) fn open_worktree_setup_failure(&mut self, failure: &hisyocode_core::git::worktrees::WorktreeSetupFailure) -> Result<(), String> {
         if let Some(path) = failure.log_path.as_ref().filter(|path| path.exists()) { self.load_file_view(path) }
         else { Err(failure.detail.clone()) }
     }
@@ -440,7 +440,7 @@ impl RootView {
 
     pub(in crate::root) fn open_worktree_include(&mut self) -> Result<(), String> {
         let repo = project_actions::config_root(&self.action_project()?)?;
-        let path = hisyocode_core::worktrees::worktree_include_path(&repo);
+        let path = hisyocode_core::git::worktrees::worktree_include_path(&repo);
         self.load_file_view(&path)?;
         self.palette.close();
         Ok(())

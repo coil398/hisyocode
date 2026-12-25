@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::location::Location;
 use super::{RateLimitSnapshot, RateWindow};
-use crate::provider_paths::ProviderPaths;
+use crate::providers::provider_paths::ProviderPaths;
 
 /// ログインしていない、または利用枠のあるプランに入っていない。利用枠の欄に何も出さない。
 pub(super) const NOT_SIGNED_IN: &str = "not_signed_in";

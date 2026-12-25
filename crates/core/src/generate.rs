@@ -55,7 +55,7 @@ pub fn commit_message(input: &str) -> Option<String> {
 }
 
 /// PR の件名と本文を書かせる指示。1 行目が件名、空行のあとが本文。
-pub fn pr_draft_prompt(context: &crate::pr_open::DraftContext) -> String {
+pub fn pr_draft_prompt(context: &crate::git::pr_open::DraftContext) -> String {
     let mut prompt = format!(
         "次の変更から Pull Request の件名と本文を日本語で書いてください。\n\
          1 行目に件名だけ（60 字以内、句点なし）、2 行目は空行、3 行目以降に本文を書く。前置きや説明は書かない。\n\
@@ -173,7 +173,7 @@ pub struct GuideItem {
 const GUIDE_DIFF_MAX: usize = 20 * 1024;
 
 /// 差分の変更ファイルを、読む順に並べて注意点を添えさせる指示。
-pub fn guide_prompt(title: &str, body: &str, files: &[crate::pr_diff::DiffFile]) -> String {
+pub fn guide_prompt(title: &str, body: &str, files: &[crate::git::pr_diff::DiffFile]) -> String {
     let mut prompt = format!(
         "次の Pull Request を理解する順にレビューしたい。変更ファイルを読む順に並べ、各ファイルで見るべき点や注意点を日本語で一言（40 字以内）添えてください。\n\
          出力は 1 行 1 ファイルで `パス | 一言` の形だけ。最大 12 行。前置き、番号、説明は書かない。パスは下の一覧にあるものだけを使う。\n\
@@ -199,7 +199,7 @@ pub fn guide_prompt(title: &str, body: &str, files: &[crate::pr_diff::DiffFile])
 }
 
 /// `guide_prompt` の返答から、差分にあるファイルだけを順番どおりに取り出す。
-pub fn parse_guide(output: &str, files: &[crate::pr_diff::DiffFile]) -> Vec<GuideItem> {
+pub fn parse_guide(output: &str, files: &[crate::git::pr_diff::DiffFile]) -> Vec<GuideItem> {
     let mut items: Vec<GuideItem> = Vec::new();
     for line in output.lines() {
         let Some((path, note)) = line.split_once('|') else { continue };
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn guide_keeps_only_files_in_the_diff_in_answer_order() {
-        use crate::pr_diff::{DiffFile, DiffLine, LineKind};
+        use crate::git::pr_diff::{DiffFile, DiffLine, LineKind};
         let file = |path: &str| DiffFile {
             path: path.into(),
             added: 1,

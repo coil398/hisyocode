@@ -186,7 +186,7 @@ pub(super) fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now:
             }
         }
     }
-    let title_from_provider = crate::provider_titles::usable(&title).is_some();
+    let title_from_provider = crate::providers::provider_titles::usable(&title).is_some();
     if !title_from_provider {
         title = path
             .parent()

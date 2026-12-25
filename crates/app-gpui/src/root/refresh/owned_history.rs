@@ -440,7 +440,7 @@ impl RootView {
         self.refresh.home.clone().unwrap_or_else(hisyocode_core::sys::home_dir)
     }
 
-    pub(in crate::root) fn phone_history(&self) -> Option<hisyocode_server::phone_sidebar::ReadHistory> {
+    pub(in crate::root) fn phone_history(&self) -> Option<hisyocode_server::phone::phone_sidebar::ReadHistory> {
         let histories = self.refresh.owned_watcher.as_ref()?.histories.clone();
         let home = self.refresh.home.clone()?;
         let supervisor = self.live.supervisor_handle();
@@ -617,7 +617,7 @@ impl RootView {
                     let histories = watcher.histories.clone();
                     let thread = session.id.0.clone();
                     let provider = session_list::runtime_name(&session.agent);
-                    let is_agy = hisyocode_core::usage_history::is_agy(provider);
+                    let is_agy = hisyocode_core::usage::usage_history::is_agy(provider);
                     self.load_owned_detail(histories, thread, key, revision, is_agy, need_hooks, cx);
                 }
             } else if !detail_loaded {
@@ -774,7 +774,7 @@ impl RootView {
         let revision = self.refresh.detail_source_revision;
         let has_rates = crate::usage_pricing::rates().is_some();
         let provider = session_list::runtime_name(&session.agent).to_owned();
-        let is_agy = hisyocode_core::usage_history::is_agy(&provider);
+        let is_agy = hisyocode_core::usage::usage_history::is_agy(&provider);
         if self.refresh.usage_loaded.as_ref() == Some(&(key.clone(), revision))
             && self.refresh.usage_has_rates == has_rates
             && (!is_agy || self.refresh.agy_usage_checked.is_some_and(|checked| checked.elapsed() < Duration::from_secs(10)))
@@ -808,7 +808,7 @@ impl RootView {
         self.refresh.usage_busy = true;
         cx.spawn(async move |this, cx| {
             let (usage, threshold) = cx.background_executor().spawn_labeled(*DETAIL_USAGE_TASK, async move {
-                let prefs = hisyocode_core::model_prefs::load_from(&home);
+                let prefs = hisyocode_core::providers::model_prefs::load_from(&home);
                 if let Some((agy, location, id)) = agy_source {
                     let id = id.or_else(|| hisyocode_core::event_replay::native_session_id(&home, &session.id.0));
                     let usage = id.and_then(|id| {
@@ -899,7 +899,7 @@ impl RootView {
                     prices
                         .lock()
                         .unwrap()
-                        .get(&session, history, hisyocode_core::model_prefs::load())
+                        .get(&session, history, hisyocode_core::providers::model_prefs::load())
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {

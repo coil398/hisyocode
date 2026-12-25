@@ -132,7 +132,7 @@ impl RootView {
             let reserved = (|| -> Result<ThreadId, String> {
                 let id = supervisor.reserve_thread_id().map_err(|error| error.to_string())?;
                 if params.cwd.as_os_str().is_empty() {
-                    params.cwd = hisyocode_core::worktrees::create_scratch(&home.join(".hisyocode"), &id.0)
+                    params.cwd = hisyocode_core::git::worktrees::create_scratch(&home.join(".hisyocode"), &id.0)
                         .map_err(|error| {
                             hisyocode_core::dlog::err("worktrees.scratch", &error.to_string());
                             "作業場所を作れませんでした"
@@ -236,7 +236,7 @@ impl RootView {
     ) -> Result<(), String> {
         let launch = self.fresh_launches.get_mut(&key).unwrap();
         let id = ThreadId(launch.preview.id.0.clone());
-        launch.preview.title = hisyocode_core::titles::from_prompt(&text);
+        launch.preview.title = hisyocode_core::session::titles::from_prompt(&text);
         launch.state = FreshLaunchState::Starting;
         self.list.upsert_provisional(&key, launch.preview.clone());
         if select { self.select_key(&key); }
@@ -267,7 +267,7 @@ impl RootView {
                             }
                             Err(hisyocode_core::agent::delegate::WorktreePrepareError::Create(error)) => return Err((error, None)),
                         },
-                        FreshWorktree::RetrySetup { source, main_repo, worktree_root, action_target } => match hisyocode_core::worktrees::run_worktree_setup_with_roots(&home, &source, &main_repo, &worktree_root, &action_target) {
+                        FreshWorktree::RetrySetup { source, main_repo, worktree_root, action_target } => match hisyocode_core::git::worktrees::run_worktree_setup_with_roots(&home, &source, &main_repo, &worktree_root, &action_target) {
                             Ok(_) => { request.params.cwd = worktree_root.cwd.clone(); request.worktree = None; }
                             Err(failure) => { let error = failure.summary.clone(); request.worktree = Some(FreshWorktree::RetrySetup { source, main_repo, worktree_root, action_target }); return Err((error, Some(failure))); }
                         },
@@ -279,7 +279,7 @@ impl RootView {
                     request.started = true;
                 }
                 let repos = request.checkpoint_folders.load(&request.params.cwd, &request.params.location);
-                hisyocode_core::checkpoint::save_for_turn_repos_background_in(
+                hisyocode_core::git::checkpoint::save_for_turn_repos_background_in(
                     &home, &repos, &request.params.location, &hisyocode_core::session::SessionId(id.0.clone()), || Ok(0),
                 );
                 LivePanel::send_input_with_options(client.as_ref(), &id, &text, &images, &options).map_err(|error| (error, None))
@@ -312,7 +312,7 @@ impl RootView {
                 launch.state = FreshLaunchState::Sent;
                 let workspace = launch.workspace;
                 if root.desktop_services && request.params.location == Location::Native {
-                    hisyocode_core::account_profiles::remember_launch(
+                    hisyocode_core::providers::account_profiles::remember_launch(
                         &root.refresh_home(),
                         &request.provider.0,
                         &request.params.location,
@@ -328,7 +328,7 @@ impl RootView {
                     root.complete_diff_prompt_send(batch)?;
                     return workspace_result;
                 }
-                root.fill.announce(hisyocode_core::announce::sent());
+                root.fill.announce(hisyocode_core::desktop::announce::sent());
                 if selected && open_new && root.composer.draft.is_empty() && root.composer.attachments.is_empty() {
                     root.open_new_thread()?;
                 }

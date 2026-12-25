@@ -10,13 +10,13 @@ use gpui::{
 };
 use hisyocode_core::agent::{Capabilities, ProviderId, StartParams, ThreadId};
 use hisyocode_core::agent::location::Location;
-use hisyocode_core::account_profiles::AccountHome;
-use hisyocode_core::handoff::{self, Budget};
+use hisyocode_core::providers::account_profiles::AccountHome;
+use hisyocode_core::session::handoff::{self, Budget};
 use hisyocode_core::session::{Session, TurnItem};
 use hisyocode_core::terminal::ShellChoice;
-use hisyocode_core::thread_details::{EnvEdit, ShellSyntax};
+use hisyocode_core::session::thread_details::{EnvEdit, ShellSyntax};
 use hisyocode_core::threads::{AutoSettle, Placement, ThreadKey};
-use hisyocode_core::tool_view;
+use hisyocode_core::session::tool_view;
 
 use super::{PendingConfirm, RootView, SidebarContext, Theme, keys, projects};
 
@@ -33,7 +33,7 @@ fn cleanup_fork_worktree(location: &Location, path: &Path, base: &Path) -> Resul
         let project = hisyocode_core::terminal::ProjectDirectory { cwd: path.to_owned(), location: location.clone() };
         hisyocode_core::agent::delegate::remove_child_worktree(&project)
     } else {
-        hisyocode_core::worktrees::remove_managed(base, path).map_err(|error| error.to_string())
+        hisyocode_core::git::worktrees::remove_managed(base, path).map_err(|error| error.to_string())
     }
 }
 
@@ -77,7 +77,7 @@ impl RootView {
             pr: Vec::new(),
             other: Vec::new(),
         };
-        menu.other.push(("thread.workSplit", hisyocode_core::work_split::TITLE));
+        menu.other.push(("thread.workSplit", hisyocode_core::project::work_split::TITLE));
         if key.0.starts_with('@') {
             if let Some(state) = self.remote_sidebar_state(key) {
                 if state.pin.is_some() {
@@ -144,7 +144,7 @@ impl RootView {
             });
             if meta.is_none_or(|meta| meta.title.is_none())
                 && self.sidebar_session(key).is_some_and(|session| {
-                    !session.title_from_provider && hisyocode_core::titles::supported(&session.agent)
+                    !session.title_from_provider && hisyocode_core::session::titles::supported(&session.agent)
                 })
             {
                 menu.primary.insert(3, ("thread.retitle", "タイトルを生成し直す"));
@@ -193,7 +193,7 @@ impl RootView {
     pub(in crate::root) fn resumable(&self, key: &ThreadKey) -> bool {
         !key.0.starts_with('@')
             && self.sidebar_session(self.active_switch_key(key)).is_some_and(|session| {
-                hisyocode_core::thread_details::resume_command(
+                hisyocode_core::session::thread_details::resume_command(
                     session.agent.runtime_name(), "", None, ShellSyntax::Posix, &EnvEdit::default(),
                 ).is_some()
             })
@@ -223,7 +223,7 @@ impl RootView {
         };
         let cwd = session.cwd.as_deref().filter(|_| with_cwd);
         let native = hisyocode_core::event_replay::native_session_id(&home, &session.id.0);
-        hisyocode_core::thread_details::resume_command(
+        hisyocode_core::session::thread_details::resume_command(
             runtime, native.as_deref().unwrap_or(&session.id.0), cwd, syntax, &env,
         ).ok_or_else(|| "この AI は CLI で再開できません".into())
     }
@@ -264,7 +264,7 @@ impl RootView {
         if self.resumable(key) {
             items.push(("copy.resume", "CLI の再開コマンド"));
         }
-        let links = hisyocode_core::thread_details::thread_urls(session).len();
+        let links = hisyocode_core::session::thread_details::thread_urls(session).len();
         if links > 0 {
             items.push(("copy.lastLink", "最新のリンク"));
         }
@@ -277,13 +277,13 @@ impl RootView {
     /// コピーメニューの項目から、クリップボードに入れる文字列と通知を作る。
     fn thread_copy_text(&self, key: &ThreadKey, command: &str) -> Result<(String, &'static str), String> {
         if command == "copy.link" {
-            return Ok((hisyocode_core::deep_link::thread_url(key), "会話リンクをコピーしました"));
+            return Ok((hisyocode_core::desktop::deep_link::thread_url(key), "会話リンクをコピーしました"));
         }
         let session = self.sidebar_session(key).ok_or("スレッドが見つかりません")?;
-        let urls = || hisyocode_core::thread_details::thread_urls(session);
+        let urls = || hisyocode_core::session::thread_details::thread_urls(session);
         match command {
             "copy.title" => Ok((self.presented_title(session).to_string(), "タイトルをコピーしました")),
-            "copy.ref" => Ok((hisyocode_core::thread_ref::format_mention(&key.0), "スレッド参照をコピーしました")),
+            "copy.ref" => Ok((hisyocode_core::session::thread_ref::format_mention(&key.0), "スレッド参照をコピーしました")),
             "copy.id" => Ok((session.id.0.clone(), "セッション ID をコピーしました")),
             "copy.resume" => self.resume_command(key, true, None)
                 .map(|command| (command, "再開コマンドをコピーしました")),
@@ -781,7 +781,7 @@ impl RootView {
             let cwd = session.cwd.as_deref().ok_or("作業フォルダがありません")?;
             let location = session.location.clone().unwrap_or_else(|| project.location.clone());
             let source = hisyocode_core::terminal::ProjectDirectory::new(cwd, location)?;
-            if !hisyocode_core::project_git::branches(&source)?.is_some_and(|branches| branches.has_head) {
+            if !hisyocode_core::git::project_git::branches(&source)?.is_some_and(|branches| branches.has_head) {
                 return Err("Git リポジトリがありません".into());
             }
         }
@@ -1046,13 +1046,13 @@ pub(in crate::root) fn copy_claude_fork_history(
     let cli_home = if let Some(profile) = account_profile {
         AccountHome::for_location(home, location)?.resolve("claude", profile)?.host
     } else {
-        hisyocode_core::provider_paths::ProviderPaths::resolve(home, location)
+        hisyocode_core::providers::provider_paths::ProviderPaths::resolve(home, location)
             .map_err(|error| error.to_string())?.claude().to_owned()
     };
     if hisyocode_core::agent::claude::transcript_path(
         &cli_home.join("projects"), Some(&source.to_string_lossy()), native_id,
     ).is_some() {
-        hisyocode_core::account_transfer::copy_claude_conversation_to_cwd(home, location, account_profile, source, target, native_id)?;
+        hisyocode_core::providers::account_transfer::copy_claude_conversation_to_cwd(home, location, account_profile, source, target, native_id)?;
     }
     Ok(())
 }

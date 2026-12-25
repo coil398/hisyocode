@@ -537,7 +537,7 @@ pub(super) fn apply_grok_sidecars(path: &Path, agent: &mut Agent, full: bool) {
     };
     if let Ok(raw) = fs::read_to_string(dir.join("summary.json")) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(title) = crate::provider_titles::grok_summary_title(&v) {
+            if let Some(title) = crate::providers::provider_titles::grok_summary_title(&v) {
                 agent.name = clip(title, 48);
                 agent.title_from_provider = true;
             }

@@ -187,7 +187,7 @@ fn map_hook(method: &str, params: &Value) -> Mapped {
     let output = entries.clone()
         .filter_map(|entry| entry["text"].as_str()).collect::<Vec<_>>().join("\n");
     let contexts = entries.filter(|entry| entry["kind"] == "context")
-        .filter_map(|entry| crate::session_prompts::recorded_hook_context(&event, entry["text"].as_str()?))
+        .filter_map(|entry| crate::session::session_prompts::recorded_hook_context(&event, entry["text"].as_str()?))
         .enumerate()
         .map(|(index, context)| context.into_event(turn_id, format!("codex-hook-context:{turn_id}:{id}:{index}")));
     let firing = AgentEvent::Item {
@@ -471,13 +471,13 @@ pub(super) fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
     if typ == "hookPrompt" {
         let mut contexts = Vec::new();
         if phase == ItemPhase::Completed {
-            contexts.extend(crate::session_prompts::codex_hook_contexts(item).enumerate()
+            contexts.extend(crate::session::session_prompts::codex_hook_contexts(item).enumerate()
                 .map(|(index, context)| context.into_event(&turn_id, format!("{item_id}:hook-context:{index}"))));
         }
         return Mapped::Events(contexts);
     }
     let images = if phase == ItemPhase::Completed {
-        crate::conversation_image::codex_images(item)
+        crate::session::conversation_image::codex_images(item)
     } else {
         Vec::new()
     };
@@ -494,7 +494,7 @@ pub(super) fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         outcome,
     };
     let preview = (phase == ItemPhase::Completed && matches!(typ, "mcpToolCall" | "dynamicToolCall"))
-        .then(|| crate::conversation_preview::tool_event(
+        .then(|| crate::session::conversation_preview::tool_event(
             params["turnId"].as_str().unwrap_or(""), item["id"].as_str().unwrap_or(""), item,
         )).flatten();
     let mapped = if !images.is_empty() {
@@ -557,7 +557,7 @@ fn collab_events(item: &Value) -> Vec<AgentEvent> {
         let prompt = spawn.then(|| item["prompt"].as_str()).flatten();
         Some(AgentEvent::Subagent {
             id: id.into(),
-            title: prompt.and_then(|text| crate::titles::from_prompt(text)),
+            title: prompt.and_then(|text| crate::session::titles::from_prompt(text)),
             status,
             summary: bound(state["message"].as_str().or(prompt).unwrap_or(""), ITEM_TEXT_MAX_BYTES),
             started: spawn,
@@ -591,12 +591,12 @@ fn item_result(typ: &str, item: &Value) -> (Option<i32>, Option<ItemOutcome>) {
 #[cfg(test)]
 #[test]
 fn codex_live_user_item_removes_project_plan_and_handoff_wrappers() {
-    let wrapped = crate::provider_switch::wrap_handoff_prompt("以前の履歴", "続けてください");
-    let planned = crate::plan_doc::wrap_planning_prompt(&wrapped);
+    let wrapped = crate::providers::provider_switch::wrap_handoff_prompt("以前の履歴", "続けてください");
+    let planned = crate::session::plan_doc::wrap_planning_prompt(&wrapped);
     for prompt in [
         planned.clone(),
         crate::agent_projects::wrap_prompt("共通の指示", &planned),
-        crate::plan_doc::wrap_planning_prompt(&crate::agent_projects::wrap_prompt("共通の指示", &wrapped)),
+        crate::session::plan_doc::wrap_planning_prompt(&crate::agent_projects::wrap_prompt("共通の指示", &wrapped)),
     ] {
         let item = serde_json::json!({"content": [{"type": "text", "text": prompt}]});
         assert_eq!(item_kind_text("userMessage", &item), (ItemKind::UserMessage, "続けてください".into()));
@@ -607,7 +607,7 @@ fn item_kind_text(typ: &str, item: &Value) -> (ItemKind, String) {
     match typ {
         "userMessage" => (
             ItemKind::UserMessage,
-            crate::titles::strip_prompt_wrappers(&join_user_content(item.get("content"))),
+            crate::session::titles::strip_prompt_wrappers(&join_user_content(item.get("content"))),
         ),
         "agentMessage" => (
             ItemKind::AgentMessage,

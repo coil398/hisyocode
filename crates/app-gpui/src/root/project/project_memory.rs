@@ -1,7 +1,7 @@
 use hisyocode_core::{
     agent_projects::memory::{self, Memory},
     sys::{local_clock, local_date},
-    work_split::UuidString,
+    project::work_split::UuidString,
 };
 
 use super::*;

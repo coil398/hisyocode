@@ -19,10 +19,10 @@ use hisyocode_core::agent::{
     AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule, FakeScript, ItemKind,
     ItemPhase, PromptPart, ProviderId, StartParams, Supervisor, ThreadId, TurnOutcome,
 };
-use hisyocode_core::links::{self, Remote};
+use hisyocode_core::text::links::{self, Remote};
 use hisyocode_core::session::PermissionMode;
 use hisyocode_server::{
-    agent_rpc::{AgentEventCursor, AgentEventsResult},
+    rpc::agent_rpc::{AgentEventCursor, AgentEventsResult},
     backend::MemoryBackend,
     pairing::OsIssuer,
     ws::Server,

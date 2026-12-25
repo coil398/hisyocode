@@ -24,7 +24,7 @@ use super::*;
 
 #[test]
 fn notification_preferences_default_round_trip_and_allow_by_kind() {
-    use crate::notify::Kind;
+    use crate::desktop::notify::Kind;
     let mut prefs = NotifyPrefs::default();
     assert_eq!(prefs.completed, CompletedNotify::OtherThread);
     assert!(prefs.approval && prefs.question && prefs.failed);

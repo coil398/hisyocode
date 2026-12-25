@@ -144,7 +144,7 @@ fn cache_compaction_completion_releases_the_prompt_and_saves_baseline() {
     };
     git(&["init"]);
     std::fs::write(repo.join("baseline.txt"), "before send").unwrap();
-    hisyocode_core::project_repos::save(&project, &hisyocode_core::project_repos::ProjectRepos {
+    hisyocode_core::project::project_repos::save(&project, &hisyocode_core::project::project_repos::ProjectRepos {
         roots: vec!["secondary".into()], exclude: Vec::new(),
     }).unwrap();
     let (result, calls, thread) = send_after_compaction(&project, Some(temp.path()), [
@@ -152,15 +152,15 @@ fn cache_compaction_completion_releases_the_prompt_and_saves_baseline() {
     ]);
     assert_eq!(result, Ok(None));
     assert_eq!(calls, ["続きの質問"]);
-    hisyocode_core::checkpoint::wait_for_background_saves();
-    let git_ref = hisyocode_core::checkpoint::ref_name(&SessionId(thread.0), 0);
+    hisyocode_core::git::checkpoint::wait_for_background_saves();
+    let git_ref = hisyocode_core::git::checkpoint::ref_name(&SessionId(thread.0), 0);
     assert_eq!(git(&["show", &format!("{git_ref}:baseline.txt")]), b"before send");
 }
 
 #[cfg(unix)]
 #[test]
 fn send_existing_input_uses_pre_send_turn_while_checkpoint_worker_is_busy() {
-    use hisyocode_core::{checkpoint, event_replay};
+    use hisyocode_core::{git::checkpoint, event_replay};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -173,7 +173,7 @@ fn send_existing_input_uses_pre_send_turn_while_checkpoint_worker_is_busy() {
     fs::create_dir_all(&extra).unwrap();
     assert!(git(&extra, &["init", "-q"]).status.success());
     fs::write(extra.join("baseline.txt"), "before send").unwrap();
-    hisyocode_core::project_repos::save(&project, &hisyocode_core::project_repos::ProjectRepos {
+    hisyocode_core::project::project_repos::save(&project, &hisyocode_core::project::project_repos::ProjectRepos {
         roots: vec!["secondary".into()], exclude: Vec::new(),
     }).unwrap();
 

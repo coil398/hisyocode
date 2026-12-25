@@ -411,7 +411,7 @@ fn project_git_workspace_repo_switch_updates_diff_and_branches(cx: &mut gpui::Te
     let key = ThreadKey::of(&session);
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(vec![session]);
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "workspace".into(), folder: main.display().to_string(),
             additional_folders: vec![extra.display().to_string()], ..Default::default()
         });
@@ -578,8 +578,8 @@ fn project_git_commit_editor_runs_commit_and_ignores_stale_thread_results(cx: &m
         assert_eq!(root.commit_message(), "別のスレッドの文案");
         root.project_git.repo_actions.insert(owner.project.key());
         root.finish_diff_action(&owner, generation, "別のスレッドの文案", false, true,
-            Err(format!("{}: rejected", hisyocode_core::project_git::COMMITTED_PUSH_FAILED)));
-        assert!(root.last_error.as_deref().is_some_and(|error| error.starts_with(hisyocode_core::project_git::COMMITTED_PUSH_FAILED)));
+            Err(format!("{}: rejected", hisyocode_core::git::project_git::COMMITTED_PUSH_FAILED)));
+        assert!(root.last_error.as_deref().is_some_and(|error| error.starts_with(hisyocode_core::git::project_git::COMMITTED_PUSH_FAILED)));
         assert!(root.diff_action_available());
         root.finish_diff_action(&owner, generation, "別のスレッドの文案", false, true, Ok("コミットしました".into()));
         assert_eq!(root.commit_message(), "別のスレッドの文案");
@@ -1097,7 +1097,7 @@ fn project_git_diff_comment_click_and_shift_save_range(cx: &mut gpui::TestAppCon
 #[gpui::test]
 fn project_git_diff_comment_location_previews_deleted_and_renamed_files(cx: &mut gpui::TestAppContext) {
     let home = tempfile::tempdir().unwrap();
-    let cwd = hisyocode_core::checkpoint::strip_verbatim(home.path().canonicalize().unwrap());
+    let cwd = hisyocode_core::git::checkpoint::strip_verbatim(home.path().canonicalize().unwrap());
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git").args(args).current_dir(&cwd).output().unwrap();
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));

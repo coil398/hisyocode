@@ -1,8 +1,8 @@
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, SharedString};
-use hisyocode_core::account_profiles::{self, AccountHome};
-use hisyocode_core::provider_login::{self, AccountAction};
-use hisyocode_core::provider_status::{self, AuthState};
+use hisyocode_core::providers::account_profiles::{self, AccountHome};
+use hisyocode_core::providers::provider_login::{self, AccountAction};
+use hisyocode_core::providers::provider_status::{self, AuthState};
 use hisyocode_core::{dlog, sys};
 
 use super::{Focus, InputField, Location, PendingConfirm, RootView};

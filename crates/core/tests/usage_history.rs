@@ -1,11 +1,11 @@
 use hisyocode_core::agent::{AgentEvent, ThreadEvent, UsageState};
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::event_replay::ThreadMeta;
-use hisyocode_core::model_prefs::{ModelPrefs, ModelPrice};
+use hisyocode_core::providers::model_prefs::{ModelPrefs, ModelPrice};
 use hisyocode_core::session::TokenUsage;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{quote_usage, PriceSource, Rates};
-use hisyocode_core::usage_history::{
+use hisyocode_core::usage::usage_history::{
     collect_reports, day_label, from_events, inherited_prefix, limit_display, AgyCache, LimitCache, Project,
     ThreadUsage, UsageReport, UsageThread,
 };

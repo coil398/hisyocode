@@ -52,10 +52,10 @@ pub(super) fn desktop_shutdown_waits_for_start_turn_and_approval() {
     let supervisor = Supervisor::new(vec![Arc::new(GatedStart {
         fake: FakeAdapter::new(script), entered, release: Mutex::new(release),
     })]);
-    let (link, token) = hisyocode_core::links::background_credential().unwrap();
+    let (link, token) = hisyocode_core::text::links::background_credential().unwrap();
     let server = Server::bind_with_links(
         (Ipv4Addr::LOCALHOST, 0).into(), OsIssuer, MemoryBackend::with_supervisor(supervisor.handle()),
-        Arc::new(SystemTime::now), crate::mcp_auth::Authorization::memory(), Some(link),
+        Arc::new(SystemTime::now), crate::mcp::mcp_auth::Authorization::memory(), Some(link),
     ).unwrap();
     let port = server.local_addr().port();
     let rpc = |method, params| {
@@ -195,7 +195,7 @@ pub(super) fn agent_delegate_runs_outside_rpc_worker_and_does_not_block_the_sock
 
 #[test]
 pub(super) fn a_new_websocket_reconnects_to_the_same_approval_and_turn() {
-    use crate::agent_rpc::AgentEventsResult;
+    use crate::rpc::agent_rpc::AgentEventsResult;
     use crate::backend::{CoreBackend, IsolatedHome};
     use crate::link_identity::{authorization_at, Challenge, Proof};
     use hisyocode_core::agent::{
@@ -248,12 +248,12 @@ pub(super) fn a_new_websocket_reconnects_to_the_same_approval_and_turn() {
     let supervisor = Supervisor::new(vec![Arc::new(CountStarts {
         fake: FakeAdapter::new(script), starts: Arc::clone(&starts),
     })]);
-    let (link, token) = hisyocode_core::links::background_credential().unwrap();
+    let (link, token) = hisyocode_core::text::links::background_credential().unwrap();
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let server = Server::bind_with_links(
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), OsIssuer,
         CoreBackend::with_supervisor(supervisor), Arc::new(move || now),
-        crate::mcp_auth::Authorization::memory(), Some(link),
+        crate::mcp::mcp_auth::Authorization::memory(), Some(link),
     ).unwrap();
     let port = server.local_addr().port();
     let connect = || {
@@ -373,7 +373,7 @@ pub(super) fn a_new_websocket_reconnects_to_the_same_approval_and_turn() {
 
 #[test]
 fn phone_project_task_retries_failed_delivery_through_desktop_runner() {
-    use crate::{backend::{CoreBackend, IsolatedHome}, phone_sidebar::{PhoneSidebar, SidebarSnapshot}};
+    use crate::{backend::{CoreBackend, IsolatedHome}, phone::phone_sidebar::{PhoneSidebar, SidebarSnapshot}};
     use hisyocode_core::agent::{
         location::Location, AgentEvent, FakeAdapter, FakeRule, FakeScript, ItemKind, ItemPhase,
         ProjectLaunch, ProviderId, StartParams, Supervisor, TurnOutcome,
@@ -445,7 +445,7 @@ fn phone_project_task_retries_failed_delivery_through_desktop_runner() {
     });
     let backend = CoreBackend::with_supervisor(supervisor.handle()).with_phone_sidebar(sidebar.clone());
     let (server, _) = started_with(backend);
-    let web = crate::phone_auth::issue(&home, "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let web = crate::phone::phone_auth::issue(&home, "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
     let rpc = |method, body| phone_response(
         &server.shared, &web.token, frame("phone", method, body).as_bytes(), DeviceKind::Web, false,
     );
@@ -495,7 +495,7 @@ fn phone_project_task_retries_failed_delivery_through_desktop_runner() {
 
 #[test]
 fn desktop_phone_list_reflects_saved_pin_edits_before_sidebar_republishes() {
-    use crate::{backend::{CoreBackend, IsolatedHome}, phone_sidebar::{
+    use crate::{backend::{CoreBackend, IsolatedHome}, phone::phone_sidebar::{
         PhoneSidebar, SidebarGroup, SidebarSection, SidebarSnapshot, SidebarThread,
     }};
     use hisyocode_core::{agent::Supervisor, threads::{MetaStore, ThreadKey}};
@@ -534,7 +534,7 @@ fn desktop_phone_list_reflects_saved_pin_edits_before_sidebar_republishes() {
     });
     let backend = CoreBackend::with_supervisor(Supervisor::new(Vec::new())).with_phone_sidebar(sidebar.clone());
     let (server, _) = started_with(backend);
-    let web = crate::phone_auth::issue(&home, "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let web = crate::phone::phone_auth::issue(&home, "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
     let origin = format!("http://{}", server.local_addr());
     let client = reqwest::blocking::Client::builder().timeout(IO_TIMEOUT).build().unwrap();
     let rpc = |method, body| {
@@ -569,7 +569,7 @@ fn desktop_phone_list_reflects_saved_pin_edits_before_sidebar_republishes() {
 fn pin_and_read_sync_across_two_pc_sockets_and_phone() {
     use hisyocode_core::agent::{FakeAdapter, FakeScript, ProviderId, StartParams, Supervisor};
     use hisyocode_core::session::{AgentKind, PermissionMode};
-    use hisyocode_core::provider_switch::{self, ProviderSwitchStore, SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{self, ProviderSwitchStore, SwitchChain, SwitchSegment};
     use hisyocode_core::threads::ThreadKey;
     use hisyocode_core::ui_prefs::ThreadReads;
     use serde_json::{json, Value};
@@ -647,7 +647,7 @@ fn pin_and_read_sync_across_two_pc_sockets_and_phone() {
     ok(&mut first, "agent.setThreadRead", json!({ "threadId": switched, "observed": [10, 2], "unread": false }));
     assert_eq!(state(&mut second, &a)["unread"], false);
 
-    let web = crate::phone_auth::issue(home.path(), "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let web = crate::phone::phone_auth::issue(home.path(), "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
     let origin = format!("http://{}", server.local_addr());
     let client = reqwest::blocking::Client::new();
     let phone = |method, body| {
@@ -701,7 +701,7 @@ fn pin_and_read_sync_across_two_pc_sockets_and_phone() {
 #[test]
 fn agent_rpc_linked_project_git_reads_switches_and_transfers_the_host_checkout() {
     use hisyocode_core::agent::Supervisor;
-    use hisyocode_core::project_git::{PatchUpdate, Refresh, UntrackedPatch};
+    use hisyocode_core::git::project_git::{PatchUpdate, Refresh, UntrackedPatch};
     use serde_json::{json, Value};
 
     let _home = crate::backend::IsolatedHome::new();
@@ -726,10 +726,10 @@ fn agent_rpc_linked_project_git_reads_switches_and_transfers_the_host_checkout()
     std::fs::write(&tracked, "staged\nunstaged\n").unwrap();
     std::fs::write(cwd.join("new.txt"), "new\n").unwrap();
 
-    let (_, token) = hisyocode_core::links::issue("git test").unwrap();
+    let (_, token) = hisyocode_core::text::links::issue("git test").unwrap();
     let (server, _) = started_with(MemoryBackend::with_supervisor(Supervisor::new(Vec::new())));
     let port = server.local_addr().port();
-    let project = crate::agent_rpc::RemoteDirectory { cwd: cwd.clone(), location: Default::default() };
+    let project = crate::rpc::agent_rpc::RemoteDirectory { cwd: cwd.clone(), location: Default::default() };
     let exchange = |token: &str, mut body: Value| {
         if body.get("project").is_none() { body["project"] = json!(project); }
         let rpc = json!({"id": "git", "method": "agent.projectGit", "body": body}).to_string();
@@ -746,7 +746,7 @@ fn agent_rpc_linked_project_git_reads_switches_and_transfers_the_host_checkout()
     let source = project.clone();
     let creation = call(json!({"op": "createWorktree", "title": "Transfer", "branch": "transfer", "base": "main"}));
     assert_eq!(creation.error, None);
-    let tree: hisyocode_core::transfer::CreatedWorktree = serde_json::from_value(creation.body.unwrap()).unwrap();
+    let tree: hisyocode_core::remote::transfer::CreatedWorktree = serde_json::from_value(creation.body.unwrap()).unwrap();
     assert!(tree.created);
 
     let captured = call(json!({"op": "captureChanges"}));
@@ -826,7 +826,7 @@ fn linked_project_terminal_streams_pty_and_closes_the_shell() {
     let cwd = home.join("remote cwd");
     std::fs::create_dir(&cwd).unwrap();
     let cwd = cwd.canonicalize().unwrap();
-    let (_, token) = hisyocode_core::links::issue("terminal test").unwrap();
+    let (_, token) = hisyocode_core::text::links::issue("terminal test").unwrap();
     let server = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), OsIssuer, MemoryBackend::new(),
         Arc::new(SystemTime::now)).unwrap();
     let addr = server.local_addr();
@@ -835,7 +835,7 @@ fn linked_project_terminal_streams_pty_and_closes_the_shell() {
         let tcp = TcpStream::connect(addr).unwrap();
         tcp.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
         tcp.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
-        let project = crate::agent_rpc::RemoteDirectory { cwd: cwd.clone(), location: Default::default() };
+        let project = crate::rpc::agent_rpc::RemoteDirectory { cwd: cwd.clone(), location: Default::default() };
         let (shell, title) = RemoteShell::connect(tcp, &addr.to_string(), &token, &project, signed).unwrap();
         assert!(!title.is_empty());
         crate::port_tunnel::prepare_tcp(shell.stream()).unwrap();
@@ -901,7 +901,7 @@ fn link_hmac_authenticates_rpc_and_websocket_and_rejects_reuse_or_changes() {
     use crate::link_identity::authorization_at;
 
     let _home = crate::backend::IsolatedHome::new();
-    let (link_id, token) = hisyocode_core::links::issue("signed link").unwrap();
+    let (link_id, token) = hisyocode_core::text::links::issue("signed link").unwrap();
     let (server, clock) = started();
     let port = server.local_addr().port();
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(clock.load(Ordering::SeqCst));
@@ -932,7 +932,7 @@ fn link_hmac_authenticates_rpc_and_websocket_and_rejects_reuse_or_changes() {
     let signed_port = sign("GET", "/dev-port?thread=demo&port=8100", "", now);
     expect_reject(dial(port, "/dev-port?thread=demo&port=8101", Some(header_value(&signed_port))),
         401, r#"{"error":"unauthorized"}"#, None);
-    hisyocode_core::links::revoke(&link_id).unwrap();
+    hisyocode_core::text::links::revoke(&link_id).unwrap();
     socket.send(Message::text(rpc)).unwrap();
     assert_eq!(read_response(&mut socket).error.as_deref(), Some(UNAUTHORIZED));
     assert_eq!(call(&sign("POST", "/rpc", rpc, now), rpc).0, 401);
@@ -994,8 +994,8 @@ fn http_link_token_survives_server_restart_and_revoke_on_rpc() {
     let started = relay_tool("supervised").body.unwrap();
     assert!(started["thread_id"].as_str().unwrap().starts_with("h-"));
     assert_eq!(call("/mcp").0, 401);
-    let link = hisyocode_core::links::list().unwrap().into_iter().find(|row| row.name == "laptop A").unwrap();
-    hisyocode_core::links::revoke(&link.id).unwrap();
+    let link = hisyocode_core::text::links::list().unwrap().into_iter().find(|row| row.name == "laptop A").unwrap();
+    hisyocode_core::text::links::revoke(&link.id).unwrap();
     assert_eq!(call("/rpc").0, 401);
     assert_eq!(identity(&challenge).0, 404);
 }

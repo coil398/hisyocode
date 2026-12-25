@@ -125,7 +125,7 @@ fn history_up_and_down() {
 
 #[test]
 fn permission_labels_match_each_provider() {
-    use hisyocode_core::mode_filter::ALL;
+    use hisyocode_core::providers::mode_filter::ALL;
 
     for (provider, labels) in [
         ("claude", ["毎回確認", "編集は自動", "自動判定", "確認なし"]),

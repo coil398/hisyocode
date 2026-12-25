@@ -212,7 +212,7 @@ impl RootView {
                             other => {
                                 (
                                     3u8,
-                                    hisyocode_core::tool_view::compaction_running(session.compacting_since, turn, *item_index),
+                                    hisyocode_core::session::tool_view::compaction_running(session.compacting_since, turn, *item_index),
                                     std::mem::discriminant(other),
                                     session_list::item_text(other).map(|text| text.len()),
                                 )

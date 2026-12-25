@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{AgentProject, directory, instructions_text, read_json, save_json, transact};
-use crate::{session::Timestamp, threads::ThreadKey, work_split::UuidString};
+use crate::{session::Timestamp, threads::ThreadKey, project::work_split::UuidString};
 
 const FILE: &str = "memory.json";
 const NOT_FOUND: &str = "記憶が見つかりません";

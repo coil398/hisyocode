@@ -364,7 +364,7 @@ fn acp_plan_prompts_apply_native_or_supervised_mode_and_restore_work() {
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         let prompts: Vec<_> = rows.iter().filter(|row| row["method"] == "session/prompt")
             .map(|row| row["params"]["prompt"][0]["text"].as_str().unwrap()).collect();
-        let wrapped: Vec<_> = ["plan this", "clarification"].map(crate::plan_doc::wrap_planning_prompt).to_vec();
+        let wrapped: Vec<_> = ["plan this", "clarification"].map(crate::session::plan_doc::wrap_planning_prompt).to_vec();
         if style.is_some() {
             assert_eq!(prompts, ["plan this", "clarification", "work"]);
             let modes: Vec<_> = rows.iter().filter_map(|row| {
@@ -621,7 +621,7 @@ static OPENCODE_DB_TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(unix)]
 pub(super) fn opencode_db(rows: &[(&str, &str, i64, &str)]) -> PathBuf {
-    let path = crate::provider_paths::ProviderPaths::native(&crate::sys::home_dir())
+    let path = crate::providers::provider_paths::ProviderPaths::native(&crate::sys::home_dir())
         .opencode_databases().remove(0);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = fs::remove_file(&path);

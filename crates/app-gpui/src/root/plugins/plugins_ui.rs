@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, Pixels, Point, SharedString};
-use hisyocode_core::sidebar_plugins::{
+use hisyocode_core::settings::sidebar_plugins::{
     self, PluginBookmark, PluginDescriptor, PluginKind, SidebarBlock, SidebarPluginsConfig, SidebarPosition,
 };
 
@@ -39,7 +39,7 @@ pub(crate) struct PluginsPanel {
     pub(crate) settings_editing: Option<(InputField, Option<String>)>,
     pub(crate) page_editing: Option<InputField>,
     pub(crate) bookmarks_open: bool,
-    pub(crate) recording: Option<hisyocode_core::screen_record::Recording>,
+    pub(crate) recording: Option<hisyocode_core::desktop::screen_record::Recording>,
     pub(crate) context_key: Option<hisyocode_core::threads::ThreadKey>,
     pub(crate) context_session: Option<std::sync::Arc<hisyocode_core::session::Session>>,
     pub(crate) context_remote: Option<(String, hisyocode_core::agent::ThreadId)>,
@@ -965,7 +965,7 @@ impl RootView {
         };
         let origin = window.bounds().origin;
         let scale = if cfg!(windows) { f64::from(window.scale_factor()) } else { 1. };
-        let region = hisyocode_core::screen_record::Region {
+        let region = hisyocode_core::desktop::screen_record::Region {
             x: (f64::from(f32::from(origin.x)) + web.x) * scale,
             y: (f64::from(f32::from(origin.y)) + web.y) * scale,
             width: web.width * scale,
@@ -975,7 +975,7 @@ impl RootView {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
-        match hisyocode_core::screen_record::start(region, &home.join(".hisyocode").join("attachments"), stamp) {
+        match hisyocode_core::desktop::screen_record::start(region, &home.join(".hisyocode").join("attachments"), stamp) {
             Ok(recording) => {
                 self.plugins.recording = Some(recording);
                 self.last_error = None;
@@ -1015,7 +1015,7 @@ impl RootView {
         }
     }
 
-    fn finish_plugin_recording(&mut self, recording: hisyocode_core::screen_record::Recording, cx: &mut Context<Self>) {
+    fn finish_plugin_recording(&mut self, recording: hisyocode_core::desktop::screen_record::Recording, cx: &mut Context<Self>) {
         cx.spawn(async move |root, cx| {
             let result = cx.background_executor().spawn(async move { recording.stop() }).await;
             let _ = root.update(cx, |root, cx| {

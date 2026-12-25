@@ -33,7 +33,7 @@ fn serve(stop: &AtomicBool) -> Result<(), &'static str> {
         return hisyocode_server::launch::run_with_mcp(
             hisyocode_server::launch::Launch::desktop_background(),
             hisyocode_server::pairing::OsIssuer, move || backend.clone(), stop, &mut io::stdout(),
-            |_| {}, hisyocode_server::mcp_auth::Authorization::memory(),
+            |_| {}, hisyocode_server::mcp::mcp_auth::Authorization::memory(),
         );
     }
     let bind = env_opt("HISYOCODE_SERVER_BIND")?;
@@ -145,7 +145,7 @@ fn install() {}
 
 #[cfg(all(unix, test))]
 mod tests {
-    use super::{install, on_ctrl, raise, signal, STOP};
+    use crate::{install, on_ctrl, raise, signal, STOP};
     use std::sync::atomic::Ordering;
 
     #[test]

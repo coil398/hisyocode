@@ -22,7 +22,7 @@ pub(crate) struct Message {
     pub source: Arc<str>,
     pub document: Document,
     pub short: bool,
-    pub previews: Vec<hisyocode_core::conversation_preview::Preview>,
+    pub previews: Vec<hisyocode_core::session::conversation_preview::Preview>,
     pub system_note: Option<(String, String)>,
 }
 
@@ -465,7 +465,7 @@ fn prepare_message(source: Arc<str>, claude_user: bool) -> Arc<Message> {
         (summary, decode_message_entities(&source).into_owned())
     });
     let previews = if claude_user { Vec::new() } else {
-        hisyocode_core::conversation_preview::from_text(&source)
+        hisyocode_core::session::conversation_preview::from_text(&source)
     };
     Arc::new(Message { source, document, short, system_note, previews })
 }

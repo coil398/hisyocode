@@ -480,7 +480,7 @@ fn opening_and_editing_a_shared_draft_preserves_an_in_progress_queue_edit(
 
 #[gpui::test]
 fn switched_companions_use_the_active_history_and_secret_question(cx: &mut TestAppContext) {
-    use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
     let mut live = LivePanel::fake(FakeScript::new("switch"));
     live.cwd = "/tmp/example".into();
     let anchor_id = live.start().unwrap();

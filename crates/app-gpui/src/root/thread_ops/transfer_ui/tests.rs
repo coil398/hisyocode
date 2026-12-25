@@ -128,7 +128,7 @@ fn transfer_ui_leaves_a_new_conversation_and_dialog_open_after_a_failure() {
 
 #[test]
 fn switched_conversation_uses_all_segments_even_without_the_composed_cache() {
-    use hisyocode_core::provider_switch::SwitchSegment;
+    use hisyocode_core::providers::provider_switch::SwitchSegment;
 
     let temp = tempfile::tempdir().unwrap();
     let mut root = fixture(temp.path(), temp.path());
@@ -408,7 +408,7 @@ fn starts_worktree_with_handoff_and_preserves_the_source() {
         .1;
     let prompt = params.initial_prompt.unwrap();
     assert_eq!(
-        hisyocode_core::provider_switch::strip_handoff_prompt(&prompt),
+        hisyocode_core::providers::provider_switch::strip_handoff_prompt(&prompt),
         "続きを確認して"
     );
     assert!(prompt.contains("引き継いだ変更: 2 件"));

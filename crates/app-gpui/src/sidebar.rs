@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use hisyocode_core::pending::{PendingOp, PendingQueue};
+use hisyocode_core::queue::pending::{PendingOp, PendingQueue};
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::{
     self, AutoArchivePolicy, AutoPlacementCandidate, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
@@ -67,7 +67,7 @@ enum MetadataUpdate {
     Snapshot(MetaStore),
     AutoPlacement { candidates: Vec<AutoPlacementCandidate>, archive: bool, closed_pr: bool, finished_reply: bool },
     PinChange { key: ThreadKey, change: threads::ThreadPin },
-    ConfirmArchive { key: ThreadKey, reply: hisyocode_server::phone_sidebar::EditReply },
+    ConfirmArchive { key: ThreadKey, reply: hisyocode_server::phone::phone_sidebar::EditReply },
 }
 
 #[derive(Debug)]
@@ -147,11 +147,11 @@ pub struct Sidebar {
     pub auto_settle_enabled: bool,
     pub auto_archive: AutoArchivePolicy,
     pub collapsed: bool,
-    pub sort: hisyocode_core::sidebar_layout::ThreadSort,
+    pub sort: hisyocode_core::settings::sidebar_layout::ThreadSort,
 }
 
 fn archive_off() -> AutoArchivePolicy {
-    AutoArchivePolicy { enabled: false, idle_hours: hisyocode_core::extra::archive_after_hours() }
+    AutoArchivePolicy { enabled: false, idle_hours: hisyocode_core::secretary::extra::archive_after_hours() }
 }
 
 fn archive_persisted(base: &Path, key: &ThreadKey) -> Result<(), String> {
@@ -411,7 +411,7 @@ impl Sidebar {
         Ok(())
     }
 
-    pub fn link_item(&mut self, key: ThreadKey, link: hisyocode_core::prlink::PrLink) {
+    pub fn link_item(&mut self, key: ThreadKey, link: hisyocode_core::git::prlink::PrLink) {
         let undo = self.store.link(key, link, self.now_ms.max(1));
         self.persist_undos(vec![undo], Vec::new());
     }
@@ -859,7 +859,7 @@ impl Sidebar {
     pub(crate) fn confirm_archive_saved(
         &mut self,
         key: ThreadKey,
-        reply: hisyocode_server::phone_sidebar::EditReply,
+        reply: hisyocode_server::phone::phone_sidebar::EditReply,
     ) {
         let sent = self.writer.as_ref().and_then(|writer| writer.sender.as_ref()).is_some_and(|sender| {
             sender.send(SidebarRequest::Save(MetadataUpdate::ConfirmArchive { key: key.clone(), reply: reply.clone() }, Vec::new(), self.now_ms)).is_ok()

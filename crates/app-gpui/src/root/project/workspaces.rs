@@ -5,9 +5,9 @@ use std::path::Path;
 use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, Div, IntoElement, SharedString, Window};
 use hisyocode_core::{
     agent::{location::Location, ThreadId},
-    sidebar_plugins::SidebarBlock,
+    settings::sidebar_plugins::SidebarBlock,
     threads::ThreadKey,
-    workspaces::{RecentFolders, Workspace, Workspaces},
+    project::workspaces::{RecentFolders, Workspace, Workspaces},
 };
 
 use super::{projects, disclosure_icon, ComposerMenu, Focus, PendingConfirm, RootView, RowStatus, SidebarContext};
@@ -865,7 +865,7 @@ impl RootView {
 }
 
 pub(in crate::root) fn folder_name(path: &str) -> String {
-    if hisyocode_core::worktrees::is_scratch_path_str(path) {
+    if hisyocode_core::git::worktrees::is_scratch_path_str(path) {
         return "一時作業".into();
     }
     path.trim_end_matches(['/', '\\'])

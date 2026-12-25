@@ -26,7 +26,7 @@ fn sidebar_header_stays_on_one_line_at_every_width(cx: &mut gpui::TestAppContext
 
 #[gpui::test]
 fn sidebar_drag_clamps_persists_and_resets_on_double_click(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::sidebar_layout::{load, DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH};
+    use hisyocode_core::settings::sidebar_layout::{load, DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH};
     let home = temp_home("sidebar-resize");
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(Vec::new());
@@ -67,7 +67,7 @@ fn collapse_all_restores_each_workspace_and_leaves_outside_threads_visible(cx: &
             }).collect());
         root.term_base = Some(home.clone());
         for (name, folder) in [("Main", "/projects/main"), ("Docs", "/projects/docs")] {
-            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
                 name: name.into(), folder: folder.into(), ..Default::default()
             });
         }
@@ -93,7 +93,7 @@ fn collapse_all_restores_each_workspace_and_leaves_outside_threads_visible(cx: &
         draw(cx);
         let expected: &[&str] = if all_collapsed { &["outside"] } else { &["main", "outside"] };
         assert_eq!(visible(cx), expected);
-        let saved = hisyocode_core::workspaces::Workspaces::load(&home).unwrap();
+        let saved = hisyocode_core::project::workspaces::Workspaces::load(&home).unwrap();
         assert_eq!(saved.collapsed, BTreeSet::from([2]));
         assert_eq!(saved.all_collapsed, all_collapsed);
     }
@@ -109,7 +109,7 @@ fn sidebar_status_headers_toggle_rows_and_show_pending_attention(cx: &mut gpui::
         running.cwd = waiting.cwd.clone();
         let outside = session("outside", "Outside", TurnStatus::Completed);
         let mut root = RootView::with_sessions(vec![waiting, running, outside]);
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "Main".into(),
             folder: "/projects/main".into(),
             ..Default::default()
@@ -167,7 +167,7 @@ fn archive_is_last_collapsed_and_uses_thread_rows(cx: &mut gpui::TestAppContext)
         let new = session("new", "New archive", TurnStatus::Completed);
         let mut root = RootView::with_sessions(vec![active, outside, old, new]);
         root.term_base = Some(home.clone());
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "Main".into(),
             folder: "/projects/main".into(),
             ..Default::default()
@@ -331,7 +331,7 @@ fn saved_sidebar_folds_reopen_only_the_selected_threads_path() {
     let sessions = vec![parent, child, outside];
     let mut root = RootView::with_sessions(sessions.clone());
     root.term_base = Some(home.clone());
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         name: "Main".into(),
         folder: "/projects/main".into(),
         ..Default::default()
@@ -362,7 +362,7 @@ fn saved_sidebar_folds_reopen_only_the_selected_threads_path() {
     restarted.select_key(&outside_key);
     assert!(restarted.visible_sidebar_keys().contains(&outside_key));
     assert_eq!(
-        hisyocode_core::workspaces::Workspaces::load(&home).unwrap(),
+        hisyocode_core::project::workspaces::Workspaces::load(&home).unwrap(),
         restarted.workspaces,
     );
     assert_eq!(restarted.workspaces.collapsed_sections, BTreeSet::from(["workspace:1/settled".into()]));
@@ -407,7 +407,7 @@ fn sidebar_folder_group(root: &RootView, label: &str) -> String {
 
 #[test]
 fn sidebar_nests_statuses_in_workspaces_and_folders() {
-    use hisyocode_core::workspaces::Workspace;
+    use hisyocode_core::project::workspaces::Workspace;
     let input = [
         ("running", "/projects/main", TurnStatus::Running),
         ("waiting", "/projects/main/sub", TurnStatus::WaitingApproval),
@@ -597,7 +597,7 @@ fn workspace_sidebar_keeps_empty_workspaces_until_removed(cx: &mut gpui::TestApp
         waiting.cwd = running.cwd.clone();
         let mut root = RootView::with_sessions(vec![running, child, waiting]);
         for (name, folder) in [("Main", "/projects/main"), ("Empty", "/projects/empty")] {
-            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
                 name: name.into(), folder: folder.into(), ..Default::default()
             });
         }
@@ -649,7 +649,7 @@ fn workspace_grouping_toggle_in_general_and_palette_updates_sidebar(cx: &mut gpu
     let clock = cx.executor();
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(Vec::new());
-        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
             name: "Main".into(), folder: "/projects/main".into(), ..Default::default()
         });
         root.settings.open = true;
@@ -754,7 +754,7 @@ fn sidebar_status_fits_its_slot_at_minimum_width(cx: &mut gpui::TestAppContext) 
         finished.cwd = row.cwd.clone();
         finished.model.model = Some("default-model".into());
         let mut root = RootView::with_sessions(vec![row, finished]);
-        root.refresh.frame.defaults.providers.insert("codex".into(), hisyocode_core::defaults::ProviderDefaults {
+        root.refresh.frame.defaults.providers.insert("codex".into(), hisyocode_core::providers::defaults::ProviderDefaults {
             model: Some("default-model".into()), ..Default::default()
         });
         root.mark_thread_unread(&ThreadKey("codex/finished".into()), true);
@@ -944,15 +944,15 @@ fn dragging_a_thread_reorders_it_and_switches_to_manual() {
         session("b", "second", TurnStatus::Completed),
         session("c", "third", TurnStatus::Completed),
     ]);
-    root.fill.sidebar.sort = hisyocode_core::sidebar_layout::ThreadSort::Recent;
-    root.sidebar.sort = hisyocode_core::sidebar_layout::ThreadSort::Recent;
+    root.fill.sidebar.sort = hisyocode_core::settings::sidebar_layout::ThreadSort::Recent;
+    root.sidebar.sort = hisyocode_core::settings::sidebar_layout::ThreadSort::Recent;
     let sessions = root.list.sessions.clone();
     let before = root.sidebar.sections(&sessions).active;
     assert_eq!(before.len(), 3);
     let home = tempfile::tempdir().unwrap();
     root.term_base = Some(home.path().into());
     root.reorder_threads(&before[2], &before[0], false).unwrap();
-    assert_eq!(root.fill.sidebar.sort, hisyocode_core::sidebar_layout::ThreadSort::Manual);
+    assert_eq!(root.fill.sidebar.sort, hisyocode_core::settings::sidebar_layout::ThreadSort::Manual);
     let after = root.sidebar.sections(&sessions).active;
     assert_eq!(after, vec![before[2].clone(), before[0].clone(), before[1].clone()]);
 }

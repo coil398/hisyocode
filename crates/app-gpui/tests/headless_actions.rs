@@ -313,7 +313,7 @@ fn opens_text_and_pdf_files_outside_folder(cx: &mut TestAppContext) {
     view.update(cx, |model, cx| {
         let file = model.file_view().expect("file view");
         assert_eq!(file.text, "hello-out");
-        assert_eq!(file.kind, hisyocode_core::file_view::Kind::Text);
+        assert_eq!(file.kind, hisyocode_core::text::file_view::Kind::Text);
         model.dispatch("file.close").unwrap();
         assert!(model.file_view().is_none());
         model.palette.query = pdf.display().to_string();
@@ -323,7 +323,7 @@ fn opens_text_and_pdf_files_outside_folder(cx: &mut TestAppContext) {
     settle(cx);
     view.read_with(cx, |model, _| {
         assert_eq!(model.last_error, None);
-        assert_eq!(model.file_view().unwrap().kind, hisyocode_core::file_view::Kind::Pdf);
+        assert_eq!(model.file_view().unwrap().kind, hisyocode_core::text::file_view::Kind::Pdf);
     });
 }
 
@@ -336,7 +336,7 @@ fn model_price_and_hide_change_prefs(cx: &mut TestAppContext) {
         model.dispatch("models.setPrice").unwrap();
         model.palette.query = "demo".into();
         model.dispatch("models.hide").unwrap();
-        let prefs = hisyocode_core::model_prefs::load();
+        let prefs = hisyocode_core::providers::model_prefs::load();
         assert_eq!(prefs.prices["demo"].input, "1.5");
         assert!(prefs.is_hidden("demo"));
         assert!(!prefs.is_hidden("kept"));
@@ -504,7 +504,7 @@ fn settle_runs_project_hook(cx: &mut TestAppContext) {
         hisyocode_core::agent::location::Location::Native,
     )
     .unwrap();
-    hisyocode_core::project_actions::set_permission(&home.dir, &project, true).unwrap();
+    hisyocode_core::project::project_actions::set_permission(&home.dir, &project, true).unwrap();
     let sess = session("term-1", "T", folder.clone(), false);
     let (view, cx) = cx.add_window_view(|_window, _cx| RootView::with_sessions(vec![sess]));
     view.update(cx, |model, _cx| {
@@ -539,9 +539,9 @@ fn schedule_issues_and_probe(cx: &mut TestAppContext) {
         model.dispatch("action.add").unwrap();
         model.palette.query = "tick 10".into();
         model.dispatch("schedule.add").unwrap();
-        let mut jobs = hisyocode_core::schedule::load(&home.dir, &folder);
+        let mut jobs = hisyocode_core::automation::schedule::load(&home.dir, &folder);
         jobs.jobs[0].next_ms = 0;
-        std::fs::write(hisyocode_core::schedule::path(&folder), serde_json::to_vec(&jobs).unwrap()).unwrap();
+        std::fs::write(hisyocode_core::automation::schedule::path(&folder), serde_json::to_vec(&jobs).unwrap()).unwrap();
         model.poll_schedule();
         assert!(model.last_action.is_none());
         model.handle_key("enter").unwrap();
@@ -577,7 +577,7 @@ fn service_install_and_remove_without_applying(cx: &mut TestAppContext) {
                 let label = model.service_label();
                 assert!(label.contains("停止中") || label.contains("有効"), "{label}");
                 assert!(!label.starts_with("常駐: 未登録"));
-                let status = hisyocode_core::resident::status(&home.dir);
+                let status = hisyocode_core::remote::resident::status(&home.dir);
                 assert!(status.registered);
                 assert!(!status.applied);
                 let path = status.path.expect("unit path");
@@ -588,10 +588,10 @@ fn service_install_and_remove_without_applying(cx: &mut TestAppContext) {
                 model.dispatch("service.remove").unwrap();
                 assert_eq!(model.service_label(), "未登録");
                 assert!(!path.exists());
-                assert!(!hisyocode_core::resident::status(&home.dir).registered);
+                assert!(!hisyocode_core::remote::resident::status(&home.dir).registered);
             }
             Err(err) if err == "この環境ではサーバーを常駐できません"
-                && hisyocode_core::resident::detect().is_none() => {
+                && hisyocode_core::remote::resident::detect().is_none() => {
                 assert_eq!(model.service_label(), "常駐: 未登録");
             }
             Err(err) if err == "hisyocode-server が見つかりません" => {
@@ -611,7 +611,7 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
         ThreadId, TurnOutcome,
     };
     use hisyocode_core::event_replay::{self, ThreadMeta};
-    use hisyocode_core::tool_view;
+    use hisyocode_core::session::tool_view;
 
     let home = IsolatedHome::new();
     let folder = home.dir.join("proj");
@@ -886,7 +886,7 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
         model.palette.query = "日本語で短く".into();
         model.dispatch("titles.setInstructions").unwrap();
         assert_eq!(
-            hisyocode_core::titles::load_instructions(&home.dir).trim(),
+            hisyocode_core::session::titles::load_instructions(&home.dir).trim(),
             "日本語で短く"
         );
 
@@ -1154,7 +1154,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         // プリセットは選択中のフォルダとモデルを拾う。
         model.palette.query = "docs".into();
         model.dispatch("preset.save").unwrap();
-        let presets = hisyocode_core::presets::list(&home.dir);
+        let presets = hisyocode_core::settings::presets::list(&home.dir);
         assert_eq!(presets[0].cwd, "/tmp/demo/notes");
         assert_eq!(presets[0].model, "model-a");
 
@@ -1511,8 +1511,8 @@ esac"#,
         assert_eq!(model.focus, Focus::Terminal);
 
         // プロバイダーのログインは対話端末を開くため、コマンド構築だけを確認する。
-        let claude = hisyocode_core::provider_login::login_cmd(hisyocode_core::provider_login::ProviderLogin::Claude);
-        let codex = hisyocode_core::provider_login::login_cmd(hisyocode_core::provider_login::ProviderLogin::Codex);
+        let claude = hisyocode_core::providers::provider_login::login_cmd(hisyocode_core::providers::provider_login::ProviderLogin::Claude);
+        let codex = hisyocode_core::providers::provider_login::login_cmd(hisyocode_core::providers::provider_login::ProviderLogin::Codex);
         assert_eq!(claude.args, ["auth", "login"]);
         assert_eq!(codex.args, ["login"]);
         assert!(!codex.args.iter().any(|arg| arg.contains("api-key")));

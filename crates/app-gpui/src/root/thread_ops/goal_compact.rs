@@ -166,7 +166,7 @@ impl RootView {
             let Some(&enabled) = projects.get(&Self::auto_compact_project(session, thread)) else {
                 continue;
             };
-            if !hisyocode_core::extra::should_auto_compact(enabled, threshold, context.used, context.max, false) {
+            if !hisyocode_core::secretary::extra::should_auto_compact(enabled, threshold, context.used, context.max, false) {
                 self.auto_compacted.remove(&thread.thread_id.0);
             } else if thread.status == SessionStatus::Idle
                 && !self.auto_compacted.contains(&thread.thread_id.0)
@@ -196,11 +196,11 @@ impl RootView {
 
     pub(crate) fn save_compact_threshold(&mut self, value: u8) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
-        let threshold = hisyocode_core::extra::clamp_compact_threshold(value);
+        let threshold = hisyocode_core::secretary::extra::clamp_compact_threshold(value);
         self.save_state_file("preferences.compact.save", move || hisyocode_core::settings_catalog::update(|| {
-            let mut features = hisyocode_core::extra::get_in(&home);
+            let mut features = hisyocode_core::secretary::extra::get_in(&home);
             features.auto_compact_threshold = threshold;
-            hisyocode_core::extra::save_in(&home, features).map(|_| ())
+            hisyocode_core::secretary::extra::save_in(&home, features).map(|_| ())
         }))?;
         self.refresh.frame.features.auto_compact_threshold = threshold;
         Ok(())
@@ -218,11 +218,11 @@ impl RootView {
         })?;
         let frame = &mut self.refresh.frame;
         frame.features.auto_compact = false;
-        frame.features.auto_compact_threshold = hisyocode_core::extra::compact_threshold();
+        frame.features.auto_compact_threshold = hisyocode_core::secretary::extra::compact_threshold();
         if let Some(resolved) = frame.resolved.as_mut() {
-            resolved.auto_compact = hisyocode_core::settings_layers::ResolvedFlag {
+            resolved.auto_compact = hisyocode_core::settings::settings_layers::ResolvedFlag {
                 value: false,
-                source: hisyocode_core::settings_layers::Layer::Default,
+                source: hisyocode_core::settings::settings_layers::Layer::Default,
                 mixed: false,
             };
         }

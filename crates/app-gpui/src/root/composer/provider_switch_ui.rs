@@ -1,6 +1,6 @@
 use super::*;
 use hisyocode_core::agent::CodexSpeed;
-use hisyocode_core::provider_switch::{
+use hisyocode_core::providers::provider_switch::{
     self, HandoffPreview, PendingSwitch, ProviderSwitchStore, SwitchChain, SwitchSegment,
     TurnAttribution,
 };
@@ -490,8 +490,8 @@ impl RootView {
         pending: &PendingSwitch,
         permission: PermissionMode,
     ) -> PermissionMode {
-        let allowed = hisyocode_core::mode_filter::allowed(
-            hisyocode_core::mode_filter::declared_for(&pending.provider).as_deref(),
+        let allowed = hisyocode_core::providers::mode_filter::allowed(
+            hisyocode_core::providers::mode_filter::declared_for(&pending.provider).as_deref(),
         );
         self.fill
             .prefs

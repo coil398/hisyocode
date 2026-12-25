@@ -1,7 +1,7 @@
 use super::*;
 
 use hisyocode_core::agent::FakeScript;
-use hisyocode_core::model_catalog::{ModelList, ModelState};
+use hisyocode_core::providers::model_catalog::{ModelList, ModelState};
 
 mod fresh;
 mod picker;

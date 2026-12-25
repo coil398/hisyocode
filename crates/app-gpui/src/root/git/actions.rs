@@ -69,7 +69,7 @@ impl RootView {
             let label = parts.next().unwrap_or("");
             let program = parts.next().unwrap_or("");
             let args = parts.map(str::to_owned).collect();
-            hisyocode_core::project_actions::add(&cwd, label, program, args).map(|_| ())
+            hisyocode_core::project::project_actions::add(&cwd, label, program, args).map(|_| ())
         })?;
         self.palette.close();
         Ok(())
@@ -126,7 +126,7 @@ impl RootView {
         let home = self.schedule_home();
         let cwd = project_actions::config_root(&self.action_project()?)?;
         let id = self.palette_query();
-        self.save_state_file("preferences.action.remove", move || hisyocode_core::project_actions::remove(&home, &cwd, &id).map(|_| ()))?;
+        self.save_state_file("preferences.action.remove", move || hisyocode_core::project::project_actions::remove(&home, &cwd, &id).map(|_| ()))?;
         self.palette.close();
         Ok(())
     }
@@ -176,7 +176,7 @@ impl RootView {
             let mut parts = query.split_whitespace();
             let id = parts.next().unwrap_or("");
             let when = parts.next();
-            hisyocode_core::project_actions::set_when(&cwd, id, when).map(|_| ())
+            hisyocode_core::project::project_actions::set_when(&cwd, id, when).map(|_| ())
         })?;
         self.palette.close();
         Ok(())

@@ -290,7 +290,7 @@ impl RootView {
         let open_path = path.clone();
         let open = state.open(file, count);
         let untracked = file.untracked;
-        let name = hisyocode_core::project_files::relative_label(&path);
+        let name = hisyocode_core::project::project_files::relative_label(&path);
         let patch = state.patch(file);
         let filtered = self.fill.prefs.diff_ignore_whitespace
             .then(|| patch.and_then(Result::ok).map(project_git::ignore_whitespace)).flatten();
@@ -377,7 +377,7 @@ impl RootView {
         let comment_project = if commit.is_none() && self.project_git.can_comment() { self.terminal_project().ok() } else { None };
         let comment_path = comment_project.as_ref().map(|project| self.diff_comment_path(project, &file.path));
         let comments = comment_path.as_ref().map_or_else(Vec::new, |path| {
-            let label = hisyocode_core::project_files::relative_label(path);
+            let label = hisyocode_core::project::project_files::relative_label(path);
             self.cached_diff_comments().iter().filter(|item| item.file == label).collect()
         });
         let can_comment = comment_project.is_some();
@@ -584,7 +584,7 @@ impl RootView {
         let project = self.terminal_project()?;
         let repo = &self.project_git.branches.as_ref().ok_or("Git リポジトリがありません")?.root;
         let repo = ProjectDirectory::new(repo, project.location.clone())?;
-        let root = hisyocode_core::project_files::filesystem_root(&repo)?;
+        let root = hisyocode_core::project::project_files::filesystem_root(&repo)?;
         self.load_file_view(&root.join(path))
     }
 
@@ -634,7 +634,7 @@ impl RootView {
         let (start_line, end) = (first.min(line), first.max(line));
         let end_line = (start_line != end).then_some(end);
         let excerpt = excerpt(self, start_line, end);
-        let file = hisyocode_core::project_files::relative_label(&path);
+        let file = hisyocode_core::project::project_files::relative_label(&path);
         let position = end_line.map_or_else(|| format!("{file}:{start_line}"), |end| format!("{file}:{start_line}-{end}"));
         self.edit_settings_key("diff.comment");
         self.palette.argument_hint = Some(format!("{position} へコメント"));

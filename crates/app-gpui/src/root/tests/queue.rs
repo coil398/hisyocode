@@ -19,7 +19,7 @@ fn sending_while_reconnecting_holds_the_message_in_the_queue() {
 #[test]
 fn remote_composer_queues_when_requested_and_keeps_immediate_send() {
     let mut root = RootView::with_sessions(Vec::new());
-    root.set_remotes(vec![hisyocode_core::links::Remote {
+    root.set_remotes(vec![hisyocode_core::text::links::Remote {
         id: "mac".into(), name: "Mac".into(), origin: "http://127.0.0.1:1".into(),
         token: String::new(), routes: Vec::new(),
     }]);

@@ -10,7 +10,7 @@ use gpui::{ClickEvent, Context, SharedString, Styled, Window, div, px, rgb};
 use hisyocode_core::event_replay;
 use hisyocode_core::queue::AutoResume;
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::tool_view::{self, CommandStatus};
+use hisyocode_core::session::tool_view::{self, CommandStatus};
 use hisyocode_core::session::{
     AgentKind, ApprovalKind, ErrorClass, PlanStep, Session,
     Turn, TurnItem, TurnStatus,
@@ -18,7 +18,7 @@ use hisyocode_core::session::{
 use crate::root::live_duration::{self, LiveDurations};
 use crate::transcript::cache::PreparedRows;
 use crate::transcript::image::ImageSizes;
-use hisyocode_core::conversation_image::ConversationImage;
+use hisyocode_core::session::conversation_image::ConversationImage;
 
 mod render;
 mod rows;
@@ -78,7 +78,7 @@ pub(crate) fn load_owned(home: &Path, supervisor: Option<&hisyocode_core::agent:
             if reconnectable {
                 list.reconnectable.insert(ThreadKey::of(&session));
             }
-            if let Some(input) = hisyocode_core::titles::Input::from_session(&session) {
+            if let Some(input) = hisyocode_core::session::titles::Input::from_session(&session) {
                 list.title_inputs.insert(ThreadKey::of(&session), input);
             }
             list.push(session);
@@ -107,7 +107,7 @@ pub(crate) fn load_owned_thread(home: &Path, id: &str, supervisor: Option<&hisyo
 
 pub(super) fn finish_owned_thread(home: &Path, id: &str, mut session: Session) -> (Session, bool) {
     if session.title.is_none() {
-        session.title = hisyocode_core::titles::suggest(&session);
+        session.title = hisyocode_core::session::titles::suggest(&session);
     }
     if session.agent == AgentKind::OpenCode && session.id.0 != id
         && session.turns.iter().any(|turn| turn.usage.is_none())
@@ -128,12 +128,12 @@ pub struct SessionList {
     indices: HashMap<ThreadKey, usize>,
     pub(crate) reconnectable: BTreeSet<ThreadKey>,
     opened_external: BTreeSet<ThreadKey>,
-    pub(super) title_inputs: BTreeMap<ThreadKey, hisyocode_core::titles::Input>,
+    pub(super) title_inputs: BTreeMap<ThreadKey, hisyocode_core::session::titles::Input>,
     detail: Option<(usize, Arc<Session>)>,
     pub(crate) detail_revision: u64,
     pub(super) sidebar_revision: u64,
     pub(crate) turn_notices: Vec<crate::fill::TurnEvent>,
-    pub(crate) unread_activity: Vec<(ThreadKey, Option<hisyocode_core::notify::Activity>, String)>,
+    pub(crate) unread_activity: Vec<(ThreadKey, Option<hisyocode_core::desktop::notify::Activity>, String)>,
 }
 
 impl SessionList {
@@ -142,7 +142,7 @@ impl SessionList {
         let mut title_inputs = BTreeMap::new();
         for (index, session) in sessions.iter().enumerate() {
             let key = ThreadKey::of(session);
-            if let Some(input) = hisyocode_core::titles::Input::from_session(session) {
+            if let Some(input) = hisyocode_core::session::titles::Input::from_session(session) {
                 title_inputs.insert(key.clone(), input);
             }
             indices.entry(key).or_insert(index);
@@ -214,7 +214,7 @@ impl SessionList {
     pub(super) fn open_external(&mut self, session: Session) -> ThreadKey {
         let key = ThreadKey::of(&session);
         if self.index_of(&key).is_none() || self.opened_external.contains(&key) {
-            if let Some(input) = hisyocode_core::titles::Input::from_session(&session) {
+            if let Some(input) = hisyocode_core::session::titles::Input::from_session(&session) {
                 self.title_inputs.insert(key.clone(), input);
             }
             self.upsert_provisional(&key, session);

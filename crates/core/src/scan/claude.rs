@@ -49,7 +49,7 @@ impl ClaudeBuild {
     }
 
     pub(super) fn note_hook_context(&mut self, record: &Value, at: u64) {
-        for context in crate::session_prompts::claude_hook_contexts(record) {
+        for context in crate::session::session_prompts::claude_hook_contexts(record) {
             let target = self.trace.markers.last_mut()
                 .filter(|marker| context.event != "SessionStart" || matches!(marker.end, ClaudeEnd::Open));
             let items = target.map_or(&mut self.pending_hook_context, |marker| &mut marker.items);
@@ -104,11 +104,11 @@ impl ClaudeBuild {
             for block in blocks {
                 let open_images = self.note_bash_result(block, exit);
                 if block["type"] == "tool_result" {
-                    let previews = crate::conversation_preview::from_tool(&block["content"]);
+                    let previews = crate::session::conversation_preview::from_tool(&block["content"]);
                     if !previews.is_empty() {
                         self.push_item(block, at, TurnItem::OutputPreviews { previews });
                     }
-                    let mut images = crate::conversation_image::content_images(&block["content"]);
+                    let mut images = crate::session::conversation_image::content_images(&block["content"]);
                     images.extend(open_images);
                     if !images.is_empty() {
                         self.push_item(block, at, TurnItem::OutputImages { images, tool: true });
@@ -267,7 +267,7 @@ impl ClaudeBuild {
         &mut self,
         block: &Value,
         record_exit: Option<i32>,
-    ) -> Vec<crate::conversation_image::ConversationImage> {
+    ) -> Vec<crate::session::conversation_image::ConversationImage> {
         if block.get("type").and_then(|x| x.as_str()) != Some("tool_result") {
             return Vec::new();
         }

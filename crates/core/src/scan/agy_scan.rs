@@ -77,7 +77,7 @@ fn read_summaries(root: &Path, db: &Path, now: u128, id: Option<&str>) -> rusqli
             id: format!("agy:{id}"),
             session_id: id,
             runtime: "agy".into(),
-            title_from_provider: super::super::provider_titles::usable(&title).is_some(),
+            title_from_provider: crate::providers::provider_titles::usable(&title).is_some(),
             name: title,
             slug: super::basename(&cwd).unwrap_or_default(),
             status: status.into(),

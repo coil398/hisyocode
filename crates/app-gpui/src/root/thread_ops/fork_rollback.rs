@@ -73,7 +73,7 @@ impl RootView {
         let read = self.read_owned_history(selected);
         self.manual_command("events.edit", move || {
             let session = read();
-            let got = hisyocode_core::edit::from_turn(&session, turn, caps, &provider)?;
+            let got = hisyocode_core::text::edit::from_turn(&session, turn, caps, &provider)?;
             Ok((session, got, provider))
         }, |root, (session, got, provider)| {
             root.composer.set_draft(got.text);
@@ -96,7 +96,7 @@ impl RootView {
         let project = hisyocode_core::terminal::ProjectDirectory::new(cwd, location)?;
         let branches = self.project_git.branches.as_ref().filter(|branches| branches.root == project.cwd)
             .map(|branches| (branches.has_head, branches.current.clone(), branches.local.clone()))
-            .or_else(|| hisyocode_core::project_git::branches(&project).ok().flatten()
+            .or_else(|| hisyocode_core::git::project_git::branches(&project).ok().flatten()
                 .map(|branches| (branches.has_head, branches.current, branches.local)));
         let (git_available, current_branch, branch_names) = branches
             .unwrap_or_else(|| (false, None, Vec::new()));
@@ -135,12 +135,12 @@ impl RootView {
             let mut session = history_home.as_deref()
                 .and_then(|home| session_list::load_thread(home, &session.id.0, supervisor.as_ref()))
                 .map(Arc::new).unwrap_or(session);
-            hisyocode_core::checkpoint::load_turn_baselines(Arc::make_mut(&mut session));
+            hisyocode_core::git::checkpoint::load_turn_baselines(Arc::make_mut(&mut session));
             let repos = repo_targets(session.cwd.as_deref().map(|cwd|
                 folders.load(cwd, &session.location.clone().unwrap_or_default())).unwrap_or_default());
             let mut entries = rollback_entries(&session);
             if repos.len() > 1 {
-                let recorded = hisyocode_core::checkpoint::checkpoint_turns_for_repos(&session, &repos);
+                let recorded = hisyocode_core::git::checkpoint::checkpoint_turns_for_repos(&session, &repos);
                 for entry in &mut entries {
                     entry.has_checkpoint |= recorded.contains(&entry.turn);
                 }
@@ -155,7 +155,7 @@ impl RootView {
                 root.close_rollback_dialog();
                 return Err("戻せる発言がありません".into());
             };
-            let conversation_reason = hisyocode_core::rollback::conversation(caps, &provider).err();
+            let conversation_reason = hisyocode_core::git::rollback::conversation(caps, &provider).err();
             let scroll = gpui::ScrollHandle::new();
             scroll.scroll_to_item(selected);
             root.rollback_dialog = Some(RollbackDialog {
@@ -209,7 +209,7 @@ impl RootView {
         let session = dialog.session.clone();
         let repos = dialog.repos.clone();
         self.serial_command("rollback.preview", move || {
-            Ok(RollbackFilePreview::Repos(hisyocode_core::checkpoint::preview_restore_repos(&session, &repos, turn)))
+            Ok(RollbackFilePreview::Repos(hisyocode_core::git::checkpoint::preview_restore_repos(&session, &repos, turn)))
         }, move |root, result| {
             root.apply_rollback_preview(&key, generation, turn, result?);
             Ok(())
@@ -312,7 +312,7 @@ impl RootView {
             .find(|row| row.id.0 == provider)
             .map(|row| row.capabilities)
             .unwrap_or_else(Capabilities::none);
-        hisyocode_core::rollback::conversation(caps, &provider)?;
+        hisyocode_core::git::rollback::conversation(caps, &provider)?;
         self.rollback_local_session(self.list.sessions[index].clone(), provider, None, Some(RollbackScope::ConversationOnly), "最後のターンを巻き戻しました", None, None)
     }
 
@@ -320,7 +320,7 @@ impl RootView {
         &mut self, session: Session, provider: String, turn: Option<u32>, scope: Option<RollbackScope>,
         message: &'static str, draft: Option<String>, previews: Option<Vec<RepoRestorePreview>>,
     ) -> Result<(), String> {
-        use hisyocode_core::checkpoint;
+        use hisyocode_core::git::checkpoint;
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let session_id = Self::event_thread_id(&session);
         let permission = self.session_permission(&session);
@@ -351,7 +351,7 @@ impl RootView {
                 let events = hisyocode_core::events::load(&home, &session_id)?;
                 let ids = hisyocode_core::event_replay::visible_turn_ids(&events, provider == "claude");
                 let before = match turn {
-                    Some(index) => hisyocode_core::edit::provider_turn(&session, index, &events),
+                    Some(index) => hisyocode_core::text::edit::provider_turn(&session, index, &events),
                     None => ids.last().cloned(),
                 }.ok_or("巻き戻すターンがありません")?;
                 let pos = ids.iter().rposition(|id| id == &before).ok_or("巻き戻すターンがありません")?;
@@ -444,7 +444,7 @@ impl RootView {
                     return conversation_error(error);
                 }
                 let from = turn.filter(|_| removed == pos).or_else(|| session.turns.iter().rev().find(|entry|
-                    hisyocode_core::edit::provider_turn(&session, entry.index, &events).as_ref() == Some(&ids[removed]))
+                    hisyocode_core::text::edit::provider_turn(&session, entry.index, &events).as_ref() == Some(&ids[removed]))
                     .map(|entry| entry.index)).unwrap_or(removed as u32);
                 if let Err(error) = checkpoint::discard_turn_checkpoints_in(&home, &session, &repos, from) {
                     hisyocode_core::dlog::err("checkpoint.rollback.discard", &format!("thread={} turn={from} {error}", session.id.0));

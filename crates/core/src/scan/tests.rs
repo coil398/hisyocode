@@ -224,7 +224,7 @@ fn codex_detail_restores_large_exec_images_in_view_order_without_source_files() 
 {{"timestamp":"2026-11-26T00:00:07Z","type":"event_msg","payload":{{"type":"task_complete","turn_id":"turn"}}}}
 "#);
     let session = crate::session::from_agent(&agent_from("exec-images", &lines));
-    let context = crate::conversation_image::ImageContext::from(&session);
+    let context = crate::session::conversation_image::ImageContext::from(&session);
     let images: Vec<_> = session.turns.iter().flat_map(|turn| &turn.items).flat_map(|item| match item {
         TurnItem::OutputImages { images, tool: true } => images.as_slice(),
         _ => &[],
@@ -1333,16 +1333,16 @@ fn urlencoding_decode_never_panics_on_multibyte() {
 
 #[test]
 fn provider_switch_scan_strips_handoff_after_other_wrappers() {
-    let wrapped = crate::provider_switch::wrap_handoff_prompt("渡した履歴", "ユーザーの続き");
-    let planned = crate::plan_doc::wrap_planning_prompt(&wrapped);
+    let wrapped = crate::providers::provider_switch::wrap_handoff_prompt("渡した履歴", "ユーザーの続き");
+    let planned = crate::session::plan_doc::wrap_planning_prompt(&wrapped);
     assert_eq!(strip_wrapper(&planned), "ユーザーの続き");
 }
 
 #[test]
 fn strip_wrapper_removes_plan_instructions_from_user_text() {
     let user = "時計に秒を出して\nこの形式でお願いします";
-    assert_eq!(strip_wrapper(&crate::plan_doc::wrap_planning_prompt(user)), user);
-    assert!(strip_wrapper(&crate::plan_doc::wrap_planning_prompt("")).is_empty());
+    assert_eq!(strip_wrapper(&crate::session::plan_doc::wrap_planning_prompt(user)), user);
+    assert!(strip_wrapper(&crate::session::plan_doc::wrap_planning_prompt("")).is_empty());
 }
 
 #[test]

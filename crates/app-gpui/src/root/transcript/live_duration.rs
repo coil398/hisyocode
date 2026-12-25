@@ -4,7 +4,7 @@ use gpui::{
     canvas, div, prelude::*, App, BackgroundExecutor, Bounds, ContentMask, Div, EntityId, Pixels, ShapedLine,
     Task, TextStyle, Window,
 };
-use hisyocode_core::{session::Timestamp, tool_view::elapsed_text};
+use hisyocode_core::{session::Timestamp, session::tool_view::elapsed_text};
 use super::turn_spinner::{paint_shimmer_bands, shape_shimmer_bands};
 
 #[derive(Clone, Copy)]

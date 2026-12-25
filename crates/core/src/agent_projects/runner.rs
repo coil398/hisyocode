@@ -14,7 +14,7 @@ use crate::agent::{
 };
 use crate::session::{ErrorClass, PermissionMode};
 use crate::threads::{self, MetaStore, ThreadKey};
-use crate::work_split::UuidString;
+use crate::project::work_split::UuidString;
 
 enum Signal {
     Wake,
@@ -51,7 +51,7 @@ impl Runner {
                         break;
                     }
                     if lease.is_none() {
-                        match crate::schedule::try_store_lease(&lease_path) {
+                        match crate::automation::schedule::try_store_lease(&lease_path) {
                             Ok(Some(file)) => lease = Some(file),
                             Ok(None) => continue,
                             Err(error) => {

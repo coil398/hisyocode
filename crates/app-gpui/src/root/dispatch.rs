@@ -88,7 +88,7 @@ impl RootView {
                     && !self.selected_key().is_some_and(|key| self.thread_send_pending(&key) || self.fresh_launch_waiting(&key))
                     && !self.fresh_starting
                 {
-                    self.fill.announce(hisyocode_core::announce::sent());
+                    self.fill.announce(hisyocode_core::desktop::announce::sent());
                 }
             }
             Err(error) => {
@@ -397,7 +397,7 @@ impl RootView {
             "git.branchPicker" => {
                 let Some(project) = self.project_git.project.as_ref() else { return Err("Git リポジトリがありません".into()); };
                 let has_repo = match project {
-                    project_terminal::ProjectTarget::Local(project) => hisyocode_core::project_git::branches(project).ok().flatten().is_some(),
+                    project_terminal::ProjectTarget::Local(project) => hisyocode_core::git::project_git::branches(project).ok().flatten().is_some(),
                     project_terminal::ProjectTarget::Remote { .. } => self.project_git.branches.is_some(),
                 };
                 if !has_repo { return Err("Git リポジトリがありません".into()); }
@@ -548,10 +548,10 @@ impl RootView {
             "features.toggleAutoArchive" => self.toggle_feature("archive"),
             "features.setArchiveAfter" => self.set_archive_after(),
             "features.decreaseArchiveAfter" => self.save_archive_after(
-                hisyocode_core::extra::step_archive_hours(self.refresh.frame.features.auto_archive_hours, false),
+                hisyocode_core::secretary::extra::step_archive_hours(self.refresh.frame.features.auto_archive_hours, false),
             ),
             "features.increaseArchiveAfter" => self.save_archive_after(
-                hisyocode_core::extra::step_archive_hours(self.refresh.frame.features.auto_archive_hours, true),
+                hisyocode_core::secretary::extra::step_archive_hours(self.refresh.frame.features.auto_archive_hours, true),
             ),
             "thread.rollback" => self.rollback_thread(),
             "thread.rollbackChoose" => self.open_rollback_dialog(),
@@ -591,9 +591,9 @@ impl RootView {
                 self.clear_sidebar_filter();
                 Ok(())
             }
-            "list.sortRecent" => self.set_thread_sort(hisyocode_core::sidebar_layout::ThreadSort::Recent),
-            "list.sortCreated" => self.set_thread_sort(hisyocode_core::sidebar_layout::ThreadSort::Created),
-            "list.sortManual" => self.set_thread_sort(hisyocode_core::sidebar_layout::ThreadSort::Manual),
+            "list.sortRecent" => self.set_thread_sort(hisyocode_core::settings::sidebar_layout::ThreadSort::Recent),
+            "list.sortCreated" => self.set_thread_sort(hisyocode_core::settings::sidebar_layout::ThreadSort::Created),
+            "list.sortManual" => self.set_thread_sort(hisyocode_core::settings::sidebar_layout::ThreadSort::Manual),
             "titles.setInstructions" => self.set_title_instructions(),
             "git.setBranchPrefix" => self.set_branch_prefix(),
             "git.setBranchInstructions" => self.set_branch_instructions(),

@@ -22,7 +22,7 @@ impl RootView {
             return false;
         }
         let next = (width as f32 + f32::from(event.position.x - start)).round() as u32;
-        self.fill.sidebar.width = hisyocode_core::sidebar_layout::clamp_width(next);
+        self.fill.sidebar.width = hisyocode_core::settings::sidebar_layout::clamp_width(next);
         true
     }
 
@@ -373,7 +373,7 @@ impl RootView {
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
                     if event.click_count == 2 {
                         root.sidebar_drag = None;
-                        root.fill.sidebar.width = hisyocode_core::sidebar_layout::DEFAULT_WIDTH;
+                        root.fill.sidebar.width = hisyocode_core::settings::sidebar_layout::DEFAULT_WIDTH;
                         root.last_error = root.save_sidebar_width().err();
                     } else {
                         root.sidebar_drag = Some((event.position.x, width.round() as u32));
@@ -449,7 +449,7 @@ impl RootView {
         }
         let Some(session) = session else { return String::new() };
         if status == RowStatus::Running {
-            if let Some(text) = session.turns.last().and_then(hisyocode_core::tool_view::turn_activity_status) {
+            if let Some(text) = session.turns.last().and_then(hisyocode_core::session::tool_view::turn_activity_status) {
                 return text.to_owned();
             }
             if let Some(activity) = session_list::session_activity(session) {
@@ -537,7 +537,7 @@ impl RootView {
             RowStatus::Running => {
                 let shimmer = opacity == 1. && self.can_paint_over_main_view() && !crate::theme::reduce_motion(cx);
                 let sleeping = active.and_then(session_list::sleeping_since).map(|since| crate::theme::single_line(
-                    hisyocode_core::tool_view::sleeping_text(since, self.sidebar.now_ms),
+                    hisyocode_core::session::tool_view::sleeping_text(since, self.sidebar.now_ms),
                 ).text_color(rgb(theme.fg[2])));
                 let elapsed = active.and_then(session_list::active_turn_start).map(|at| {
                     live_duration::label_with_highlight(

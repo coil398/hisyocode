@@ -3,7 +3,7 @@ use crate::root::{right_panel::PanelTab, tests::session};
 use std::cell::Cell;
 use hisyocode_core::{
     session::{AgentKind, TurnStatus},
-    session_hooks::Filesystems,
+    session::session_hooks::Filesystems,
 };
 
 fn hook(provider: Provider, event: &str, action: &str) -> Hook {

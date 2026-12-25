@@ -102,7 +102,7 @@ impl Backend for BlockedScan {
 #[test]
 fn phone_posts_respond_while_session_scan_is_blocked() {
     let home = tempfile::tempdir().unwrap();
-    let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let paired = crate::phone::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
     let (entered, scanning) = std::sync::mpsc::channel();
     let (release, blocked) = std::sync::mpsc::channel();
     let (server, _) = started_with(BlockedScan {
@@ -154,7 +154,7 @@ fn phone_posts_respond_while_session_scan_is_blocked() {
     pair_statuses.sort_unstable();
     assert_eq!(pair_statuses, [200, 401], "concurrent POST /pair (0 = timeout)");
     assert!(invite.paired());
-    assert_eq!(crate::phone_auth::list(home.path()).unwrap().len(), 2);
+    assert_eq!(crate::phone::phone_auth::list(home.path()).unwrap().len(), 2);
     for response in [first_list, parallel_list] {
         let reply: RpcResponse = serde_json::from_str(&response.unwrap().text().unwrap()).unwrap();
         assert_eq!(reply.error.as_deref(), Some(PHONE_LIST_LOADING));
@@ -179,7 +179,7 @@ fn phone_posts_respond_while_session_scan_is_blocked() {
 
 #[test]
 fn phone_settings_requires_pairing_and_only_exposes_shared_settings() {
-    use hisyocode_core::{defaults, extra, project_meta, settings_layers, sidebar_plugins, ui_prefs};
+    use hisyocode_core::{providers::defaults, secretary::extra, project::project_meta, settings::settings_layers, settings::sidebar_plugins, ui_prefs};
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
@@ -187,15 +187,15 @@ fn phone_settings_requires_pairing_and_only_exposes_shared_settings() {
     std::fs::create_dir(&project).unwrap();
     project_meta::set_name(home.path(), &project, "共有フォルダ").unwrap();
     let project_id = hisyocode_core::terminal::ProjectDirectory::new(&project, Default::default()).unwrap().key();
-    let mut config = hisyocode_core::plugins::Config::default();
+    let mut config = hisyocode_core::settings::plugins::Config::default();
     config.cursor_api_key = Some("private-marker".into());
-    hisyocode_core::plugins::save_config(home.path(), &config).unwrap();
+    hisyocode_core::settings::plugins::save_config(home.path(), &config).unwrap();
     let mut backend = MemoryBackend::new();
     backend.phone_home = Some(home.path().to_owned());
     let (server, _) = started_with(backend);
     let origin = format!("http://{}", server.local_addr());
     let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
-    let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let paired = crate::phone::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
     let cookie = format!("hisyocode_web={}", paired.token);
     let request = |method, body, token: Option<&str>, site| {
         let request = client.post(format!("{origin}/phone"))
@@ -283,7 +283,7 @@ fn phone_settings_requires_pairing_and_only_exposes_shared_settings() {
     set("project.identity.name", json!("変更した名前"));
     assert_eq!(project_meta::get(&project_meta::load(home.path()), &project).unwrap().name.as_deref(), Some("変更した名前"));
     set("project-providers.codex", json!(false));
-    assert!(!hisyocode_core::project_providers::ProjectProviders::load(home.path()).is_enabled("shared-project", "codex"));
+    assert!(!hisyocode_core::project::project_providers::ProjectProviders::load(home.path()).is_enabled("shared-project", "codex"));
     std::fs::create_dir_all(home.path().join(".hisyocode/codex-profiles/work")).unwrap();
     set("provider-defaults.codex.account", json!("work"));
     assert_eq!(defaults::load(home.path()).providers["codex"].account.as_deref(), Some("work"));
@@ -291,7 +291,7 @@ fn phone_settings_requires_pairing_and_only_exposes_shared_settings() {
     set("settings.resetProject", json!(null));
     assert!(!settings_layers::project_path(&project).exists());
     assert_eq!(field(&read(), "features.toggleAutoTitle").unwrap()["value"], true);
-    assert_eq!(hisyocode_core::plugins::load_config(home.path()).cursor_api_key.as_deref(), Some("private-marker"));
+    assert_eq!(hisyocode_core::settings::plugins::load_config(home.path()).cursor_api_key.as_deref(), Some("private-marker"));
 
     let goodbye = request("phone.revoke", json!({}), Some(&cookie), "same-origin");
     assert!(goodbye.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
@@ -304,7 +304,7 @@ fn phone_settings_webkit() {
     let home = tempfile::tempdir().unwrap();
     let project = home.path().join("shared-project");
     std::fs::create_dir(&project).unwrap();
-    hisyocode_core::project_meta::set_name(home.path(), &project, "共有フォルダ").unwrap();
+    hisyocode_core::project::project_meta::set_name(home.path(), &project, "共有フォルダ").unwrap();
     let mut backend = MemoryBackend::new();
     backend.phone_home = Some(home.path().to_owned());
     backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
@@ -319,8 +319,8 @@ fn phone_settings_webkit() {
         .status()
         .unwrap();
     assert!(status.success(), "WebKit settings failed");
-    assert_eq!(hisyocode_core::defaults::load(home.path()).permission_mode(), hisyocode_core::session::PermissionMode::AutoEdits);
-    assert!(crate::phone_auth::list(home.path()).unwrap().is_empty());
+    assert_eq!(hisyocode_core::providers::defaults::load(home.path()).permission_mode(), hisyocode_core::session::PermissionMode::AutoEdits);
+    assert!(crate::phone::phone_auth::list(home.path()).unwrap().is_empty());
 }
 
 #[test]
@@ -414,7 +414,7 @@ fn phone_queue_retry_webkit() {
 
 fn image_session(home: &Path) -> Session {
     use hisyocode_core::{agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, ThreadId, TurnOutcome},
-        conversation_image::ConversationImage};
+        session::conversation_image::ConversationImage};
     use image::{Rgb, RgbImage};
 
     for (index, name, accent) in [
@@ -459,7 +459,7 @@ fn image_session(home: &Path) -> Session {
 
 #[test]
 fn phone_images_require_a_web_device_and_an_image_from_the_thread() {
-    use hisyocode_core::{conversation_image::ConversationImage, session::TurnItem, threads::ThreadKey};
+    use hisyocode_core::{session::conversation_image::ConversationImage, session::TurnItem, threads::ThreadKey};
     let home = tempfile::tempdir().unwrap();
     let mut row = image_session(home.path());
     row.turns[0].items.push(TurnItem::OutputImages {
@@ -471,7 +471,7 @@ fn phone_images_require_a_web_device_and_an_image_from_the_thread() {
     backend.insert_session(row);
     let (server, _) = started_with(backend);
     let origin = format!("http://{}", server.local_addr());
-    let web = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let web = crate::phone::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
     let cookie = format!("hisyocode_web={}", web.token);
     let client = reqwest::blocking::Client::new();
     let reply = client.post(format!("{origin}/phone"))
@@ -501,7 +501,7 @@ fn phone_images_require_a_web_device_and_an_image_from_the_thread() {
     assert_eq!(get(&format!("/phone/image/{svg}"), true).status(), 404);
     assert_eq!(get("/phone/image/other/blue.png", true).status(), 404);
     assert_eq!(get(&format!("/phone/image/{}", "1".repeat(64)), true).status(), 404);
-    crate::phone_auth::revoke(home.path(), &web.device_id).unwrap();
+    crate::phone::phone_auth::revoke(home.path(), &web.device_id).unwrap();
     assert_eq!(get(&original, true).status(), 401);
 }
 
@@ -536,7 +536,7 @@ fn workspace_fixture(home: &Path) -> PathBuf {
         assert!(hisyocode_core::sys::cmd("git").args(args).current_dir(&project).status().unwrap().success());
     }
     std::fs::write(project.join("notes.txt"), "メモ\n").unwrap();
-    hisyocode_core::project_meta::set_name(home, &project, "作業場所").unwrap();
+    hisyocode_core::project::project_meta::set_name(home, &project, "作業場所").unwrap();
     project
 }
 
@@ -549,7 +549,7 @@ fn phone_workspace_files_terminal_and_commit() {
     let (server, _) = started_with(backend);
     let origin = format!("http://{}", server.local_addr());
     let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
-    let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let paired = crate::phone::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
     let rpc = |method, body: serde_json::Value| {
         let response = client.post(format!("{origin}/phone"))
             .header("origin", &origin)
@@ -607,7 +607,7 @@ fn phone_workspace_review_scopes_hunks_and_repository_selection() {
     let extra_home = tempfile::tempdir().unwrap();
     let extra = workspace_fixture(extra_home.path());
     std::fs::write(extra.join("extra.txt"), "追加\n").unwrap();
-    hisyocode_core::project_repos::add_root(&project, extra.to_str().unwrap()).unwrap();
+    hisyocode_core::project::project_repos::add_root(&project, extra.to_str().unwrap()).unwrap();
     let tracked = project.join("README.md");
     std::fs::write(&tracked, "# staged\n").unwrap();
     assert!(hisyocode_core::sys::cmd("git").args(["add", "--", "README.md"])
@@ -619,7 +619,7 @@ fn phone_workspace_review_scopes_hunks_and_repository_selection() {
     let (server, _) = started_with(backend);
     let origin = format!("http://{}", server.local_addr());
     let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
-    let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let paired = crate::phone::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
     let rpc = |method, fields: serde_json::Value| {
         let mut body = fields;
         body["cwd"] = serde_json::json!(project);
@@ -668,9 +668,9 @@ fn phone_workspace_webkit() {
     let extra_home = tempfile::tempdir().unwrap();
     let extra = workspace_fixture(extra_home.path());
     std::fs::rename(extra.join("notes.txt"), extra.join("extra.txt")).unwrap();
-    hisyocode_core::project_repos::add_root(&project, extra.to_str().unwrap()).unwrap();
+    hisyocode_core::project::project_repos::add_root(&project, extra.to_str().unwrap()).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-    let mut limits = hisyocode_core::usage_history::LimitCache::default();
+    let mut limits = hisyocode_core::usage::usage_history::LimitCache::default();
     limits.merge(None, &Default::default(), "codex", None, &hisyocode_core::agent::UsageState::Known {
         snapshot: hisyocode_core::agent::RateLimitSnapshot { plan: None, windows: vec![
             hisyocode_core::agent::RateWindow {
@@ -827,7 +827,7 @@ fn phone_webkit_smoke() {
 #[test]
 #[ignore = "requires Node.js and Playwright WebKit"]
 fn phone_webkit_long_thread() {
-    use crate::phone_sidebar::{PhoneSidebar, SidebarSection, SidebarSnapshot, SidebarThread};
+    use crate::phone::phone_sidebar::{PhoneSidebar, SidebarSection, SidebarSnapshot, SidebarThread};
     use hisyocode_core::session::{ItemTime, Turn, TurnItem, TurnStatus};
     use hisyocode_core::threads::ThreadKey;
 
@@ -875,7 +875,7 @@ fn phone_webkit_long_thread() {
                 unread: false, unread_children: 0, pin: None, active: true, depth: 0, children_open: None,
                 origin_group: None, origin_kind: "working",
                 started_at: session.turns[0].started_at, elapsed: None,
-                sleeping_since: hisyocode_core::tool_view::sleeping_since(&session.turns[0]), sleeping: None,
+                sleeping_since: hisyocode_core::session::tool_view::sleeping_since(&session.turns[0]), sleeping: None,
                 completed_at: None, completed_ago: None,
             }).collect(),
         }],
@@ -921,7 +921,7 @@ fn phone_qr_expires_and_can_only_enroll_one_device() {
     assert_eq!(enroll(&invite.code), 200);
     assert!(invite.paired());
     assert_eq!(enroll(&invite.code), 401);
-    let devices = crate::phone_auth::list(home.path()).unwrap();
+    let devices = crate::phone::phone_auth::list(home.path()).unwrap();
     assert_eq!(devices.len(), 1);
     assert!(devices[0].kind == Some(DeviceKind::App));
     assert!(devices[0].last_seen.is_some());
@@ -947,7 +947,7 @@ fn phone_pairing_survives_server_restart_and_revoke_applies_to_open_socket() {
     let paired: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let token = paired["token"].as_str().unwrap();
     let id = paired["deviceId"].as_str().unwrap();
-    assert_eq!(crate::phone_auth::list(home.path()).unwrap()[0].name, "秘書");
+    assert_eq!(crate::phone::phone_auth::list(home.path()).unwrap()[0].name, "秘書");
     let devices = std::fs::read_to_string(home.path().join(".hisyocode/phone-devices.json")).unwrap();
     assert!(!devices.contains(token));
     assert_eq!(http_exchange(port, &raw).0, 401);
@@ -974,7 +974,7 @@ fn phone_pairing_survives_server_restart_and_revoke_applies_to_open_socket() {
     assert_eq!(read_response(&mut socket).body.unwrap()[0]["threads"][0]["key"], "codex/s1");
     send_text(&mut socket, &frame("write", "agent.start", serde_json::json!({})));
     assert_eq!(read_response(&mut socket).error.as_deref(), Some("unknown method"));
-    crate::phone_auth::revoke(home.path(), id).unwrap();
+    crate::phone::phone_auth::revoke(home.path(), id).unwrap();
     send_text(&mut socket, &status_reply);
     assert_eq!(read_response(&mut socket).error.as_deref(), Some("unauthorized"));
     assert_eq!(http_list(port, token).0, 401);
@@ -1036,7 +1036,7 @@ fn phone_reads_omit_a_body_the_page_already_has() {
     backend.phone_home = Some(home.path().to_path_buf());
     backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
     let (server, _) = started_with(backend);
-    let web = crate::phone_auth::issue(home.path(), "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let web = crate::phone::phone_auth::issue(home.path(), "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
     let detail = |known: Option<&str>| {
         let mut body = serde_json::json!({ "key": "codex/web" });
         if let Some(known) = known {
@@ -1072,7 +1072,7 @@ fn phone_http_compresses_text_for_clients_that_accept_gzip() {
         backend.insert_session(fixture_session(&format!("web-{index}"), "Web thread", AgentKind::Codex));
     }
     let (server, _) = started_with(backend);
-    let token = crate::phone_auth::issue(home.path(), "スマホ".into(), "PC".into(), DeviceKind::App).unwrap().token;
+    let token = crate::phone::phone_auth::issue(home.path(), "スマホ".into(), "PC".into(), DeviceKind::App).unwrap().token;
     let origin = format!("http://{}", server.local_addr());
     let client = reqwest::blocking::Client::new();
     let unpack = |reply: reqwest::blocking::Response| {
@@ -1100,7 +1100,7 @@ fn phone_http_compresses_text_for_clients_that_accept_gzip() {
 #[test]
 fn http_page_moves_its_pairing_to_the_https_origin_once() {
     let home = tempfile::tempdir().unwrap();
-    let sidebar = crate::phone_sidebar::PhoneSidebar::default();
+    let sidebar = crate::phone::phone_sidebar::PhoneSidebar::default();
     let mut backend = MemoryBackend::new();
     backend.phone_home = Some(home.path().to_path_buf());
     backend.phone_sidebar = Some(sidebar.clone());
@@ -1108,7 +1108,7 @@ fn http_page_moves_its_pairing_to_the_https_origin_once() {
     let base = format!("http://{}", server.local_addr());
     let https_origin = "https://pc.example.ts.net";
     let client = reqwest::blocking::Client::new();
-    let device = crate::phone_auth::issue(home.path(), "iPhone".into(), "PC".into(), DeviceKind::Web).unwrap();
+    let device = crate::phone::phone_auth::issue(home.path(), "iPhone".into(), "PC".into(), DeviceKind::Web).unwrap();
     let cookie = format!("hisyocode_web={}", device.token);
     let secure = |origin: &str, site: &str, cookie: &str, body: &'static str| {
         let reply = client.post(format!("{base}/phone/secure")).header("origin", origin)
@@ -1137,7 +1137,7 @@ fn http_page_moves_its_pairing_to_the_https_origin_once() {
     assert!(moved_cookie.ends_with("; Secure"));
     assert_eq!(pair(https_origin).status(), 401);
 
-    let devices = crate::phone_auth::list(home.path()).unwrap();
+    let devices = crate::phone::phone_auth::list(home.path()).unwrap();
     assert_eq!(devices.len(), 1, "the phone keeps its registration");
     assert_eq!(devices[0].id, device.device_id);
     let token = moved_cookie.split(';').next().unwrap().strip_prefix("hisyocode_web=").unwrap();
@@ -1197,7 +1197,7 @@ fn webapp_pairs_with_a_cookie_and_checks_origin_and_revocation() {
     let list = frame("web", "phone.list", serde_json::json!({}));
     socket.send(Message::text(list.clone())).unwrap();
     assert!(socket.read().unwrap().to_text().unwrap().contains("Web thread"));
-    crate::phone_auth::revoke(home.path(), data["deviceId"].as_str().unwrap()).unwrap();
+    crate::phone::phone_auth::revoke(home.path(), data["deviceId"].as_str().unwrap()).unwrap();
     socket.send(Message::text(list)).unwrap();
     assert!(socket.read().unwrap().to_text().unwrap().contains(UNAUTHORIZED));
     assert_eq!(rpc(&base, "same-origin", "phone.list").status(), 401);
@@ -1220,7 +1220,7 @@ fn webapp_cookie_requests_restore_missing_device_metadata() {
         .send().unwrap();
     assert_eq!(pair.status(), 200);
     let cookie = pair.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
-    let devices = crate::phone_auth::list(home.path()).unwrap();
+    let devices = crate::phone::phone_auth::list(home.path()).unwrap();
     assert_eq!(devices[0].name, "iPhone · ウェブアプリ");
     assert!(devices[0].kind == Some(DeviceKind::Web) && devices[0].last_seen.is_some());
 
@@ -1237,7 +1237,7 @@ fn webapp_cookie_requests_restore_missing_device_metadata() {
         .body(frame("web", "phone.status", serde_json::json!({})))
         .send().unwrap();
     assert_eq!(response.status(), 200);
-    let devices = crate::phone_auth::list(home.path()).unwrap();
+    let devices = crate::phone::phone_auth::list(home.path()).unwrap();
     assert!(devices[0].kind == Some(DeviceKind::Web) && devices[0].last_seen.unwrap() > 0);
 }
 
@@ -1249,7 +1249,7 @@ fn webapp_push_registration_persists_and_can_be_removed() {
         backend.phone_home = Some(home.path().to_path_buf());
         started_with(backend).0
     };
-    let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), crate::phone_auth::DeviceKind::Web).unwrap();
+    let paired = crate::phone::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), crate::phone::phone_auth::DeviceKind::Web).unwrap();
     let client = reqwest::blocking::Client::new();
     let rpc = |server: &Server<OsIssuer, MemoryBackend>, method, value: serde_json::Value| {
         let base = format!("http://{}", server.local_addr());
@@ -1267,7 +1267,7 @@ fn webapp_push_registration_persists_and_can_be_removed() {
     let initial = rpc(&server, "phone.webPushStatus", serde_json::json!({}));
     assert_eq!(initial.0, 200);
     assert_eq!(initial.1["body"]["registered"], false);
-    let subscription = crate::web_push::test_subscription();
+    let subscription = crate::phone::web_push::test_subscription();
     let registered = rpc(&server, "phone.webPush", serde_json::json!({ "subscription": subscription }));
     assert_eq!(registered.1["body"]["ok"], true);
     let mut unrelated = subscription.clone();
@@ -1282,7 +1282,7 @@ fn webapp_push_registration_persists_and_can_be_removed() {
     assert_eq!(current.1["body"]["registered"], true);
     let removed = rpc(&server, "phone.webPush", serde_json::json!({ "subscription": null }));
     assert_eq!(removed.1["body"]["ok"], true);
-    assert!(crate::phone_auth::list(home.path()).unwrap()[0].web_push.is_none());
+    assert!(crate::phone::phone_auth::list(home.path()).unwrap()[0].web_push.is_none());
     let current = rpc(&server, "phone.webPushStatus", serde_json::json!({}));
     assert_eq!(current.1["body"]["registered"], false);
 }
@@ -1291,7 +1291,7 @@ fn webapp_push_registration_persists_and_can_be_removed() {
 fn webapp_can_send_and_decide_approvals_over_lan_http() {
     use hisyocode_core::session::{ApprovalKind, ApprovalRequest};
     let home = tempfile::tempdir().unwrap();
-    let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), crate::phone_auth::DeviceKind::Web).unwrap();
+    let paired = crate::phone::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), crate::phone::phone_auth::DeviceKind::Web).unwrap();
     let mut backend = MemoryBackend::new();
     backend.phone_home = Some(home.path().to_owned());
     let mut composer = fixture_session("send", "送信する会話", AgentKind::Codex);

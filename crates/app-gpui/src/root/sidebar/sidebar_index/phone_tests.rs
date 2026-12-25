@@ -1,7 +1,7 @@
 use super::*;
 use hisyocode_core::agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, TurnOutcome};
 use hisyocode_core::event_replay::{self, MetaHint};
-use hisyocode_server::{backend::Backend, pairing::OsIssuer, phone_sidebar::PhoneSidebar, ws::Server};
+use hisyocode_server::{backend::Backend, pairing::OsIssuer, phone::phone_sidebar::PhoneSidebar, ws::Server};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ const NOW: u64 = 1_800_000_000_000;
 
 #[gpui::test]
 fn provider_switch_unread_and_phone_rows_belong_to_the_anchor(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::notify::{Activity, Kind};
-    use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+    use hisyocode_core::desktop::notify::{Activity, Kind};
+    use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
 
     let home = tempfile::tempdir().unwrap();
     let anchor = super::super::tests::session("switch-anchor", "会話", TurnStatus::Completed);
@@ -148,7 +148,7 @@ fn fixture(home: &Path) -> RootView {
     let mut root = RootView::with_sessions(Vec::new());
     root.load_phone_test_home(home.to_owned());
     root.sidebar.now_ms = NOW;
-    root.workspaces.put(hisyocode_core::workspaces::Workspace {
+    root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
         name: "アプリ開発".into(), folder: "/projects/app".into(), ..Default::default()
     });
     root.list_mode = ListMode::Project;
@@ -226,7 +226,7 @@ fn server(root: &RootView, home: &Path) -> Server<OsIssuer, TestBackend> {
 #[test]
 fn mcp_can_archive_its_own_running_claude_thread() {
     use hisyocode_core::agent::{FakeAdapter, FakeScript, Supervisor};
-    use hisyocode_server::mcp_auth::{Authorization, Scope};
+    use hisyocode_server::mcp::mcp_auth::{Authorization, Scope};
     let home = tempfile::tempdir().unwrap();
     let mut script = FakeScript::new("claude-archive");
     script.provider_id = Some("claude".into());
@@ -269,7 +269,7 @@ fn mcp_can_archive_its_own_running_claude_thread() {
 #[test]
 fn mcp_thread_rename_updates_the_sidebar_from_saved_meta() {
     use hisyocode_core::agent::{FakeAdapter, FakeScript, Supervisor};
-    use hisyocode_server::mcp_auth::{Authorization, Scope};
+    use hisyocode_server::mcp::mcp_auth::{Authorization, Scope};
     let home = hisyocode_core::sys::home_dir();
     let mut script = FakeScript::new("claude-rename");
     script.provider_id = Some("claude".into());
@@ -318,7 +318,7 @@ fn mcp_thread_rename_updates_the_sidebar_from_saved_meta() {
 #[test]
 fn mcp_thread_pin_and_unpin_update_the_sidebar_from_saved_meta() {
     use hisyocode_core::agent::{FakeAdapter, FakeScript, Supervisor};
-    use hisyocode_server::mcp_auth::{Authorization, Scope};
+    use hisyocode_server::mcp::mcp_auth::{Authorization, Scope};
     let home = hisyocode_core::sys::home_dir();
     let mut script = FakeScript::new("claude-pin");
     script.provider_id = Some("claude".into());
@@ -373,7 +373,7 @@ fn sidebar_phone_archive_automatically_archives_managed_worktree() {
         let output = hisyocode_core::sys::cmd("git").args(args).current_dir(&repo).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
-    let path = hisyocode_core::worktrees::create_worktree(&repo, "phone", &home.path().join(".hisyocode")).unwrap();
+    let path = hisyocode_core::git::worktrees::create_worktree(&repo, "phone", &home.path().join(".hisyocode")).unwrap();
     std::fs::write(path.join("change.txt"), "phone archive").unwrap();
     write_chat(home.path(), "h-worktree", "codex", path.to_str().unwrap(), 1, NOW - 1_000);
     let mut root = fixture(home.path());
@@ -407,7 +407,7 @@ fn sidebar_phone_archive_automatically_archives_managed_worktree() {
     let response = rpc.join().unwrap();
     assert!(response.get("error").is_none_or(Value::is_null), "{response}");
     assert!(!path.exists());
-    let record = hisyocode_core::worktrees::load_archived_worktree(home.path(), key).unwrap();
+    let record = hisyocode_core::git::worktrees::load_archived_worktree(home.path(), key).unwrap();
     assert_eq!(record.changed_files, ["change.txt"]);
 }
 
@@ -462,8 +462,8 @@ fn web_api_matches_desktop_sidebar_and_reads_cached_history() {
     assert_eq!(order[0], "workspace:1");
     let first = order.remove(0);
     order.insert(1, first);
-    hisyocode_core::sidebar_layout::save_project_order(home.path(), order.clone()).unwrap();
-    root.fill.sidebar = hisyocode_core::sidebar_layout::load(home.path());
+    hisyocode_core::settings::sidebar_layout::save_project_order(home.path(), order.clone()).unwrap();
+    root.fill.sidebar = hisyocode_core::settings::sidebar_layout::load(home.path());
     root.publish_phone_sidebar(&root.compute_sidebar_index());
     assert_eq!(groups(&rpc("phone.list", json!({}))), order);
     for hidden in ["codex/h-archive", "codex/h-deleted", "codex/h-hidden-project", "claude/external"] {

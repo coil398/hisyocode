@@ -83,7 +83,7 @@ fn gui_launch_args(args: &[String]) -> bool {
             "--open" => (args.next(), false, true),
             _ if arg.starts_with("--url=") => (arg.strip_prefix("--url="), true, true),
             _ if arg.starts_with("--open=") => (arg.strip_prefix("--open="), false, true),
-            _ if crate::deep_link::has_scheme(arg) => (Some(arg), true, false),
+            _ if crate::desktop::deep_link::has_scheme(arg) => (Some(arg), true, false),
             _ => (Some(arg), false, false),
         };
         let Some(value) = value.filter(|v| !v.is_empty() && !v.starts_with('-')) else {
@@ -101,7 +101,7 @@ fn gui_launch_args(args: &[String]) -> bool {
             let path_like = path.is_dir() || path.is_absolute()
                 || matches!(value, "." | "..")
                 || value.contains('/') || value.contains('\\');
-            if folder || crate::deep_link::has_scheme(value) || (!explicit && !path_like) {
+            if folder || crate::desktop::deep_link::has_scheme(value) || (!explicit && !path_like) {
                 return false;
             }
             folder = true;

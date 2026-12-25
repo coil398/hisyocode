@@ -84,7 +84,7 @@ fn plan_mode_in_approval_dock_changes_only_after_acceptance() {
         }
         assert_eq!(root.thread_turn_options(&key).plan_mode, Some(planning));
         assert_eq!(root.thread_turn_options(&other_key).plan_mode, Some(true));
-        assert_eq!(hisyocode_core::plan_doc::load(home.path(), &key).unwrap().unwrap().planning, planning);
+        assert_eq!(hisyocode_core::session::plan_doc::load(home.path(), &key).unwrap().unwrap().planning, planning);
     }
 }
 
@@ -99,7 +99,7 @@ fn remote_plan_approval_dock_persists_work_mode() {
     request.kind = ApprovalKind::Other { summary: "ExitPlanMode".into() };
     let mut root = RootView::with_sessions(Vec::new());
     root.term_base = Some(home.path().into());
-    root.set_remotes(vec![hisyocode_core::links::Remote {
+    root.set_remotes(vec![hisyocode_core::text::links::Remote {
         id: "peer".into(), name: "Peer".into(), origin, token: String::new(),
         routes: Vec::new(),
     }]);
@@ -138,7 +138,7 @@ fn remote_plan_approval_dock_persists_work_mode() {
     server.join().unwrap();
     assert!(!root.plan_mode());
     assert_eq!(root.thread_turn_options(&key).plan_mode, Some(false));
-    assert!(!hisyocode_core::plan_doc::load(home.path(), &key).unwrap().unwrap().planning);
+    assert!(!hisyocode_core::session::plan_doc::load(home.path(), &key).unwrap().unwrap().planning);
 }
 
 #[test]
@@ -328,7 +328,7 @@ fn auto_review_transcript_requires_a_separate_confirmation_click(cx: &mut gpui::
 
 #[gpui::test]
 fn auto_review_project_setting_applies_to_a_new_thread(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::{project_meta, session::PermissionMode};
+    use hisyocode_core::{project::project_meta, session::PermissionMode};
     let home = tempfile::tempdir().unwrap();
     let project = home.path().join("project");
     let other = home.path().join("other");
@@ -375,7 +375,7 @@ fn auto_review_project_setting_applies_to_a_new_thread(cx: &mut gpui::TestAppCon
 
 #[test]
 fn quoted_thread_keeps_source_permission_over_project_default() {
-    use hisyocode_core::{project_meta, session::PermissionMode};
+    use hisyocode_core::{project::project_meta, session::PermissionMode};
     let home = tempfile::tempdir().unwrap();
     let project = home.path().join("project");
     std::fs::create_dir(&project).unwrap();

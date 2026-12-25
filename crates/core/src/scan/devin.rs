@@ -361,7 +361,7 @@ pub(super) fn devin_build_agents(
         token_stats.fill();
         out.push(Agent {
             id: format!("devin:{}", r.id),
-            title_from_provider: agent_kind.is_empty() && crate::provider_titles::usable(&r.title).is_some(),
+            title_from_provider: agent_kind.is_empty() && crate::providers::provider_titles::usable(&r.title).is_some(),
             name,
             slug,
             status: status.into(),

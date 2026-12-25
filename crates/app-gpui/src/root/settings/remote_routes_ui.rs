@@ -4,8 +4,8 @@ use crate::settings::{control_button, hint, setting_row, DEFAULT_PORT};
 use crate::theme::{self, Theme};
 use crate::ui;
 use gpui::{div, prelude::*, ClickEvent, Context, Div, Window};
-use hisyocode_core::links::{self, Route, UrlRouteKind};
-use hisyocode_core::ssh_config::{self, Host};
+use hisyocode_core::text::links::{self, Route, UrlRouteKind};
+use hisyocode_core::remote::ssh_config::{self, Host};
 
 #[derive(Clone)]
 pub(crate) struct RouteEdit {

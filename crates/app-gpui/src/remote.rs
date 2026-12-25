@@ -15,17 +15,17 @@ use hisyocode_core::agent::{
     StartParams, ThreadEvent, ThreadId, ThreadInfo, UsageState,
 };
 use hisyocode_core::event_replay::{EventReplay, ThreadMeta};
-use hisyocode_core::links::{Remote, Route};
-use hisyocode_core::model_catalog::ModelCatalog;
-use hisyocode_core::project_git::{PatchRequest, Refresh, UntrackedPatch};
-use hisyocode_core::reconnect::Backoff;
+use hisyocode_core::text::links::{Remote, Route};
+use hisyocode_core::providers::model_catalog::ModelCatalog;
+use hisyocode_core::git::project_git::{PatchRequest, Refresh, UntrackedPatch};
+use hisyocode_core::remote::reconnect::Backoff;
 use hisyocode_core::session::Session;
 use hisyocode_core::terminal::ShellIo;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::ui_prefs::{Marker, UiLanguage};
-use hisyocode_core::usage_history::ThreadUsage;
-use hisyocode_core::transfer::{ApplyChangesReport, CreatedWorktree, WorkingTreeChanges, WorkingTreeSummary};
-use hisyocode_server::agent_rpc::{
+use hisyocode_core::usage::usage_history::ThreadUsage;
+use hisyocode_core::remote::transfer::{ApplyChangesReport, CreatedWorktree, WorkingTreeChanges, WorkingTreeSummary};
+use hisyocode_server::rpc::agent_rpc::{
     AgentEventCursor, AgentEventsResult, FolderListing, ProjectFile, ProjectFileListing, RemoteDirectory, SessionHooks, WorkerResult,
 };
 use hisyocode_server::port_tunnel;

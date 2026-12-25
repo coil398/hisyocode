@@ -44,7 +44,7 @@ impl RootView {
         if let Some(since) = self.transcript_session().and_then(|session| session.compacting_since) {
             return Some(progress_row(Some(since)).child(div().flex_1().min_w_0().overflow_hidden()
                 .debug_selector(|| "turn-progress-compacting".into())
-                .child(self.shimmer_label("turn-progress-activity", hisyocode_core::tool_view::COMPACTING, theme))));
+                .child(self.shimmer_label("turn-progress-activity", hisyocode_core::session::tool_view::COMPACTING, theme))));
         }
         let Some(turn) = self.progress_turn() else {
             self.clear_shimmer_label("turn-progress-activity");
@@ -55,9 +55,9 @@ impl RootView {
                 .and_then(|(remote, thread)| remote.progress(thread)))
             .or_else(|| self.displayed_key().and_then(|key| self.refresh.progress_for(&key)))
             .unwrap_or_else(|| self.turn_progress_cache.get_or_init(|| TurnProgress::from_turn(turn)));
-        let status = hisyocode_core::tool_view::turn_activity_status(turn);
+        let status = hisyocode_core::session::tool_view::turn_activity_status(turn);
         // While the agent sleeps, the clock counts the pause named in the label.
-        Some(progress_row(hisyocode_core::tool_view::sleeping_since(turn).or(turn.started_at))
+        Some(progress_row(hisyocode_core::session::tool_view::sleeping_since(turn).or(turn.started_at))
             .child(div().flex_1().min_w_0().overflow_hidden()
                 .when(*activity_monospace && status.is_none(), |label| label.font_family(crate::theme::font_mono()))
                 .child(self.shimmer_label("turn-progress-activity", status.map_or_else(|| activity.clone(), Into::into), theme)))

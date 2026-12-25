@@ -220,7 +220,7 @@ fn execute_step(store: &Store, home: &Path, client: &dyn AgentClient, run: &Run)
                     side_session: false,
                     account_profile: (provider.as_str() == "claude")
                         .then(|| {
-                            hisyocode_core::account_profiles::last_claude(home, &project.location)
+                            hisyocode_core::providers::account_profiles::last_claude(home, &project.location)
                         })
                         .flatten(),
                     cwd: project.cwd.clone(),
@@ -1235,8 +1235,8 @@ impl RootView {
                         .child(self.label("承認方法"))
                         .child(
                             row().children(
-                                hisyocode_core::mode_filter::allowed(
-                                    hisyocode_core::mode_filter::declared_for(provider.as_str())
+                                hisyocode_core::providers::mode_filter::allowed(
+                                    hisyocode_core::providers::mode_filter::declared_for(provider.as_str())
                                         .as_deref(),
                                 )
                                 .iter()

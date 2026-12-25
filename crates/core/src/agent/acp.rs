@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::{dlog, model_catalog::Model, provider_login};
+use crate::{dlog, providers::model_catalog::Model, providers::provider_login};
 use crate::session::PermissionMode;
 
 use super::acp_config::{Selector, SessionConfig};
@@ -146,17 +146,17 @@ impl AcpAdapter {
 
     /// 登録済みの ACP 対応 AI のアダプター。表示名もここで覚える。
     pub fn registered(home: &Path) -> Vec<Arc<dyn Adapter>> {
-        let agents = crate::acp_agents::list(home);
-        crate::acp_agents::remember_labels(&agents);
+        let agents = crate::providers::acp_agents::list(home);
+        crate::providers::acp_agents::remember_labels(&agents);
         agents.iter().map(|agent| Arc::new(Self::custom(agent)) as Arc<dyn Adapter>).collect()
     }
 
     /// 登録した任意の ACP コマンド。
-    pub fn custom(agent: &crate::acp_agents::AcpAgent) -> Self {
+    pub fn custom(agent: &crate::providers::acp_agents::AcpAgent) -> Self {
         Self::new(AcpProfile {
             native_instructions: false,
-            id: crate::acp_agents::interned(&agent.id),
-            program: crate::acp_agents::interned(&agent.command),
+            id: crate::providers::acp_agents::interned(&agent.id),
+            program: crate::providers::acp_agents::interned(&agent.command),
             steer: AcpSteer::None,
             resume_method: Some("session/load"),
             images: false,
@@ -1058,7 +1058,7 @@ fn native_command(program: String, args: Vec<String>) -> Result<(String, Vec<Str
 fn version_of(program: &str, path: &Path) -> Result<String, String> {
     let (program, args) = native_command(program.into(), vec!["--version".into()]).map_err(|err| err.to_string())?;
     let path = if Path::new(&program).is_absolute() { Path::new(&program) } else { path };
-    crate::provider_probe::cached_version(path, &args, || run_version(&program, &args))
+    crate::providers::provider_probe::cached_version(path, &args, || run_version(&program, &args))
 }
 
 fn run_version(program: &str, args: &[String]) -> Result<String, String> {

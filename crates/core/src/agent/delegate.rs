@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use super::location::{self, HostOs, Location};
 use super::{AgentError, AgentEvent, DeltaStream, ItemKind, ItemPhase, ProviderId, StartParams, Supervisor, ThreadEvent, ThreadId, TurnOutcome};
-use crate::project_files::{filesystem_root, git_path};
-use crate::project_git::git;
+use crate::project::project_files::{filesystem_root, git_path};
+use crate::git::project_git::git;
 use crate::session::PermissionMode;
 use crate::terminal::ProjectDirectory;
 
@@ -35,7 +35,7 @@ pub struct Delegated {
 }
 
 #[derive(Debug)]
-pub enum DelegateError { Message(String), Uncertain(String), WorktreeSetup(crate::worktrees::WorktreeSetupFailure) }
+pub enum DelegateError { Message(String), Uncertain(String), WorktreeSetup(crate::git::worktrees::WorktreeSetupFailure) }
 impl std::fmt::Display for DelegateError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Self::Message(s) | Self::Uncertain(s) => f.write_str(s), Self::WorktreeSetup(failure) => f.write_str(&failure.summary) } } }
 impl From<String> for DelegateError { fn from(value: String) -> Self { Self::Message(value) } }
 
@@ -65,7 +65,7 @@ fn delegated_account(
         Some((parent_provider, params)) if &params.location == location => {
             if parent_provider == provider { params.account_profile.clone() } else { None }
         }
-        _ if provider.as_str() == "claude" => crate::account_profiles::last_claude(home, location),
+        _ if provider.as_str() == "claude" => crate::providers::account_profiles::last_claude(home, location),
         _ => None,
     }
 }
@@ -95,8 +95,8 @@ fn delegate_with_wait(
         Some((&parent_params.0, &parent_params.1)),
     );
     let permission_mode = parent_params.1.permission_mode;
-    let declared = crate::mode_filter::declared_for(req.provider.as_str());
-    let allowed = crate::mode_filter::allowed(declared.as_deref());
+    let declared = crate::providers::mode_filter::declared_for(req.provider.as_str());
+    let allowed = crate::providers::mode_filter::allowed(declared.as_deref());
     let permission_mode = allowed.iter().find(|mode| **mode == permission_mode)
         .cloned().or_else(|| allowed.first().cloned()).unwrap_or(PermissionMode::Supervised);
     let (tx, rx) = mpsc::channel();
@@ -198,7 +198,7 @@ pub fn prepare_worktree_in(
 }
 
 #[derive(Debug)]
-pub enum WorktreePrepareError { Create(String), Setup(crate::worktrees::WorktreeSetupFailure) }
+pub enum WorktreePrepareError { Create(String), Setup(crate::git::worktrees::WorktreeSetupFailure) }
 impl std::fmt::Display for WorktreePrepareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Self::Create(e) => f.write_str(e), Self::Setup(e) => write!(f, "{e}") } }
 }
@@ -207,7 +207,7 @@ impl From<String> for WorktreePrepareError { fn from(value: String) -> Self { Se
 #[derive(Debug)]
 pub struct WorktreePreparation {
     pub branch_created: bool,
-    pub setup: Option<crate::worktrees::WorktreeSetupReport>,
+    pub setup: Option<crate::git::worktrees::WorktreeSetupReport>,
 }
 
 pub fn prepare_worktree_with_setup_in(home: &Path, location: &Location, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>) -> Result<(PathBuf, String, bool, WorktreePreparation), WorktreePrepareError> {
@@ -221,8 +221,8 @@ pub fn prepare_worktree_with_setup_in(home: &Path, location: &Location, cwd: &Pa
 pub(crate) fn cleanup_failed_worktree_setup(
     home: &Path,
     location: &Location,
-    mut failure: crate::worktrees::WorktreeSetupFailure,
-) -> crate::worktrees::WorktreeSetupFailure {
+    mut failure: crate::git::worktrees::WorktreeSetupFailure,
+) -> crate::git::worktrees::WorktreeSetupFailure {
     let cleanup = if matches!((HostOs::current(), location), (HostOs::Windows, Location::Wsl { .. })) {
         ProjectDirectory::new(&failure.worktree_path, location.clone())
             .and_then(|project| worktree_base(location).and_then(|base| {
@@ -232,7 +232,7 @@ pub(crate) fn cleanup_failed_worktree_setup(
                 git(&repo, &["worktree", "remove", "--force", "--", top]).map(drop)
             }))
     } else {
-        crate::worktrees::remove_managed(&home.join(".hisyocode"), &failure.worktree_path).map_err(|error| error.to_string())
+        crate::git::worktrees::remove_managed(&home.join(".hisyocode"), &failure.worktree_path).map_err(|error| error.to_string())
     };
     if let Err(cleanup) = cleanup {
         failure.summary = format!("{}（worktree の後始末にも失敗しました: {cleanup}）", failure.summary);
@@ -242,7 +242,7 @@ pub(crate) fn cleanup_failed_worktree_setup(
 
 pub fn prepare_transfer_worktree(
     home: &Path, project: &ProjectDirectory, title: &str, branch: Option<String>, base: Option<&str>,
-) -> Result<crate::transfer::CreatedWorktree, String> {
+) -> Result<crate::remote::transfer::CreatedWorktree, String> {
     prepare_worktree_with_setup(home, &project.location, &project.cwd, title, branch, base, true)
         .map(|(tree, _)| tree)
         .map_err(|error| error.to_string())
@@ -251,7 +251,7 @@ pub fn prepare_transfer_worktree(
 fn prepare_worktree_with_setup(
     home: &Path, location: &Location, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>,
     cleanup_transfer: bool,
-) -> Result<(crate::transfer::CreatedWorktree, Option<crate::worktrees::WorktreeSetupReport>), WorktreePrepareError> {
+) -> Result<(crate::remote::transfer::CreatedWorktree, Option<crate::git::worktrees::WorktreeSetupReport>), WorktreePrepareError> {
     let hisyocode_dir = home.join(".hisyocode");
     let prepared = if matches!((HostOs::current(), location), (HostOs::Windows, Location::Wsl { .. })) {
         None
@@ -280,7 +280,7 @@ fn prepare_worktree_with_setup(
     let (dir, branch, created, branch_created) = prepare_worktree_in_with_branch(&hisyocode_dir, location, cwd, task, branch, base).map_err(WorktreePrepareError::Create)?;
     let worktree = ProjectDirectory::new(&dir, location.clone()).map_err(WorktreePrepareError::Create)?;
     let target = ProjectDirectory::new(
-        &crate::transfer::join_location_path(&worktree.cwd, relative, location),
+        &crate::remote::transfer::join_location_path(&worktree.cwd, relative, location),
         location.clone(),
     )
     .map_err(WorktreePrepareError::Create)?;
@@ -303,7 +303,7 @@ fn prepare_worktree_with_setup(
             (ProjectDirectory::new(&source_cwd, location.clone()).map_err(WorktreePrepareError::Create)?, ProjectDirectory::new(main_repo, location.clone()).map_err(WorktreePrepareError::Create)?, worktree.clone(), Ok(target))
         };
         let (source, main_repo, root, target) = (source, main_repo, root, target.map_err(WorktreePrepareError::Create)?);
-        crate::worktrees::run_worktree_setup_with_roots(home, &source, &main_repo, &root, &target)
+        crate::git::worktrees::run_worktree_setup_with_roots(home, &source, &main_repo, &root, &target)
             .map(Some)
             .map_err(WorktreePrepareError::Setup)
     };
@@ -320,7 +320,7 @@ fn prepare_worktree_with_setup(
         }
         error
     })?;
-    Ok((crate::transfer::CreatedWorktree {
+    Ok((crate::remote::transfer::CreatedWorktree {
         worktree_root: dir,
         cwd: transfer_cwd.cwd,
         branch,
@@ -340,7 +340,7 @@ fn git_metadata_dir(cwd: &Path, arg: &str) -> Result<PathBuf, String> {
     let output = crate::sys::cmd("git").args(["-C", &cwd.to_string_lossy(), "rev-parse", arg]).output().map_err(|e| e.to_string())?;
     if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned()); }
     let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    std::fs::canonicalize(if path.is_absolute() { path } else { cwd.join(path) }).map(crate::checkpoint::strip_verbatim).map_err(|e| e.to_string())
+    std::fs::canonicalize(if path.is_absolute() { path } else { cwd.join(path) }).map(crate::git::checkpoint::strip_verbatim).map_err(|e| e.to_string())
 }
 
 pub fn prepare_worktree_in_checked(
@@ -368,7 +368,7 @@ fn prepare_worktree_in_with_branch(
     }
     let repo = git_root(cwd)?;
     let branch = branch.unwrap_or_else(|| unique_branch(&repo, &branch_base(task)));
-    let (dir, created, branch_created) = crate::worktrees::create_worktree_from_checked(&repo, &branch, hisyocode_dir, base)
+    let (dir, created, branch_created) = crate::git::worktrees::create_worktree_from_checked(&repo, &branch, hisyocode_dir, base)
         .map_err(|e| e.to_string())?;
     Ok((dir, branch, created, branch_created))
 }
@@ -543,8 +543,8 @@ fn wsl_worktree_add_argv(distro: &str, repo: &str, dest: &str, branch: &str, bra
 }
 
 fn wsl_worktree_path(home: &str, repo: &Path, branch: &str) -> Result<PathBuf, String> {
-    let repo_name = crate::worktrees::repo_name(repo).map_err(|e| e.to_string())?;
-    let path = crate::worktrees::worktree_path(&PathBuf::from(home).join(".hisyocode"), &repo_name, branch).map_err(|e| e.to_string())?;
+    let repo_name = crate::git::worktrees::repo_name(repo).map_err(|e| e.to_string())?;
+    let path = crate::git::worktrees::worktree_path(&PathBuf::from(home).join(".hisyocode"), &repo_name, branch).map_err(|e| e.to_string())?;
     Ok(PathBuf::from(path.to_string_lossy().replace('\\', "/")))
 }
 
@@ -626,7 +626,7 @@ pub struct RemoteDelegation {
     pub child_thread: ThreadId,
     pub target_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_route: Option<crate::links::Route>,
+    pub launch_route: Option<crate::text::links::Route>,
     pub provider: ProviderId,
     pub model: Option<String>,
     pub cwd: PathBuf,
@@ -635,7 +635,7 @@ pub struct RemoteDelegation {
     #[serde(default)]
     pub delivered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_split_attempt: Option<crate::work_split::UuidString>,
+    pub work_split_attempt: Option<crate::project::work_split::UuidString>,
 }
 
 impl RemoteDelegation {

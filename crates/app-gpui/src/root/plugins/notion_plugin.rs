@@ -2,7 +2,7 @@ use std::path::Path;
 
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, ClickEvent, Context, SharedString};
-use hisyocode_core::notion::{
+use hisyocode_core::secretary::notion::{
     self, Error, PageBatch, RecentPage, Task, TaskDatabase, TaskProperty,
 };
 use hisyocode_core::{dlog, oauth, sys};

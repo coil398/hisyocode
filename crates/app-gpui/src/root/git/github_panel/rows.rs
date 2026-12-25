@@ -1,7 +1,7 @@
 use super::*;
 
-fn link_state(state: &str) -> hisyocode_core::prlink::PrState {
-    use hisyocode_core::prlink::PrState;
+fn link_state(state: &str) -> hisyocode_core::git::prlink::PrState {
+    use hisyocode_core::git::prlink::PrState;
     match state.to_ascii_lowercase().as_str() {
         "merged" => PrState::Merged,
         "closed" => PrState::Closed,
@@ -21,9 +21,9 @@ pub(super) fn pull_thread_draft(repo: &Repository, detail: &github::PullDetail) 
     format!("{kind} {reference} {}\n{}\nブランチ: {}\n\n{excerpt}", pr.title, pr.url, pr.head_ref_name)
 }
 
-pub(super) fn pull_link(pr: &Pull) -> hisyocode_core::prlink::PrLink {
-    hisyocode_core::prlink::PrLink {
-        kind: hisyocode_core::prlink::LinkKind::Pr,
+pub(super) fn pull_link(pr: &Pull) -> hisyocode_core::git::prlink::PrLink {
+    hisyocode_core::git::prlink::PrLink {
+        kind: hisyocode_core::git::prlink::LinkKind::Pr,
         number: pr.number,
         url: pr.url.clone(),
         title: Some(pr.title.clone()),
@@ -31,9 +31,9 @@ pub(super) fn pull_link(pr: &Pull) -> hisyocode_core::prlink::PrLink {
     }
 }
 
-pub(super) fn issue_link(issue: &github::IssueDetail, url: String) -> hisyocode_core::prlink::PrLink {
-    hisyocode_core::prlink::PrLink {
-        kind: hisyocode_core::prlink::LinkKind::Issue,
+pub(super) fn issue_link(issue: &github::IssueDetail, url: String) -> hisyocode_core::git::prlink::PrLink {
+    hisyocode_core::git::prlink::PrLink {
+        kind: hisyocode_core::git::prlink::LinkKind::Issue,
         number: issue.number,
         url,
         title: Some(issue.title.clone()),
@@ -41,8 +41,8 @@ pub(super) fn issue_link(issue: &github::IssueDetail, url: String) -> hisyocode_
     }
 }
 
-pub(super) fn host_service(repo: &Repository) -> Option<hisyocode_core::service_auth::Service> {
-    use hisyocode_core::service_auth::Service;
+pub(super) fn host_service(repo: &Repository) -> Option<hisyocode_core::providers::service_auth::Service> {
+    use hisyocode_core::providers::service_auth::Service;
     match repo.host {
         GitHost::Bitbucket => Some(Service::Bitbucket),
         GitHost::Gitea | GitHost::Forgejo => repo.slug.split('/').next().map(|host| Service::Gitea(host.to_owned())),
@@ -666,7 +666,7 @@ pub(super) fn render_pull_side(
                     });
                 let url = check.url.clone();
                 row.id(("github-check", index)).when(url.is_some(), |row| row.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2]))))
-                    .on_click(move |_, _, _| { if let Some(url) = url.as_deref().and_then(hisyocode_core::thread_details::browser_url) { let _ = hisyocode_core::sys::open_url(&url); } })
+                    .on_click(move |_, _, _| { if let Some(url) = url.as_deref().and_then(hisyocode_core::session::thread_details::browser_url) { let _ = hisyocode_core::sys::open_url(&url); } })
             })).into_any_element()
     };
     let section_title = |title: &'static str| {
@@ -792,8 +792,8 @@ pub(super) fn check_style(state: CheckState, theme: Theme) -> (Option<Icon>, u32
 }
 
 fn sorted_checks(
-    checks: &[hisyocode_core::pr_open::Check],
-) -> Vec<&hisyocode_core::pr_open::Check> {
+    checks: &[hisyocode_core::git::pr_open::Check],
+) -> Vec<&hisyocode_core::git::pr_open::Check> {
     let mut checks = checks.iter().collect::<Vec<_>>();
     checks.sort_by_key(|check| match check.state {
         CheckState::Failed => 0,
@@ -1021,7 +1021,7 @@ pub(in crate::root) fn browser(item: LinkItem, theme: Theme, cx: &mut Context<Ro
         theme,
     )
     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-        root.last_error = if let Some(url) = hisyocode_core::thread_details::browser_url(&url) {
+        root.last_error = if let Some(url) = hisyocode_core::session::thread_details::browser_url(&url) {
             hisyocode_core::sys::open_url(&url).err()
         } else {
             Some("GitHub の URL がありません".into())

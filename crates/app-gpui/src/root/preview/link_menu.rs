@@ -104,7 +104,7 @@ impl LinkItem {
 
     fn can_open(&self) -> bool {
         match &self.kind {
-            LinkKind::Web { url } => hisyocode_core::thread_details::browser_url(url).is_some(),
+            LinkKind::Web { url } => hisyocode_core::session::thread_details::browser_url(url).is_some(),
             LinkKind::File { .. } => true,
         }
     }
@@ -229,7 +229,7 @@ impl RootView {
     fn open_link_item(&mut self, item: &LinkItem, file_line: Option<usize>) -> Result<(), String> {
         match &item.kind {
             LinkKind::Web { url } => {
-                let url = hisyocode_core::thread_details::browser_url(url)
+                let url = hisyocode_core::session::thread_details::browser_url(url)
                     .ok_or_else(|| "URL がありません".to_string())?;
                 hisyocode_core::sys::open_url(&url)
             }
@@ -316,8 +316,8 @@ impl RootView {
                 LinkKind::File { path, line, .. } => (
                     self.remote_selected.is_none()
                         && !self.displaying_web_plugin()
-                        && hisyocode_core::file_view::kind_for(std::path::Path::new(path))
-                            == hisyocode_core::file_view::Kind::Html,
+                        && hisyocode_core::text::file_view::kind_for(std::path::Path::new(path))
+                            == hisyocode_core::text::file_view::Kind::Html,
                     *line,
                 ),
                 LinkKind::Web { .. } => (false, None),

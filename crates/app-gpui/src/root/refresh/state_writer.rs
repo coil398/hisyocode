@@ -230,7 +230,7 @@ impl RootView {
                     }
                     StateSave::SidebarDimensions(width, collapsed) => {
                         let _span = hisyocode_core::dlog::slow("preferences.sidebar.save");
-                        if let Err(error) = hisyocode_core::sidebar_layout::save_dimensions(&home, width, collapsed) {
+                        if let Err(error) = hisyocode_core::settings::sidebar_layout::save_dimensions(&home, width, collapsed) {
                             let _ = errors.send(error);
                         }
                     }
@@ -287,7 +287,7 @@ impl RootView {
                 .map_err(|_| "サイドバーを保存できません".into())
         } else {
             let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-            hisyocode_core::sidebar_layout::save_dimensions(&base, layout.width, layout.collapsed)
+            hisyocode_core::settings::sidebar_layout::save_dimensions(&base, layout.width, layout.collapsed)
         }
     }
 

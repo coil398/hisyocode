@@ -45,7 +45,7 @@ impl RootView {
                 AppSlash::Diff => { self.show_panel_tab(PanelTab::Diff); Ok(()) }
                 AppSlash::DiffReview => {
                     let deep = matches!(args.as_str(), "deep" | "念入り");
-                    self.open_diff_review(deep, deep.then_some(hisyocode_core::diff_review::ReviewDepth::Deep))
+                    self.open_diff_review(deep, deep.then_some(hisyocode_core::git::diff_review::ReviewDepth::Deep))
                 }
                 AppSlash::Side => unreachable!(),
                 AppSlash::Plan => self.send_plan_slash(&args),

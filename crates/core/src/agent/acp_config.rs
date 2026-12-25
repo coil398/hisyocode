@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::model_catalog::Model;
+use crate::providers::model_catalog::Model;
 use crate::session::PermissionMode;
 
 use super::rpc::{RpcClient, RpcError};

@@ -16,6 +16,18 @@ use from_agent::{
 };
 pub use from_agent::from_agent;
 
+pub mod conversation_image;
+pub mod conversation_preview;
+pub mod handoff;
+pub mod plan_card;
+pub mod plan_doc;
+pub mod session_hooks;
+pub mod session_prompts;
+pub mod thread_details;
+pub mod thread_ref;
+pub mod titles;
+pub mod tool_view;
+
 /// ミリ秒。scan の `started_at` / `Turn.at` と同じ。
 pub type Timestamp = u64;
 
@@ -344,8 +356,8 @@ pub enum TurnItem {
     Subagent { child: SessionId },
     ProviderSubagent(crate::subagents::Report),
     Attachment { path: PathBuf },
-    OutputPreviews { previews: Vec<crate::conversation_preview::Preview> },
-    OutputImages { images: Vec<crate::conversation_image::ConversationImage>, tool: bool },
+    OutputPreviews { previews: Vec<crate::session::conversation_preview::Preview> },
+    OutputImages { images: Vec<crate::session::conversation_image::ConversationImage>, tool: bool },
     Error { class: ErrorClass, message: String },
 }
 

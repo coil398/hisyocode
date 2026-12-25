@@ -2,9 +2,9 @@
 
 use gpui::prelude::*;
 use gpui::{div, rgb, AnyElement, ClickEvent, Context, Div, FontWeight};
-use hisyocode_core::github::{worktree_branch_start, Comment, User};
-use hisyocode_core::service_auth::{self, Service};
-use hisyocode_core::tracker::{self, TrackerDetail, TrackerIssue};
+use hisyocode_core::git::github::{worktree_branch_start, Comment, User};
+use hisyocode_core::providers::service_auth::{self, Service};
+use hisyocode_core::git::tracker::{self, TrackerDetail, TrackerIssue};
 
 use super::github_panel::{actions, body, browser, comments, icon_label_button, message, quiet_pill, relative_time_label};
 use super::link_menu::LinkItem;

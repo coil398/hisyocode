@@ -3,7 +3,7 @@ use std::{sync::mpsc, time::Instant};
 use gpui::{div, prelude::*, ClickEvent, Context, IntoElement};
 use hisyocode_core::{
     dlog,
-    release_update::{self, Progress, Release},
+    update::release_update::{self, Progress, Release},
     update,
 };
 
@@ -215,7 +215,7 @@ impl RootView {
                     }
                     Err(error) => {
                         if install {
-                            hisyocode_core::links::clear_background_view(&home);
+                            hisyocode_core::text::links::clear_background_view(&home);
                             root.last_error = Some(error.clone());
                         }
                         dlog::err("app.update", &error);

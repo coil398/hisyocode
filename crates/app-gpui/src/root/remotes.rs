@@ -191,7 +191,7 @@ impl RootView {
             return Ok(());
         }
         let legacy_host = remote.app_version.as_ref()
-            .is_some_and(|(version, _)| hisyocode_core::release_update::is_older(version, "0.11.19"));
+            .is_some_and(|(version, _)| hisyocode_core::update::release_update::is_older(version, "0.11.19"));
         let compact = matches!(&slash, Some(SlashOp::Compact));
         let mut options = self.composer_turn_options();
         let input = if slash.is_some() { &draft } else { &text };
@@ -227,7 +227,7 @@ impl RootView {
                         root.fill.note(error);
                     }
                     if !waits_for_history {
-                        root.fill.announce(hisyocode_core::announce::sent());
+                        root.fill.announce(hisyocode_core::desktop::announce::sent());
                     }
                 }
                 Ok(())

@@ -24,7 +24,7 @@ fn main() {
         // 埋め込み WebView2 の子 HWND が隠れないよう通常 SwapChain を使う。
         unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
     }
-    std::thread::spawn(hisyocode_core::release_update::cleanup_backups);
+    std::thread::spawn(hisyocode_core::update::release_update::cleanup_backups);
     run_app(open_cwd_from_args(&args), open_url_from_args(&args));
 }
 
@@ -128,16 +128,16 @@ where
         let path = if arg == "--open" {
             return args
                 .next()
-                .filter(|v| !hisyocode_core::deep_link::has_scheme(v.as_ref()))
+                .filter(|v| !hisyocode_core::desktop::deep_link::has_scheme(v.as_ref()))
                 .map(|v| v.as_ref().to_owned());
         } else if let Some(path) = arg.strip_prefix("--open=") {
             path
-        } else if arg.starts_with('-') || hisyocode_core::deep_link::has_scheme(arg) {
+        } else if arg.starts_with('-') || hisyocode_core::desktop::deep_link::has_scheme(arg) {
             continue;
         } else {
             arg
         };
-        return (!hisyocode_core::deep_link::has_scheme(path)).then(|| path.to_owned());
+        return (!hisyocode_core::desktop::deep_link::has_scheme(path)).then(|| path.to_owned());
     }
     None
 }
@@ -158,7 +158,7 @@ where
         }
         if arg == "--open" {
             args.next();
-        } else if hisyocode_core::deep_link::has_scheme(arg) {
+        } else if hisyocode_core::desktop::deep_link::has_scheme(arg) {
             return Some(arg.to_owned());
         }
     }

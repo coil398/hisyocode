@@ -26,7 +26,7 @@ fn archive_tools_are_registered_as_supervised() {
 
 #[test]
 fn local_archive_identifies_only_the_callers_own_thread() {
-    use crate::phone_sidebar::{Edit, PhoneSidebar};
+    use crate::phone::phone_sidebar::{Edit, PhoneSidebar};
     let (home, supervisor) = fixture();
     let target = launch_thread(&supervisor, home.path());
     let other = launch_thread(&supervisor, home.path());
@@ -55,7 +55,7 @@ fn local_archive_identifies_only_the_callers_own_thread() {
 #[test]
 fn archive_and_unarchive_round_trip() {
     use hisyocode_core::{agent::{FakeAdapter, FakeScript}, threads::Placement};
-    use crate::phone_sidebar::{Edit, PhoneSidebar};
+    use crate::phone::phone_sidebar::{Edit, PhoneSidebar};
     let home = tempfile::tempdir().unwrap();
     let mut script = FakeScript::new("native");
     script.provider_id = Some("codex".into());
@@ -232,7 +232,7 @@ fn list_stays_in_the_callers_project_even_from_an_outside_folder() {
 
 #[test]
 fn archive_tool_updates_default_and_inclusive_lists() {
-    use crate::phone_sidebar::{Edit, PhoneSidebar};
+    use crate::phone::phone_sidebar::{Edit, PhoneSidebar};
     let (home, supervisor) = fixture();
     let id = launch_thread(&supervisor, home.path());
     let key = ThreadKey(format!("codex/{id}"));
@@ -269,7 +269,7 @@ fn list_and_read_report_model_effort_and_account() {
     let (home, supervisor) = fixture();
     let id = launch_thread(&supervisor, home.path());
     supervisor.shutdown();
-    let accounts = hisyocode_core::account_profiles::AccountHome::for_location(home.path(), &Location::Native).unwrap();
+    let accounts = hisyocode_core::providers::account_profiles::AccountHome::for_location(home.path(), &Location::Native).unwrap();
     accounts.create("codex", "work").unwrap();
     accounts.set_label("codex", Some("work"), "仕事用").unwrap();
     hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {

@@ -1,8 +1,8 @@
 //! 入力欄のフッター、選択用ポップオーバー、新規画面。
 
 use gpui::{deferred, uniform_list, Corner, ListSizingBehavior, Pixels};
-use hisyocode_core::model_catalog::ModelState;
-use hisyocode_core::workspaces::Workspace;
+use hisyocode_core::providers::model_catalog::ModelState;
+use hisyocode_core::project::workspaces::Workspace;
 
 use super::*;
 

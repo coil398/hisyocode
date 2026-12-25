@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{div, point, px, rgb, size, Bounds, Context, Div, PathBuilder, SharedString};
 use hisyocode_core::agent::Supervisor;
-use hisyocode_core::resources::{AgentProcess, Domain, Owner, Process, Sample, Sampler, Strain, StrainWatch, Usage};
+use hisyocode_core::desktop::resources::{AgentProcess, Domain, Owner, Process, Sample, Sampler, Strain, StrainWatch, Usage};
 
 use super::RootView;
 use crate::theme::{Theme, SP_2, SP_3, SP_4, TEXT_MICRO, TEXT_XS};
@@ -212,10 +212,10 @@ fn sum<'a>(processes: impl Iterator<Item = &'a Process>) -> Usage {
 }
 
 impl RootView {
-    pub(in crate::root) fn mcp_resource_status(&self) -> Option<hisyocode_server::phone_sidebar::ResourceSettingStatus> {
+    pub(in crate::root) fn mcp_resource_status(&self) -> Option<hisyocode_server::phone::phone_sidebar::ResourceSettingStatus> {
         let sample = self.resources.sample.as_ref()?;
         let usage = self.resources.footer_usage();
-        Some(hisyocode_server::phone_sidebar::ResourceSettingStatus {
+        Some(hisyocode_server::phone::phone_sidebar::ResourceSettingStatus {
             cpu_percent: usage.cpu,
             memory_bytes: usage.memory,
             total_host_memory_bytes: sample.host.total_memory,
@@ -263,7 +263,7 @@ impl RootView {
                 if heap_release_due(root.resources.last_heap_release, Instant::now()) {
                     root.resources.last_heap_release = Some(Instant::now());
                     cx.background_executor().spawn(async move {
-                        hisyocode_core::resources::release_unused_heap();
+                        hisyocode_core::desktop::resources::release_unused_heap();
                     }).detach();
                 }
                 root.resources.sampler = Some((sampler, supervisor));
@@ -322,11 +322,11 @@ impl RootView {
                 },
             };
             self.resources.strained.push((kind, text.clone()));
-            if self.refresh.frame.features.notify && hisyocode_core::notify::os_enabled() {
+            if self.refresh.frame.features.notify && hisyocode_core::desktop::notify::os_enabled() {
                 cx.background_executor().spawn(async move {
-                    hisyocode_core::notify::post(
-                        true, &mut hisyocode_core::notify::OsSink,
-                        hisyocode_core::notify::Kind::Failed, &text,
+                    hisyocode_core::desktop::notify::post(
+                        true, &mut hisyocode_core::desktop::notify::OsSink,
+                        hisyocode_core::desktop::notify::Kind::Failed, &text,
                     );
                 }).detach();
             }
@@ -351,7 +351,7 @@ impl RootView {
             let (owned, agy) = cx.background_executor().spawn(async move {
                 let owned = trim_history();
                 let agy = agy.lock().unwrap().trim(4);
-                hisyocode_core::resources::release_unused_heap();
+                hisyocode_core::desktop::resources::release_unused_heap();
                 (owned, agy)
             }).await;
             let _ = root.update(cx, |_root, _| {

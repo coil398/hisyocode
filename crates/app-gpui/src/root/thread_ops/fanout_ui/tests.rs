@@ -13,7 +13,7 @@ fn remote_fanout_records_launch_computer_and_route_and_keeps_successes() {
     let folder = tempfile::tempdir().unwrap();
     let local = fake("claude");
     let remote = fake("opencode");
-    let route = hisyocode_core::links::Route::direct("http://100.64.0.1:17475".into());
+    let route = hisyocode_core::text::links::Route::direct("http://100.64.0.1:17475".into());
     let targets = [
         multimodel::parse_targets("claude:opus", "claude", &Location::Native, None),
         multimodel::parse_targets("codex", "claude", &Location::Native, Some("missing")),

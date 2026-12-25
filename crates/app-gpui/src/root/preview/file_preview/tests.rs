@@ -309,7 +309,7 @@ fn file_preview_restores_drafts_after_close_and_quit_and_clears_them(cx: &mut gp
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("note.txt");
     std::fs::write(&path, "base\r\n").unwrap();
-    let path = hisyocode_core::checkpoint::strip_verbatim(path.canonicalize().unwrap());
+    let path = hisyocode_core::git::checkpoint::strip_verbatim(path.canonicalize().unwrap());
     let home = folder.path();
     {
         let (view, visual) = open_document_at(cx, home, &path, None, Some(home));
@@ -531,10 +531,10 @@ fn file_preview_markdown_and_html_switch_to_source(cx: &mut gpui::TestAppContext
 
 #[gpui::test]
 fn file_preview_diff_comment_click_and_shift_save(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::diff_comments::{self, CommentSide};
+    use hisyocode_core::git::diff_comments::{self, CommentSide};
 
     let home = tempfile::tempdir().unwrap();
-    let cwd = hisyocode_core::checkpoint::strip_verbatim(home.path().canonicalize().unwrap());
+    let cwd = hisyocode_core::git::checkpoint::strip_verbatim(home.path().canonicalize().unwrap());
     let path = cwd.join("example.rs");
     std::fs::write(&path, "first\nsecond\nthird\n").unwrap();
     let (view, cx) = cx.add_window_view(|_, _| {
@@ -618,7 +618,7 @@ fn image_preview_closes_from_the_margin_and_image_close_button(cx: &mut gpui::Te
 
     let second = dir.path().join("second.png");
     std::fs::copy(&path, &second).unwrap();
-    let second = hisyocode_core::checkpoint::strip_verbatim(second.canonicalize().unwrap());
+    let second = hisyocode_core::git::checkpoint::strip_verbatim(second.canonicalize().unwrap());
     open(cx, &path);
     cx.simulate_mouse_down(margin, MouseButton::Left, gpui::Modifiers::default());
     open(cx, &second);
@@ -786,7 +786,7 @@ fn preview_loads_tabs_in_order_and_cancels_obsolete_line_jump(cx: &mut gpui::Tes
 fn remote_files_browse_and_jump_to_the_linked_line(cx: &mut gpui::TestAppContext) {
     use super::super::right_panel::PanelTab;
     use hisyocode_core::agent::{location::Location, FakeAdapter, FakeScript, ProviderId, StartParams, Supervisor};
-    use hisyocode_core::links::{self, Remote};
+    use hisyocode_core::text::links::{self, Remote};
     use hisyocode_server::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
 
     let base = tempfile::tempdir().unwrap();
@@ -882,7 +882,7 @@ fn compare_folder_is_a_directory_target_not_a_failed_file_preview() {
     let file = folder.join("before-after.jpg");
     std::fs::write(&file, b"stub image").unwrap();
     assert!(matches!(PreviewTarget::load(&folder, true), Ok(PreviewTarget::Directory(path))
-        if path == hisyocode_core::checkpoint::strip_verbatim(folder.canonicalize().unwrap())));
+        if path == hisyocode_core::git::checkpoint::strip_verbatim(folder.canonicalize().unwrap())));
     assert!(matches!(PreviewTarget::load(&file, true), Ok(PreviewTarget::File(preview))
         if preview.file.kind == Kind::Image));
 }
@@ -893,7 +893,7 @@ fn large_audio_is_an_external_target() {
     let file = temp.path().join("audio.m4a");
     std::fs::File::create(&file).unwrap().set_len(file_view::MAX_BYTES + 1).unwrap();
     assert!(matches!(PreviewTarget::load(&file, true), Ok(PreviewTarget::External(path))
-        if path == hisyocode_core::checkpoint::strip_verbatim(file.canonicalize().unwrap())));
+        if path == hisyocode_core::git::checkpoint::strip_verbatim(file.canonicalize().unwrap())));
 }
 
 #[gpui::test]
@@ -920,7 +920,7 @@ fn draft_preview_resolves_on_load_and_stays_with_its_pc_and_distro(cx: &mut gpui
         root.new_thread.location = super::super::Location::Wsl { distro: "Debian".into() };
         assert!(root.file_tab_scope() != ubuntu);
         root.new_thread.location = super::super::Location::Native;
-        assert_eq!(root.file_view().unwrap().path, hisyocode_core::checkpoint::strip_verbatim(path.canonicalize().unwrap()));
+        assert_eq!(root.file_view().unwrap().path, hisyocode_core::git::checkpoint::strip_verbatim(path.canonicalize().unwrap()));
     });
 }
 

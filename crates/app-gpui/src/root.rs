@@ -11,24 +11,24 @@ use gpui::{ExternalPaths, Animation, AnimationExt,
     App, Bounds, ClickEvent, Context, FocusHandle, KeyDownEvent, Keystroke, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
-use hisyocode_core::deep_link::{self, DeepLink};
+use hisyocode_core::desktop::deep_link::{self, DeepLink};
 use hisyocode_core::queue::{AutoResume, QueueItem, QueueStore, ThreadState};
 use hisyocode_core::session::{AgentKind, ErrorClass, Session, TurnItem, TurnStatus};
 use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SessionStatus, SlashCommand, SlashOp, StartParams, ThreadId, ThreadInfo, TurnOptions};
 use hisyocode_core::agent::delegate;
 use hisyocode_core::agent::location::Location;
-use hisyocode_core::checkpoint::{RepoRestorePreview, RepoRestoreStatus, RepoTarget};
-use hisyocode_core::edit::{RollbackEntry, RollbackScope, available_scopes, rollback_entries};
-use hisyocode_core::links::{self, Remote};
-use hisyocode_core::model_catalog::{self, ModelCatalog};
-use hisyocode_core::model_prefs::{self, ModelPrefs};
+use hisyocode_core::git::checkpoint::{RepoRestorePreview, RepoRestoreStatus, RepoTarget};
+use hisyocode_core::text::edit::{RollbackEntry, RollbackScope, available_scopes, rollback_entries};
+use hisyocode_core::text::links::{self, Remote};
+use hisyocode_core::providers::model_catalog::{self, ModelCatalog};
+use hisyocode_core::providers::model_prefs::{self, ModelPrefs};
 use hisyocode_core::terminal::{ProjectDirectory, ProjectTerminal};
-use hisyocode_core::project_actions;
+use hisyocode_core::project::project_actions;
 use project_terminal::{is_terminal_only, ActionStart, CheckpointFolders, repo_targets};
 use hisyocode_core::threads::{self, ThreadKey};
-use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
+use hisyocode_core::usage::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
-use hisyocode_core::worktrees::{self, ArchivedWorktree, WorktreeCandidate};
+use hisyocode_core::git::worktrees::{self, ArchivedWorktree, WorktreeCandidate};
 
 use crate::composer::{Attachment, Composer, PromptStash};
 use crate::find::FindBar;
@@ -140,7 +140,7 @@ pub use window_title::{window_title, window_title_with_status};
 
 struct DiffCommentBatch {
     cwd: std::path::PathBuf,
-    comments: Vec<hisyocode_core::diff_comments::DiffComment>,
+    comments: Vec<hisyocode_core::git::diff_comments::DiffComment>,
     started: Instant,
 }
 
@@ -150,7 +150,7 @@ mod root_regions;
 use root_regions::WindowRegions;
 
 use sidebar_filter::{SidebarFilter, SidebarMenu, ThreadRename};
-use hisyocode_core::sidebar_plugins::SidebarBlock;
+use hisyocode_core::settings::sidebar_plugins::SidebarBlock;
 
 use sidebar_index::{SidebarIndex, SidebarRequest, SidebarStatuses};
 
@@ -280,7 +280,7 @@ pub struct PendingConfirm {
 pub struct GitStatusView {
     pub branch: Option<String>,
     pub worktree: Option<std::path::PathBuf>,
-    pub changes: Vec<hisyocode_core::checkpoint::WorkingChange>,
+    pub changes: Vec<hisyocode_core::git::checkpoint::WorkingChange>,
     pub ahead_behind: Option<(u64, u64)>,
 }
 
@@ -299,7 +299,7 @@ pub(crate) struct TurnProgress {
 
 impl TurnProgress {
     pub(crate) fn from_turn(turn: &hisyocode_core::session::Turn) -> Self {
-        use hisyocode_core::tool_view::{activity_counts, turn_activity};
+        use hisyocode_core::session::tool_view::{activity_counts, turn_activity};
         let _span = hisyocode_core::dlog::slow("transcript.progress");
         let (files, commands) = activity_counts(turn);
         let activity = turn_activity(turn);
@@ -434,16 +434,16 @@ pub struct RootView {
     palette_shortcuts: BTreeMap<String, String>,
     pub sidebar: Sidebar,
     app_update: app_update::AppUpdate,
-    workspaces: hisyocode_core::workspaces::Workspaces,
+    workspaces: hisyocode_core::project::workspaces::Workspaces,
     selected_repos: HashMap<(Option<ThreadKey>, String), String>,
-    recent_folders: hisyocode_core::workspaces::RecentFolders,
+    recent_folders: hisyocode_core::project::workspaces::RecentFolders,
     workspace_editor: Option<workspaces::WorkspaceEditor>,
     project_editor: Option<projects::ProjectEditor>,
     project_memory: Option<project_memory::Dialog>,
     project_assignments: Option<project_assignments::Dialog>,
     project_board: Option<project_board::Dialog>,
     project_thread_picker: Option<project_thread_picker::Dialog>,
-    project_board_starts: BTreeSet<(hisyocode_core::work_split::UuidString, hisyocode_core::work_split::UuidString)>,
+    project_board_starts: BTreeSet<(hisyocode_core::project::work_split::UuidString, hisyocode_core::project::work_split::UuidString)>,
     project_memory_revision: u64,
     agent_projects: Arc<projects::Projects>,
     agent_projects_revision: u64,
@@ -452,7 +452,7 @@ pub struct RootView {
     pub focus: Focus,
     pub marked: Vec<ThreadKey>,
     pub last_error: Option<String>,
-    pub(crate) last_worktree_setup_failure: Option<hisyocode_core::worktrees::WorktreeSetupFailure>,
+    pub(crate) last_worktree_setup_failure: Option<hisyocode_core::git::worktrees::WorktreeSetupFailure>,
     /// スレッドに対する操作のエラー。そのスレッドを表示している間だけ出す。
     pub thread_errors: BTreeMap<ThreadKey, String>,
     expanded_error: Option<String>,
@@ -510,7 +510,7 @@ pub struct RootView {
     pub last_copied: Option<String>,
     state_writer: Option<refresh::StateWriter>,
     thread_controls: BTreeMap<(String, bool), (Option<ThreadKey>, std::sync::mpsc::Receiver<Result<(), String>>)>,
-    pub providers: hisyocode_core::project_providers::ProjectProviders,
+    pub providers: hisyocode_core::project::project_providers::ProjectProviders,
     providers_dir: Option<std::path::PathBuf>,
     pub git_status: Option<GitStatusView>,
     project_git: project_git::ProjectGit,
@@ -528,14 +528,14 @@ pub struct RootView {
     attachment_jobs: composer_controls::AttachmentJobs,
     window_picker: Option<window_capture_ui::WindowPicker>,
     pub(super) app_control: app_control_ui::AppControlUi,
-    pub last_action: Option<hisyocode_core::project_actions::ActionOutput>,
+    pub last_action: Option<hisyocode_core::project::project_actions::ActionOutput>,
     pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
     pub last_pr: Option<String>,
     pr_watches: BTreeMap<(std::path::PathBuf, u64), refresh::WatchedPull>,
     deferred_pr_actions: BTreeSet<ThreadKey>,
     pub(crate) finish_archive: finish_archive::FinishArchive,
     pr_watch_generation: u64,
-    last_review_threads: Vec<hisyocode_core::pr_open::ReviewThread>,
+    last_review_threads: Vec<hisyocode_core::git::pr_open::ReviewThread>,
     last_review_threads_cwd: Option<std::path::PathBuf>,
     pub repo_message: Option<String>,
     last_issues: Option<(std::path::PathBuf, String)>,
@@ -546,7 +546,7 @@ pub struct RootView {
     provider_config_generation: u64,
     automation_ui: automation_ui::AutomationUi,
     pub last_prune: Option<u32>,
-    pub last_service: Option<hisyocode_core::resident::Status>,
+    pub last_service: Option<hisyocode_core::remote::resident::Status>,
     pub suggestions: Vec<String>,
     pub expanded_tools: BTreeSet<(u32, usize)>,
     work_logs: BTreeMap<ThreadKey, session_list::WorkLogs>,

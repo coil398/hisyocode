@@ -652,7 +652,7 @@ pub(super) fn breakdown(
             .models
             .iter()
             .map(|((id, model), totals)| Row {
-                name: if model == hisyocode_core::usage_history::UNKNOWN_MODEL { "その他" } else { model },
+                name: if model == hisyocode_core::usage::usage_history::UNKNOWN_MODEL { "その他" } else { model },
                 detail: Some(provider_label(id)),
                 provider: Some(id),
                 thread: None,

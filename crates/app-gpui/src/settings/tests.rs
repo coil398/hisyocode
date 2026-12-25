@@ -21,8 +21,8 @@ fn project_panel_data_loads_worktree_includes_and_action_timing() {
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(repo.path().join(".worktreeinclude"), ".env\n").unwrap();
     std::fs::write(repo.path().join(".hisyocode-actions.json"), "").unwrap();
-    let action = hisyocode_core::project_actions::add(repo.path(), "準備", "true", vec![]).unwrap();
-    hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+    let action = hisyocode_core::project::project_actions::add(repo.path(), "準備", "true", vec![]).unwrap();
+    hisyocode_core::project::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
     let data = PanelData::load(&repo.path().join("home"), PanelRequest {
         generation: 1, page: Page::Project, cwd: Some(repo.path().to_owned()),
         action_project: Some(hisyocode_core::terminal::ProjectDirectory::new(repo.path(), hisyocode_core::agent::location::Location::Native).unwrap()),
@@ -245,7 +245,7 @@ fn switch_moves_its_knob_and_can_be_activated_with_space(cx: &mut gpui::TestAppC
 
 #[gpui::test]
 fn model_groups_start_collapsed_and_filter_only_the_open_group(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::{agent::location::Location, model_catalog::{Model, ModelList, ModelState}};
+    use hisyocode_core::{agent::location::Location, providers::model_catalog::{Model, ModelList, ModelState}};
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(Vec::new());
         root.settings.open = true;
@@ -820,21 +820,21 @@ fn compaction_rows_show_directly_and_reset_restores_recommended_values(cx: &mut 
 
 #[test]
 fn reset_compaction_clears_user_and_project_layers_without_writing_project_override() {
-    use hisyocode_core::settings_layers::{self, Layer};
+    use hisyocode_core::settings::settings_layers::{self, Layer};
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let dirs = vec![project.path().to_path_buf()];
     let user_on = || {
-        let mut features = hisyocode_core::extra::get_in(home.path());
+        let mut features = hisyocode_core::secretary::extra::get_in(home.path());
         features.auto_compact = true;
         features.auto_compact_threshold = 90;
-        hisyocode_core::extra::save_in(home.path(), features).unwrap();
+        hisyocode_core::secretary::extra::save_in(home.path(), features).unwrap();
     };
     let settings_file = settings_layers::project_path(project.path());
 
     user_on();
     reset_compaction_features_in(home.path(), &dirs).unwrap();
-    let features = hisyocode_core::extra::get_in(home.path());
+    let features = hisyocode_core::secretary::extra::get_in(home.path());
     assert!(!features.auto_compact);
     assert_eq!(features.auto_compact_threshold, 80);
     assert!(!settings_file.exists());
@@ -846,7 +846,7 @@ fn reset_compaction_clears_user_and_project_layers_without_writing_project_overr
     reset_compaction_features_in(home.path(), &dirs).unwrap();
     assert!(!settings_layers::resolve_in(home.path(), Some(project.path())).auto_compact.value);
     assert!(settings_layers::load_patch(&settings_file).auto_compact.is_none());
-    assert!(!hisyocode_core::extra::get_in(home.path()).auto_compact);
+    assert!(!hisyocode_core::secretary::extra::get_in(home.path()).auto_compact);
 }
 
 #[gpui::test]
@@ -1139,34 +1139,34 @@ fn saved_page_id_resolves_to_the_same_category() {
 
 #[test]
 fn provider_rows_render_status_and_login_button_for_unknown_state() {
-    let status = hisyocode_core::provider_status::ProviderStatus {
+    let status = hisyocode_core::providers::provider_status::ProviderStatus {
         provider: "Grok".into(),
         location: hisyocode_core::agent::location::Location::Native,
         installed: Some(true),
         version: Some("grok 1.2.3".into()),
-        auth: hisyocode_core::provider_status::AuthState::Unknown,
+        auth: hisyocode_core::providers::provider_status::AuthState::Unknown,
         message: "ログイン状態を確認する公式コマンドがありません".into(),
     };
     let (label, show_login, show_logout) = provider_status_view(&status);
     assert!(label.is_empty());
     assert!(show_login);
     assert!(show_logout);
-    let authenticated = hisyocode_core::provider_status::ProviderStatus { auth: hisyocode_core::provider_status::AuthState::Authenticated, ..status.clone() };
+    let authenticated = hisyocode_core::providers::provider_status::ProviderStatus { auth: hisyocode_core::providers::provider_status::AuthState::Authenticated, ..status.clone() };
     let (label, show_login, show_logout) = provider_status_view(&authenticated);
     assert_eq!(label, "ログイン中");
     assert!(!show_login);
     assert!(show_logout);
-    let unauthenticated = hisyocode_core::provider_status::ProviderStatus { auth: hisyocode_core::provider_status::AuthState::Unauthenticated, ..status.clone() };
+    let unauthenticated = hisyocode_core::providers::provider_status::ProviderStatus { auth: hisyocode_core::providers::provider_status::AuthState::Unauthenticated, ..status.clone() };
     let (label, show_login, show_logout) = provider_status_view(&unauthenticated);
     assert_eq!(label, "未ログイン");
     assert!(show_login);
     assert!(!show_logout);
-    let installed = hisyocode_core::provider_status::ProviderStatus { installed: Some(false), ..status };
+    let installed = hisyocode_core::providers::provider_status::ProviderStatus { installed: Some(false), ..status };
     let (label, show_login, show_logout) = provider_status_view(&installed);
     assert!(label.is_empty());
     assert!(!show_login);
     assert!(!show_logout);
-    let unknown_install = hisyocode_core::provider_status::ProviderStatus { installed: None, auth: hisyocode_core::provider_status::AuthState::Unknown, ..installed };
+    let unknown_install = hisyocode_core::providers::provider_status::ProviderStatus { installed: None, auth: hisyocode_core::providers::provider_status::AuthState::Unknown, ..installed };
     let (_, show_login, show_logout) = provider_status_view(&unknown_install);
     assert!(show_login);
     assert!(!show_logout);

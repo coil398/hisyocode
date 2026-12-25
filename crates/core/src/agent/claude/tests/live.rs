@@ -693,7 +693,7 @@ with open(sys.argv[1], "w") as log:
     }).unwrap();
     let approval = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
     let AgentEvent::Approval { request } = approval else { unreachable!() };
-    assert!(crate::plan_doc::is_exit_plan(&request));
+    assert!(crate::session::plan_doc::is_exit_plan(&request));
     assert_eq!(request.detail.unwrap(), format!("# Plan\n\n- {}", "x".repeat(9000)));
     live.set_permission_mode(&PermissionMode::AutoEdits).unwrap();
     live.respond(&request.id, ApprovalDecision::Accept).unwrap();

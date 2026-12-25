@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use hisyocode_core::{links, resident};
+use hisyocode_core::{text::links, remote::resident};
 use hisyocode_server::link_identity::{Challenge, Proof, PATH};
 
 #[test]

@@ -38,8 +38,8 @@ impl RootView {
             })
             .children(self.resources.strained.iter().map(|(kind, text)| {
                 let (command, label, id) = match kind {
-                    hisyocode_core::resources::Strain::Memory => ("settings.resources", "リソース", "strain-memory"),
-                    hisyocode_core::resources::Strain::Disk => ("settings.data", "データ", "strain-disk"),
+                    hisyocode_core::desktop::resources::Strain::Memory => ("settings.resources", "リソース", "strain-memory"),
+                    hisyocode_core::desktop::resources::Strain::Disk => ("settings.data", "データ", "strain-disk"),
                 };
                 let kind = *kind;
                 div().py(crate::theme::SP_2).min_w_0().child(
@@ -99,7 +99,7 @@ impl RootView {
         let mut chips: Vec<(String, String, String)> = Vec::new();
         let key = ThreadKey::of(session);
         for (index, link) in self.sidebar.store.threads.get(&key).map(|meta| meta.links.as_slice()).unwrap_or_default().iter().enumerate() {
-            let kind = if link.kind == hisyocode_core::prlink::LinkKind::Issue { "Issue" } else { "PR" };
+            let kind = if link.kind == hisyocode_core::git::prlink::LinkKind::Issue { "Issue" } else { "PR" };
             let label = format!("{kind} #{}", link.number);
             let value = if link.url.is_empty() { label.clone() } else { link.url.clone() };
             chips.push((format!("chip-pr-{index}"), label, value));
@@ -119,7 +119,7 @@ impl RootView {
             {
                 chips.push((
                     format!("chip-comment-{index}"),
-                    format!("コメント {}", hisyocode_core::diff_comments::location_label(comment)),
+                    format!("コメント {}", hisyocode_core::git::diff_comments::location_label(comment)),
                     comment.body.clone(),
                 ));
             }
@@ -162,7 +162,7 @@ impl RootView {
         if let Some(session) = self.list.selected_session() {
             let steps = crate::fill::selected_plan_steps(session);
             if !steps.is_empty() {
-                items.push(("plan-card", hisyocode_core::plan_card::format(&steps)));
+                items.push(("plan-card", hisyocode_core::session::plan_card::format(&steps)));
             }
         }
         if let Some(text) = self.fill.detail_cards.clone().filter(|_| cards_here) {

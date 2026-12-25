@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui::{self, ButtonVariant, Icon};
-use hisyocode_core::window_capture::{self, Capture, Mode, Window as DesktopWindow};
+use hisyocode_core::desktop::window_capture::{self, Capture, Mode, Window as DesktopWindow};
 
 pub(super) const COMMAND: &str = "composer.attachWindow";
 pub(super) const LABEL: &str = "ウィンドウを添える";

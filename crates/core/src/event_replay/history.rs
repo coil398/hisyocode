@@ -74,9 +74,9 @@ pub struct History {
     offset: u64,
     anchor: Vec<u8>,
     seq: Option<u64>,
-    activity: Option<crate::notify::Activity>,
+    activity: Option<crate::desktop::notify::Activity>,
     replay: ReplayState,
-    title_input: crate::titles::Input,
+    title_input: crate::session::titles::Input,
     usage_stamps: Vec<Option<UsageStamp>>,
     body: BodyIndex,
     codex_images: Mutex<crate::scan::CodexImages>,
@@ -214,7 +214,7 @@ impl History {
             self.replay.rebase_meta(seed);
         }
         for (event, source) in &events {
-            if let Some(activity) = crate::notify::Activity::from_event(event) {
+            if let Some(activity) = crate::desktop::notify::Activity::from_event(event) {
                 if self.activity.is_none_or(|previous| activity.marker() > previous.marker()) {
                     self.activity = Some(activity);
                 }
@@ -485,7 +485,7 @@ impl History {
             self.resident.remove(&pos);
             let turn = &mut self.replay.session.turns[pos];
             let title = turn.items.iter().find_map(|item| match item {
-                TurnItem::UserMessage { text } => crate::titles::from_prompt(text),
+                TurnItem::UserMessage { text } => crate::session::titles::from_prompt(text),
                 _ => None,
             });
             let usage_limited = turn.items.iter().any(|item| {
@@ -545,7 +545,7 @@ impl History {
         }
     }
 
-    pub fn activity(&self) -> Option<crate::notify::Activity> {
+    pub fn activity(&self) -> Option<crate::desktop::notify::Activity> {
         self.activity
     }
 
@@ -559,7 +559,7 @@ impl History {
     }
 
     /// Project the fields needed to list or reconnect a thread.
-    pub fn title_input(&self) -> &crate::titles::Input {
+    pub fn title_input(&self) -> &crate::session::titles::Input {
         &self.title_input
     }
 
@@ -630,7 +630,7 @@ impl History {
             if let Some((index, _)) = turn
                 .status
                 .is_active()
-                .then(|| crate::tool_view::latest_activity_item(turn, 0..turn.items.len()))
+                .then(|| crate::session::tool_view::latest_activity_item(turn, 0..turn.items.len()))
                 .flatten()
             {
                 if let Some(update) = turn.tool_updates.get(&index) {
@@ -675,8 +675,8 @@ impl History {
         (session, self.replay.process_started_seq)
     }
 
-    pub fn thread_usage(&self) -> crate::usage_history::ThreadUsage {
-        crate::usage_history::ThreadUsage::from_stamps(&self.replay.session, &self.usage_stamps, 0)
+    pub fn thread_usage(&self) -> crate::usage::usage_history::ThreadUsage {
+        crate::usage::usage_history::ThreadUsage::from_stamps(&self.replay.session, &self.usage_stamps, 0)
     }
 
     pub fn snapshot(

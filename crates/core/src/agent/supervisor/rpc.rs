@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{LimitEvent, ProviderInfo, QueuedTurnAction, Supervisor, ThreadInfo};
-use crate::account_transfer::Conversation;
+use crate::providers::account_transfer::Conversation;
 use crate::agent::location::Location;
 use crate::agent::{
     AgentError, ApprovalDecision, ApprovalRequest, EVENT_RING, PromptPart, ProviderId, StartParams,
@@ -15,10 +15,10 @@ use crate::agent::{
 use crate::event_replay::ThreadMeta;
 use crate::events::Retention;
 use crate::mcp_selection::Endpoint;
-use crate::resources::AgentProcess;
+use crate::desktop::resources::AgentProcess;
 use crate::session::{ApprovalReview, PermissionMode, Session, Timestamp};
 use crate::terminal_history::TerminalConversation;
-use crate::work_split::UuidString;
+use crate::project::work_split::UuidString;
 
 pub const METHOD: &str = "supervisor.call";
 

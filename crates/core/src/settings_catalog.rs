@@ -333,10 +333,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
-    account_profiles, defaults, extra, generate, model_catalog, project_meta, project_providers,
-    settings_layers::{self, Layer},
-    sidebar_plugins::{self, SidebarPosition},
-    titles, ui_prefs,
+    providers::account_profiles, providers::defaults, secretary::extra, generate, providers::model_catalog, project::project_meta, project::project_providers,
+    settings::settings_layers::{self, Layer},
+    settings::sidebar_plugins::{self, SidebarPosition},
+    session::titles, ui_prefs,
 };
 
 pub const CONFIG: &str = "~/.hisyocode/config.json";
@@ -478,7 +478,7 @@ pub fn provider_label(id: &str) -> &str {
         "devin" => "Devin",
         "deepseek" => "DeepSeek",
         "sakana" => "Sakana Code",
-        other => crate::acp_agents::label(other).unwrap_or(other),
+        other => crate::providers::acp_agents::label(other).unwrap_or(other),
     }
 }
 
@@ -650,7 +650,7 @@ impl Snapshot<'_> {
     pub fn categories(&self) -> Vec<Category> {
         let project = self.project.as_ref();
         let cwd = project.map(|project| project.path);
-        let config = crate::plugins::load_config(self.home);
+        let config = crate::settings::plugins::load_config(self.home);
         let prefs = ui_prefs::load(self.home);
         let resolved = settings_layers::resolve_in(self.home, cwd);
         let defaults = defaults::load(self.home);
@@ -818,7 +818,7 @@ impl Snapshot<'_> {
                                         json!(defaults::Defaults::default().permission_mode()),
                                         DEFAULTS,
                                     )
-                                    .select(permission_choices(crate::mode_filter::ALL).collect())]
+                                    .select(permission_choices(crate::providers::mode_filter::ALL).collect())]
                                 }
                                 "project-default-permission" => cwd.map_or_else(Vec::new, |cwd| {
                                     let value = project_meta::get(&projects, cwd)
@@ -826,7 +826,7 @@ impl Snapshot<'_> {
                                         .map_or_else(|| json!(INHERIT_PERMISSION), |mode| json!(mode));
                                     let choices = std::iter::once(Choice {
                                         value: INHERIT_PERMISSION.into(), label: "全体の既定".into(), description: "",
-                                    }).chain(permission_choices(crate::mode_filter::declared_for("codex").unwrap_or_default())).collect();
+                                    }).chain(permission_choices(crate::providers::mode_filter::declared_for("codex").unwrap_or_default())).collect();
                                     let mut field = Field::new(row, "select", value, INHERIT_PERMISSION, PROJECT_META)
                                         .select(choices);
                                     field.layer = Layer::Project.label();
@@ -1084,7 +1084,7 @@ impl Row {
 }
 
 pub fn set_permission(home: &Path, mode: crate::session::PermissionMode) -> Result<(), String> {
-    if !crate::mode_filter::ALL.contains(&mode) {
+    if !crate::providers::mode_filter::ALL.contains(&mode) {
         return Err("この承認方法は共通の既定に設定できません".into());
     }
     let mut defaults = defaults::load(home);

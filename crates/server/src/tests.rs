@@ -415,7 +415,7 @@ fn threads_list_keeps_parent_pinned_while_child_awaits_approval() {
 
 #[test]
 fn threads_list_auto_settle_respects_host_setting_for_a_pinned_thread() {
-    use hisyocode_core::extra::{self, Features};
+    use hisyocode_core::secretary::extra::{self, Features};
 
     let home = tempfile::tempdir().unwrap();
     let mut loopback = fresh();
@@ -434,7 +434,7 @@ fn threads_list_auto_settle_respects_host_setting_for_a_pinned_thread() {
 
 #[test]
 fn threads_list_auto_settle_keeps_switched_anchor_pinned_until_idle() {
-    use hisyocode_core::provider_switch::{ProviderSwitchStore, SwitchChain, SwitchSegment};
+    use hisyocode_core::providers::provider_switch::{ProviderSwitchStore, SwitchChain, SwitchSegment};
 
     for status in [TurnStatus::Running, TurnStatus::WaitingApproval, TurnStatus::Completed] {
         let home = tempfile::tempdir().unwrap();

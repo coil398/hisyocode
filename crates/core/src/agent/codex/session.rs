@@ -28,9 +28,9 @@ pub(crate) fn native_transcript(
     home: &Path, location: &Location, id: &str, profile: Option<&str>, started_at: Option<u64>,
 ) -> Option<PathBuf> {
     let codex = match profile {
-        Some(name) => crate::account_profiles::AccountHome::for_location(home, location).ok()?
+        Some(name) => crate::providers::account_profiles::AccountHome::for_location(home, location).ok()?
             .resolve("codex", name).ok()?.host,
-        None => crate::provider_paths::ProviderPaths::resolve(home, location).ok()?.codex().to_owned(),
+        None => crate::providers::provider_paths::ProviderPaths::resolve(home, location).ok()?.codex().to_owned(),
     };
     transcript_path(&codex, id, started_at)
 }
@@ -60,7 +60,7 @@ pub(super) fn app_server_launch(
     cwd: Option<String>,
     host: HostOs,
     overrides: Vec<String>,
-    profile: Option<&crate::account_profiles::ProfilePaths>,
+    profile: Option<&crate::providers::account_profiles::ProfilePaths>,
     mcp_env: Vec<(String, String)>,
 ) -> Result<LaunchSpec, AgentError> {
     let mut env = super::super::location::agent_env(location);
@@ -88,10 +88,10 @@ pub(in crate::agent) fn probe_rate_limits(location: &Location, account: Option<&
         Location::Native => None,
         Location::Wsl { .. } => Some("/".into()),
     };
-    let profile = crate::account_profiles::selected(&crate::sys::home_dir(), location, "codex", account)
+    let profile = crate::providers::account_profiles::selected(&crate::sys::home_dir(), location, "codex", account)
         .map_err(|_| "rate_probe_failed")?;
     let overrides = if profile.is_some() {
-        ["-c", crate::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from).to_vec()
+        ["-c", crate::providers::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from).to_vec()
     } else {
         Vec::new()
     };
@@ -122,14 +122,14 @@ pub(super) fn start_live(
             message: err.to_string(),
         })?;
     let home = crate::sys::home_dir();
-    let profile = crate::account_profiles::selected(&home, &params.location, "codex", params.account_profile.as_deref())?;
+    let profile = crate::providers::account_profiles::selected(&home, &params.location, "codex", params.account_profile.as_deref())?;
     let endpoint = crate::mcp_selection::agent_endpoint(&params);
     let (mut overrides, mut mcp_env) = crate::mcp_selection::codex_launch(
         &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
         endpoint.as_ref(),
     )?;
     if profile.is_some() {
-        overrides.extend(["-c", crate::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from));
+        overrides.extend(["-c", crate::providers::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from));
     }
     if let Some(endpoint) = endpoint {
         mcp_env.push((crate::mcp_selection::HISYOCODE_TOKEN_ENV.into(), endpoint.token));
@@ -284,7 +284,7 @@ pub(super) fn parse_thread_open(result: &Value) -> Result<OpenedThread, AgentErr
     Ok(OpenedThread {
         id: id.to_string(),
         model,
-        name: thread["name"].as_str().and_then(crate::provider_titles::usable).map(str::to_owned),
+        name: thread["name"].as_str().and_then(crate::providers::provider_titles::usable).map(str::to_owned),
     })
 }
 
@@ -358,9 +358,9 @@ pub(super) fn apply_plan_turn(params: &mut Value) {
 pub(super) fn wrap_plan_input(params: &mut Value) {
     if let Some(input) = params["input"].as_array_mut() {
         if let Some(text) = input.iter_mut().find(|part| part["type"] == "text") {
-            text["text"] = json!(crate::plan_doc::wrap_planning_prompt(text["text"].as_str().unwrap_or_default()));
+            text["text"] = json!(crate::session::plan_doc::wrap_planning_prompt(text["text"].as_str().unwrap_or_default()));
         } else {
-            input.insert(0, json!({"type": "text", "text": crate::plan_doc::wrap_planning_prompt("")}));
+            input.insert(0, json!({"type": "text", "text": crate::session::plan_doc::wrap_planning_prompt("")}));
         }
     }
 }
@@ -485,7 +485,7 @@ pub(super) fn find_in_path(name: &str) -> Option<PathBuf> {
 
 pub(crate) fn native_codex_command(args: Vec<String>) -> (String, Vec<String>) {
     #[cfg(windows)]
-    if let Some((path, mut prefix)) = crate::provider_login::native_cli("codex") {
+    if let Some((path, mut prefix)) = crate::providers::provider_login::native_cli("codex") {
         prefix.extend(args);
         return (path.to_string_lossy().into_owned(), prefix);
     }
@@ -497,7 +497,7 @@ pub(super) fn version_of(path: &std::path::Path) -> Result<String, String> {
 }
 
 pub(super) fn version_of_args(path: &std::path::Path, prefix: &[String]) -> Result<String, String> {
-    crate::provider_probe::cached_version(path, prefix, || run_version(path, prefix))
+    crate::providers::provider_probe::cached_version(path, prefix, || run_version(path, prefix))
 }
 
 pub(super) fn run_version(path: &std::path::Path, prefix: &[String]) -> Result<String, String> {

@@ -2,8 +2,8 @@ use super::*;
 use crate::session_list::AttentionReason;
 use crate::theme::{SP_1, SP_2, SP_3, TEXT_SM};
 use crate::ui;
-use hisyocode_core::screen_reader::Speech;
-use hisyocode_core::voice_conversation::{self as spoken, Action};
+use hisyocode_core::desktop::screen_reader::Speech;
+use hisyocode_core::secretary::voice_conversation::{self as spoken, Action};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::root) struct VoiceSelection {

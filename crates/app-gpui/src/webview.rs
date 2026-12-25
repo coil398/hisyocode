@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{px, App, Bounds, Pixels, Point, Size, Task, WeakEntity, Window};
 #[cfg(all(target_os = "linux", not(test)))]
 use gtk::prelude::*;
-use hisyocode_core::{browser_automation as browser, dlog, sidebar_plugins};
+use hisyocode_core::{desktop::browser_automation as browser, dlog, settings::sidebar_plugins};
 
 mod preview_browser;
 use preview_browser::Work as BrowserWork;

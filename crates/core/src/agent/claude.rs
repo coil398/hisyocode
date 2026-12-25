@@ -148,7 +148,7 @@ impl Adapter for ClaudeAdapter {
 
     fn probe(&self) -> Availability {
         #[cfg(windows)]
-        if let Some((path, prefix)) = crate::provider_login::native_cli("claude") {
+        if let Some((path, prefix)) = crate::providers::provider_login::native_cli("claude") {
             return match version_of_args(&path, &prefix) {
                 Ok(version) => Availability::Ready { version },
                 Err(reason) => Availability::Broken { reason },
@@ -255,7 +255,7 @@ impl SubmittedTurn {
         for path in &self.images {
             let _ = events.send(AgentEvent::Attachment { path: path.clone() });
         }
-        let text = crate::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&self.text));
+        let text = crate::providers::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&self.text));
         let _ = events.send(AgentEvent::Item {
             turn_id: turn_id.to_owned(),
             item_id: self.send_id.as_ref().map_or_else(

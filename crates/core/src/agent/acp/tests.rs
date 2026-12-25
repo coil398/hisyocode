@@ -430,7 +430,7 @@ fn provider_switch_acp_records_only_the_user_text_and_sends_full_history() {
     let live = start_live_for_test(
         launch_mock(false, Some(&log)), sample_start("/tmp/example"), "/tmp/example".into(), test_profile(false), tx,
     ).unwrap();
-    let prompt = crate::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
+    let prompt = crate::providers::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
     live.send(&prompt).unwrap();
     let event = recv_until(&rx, Duration::from_secs(5), |event| {
         matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, .. })

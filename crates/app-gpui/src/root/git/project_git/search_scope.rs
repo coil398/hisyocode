@@ -297,7 +297,7 @@ impl RootView {
                 .child(ui::icon_close_button("diff-search-close", "検索を閉じる", theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| { root.toggle_diff_search(); cx.notify(); }))))
             .when_some(hit.zip(search.selected), |row, (hit, index)| {
-                let path = hisyocode_core::project_files::relative_label(&hit.path);
+                let path = hisyocode_core::project::project_files::relative_label(&hit.path);
                 let location = hit.line_number.map_or(path.clone(), |line| format!("{path}:{line}"));
                 row.child(ui::menu_row("diff-search-result", None, format!("{location}  {}", hit.preview.trim()),
                     false, true, theme).on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {

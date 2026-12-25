@@ -12,7 +12,7 @@ use gpui::{
     Img, ObjectFit, Pixels, RenderImage, StyledImage, WeakEntity, Window,
 };
 use image::{AnimationDecoder, ImageDecoder};
-use hisyocode_core::conversation_image::{ConversationImage, Format, ImageContext, ImageSource, LoadedImage};
+use hisyocode_core::session::conversation_image::{ConversationImage, Format, ImageContext, ImageSource, LoadedImage};
 use hisyocode_core::threads::ThreadKey;
 
 use crate::{
@@ -582,7 +582,7 @@ fn embedded_png_dimensions(source: &ImageSource) -> Option<(u32, u32)> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     let ImageSource::Base64(encoded) = source else { return None };
-    if encoded.len() > hisyocode_core::conversation_image::MAX_BYTES.div_ceil(3) * 4 {
+    if encoded.len() > hisyocode_core::session::conversation_image::MAX_BYTES.div_ceil(3) * 4 {
         return None;
     }
     let mut header = [0; 24];
@@ -776,7 +776,7 @@ fn decode_image(request: &Request, snapshot: Option<Arc<LoadedImage>>)
 }
 
 fn decode_gif(
-    loaded: &hisyocode_core::conversation_image::LoadedImage,
+    loaded: &hisyocode_core::session::conversation_image::LoadedImage,
     width: u32,
     height: u32,
     max_bytes: usize,

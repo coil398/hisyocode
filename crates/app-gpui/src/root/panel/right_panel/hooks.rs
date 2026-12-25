@@ -14,7 +14,7 @@ use hisyocode_core::{
         HookStatus,
     },
     session::{HookRun, TurnItem},
-    session_hooks::{self, ConfiguredHook, Filesystem, Hook, Provider, Scope},
+    session::session_hooks::{self, ConfiguredHook, Filesystem, Hook, Provider, Scope},
     sys::local_utc_offset,
 };
 

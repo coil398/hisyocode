@@ -1,7 +1,7 @@
 use super::*;
 use crate::ui::{self, ButtonVariant};
 use gpui::ClipboardItem;
-use hisyocode_core::guest_links::{self, GuestLink, Lifetime, PendingGuestReply};
+use hisyocode_core::remote::guest_links::{self, GuestLink, Lifetime, PendingGuestReply};
 
 const SHARE: &str = "ゲストリンクを共有";
 const READ_ONLY: &str = "閲覧のみ";
@@ -562,7 +562,7 @@ mod tests {
     use super::*;
     use hisyocode_core::{
         agent::{AgentEvent, FakeScript, ItemKind, StartParams, Supervisor},
-        guest_links::GuestReplyStatus,
+        remote::guest_links::GuestReplyStatus,
     };
 
     fn draw(cx: &mut gpui::VisualTestContext) {

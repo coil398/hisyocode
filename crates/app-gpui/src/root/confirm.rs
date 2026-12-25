@@ -75,11 +75,11 @@ impl RootView {
         if let Some(value) = pending.command.strip_prefix("merge:") {
             let (method, expected_head) = value.split_once(':').ok_or_else(|| "マージ対象がありません".to_string())?;
             let project = self.pending_merge_project.take().ok_or("マージ対象がありません")?;
-            let method = hisyocode_core::pr_open::MergeMethod::parse(method)?;
+            let method = hisyocode_core::git::pr_open::MergeMethod::parse(method)?;
             let expected_head = expected_head.to_owned();
             let strip_ai = self.fill.prefs.strip_ai_coauthors;
             return self.manual_command("gh.pr.merge", move || {
-                hisyocode_core::pr_open::merge_in(&project, method, &expected_head, strip_ai)
+                hisyocode_core::git::pr_open::merge_in(&project, method, &expected_head, strip_ai)
             }, Self::report_pr);
         }
         Err("確認するものがありません".into())

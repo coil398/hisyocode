@@ -214,7 +214,7 @@ fn replay(events: &[AgentEvent]) -> Session {
 
 #[test]
 fn routes_in_price_order_and_replays_fallback_not_failed_stream_text() {
-    use crate::deepseek_config::{ApiPrice, DeepSeekBackendConfig};
+    use crate::providers::deepseek_config::{ApiPrice, DeepSeekBackendConfig};
 
     let home = tempfile::tempdir().unwrap();
     let (first, first_requests, first_http) = server(vec![Reply {
@@ -292,7 +292,7 @@ fn routes_in_price_order_and_replays_fallback_not_failed_stream_text() {
 
 #[test]
 fn fireworks_nexus_routes_by_model_price_falls_back_on_error_and_surfaces_plan_errors() {
-    use crate::deepseek_config::{ApiPrice, DeepSeekBackendConfig};
+    use crate::providers::deepseek_config::{ApiPrice, DeepSeekBackendConfig};
     use std::collections::BTreeMap;
     let home = tempfile::tempdir().unwrap();
     let (nexus, nexus_rx, nexus_http) = server(vec![

@@ -678,7 +678,7 @@ fn palette_diff_comments_use_the_opening_conversation(cx: &mut TestAppContext) {
         let mut row = session(&id.0, name, TurnStatus::Completed);
         let cwd = home.path().join(name);
         std::fs::create_dir(&cwd).unwrap();
-        hisyocode_core::diff_comments::add_range(home.path(), &cwd, "file.rs", 1, None, None, None, name).unwrap();
+        hisyocode_core::git::diff_comments::add_range(home.path(), &cwd, "file.rs", 1, None, None, None, name).unwrap();
         row.cwd = Some(cwd);
         row
     });
@@ -728,7 +728,7 @@ fn palette_clears_comments_only_in_the_opening_conversation_folder(cx: &mut Test
         let mut row = session(name, name, TurnStatus::Completed);
         let cwd = home.path().join(name);
         std::fs::create_dir(&cwd).unwrap();
-        hisyocode_core::diff_comments::add_range(home.path(), &cwd, "file.rs", 1, None, None, None, name).unwrap();
+        hisyocode_core::git::diff_comments::add_range(home.path(), &cwd, "file.rs", 1, None, None, None, name).unwrap();
         row.cwd = Some(cwd);
         row
     });
@@ -744,8 +744,8 @@ fn palette_clears_comments_only_in_the_opening_conversation_folder(cx: &mut Test
         let action = root.conversations.palette_input.take().unwrap();
         root.apply_palette_conversation(action, cx).unwrap();
     });
-    assert_eq!(hisyocode_core::diff_comments::list(home.path(), &home.path().join("left")).len(), 1);
-    assert!(hisyocode_core::diff_comments::list(home.path(), &home.path().join("right")).is_empty());
+    assert_eq!(hisyocode_core::git::diff_comments::list(home.path(), &home.path().join("left")).len(), 1);
+    assert!(hisyocode_core::git::diff_comments::list(home.path(), &home.path().join("right")).is_empty());
 }
 
 #[gpui::test]

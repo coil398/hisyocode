@@ -10,7 +10,7 @@ use gpui::{
     canvas, div, img, prelude::*, px, rgb, AnyElement, Bounds, ClickEvent, Context, MouseButton, MouseDownEvent,
     ObjectFit, Pixels, RenderImage, Window,
 };
-use hisyocode_core::devices::{self, Device, Input, Platform, ScreenSize};
+use hisyocode_core::desktop::devices::{self, Device, Input, Platform, ScreenSize};
 
 use super::{input_field, panel_heading, panel_scroll, Focus, InputField, RootView};
 use crate::{

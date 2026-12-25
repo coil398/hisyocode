@@ -5,7 +5,7 @@ use gpui::{
     div, img, px, ClickEvent, Context, Div, FontWeight, Image, ObjectFit, RenderImage, Window,
 };
 use hisyocode_core::{
-    conversation_preview::{Kind, Preview, MAX_PREVIEWS},
+    session::conversation_preview::{Kind, Preview, MAX_PREVIEWS},
     i18n::ui_label,
     threads::ThreadKey,
     ui_prefs::UiLanguage,
@@ -547,7 +547,7 @@ impl RootView {
                             _ => None,
                         }).unwrap_or(first);
                         let text = crate::session_list::joined_assistant_text(turn, first, last);
-                        hisyocode_core::conversation_preview::from_text(&text).get(address.index)
+                        hisyocode_core::session::conversation_preview::from_text(&text).get(address.index)
                             == Some(&panel.preview)
                     }
                     _ => false,

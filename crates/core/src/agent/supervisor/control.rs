@@ -136,7 +136,7 @@ impl Supervisor {
     }
 
     fn record_prompt_title(&self, thread_id: &ThreadId, text: &str) {
-        let Some(title) = crate::titles::from_prompt(text) else { return };
+        let Some(title) = crate::session::titles::from_prompt(text) else { return };
         let mut guard = self.lock();
         if let Some(session) = guard.sessions.iter_mut().find(|session| {
             &session.thread_id == thread_id

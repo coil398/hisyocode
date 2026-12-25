@@ -53,7 +53,7 @@ fn right_panel_preferences_survive_thread_switch_and_restart(cx: &mut gpui::Test
 
 #[gpui::test]
 fn project_git_repos_config_switches_file_tree_and_ignores_excluded_paths(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::project_repos::{self, ProjectRepos};
+    use hisyocode_core::project::project_repos::{self, ProjectRepos};
     let dirs = tempfile::tempdir().unwrap();
     let main = dirs.path().join("main");
     let extra = dirs.path().join("extra");

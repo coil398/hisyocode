@@ -6,7 +6,7 @@ use gpui::{
     ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use hisyocode_core::agent::location::{unc_linux, Location};
-use hisyocode_core::conversation_image::ConversationImage;
+use hisyocode_core::session::conversation_image::ConversationImage;
 use hisyocode_core::session::Session;
 use pulldown_cmark::Alignment;
 
@@ -47,7 +47,7 @@ pub(crate) struct MarkdownView<'a> {
     cwd: Option<std::path::PathBuf>,
     location: Location,
     mono: SharedString,
-    image_context: Arc<hisyocode_core::conversation_image::ImageContext>,
+    image_context: Arc<hisyocode_core::session::conversation_image::ImageContext>,
     local: bool,
     copied: Option<(TextRegion, usize)>,
 }
@@ -147,7 +147,7 @@ impl<'a> MarkdownView<'a> {
             cwd: None,
             location: Location::default(),
             mono: theme::font_mono().into(),
-            image_context: Arc::new(hisyocode_core::conversation_image::ImageContext {
+            image_context: Arc::new(hisyocode_core::session::conversation_image::ImageContext {
                 cwd: None,
                 location: Location::default(),
             }),

@@ -15,9 +15,9 @@ use hisyocode_core::hermes::{
     self, Action, Capabilities, Client, Config, DetailDisplay, SessionRow, Status, Update,
 };
 use hisyocode_core::session::Session;
-use hisyocode_core::sidebar_plugins::SidebarBlock;
+use hisyocode_core::settings::sidebar_plugins::SidebarBlock;
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::notify::Kind;
+use hisyocode_core::desktop::notify::Kind;
 
 mod view;
 
@@ -368,9 +368,9 @@ impl HermesPanel {
     }
 }
 
-fn terminal_activity(kind: hisyocode_core::notify::Kind) -> bool {
-    matches!(kind, hisyocode_core::notify::Kind::Completed | hisyocode_core::notify::Kind::Approval
-        | hisyocode_core::notify::Kind::Question | hisyocode_core::notify::Kind::Failed)
+fn terminal_activity(kind: hisyocode_core::desktop::notify::Kind) -> bool {
+    matches!(kind, hisyocode_core::desktop::notify::Kind::Completed | hisyocode_core::desktop::notify::Kind::Approval
+        | hisyocode_core::desktop::notify::Kind::Question | hisyocode_core::desktop::notify::Kind::Failed)
 }
 
 fn listing_completion(
@@ -592,7 +592,7 @@ impl RootView {
     }
 
     fn apply_hermes_updates(&mut self, updates: Vec<Update<HermesTranscript>>, cx: &mut Context<Self>) {
-        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+        use hisyocode_core::desktop::announce::{TurnNotice, TurnNoticeKind};
 
         if updates.is_empty() {
             return;
@@ -661,7 +661,7 @@ impl RootView {
                     self.flush_pending_hermes_send();
                 }
                 Update::Sessions(rows) => {
-                    use hisyocode_core::notify::{Activity, Kind};
+                    use hisyocode_core::desktop::notify::{Activity, Kind};
                     let previous: std::collections::HashMap<_, _> = self.hermes.rows.iter()
                         .map(|row| (row.id.as_str(), row)).collect();
                     let changes = rows.iter().filter_map(|row| {
@@ -748,12 +748,12 @@ impl RootView {
                         let had_stashed = self.hermes.in_flight_draft.take().is_some();
                         if let Some(id) = voice {
                             self.finish_voice_delivery(id, Ok(()));
-                            self.fill.announce(hisyocode_core::announce::sent());
+                            self.fill.announce(hisyocode_core::desktop::announce::sent());
                         } else if self.hermes.selected.as_ref() == Some(&session) {
                             if !had_stashed && self.composer.prompt_text() == text {
                                 self.composer.set_draft("");
                             }
-                            self.fill.announce(hisyocode_core::announce::sent());
+                            self.fill.announce(hisyocode_core::desktop::announce::sent());
                         }
                         self.flush_pending_hermes_send();
                     }

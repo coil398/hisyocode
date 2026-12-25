@@ -39,7 +39,7 @@ impl RootView {
         &mut self,
         parent: &ThreadKey,
         ticket: super::super::work_split_ui::Ticket,
-        assignment: hisyocode_core::work_split::Assignment,
+        assignment: hisyocode_core::project::work_split::Assignment,
         prompt: String,
     ) -> Result<(), String> {
         let parent = self.delegation_parent_for(parent)?;

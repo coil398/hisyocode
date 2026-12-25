@@ -1,7 +1,7 @@
 use hisyocode_core::{
     agent_projects::tasks::{self, Board, BoardRow, BoardStatus as Status, Task, TaskActivity, TaskState, ThreadActivity},
     sys::{local_clock, local_date},
-    work_split::UuidString,
+    project::work_split::UuidString,
 };
 
 use super::*;

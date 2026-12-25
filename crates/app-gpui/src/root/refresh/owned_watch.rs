@@ -149,8 +149,8 @@ pub(super) struct OwnedEntry {
     pub(super) stamp: HistoryStamp,
     pub(super) summary: Session,
     pub(super) reconnectable: bool,
-    pub(super) activity: Option<hisyocode_core::notify::Activity>,
-    pub(super) title_input: hisyocode_core::titles::Input,
+    pub(super) activity: Option<hisyocode_core::desktop::notify::Activity>,
+    pub(super) title_input: hisyocode_core::session::titles::Input,
     pub(super) used: Instant,
 }
 

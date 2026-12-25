@@ -12,8 +12,8 @@ use crate::agent::{
 use crate::session::{PermissionMode, Timestamp};
 use crate::terminal::ProjectDirectory;
 use crate::threads::ThreadKey;
-use crate::usage_history::LimitCache;
-use crate::work_split::UuidString;
+use crate::usage::usage_history::LimitCache;
+use crate::project::work_split::UuidString;
 
 const FILE: &str = "tasks.json";
 const TASK_NOT_FOUND: &str = "仕事が見つかりません";

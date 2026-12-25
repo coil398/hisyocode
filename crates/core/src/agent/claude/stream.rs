@@ -416,7 +416,7 @@ pub(super) fn hook_event(value: &Value, subtype: &str, state: &LiveState) -> Opt
 pub(super) fn emit_hook_contexts(value: &Value, state: &LiveState, events: &Sender<AgentEvent>) {
     let turn_id = state.turn.as_ref().map_or("", |turn| turn.id.as_str());
     let id = value["uuid"].as_str().unwrap_or("");
-    for (index, context) in crate::session_prompts::claude_hook_contexts(value).into_iter().enumerate() {
+    for (index, context) in crate::session::session_prompts::claude_hook_contexts(value).into_iter().enumerate() {
         let _ = events.send(context.into_event(turn_id, format!("claude-hook-context:{id}:{index}")));
     }
 }
@@ -788,7 +788,7 @@ pub(super) fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, eve
         let mut st = lock(state);
         st.auth_failed = true;
         if let Some(host) = &st.account_host {
-            crate::provider_status::invalidate_account_status("claude", &st.command_location, host);
+            crate::providers::provider_status::invalidate_account_status("claude", &st.command_location, host);
         }
     }
     let message = match value.get("message") {
@@ -990,10 +990,10 @@ pub(super) fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>)
             exit_code: None,
             outcome: failed.then_some(super::super::ItemOutcome::Failed),
         });
-        if let Some(preview) = crate::conversation_preview::tool_event(&turn_id, &item_id, &block["content"]) {
+        if let Some(preview) = crate::session::conversation_preview::tool_event(&turn_id, &item_id, &block["content"]) {
             events.push(preview);
         }
-        let images = crate::conversation_image::content_images(&block["content"]);
+        let images = crate::session::conversation_image::content_images(&block["content"]);
         if !images.is_empty() {
             events.push(AgentEvent::OutputImages {
                 turn_id: turn_id.clone(), item_id: item_id.clone(), images, tool: true,

@@ -116,7 +116,7 @@ impl Settings {
         Ok(())
     }
 
-    pub fn revoke_link(&mut self, id: &str) -> Result<(), String> { hisyocode_core::links::revoke(id) }
+    pub fn revoke_link(&mut self, id: &str) -> Result<(), String> { hisyocode_core::text::links::revoke(id) }
 
     pub fn refresh_ips(&mut self) {
         if self.is_running() || self.server_transition.is_some() {
@@ -438,7 +438,7 @@ impl Settings {
     }
 
     pub(crate) fn poll_phone(&mut self, now: Instant) -> bool {
-        let revision = (phone_auth::revision(), hisyocode_core::links::revision());
+        let revision = (phone_auth::revision(), hisyocode_core::text::links::revision());
         let visible = self.open && self.page == Page::Connection;
         let devices_changed = std::mem::replace(&mut self.connection_revision, revision) != revision;
         if self.phone_invite.as_ref().is_some_and(PhoneInvite::paired) {
@@ -641,7 +641,7 @@ impl Settings {
     }
 
     /// Lets agents started from hisyocode manage hisyocode's threads through its MCP server.
-    pub(super) fn offer_own_mcp(auth: &hisyocode_server::mcp_auth::Authorization, supervisor: &Supervisor, port: u16) -> Result<(), String> {
+    pub(super) fn offer_own_mcp(auth: &hisyocode_server::mcp::mcp_auth::Authorization, supervisor: &Supervisor, port: u16) -> Result<(), String> {
         use hisyocode_core::mcp_selection::Endpoint;
 
         let home = hisyocode_core::sys::home_dir();
@@ -666,9 +666,9 @@ impl Settings {
     /// 前の版が渡した別のトークンは、使うエージェントがいなくなってから消す。
     /// 「確認あり」用と「すべて許可」用の順に返す。
     pub(super) fn own_mcp_tokens(
-        home: &Path, auth: &hisyocode_server::mcp_auth::Authorization, in_use: bool, now: std::time::SystemTime,
+        home: &Path, auth: &hisyocode_server::mcp::mcp_auth::Authorization, in_use: bool, now: std::time::SystemTime,
     ) -> Result<(String, String), &'static str> {
-        use hisyocode_server::mcp_auth::Scope;
+        use hisyocode_server::mcp::mcp_auth::Scope;
 
         const NAME: &str = "hisyocode 内のエージェント";
         let dir = home.join(".hisyocode");
@@ -928,10 +928,10 @@ pub(super) fn port_in_use_message(port: impl std::fmt::Display) -> String {
 
 fn start_server(
     bind: String, pairing_file: PathBuf, supervisor: Supervisor,
-    auth: hisyocode_server::mcp_auth::Authorization, stop: Arc<AtomicBool>,
+    auth: hisyocode_server::mcp::mcp_auth::Authorization, stop: Arc<AtomicBool>,
     serve: Arc<ServeProcess>, lan: bool,
     ips: Vec<String>, selected_lan: usize,
-    phone_sidebar: hisyocode_server::phone_sidebar::PhoneSidebar,
+    phone_sidebar: hisyocode_server::phone::phone_sidebar::PhoneSidebar,
 ) -> Result<StartedServer, String> {
     if stop.load(Ordering::SeqCst) {
         return Err("接続サーバーを停止しました".into());

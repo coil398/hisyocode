@@ -21,7 +21,7 @@ use super::{
     DeltaStream, ITEM_TEXT_MAX_BYTES, ItemKind, ItemOutcome, ItemPhase, Live, PromptPart,
     ProviderId, RunStatus, SEND_ITEM_PREFIX, StartParams, TurnOptions, TurnOutcome, bound,
 };
-use crate::deepseek_config::{self, DeepSeekConfig};
+use crate::providers::deepseek_config::{self, DeepSeekConfig};
 use crate::session::{PermissionMode, TokenUsage};
 
 use client::{ChatMessage, Completion, ToolCall};

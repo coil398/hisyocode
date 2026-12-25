@@ -482,7 +482,7 @@ pub struct LivePanel {
     refresh_revision: u64,
     last_status: BTreeMap<String, SessionStatus>,
     last_approval: BTreeMap<String, ()>,
-    pub notices: Vec<(hisyocode_core::notify::Kind, String)>,
+    pub notices: Vec<(hisyocode_core::desktop::notify::Kind, String)>,
 }
 
 #[derive(Default)]
@@ -493,7 +493,7 @@ struct ExitPlanEvents {
 
 impl ExitPlanEvents {
     fn observe(&mut self, id: &ThreadId, event: &AgentEvent) {
-        if matches!(event, AgentEvent::Approval { request } if hisyocode_core::plan_doc::is_exit_plan(request)) {
+        if matches!(event, AgentEvent::Approval { request } if hisyocode_core::session::plan_doc::is_exit_plan(request)) {
             let open = self.pending.entry(id.clone()).or_default();
             update_pending_approvals(open, event);
         } else if let Some(open) = self.pending.get_mut(id) {
@@ -822,7 +822,7 @@ impl LivePanel {
         }
         let Ok(Some((_, params, _))) = supervisor.start_meta_current(thread) else { return };
         let repos = folders.load(&params.cwd, &params.location);
-        hisyocode_core::checkpoint::save_for_turn_repos_background_in(
+        hisyocode_core::git::checkpoint::save_for_turn_repos_background_in(
             home, &repos, &params.location, &SessionId(thread.0.clone()), || {
                 hisyocode_core::event_replay::next_turn_number(home, &thread.0)
                     .map(|turn| turn.saturating_sub(1))
@@ -1008,7 +1008,7 @@ impl LivePanel {
     }
 
     pub(crate) fn emit_notices(&mut self, prefix: &str) {
-        use hisyocode_core::notify::Kind;
+        use hisyocode_core::desktop::notify::Kind;
         let primed = !self.last_status.is_empty() || !self.last_approval.is_empty();
         let mut current_status = BTreeMap::new();
         for thread in &self.threads {
@@ -1116,9 +1116,9 @@ impl LivePanel {
             return self.fail("フォルダ未選択");
         }
         let account_profile = if resume_native_id.is_none() && provider.as_str() == "claude" && self.supervisor_handle().is_some() {
-            hisyocode_core::account_profiles::last_claude(&hisyocode_core::sys::home_dir(), &self.selected_location())
+            hisyocode_core::providers::account_profiles::last_claude(&hisyocode_core::sys::home_dir(), &self.selected_location())
         } else {
-            resume_native_id.as_deref().filter(|_| hisyocode_core::account_profiles::supported(provider.as_str()) && self.supervisor_handle().is_some())
+            resume_native_id.as_deref().filter(|_| hisyocode_core::providers::account_profiles::supported(provider.as_str()) && self.supervisor_handle().is_some())
                 .and_then(|native| {
                     let home = hisyocode_core::sys::home_dir();
                     let thread = hisyocode_core::event_replay::thread_id_for(&home, native)?;
@@ -1225,7 +1225,7 @@ pub(crate) fn update_pending_approvals(
         AgentEvent::ApprovalResolved { approval_id, decision } => {
             let request = open.remove(approval_id);
             return matches!(decision, Some(ApprovalDecision::Accept | ApprovalDecision::AcceptForSession))
-                && request.as_ref().is_some_and(hisyocode_core::plan_doc::is_exit_plan);
+                && request.as_ref().is_some_and(hisyocode_core::session::plan_doc::is_exit_plan);
         }
         AgentEvent::Started { .. } | AgentEvent::TurnCompleted { .. } | AgentEvent::Exited { .. } => open.clear(),
         _ => {}

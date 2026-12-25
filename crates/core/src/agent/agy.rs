@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn all_permission_modes_use_the_same_acp_startup() {
-        for mode in crate::mode_filter::ALL {
+        for mode in crate::providers::mode_filter::ALL {
             assert_eq!(cli_args(&params(mode)), ["acp"]);
         }
     }

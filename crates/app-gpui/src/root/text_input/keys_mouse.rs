@@ -552,7 +552,7 @@ impl RootView {
                         let secret = self.composer_secret();
                         let local = self.composer_remote().is_none() && !self.displaying_hermes() && !self.displaying_web_plugin();
                         if matches!(action, EditMenuAction::Paste) && local && !secret
-                            && hisyocode_core::github::parse_link(text.trim()).is_some()
+                            && hisyocode_core::git::github::parse_link(text.trim()).is_some()
                         {
                             self.attach_link(text.trim().to_owned(), cx);
                             return;

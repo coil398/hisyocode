@@ -404,7 +404,7 @@ fn apply_native_effort(base: &Path, thread_id: &str, meta: Option<&ThreadMeta>, 
 
 fn apply_native_title(base: &Path, thread_id: &str, session: &mut Session) {
     if session.id.0 != thread_id {
-        if let Some(title) = crate::provider_titles::owned_title(base, session) {
+        if let Some(title) = crate::providers::provider_titles::owned_title(base, session) {
             session.title = Some(title);
             session.title_from_provider = true;
         }
@@ -424,7 +424,7 @@ pub fn presented_title(
         }
     }
     apply_native_title(base, thread_id, session);
-    crate::titles::preferred(session, meta)
+    crate::session::titles::preferred(session, meta)
         .filter(|title| !title.trim().is_empty())
         .map(str::to_owned)
 }
@@ -463,7 +463,7 @@ fn finish_replay(
             ) {
                 if session.title.is_none() {
                     session.title = native.iter().find(|turn| crate::scan::injected_user_turn(&turn.prompt).is_none())
-                        .and_then(|turn| crate::titles::from_prompt(&turn.prompt));
+                        .and_then(|turn| crate::session::titles::from_prompt(&turn.prompt));
                 }
                 for pos in (0..legacy_end).filter(|&pos| materialized(pos)) {
                     if let Some(prompt) = legacy_native_prompt(&session.turns, pos, &native) {
@@ -698,7 +698,7 @@ pub(crate) struct UsageStamp {
 
 struct CachedTurnUsage {
     event_index: usize,
-    records: Vec<crate::usage_history::UsageRecord>,
+    records: Vec<crate::usage::usage_history::UsageRecord>,
 }
 
 /// In-memory replay for callers that receive a continuous stream in batches.
@@ -725,7 +725,7 @@ impl EventReplay {
         for event in events {
             self.state.apply(event, Some(&mut self.usage_stamps), None);
             self.visible_turns.apply(&event.event, self.state.session.agent == AgentKind::Claude);
-            crate::usage_history::observe_limits(&mut self.limits, event);
+            crate::usage::usage_history::observe_limits(&mut self.limits, event);
         }
     }
 
@@ -740,8 +740,8 @@ impl EventReplay {
         session
     }
 
-    pub fn usage(&mut self) -> crate::usage_history::ThreadUsage {
-        let mut usage = crate::usage_history::ThreadUsage {
+    pub fn usage(&mut self) -> crate::usage::usage_history::ThreadUsage {
+        let mut usage = crate::usage::usage_history::ThreadUsage {
             records: Vec::new(),
             limits: self.limits.clone(),
         };

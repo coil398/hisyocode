@@ -10,7 +10,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 use super::location::{self, HostOs, Location};
 use super::SlashCommand;
-use crate::session_hooks::{installation_applies, installation_path, system_directory, Provider};
+use crate::session::session_hooks::{installation_applies, installation_path, system_directory, Provider};
 
 // Built-in commands and skills reported by Claude Code's SDK system/init.
 const BUILTINS: &[(&str, &str)] = &[

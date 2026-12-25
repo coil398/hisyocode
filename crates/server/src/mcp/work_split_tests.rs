@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn mcp_work_split_summary_waits_for_parallel_and_blocked_steps() {
-    use hisyocode_core::work_split::{self, Assignment, Plan, Proposal, State};
+    use hisyocode_core::project::work_split::{self, Assignment, Plan, Proposal, State};
     let home = tempfile::tempdir().unwrap();
     let parent = ThreadKey("codex/parent".into());
     let item = Assignment {
@@ -32,7 +32,7 @@ fn mcp_work_split_summary_waits_for_parallel_and_blocked_steps() {
 
 #[test]
 fn linked_listing_includes_plans_started_from_this_desktop() {
-    use hisyocode_core::work_split::{self, Plan, Proposal};
+    use hisyocode_core::project::work_split::{self, Plan, Proposal};
     let home = tempfile::tempdir().unwrap();
     let local = Plan::new(ThreadKey("@pc:h-parent".into()), "Local plan".into(), Proposal::default());
     let unrelated = Plan::new(ThreadKey("@other:h-parent".into()), "Other plan".into(), Proposal::default());

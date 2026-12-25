@@ -149,7 +149,7 @@ impl RootView {
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         let cwd = cwd.clone();
                         root.run_github(
-                            move || hisyocode_core::pr_open::review_number(&cwd, number, ReviewAction::Approve, ""),
+                            move || hisyocode_core::git::pr_open::review_number(&cwd, number, ReviewAction::Approve, ""),
                             |root, _| {
                                 root.fill.note("承認しました");
                                 root.github.refresh_now = true;
@@ -272,7 +272,7 @@ impl RootView {
                     .id("github-error")
                     .tooltip(theme::tooltip(error.to_owned()))
                     .child(div().flex_1().min_w_0().child(format!("{} を読み込めません。接続を確認してください",
-                        hisyocode_core::githost::host_label(&repo.host)))),
+                        hisyocode_core::git::githost::host_label(&repo.host)))),
             );
         }
         if let Some(data) = cached.and_then(|cached| cached.data.as_ref()) {

@@ -870,13 +870,13 @@ fn github_list_and_detail_views_render_cleanly_at_narrow_and_wide_widths(
             }),
             review_decision: Some("CHANGES_REQUESTED".into()),
             checks: vec![
-                hisyocode_core::pr_open::Check {
+                hisyocode_core::git::pr_open::Check {
                     name: "success".into(),
                     state: CheckState::Passed,
                     url: None,
                     run_id: None,
                 },
-                hisyocode_core::pr_open::Check {
+                hisyocode_core::git::pr_open::Check {
                     name: "failure".into(),
                     state: CheckState::Failed,
                     url: None,
@@ -1297,7 +1297,7 @@ fn github_list_and_detail_views_render_cleanly_at_narrow_and_wide_widths(
         let diff = format!("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-old {}\n+new\n same\n", "x".repeat(300));
         root.github.cache.entry(key).or_default().insert(Query::PullDiff(18), Cached {
             refresh: Refresh { busy: true, ..Refresh::default() },
-            data: Some(Data::PullDiff(hisyocode_core::pr_diff::parse(&diff))),
+            data: Some(Data::PullDiff(hisyocode_core::git::pr_diff::parse(&diff))),
             error: None,
             used: None,
         });

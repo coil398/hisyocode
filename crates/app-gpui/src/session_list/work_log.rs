@@ -191,7 +191,7 @@ pub(crate) fn active_turn_start(session: &Session) -> Option<u64> {
 }
 
 pub(crate) fn sleeping_since(session: &Session) -> Option<u64> {
-    session.turns.last().and_then(hisyocode_core::tool_view::sleeping_since)
+    session.turns.last().and_then(hisyocode_core::session::tool_view::sleeping_since)
 }
 
 pub(crate) fn sidebar_completed_at(session: &Session) -> Option<u64> {
@@ -211,7 +211,7 @@ fn tool_icon(item: &TurnItem) -> Option<crate::ui::Icon> {
 
 pub(super) fn command_status_in_turn(item: &TurnItem, turn_status: &TurnStatus) -> Option<CommandStatus> {
     let TurnItem::Command { exit_code, end, .. } = item else { return None };
-    let status = hisyocode_core::tool_view::command_status(*exit_code, *end);
+    let status = hisyocode_core::session::tool_view::command_status(*exit_code, *end);
     Some(match status {
         CommandStatus::Running if !turn_status.is_active() => CommandStatus::Unknown,
         status => status,

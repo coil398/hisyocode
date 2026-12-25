@@ -48,7 +48,7 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
 "#;
     let (tx, rx) = mpsc::channel();
     let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
-    let prompt = crate::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
+    let prompt = crate::providers::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
     live.send(&prompt).unwrap();
     let event = recv_until(&rx, Duration::from_secs(5), |event| {
         matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, .. })

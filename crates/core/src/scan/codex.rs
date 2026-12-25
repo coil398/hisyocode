@@ -24,7 +24,7 @@ pub(super) fn codex_config_model(session_path: &Path) -> String {
     let location = location::unc_linux(&session_path.to_string_lossy())
         .map_or(Location::Native, |(distro, _)| Location::Wsl { distro });
     let home = crate::sys::home_dir();
-    crate::provider_paths::ProviderPaths::resolve(&home, &location)
+    crate::providers::provider_paths::ProviderPaths::resolve(&home, &location)
         .ok()
         .and_then(|paths| fs::read_to_string(paths.codex().join("config.toml")).ok())
         .map_or_else(String::new, |raw| parse_toml_model(&raw))
@@ -127,11 +127,11 @@ impl CodexImages {
         }
     }
 
-    pub(crate) fn embedded(&self, id: &str) -> Option<&crate::conversation_image::ImageSource> {
+    pub(crate) fn embedded(&self, id: &str) -> Option<&crate::session::conversation_image::ImageSource> {
         let slot = *self.views.get(id)?;
         let TurnItem::OutputImages { images, .. } = &self.scan.as_ref()?.trace.extras.get(slot)?.1 else { return None };
         let source = &images.first()?.source;
-        matches!(source, crate::conversation_image::ImageSource::Base64(_)).then_some(source)
+        matches!(source, crate::session::conversation_image::ImageSource::Base64(_)).then_some(source)
     }
 }
 
@@ -221,7 +221,7 @@ impl CodexBuild {
                     match item["type"].as_str() {
                         Some("CommandExecution") => self.note_exec_end(item, at),
                         Some("HookPrompt") => self.trace.extras.extend(
-                            crate::session_prompts::codex_hook_contexts(item)
+                            crate::session::session_prompts::codex_hook_contexts(item)
                                 .map(|context| (at, TurnItem::HookContext(context)))
                         ),
                         _ => self.note_images(item, at),
@@ -256,7 +256,7 @@ impl CodexBuild {
     }
 
     fn note_previews(&mut self, item: &Value, at: u64) {
-        let previews = crate::conversation_preview::from_tool(item);
+        let previews = crate::session::conversation_preview::from_tool(item);
         let call_id = item["call_id"].as_str().or(item["id"].as_str());
         if !previews.is_empty()
             && call_id.is_none_or(|id| id.is_empty() || self.preview_calls.insert(id.into()))
@@ -266,9 +266,9 @@ impl CodexBuild {
     }
 
     fn note_images(&mut self, item: &Value, at: u64) {
-        let mut images = crate::conversation_image::codex_images(item);
+        let mut images = crate::session::conversation_image::codex_images(item);
         if images.is_empty() && matches!(item["type"].as_str(), Some("function_call_output" | "custom_tool_call_output")) {
-            images = crate::conversation_image::content_images(&item["output"]);
+            images = crate::session::conversation_image::content_images(&item["output"]);
         }
         let kind = item["type"].as_str();
         let views = if kind == Some("custom_tool_call_output") {
@@ -287,7 +287,7 @@ impl CodexBuild {
         // in the enclosing exec result. Keep the original positions and filenames.
         if let Some((_, slots)) = views {
             if slots.len() == images.len() && images.iter().all(|image|
-                matches!(image.source, crate::conversation_image::ImageSource::Base64(_)))
+                matches!(image.source, crate::session::conversation_image::ImageSource::Base64(_)))
             {
                 for (slot, image) in slots.into_iter().zip(images) {
                     if let TurnItem::OutputImages { images, .. } = &mut self.trace.extras[slot].1 {

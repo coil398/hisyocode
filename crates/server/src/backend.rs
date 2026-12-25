@@ -54,7 +54,7 @@ pub trait Backend: Send {
 
     fn phone_sessions(&self) -> Vec<Session> { self.sessions() }
 
-    fn phone_sidebar(&self) -> Option<crate::phone_sidebar::PhoneSidebar> { None }
+    fn phone_sidebar(&self) -> Option<crate::phone::phone_sidebar::PhoneSidebar> { None }
 
     fn mcp_remotes(&self) -> Option<crate::mcp::RemoteCall> { None }
 
@@ -80,8 +80,8 @@ pub trait Backend: Send {
         })
     }
 
-    fn load_pending(&self) -> Result<hisyocode_core::pending::PendingQueue, &'static str> {
-        Ok(hisyocode_core::pending::PendingQueue {
+    fn load_pending(&self) -> Result<hisyocode_core::queue::pending::PendingQueue, &'static str> {
+        Ok(hisyocode_core::queue::pending::PendingQueue {
             version: 1,
             items: Vec::new(),
         })
@@ -89,7 +89,7 @@ pub trait Backend: Send {
 
     fn save_pending(
         &mut self,
-        _queue: &hisyocode_core::pending::PendingQueue,
+        _queue: &hisyocode_core::queue::pending::PendingQueue,
     ) -> Result<(), &'static str> {
         Ok(())
     }
@@ -99,7 +99,7 @@ pub trait Backend: Send {
 pub struct CoreBackend {
     supervisor: std::sync::Arc<hisyocode_core::agent::Supervisor>,
     mcp_remotes: Option<crate::mcp::RemoteCall>,
-    phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
+    phone_sidebar: Option<crate::phone::phone_sidebar::PhoneSidebar>,
 }
 
 impl Default for CoreBackend {
@@ -124,7 +124,7 @@ impl CoreBackend {
         Self { supervisor: std::sync::Arc::new(supervisor), mcp_remotes: None, phone_sidebar: None }
     }
 
-    pub fn with_phone_sidebar(mut self, sidebar: crate::phone_sidebar::PhoneSidebar) -> Self {
+    pub fn with_phone_sidebar(mut self, sidebar: crate::phone::phone_sidebar::PhoneSidebar) -> Self {
         self.phone_sidebar = Some(sidebar);
         self
     }
@@ -167,8 +167,8 @@ mod core_backend_tests {
         use hisyocode_core::{
             agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, ThreadId},
             event_replay::{self, ThreadMeta},
-            guest_links::{self, Lifetime},
-            provider_switch::{self, ProviderSwitchStore, SwitchChain, SwitchSegment},
+            remote::guest_links::{self, Lifetime},
+            providers::provider_switch::{self, ProviderSwitchStore, SwitchChain, SwitchSegment},
             threads::ThreadKey,
         };
         let _isolated = super::tests::IsolatedHome::new();
@@ -209,7 +209,7 @@ mod core_backend_tests {
         let (link, _) = guest_links::issue(&home, &anchor.0, None, Lifetime::Hour, false, 100).unwrap();
         let backend = CoreBackend::with_supervisor(hisyocode_core::agent::Supervisor::new(vec![]));
 
-        let view = crate::guest_web::thread(&backend, &link).unwrap().unwrap();
+        let view = crate::phone::guest_web::thread(&backend, &link).unwrap().unwrap();
         assert_eq!(view["turns"], serde_json::json!([
             [{ "role": "user", "text": "Original message" }],
             [{ "role": "user", "text": "Continued message" }],
@@ -251,12 +251,12 @@ impl Backend for CoreBackend {
 
     fn phone_home(&self) -> Option<std::path::PathBuf> { Some(hisyocode_core::sys::home_dir()) }
 
-    fn phone_sidebar(&self) -> Option<crate::phone_sidebar::PhoneSidebar> {
+    fn phone_sidebar(&self) -> Option<crate::phone::phone_sidebar::PhoneSidebar> {
         self.phone_sidebar.clone()
     }
 
     fn phone_sessions(&self) -> Vec<Session> {
-        use hisyocode_core::{event_replay, titles};
+        use hisyocode_core::{event_replay, session::titles};
         let home = hisyocode_core::sys::home_dir();
         let mut sessions = Vec::new();
         let mut parents = std::collections::HashMap::new();
@@ -369,13 +369,13 @@ impl Backend for CoreBackend {
         hisyocode_core::events::since(&hisyocode_core::sys::home_dir(), thread_id, seq)
     }
 
-    fn load_pending(&self) -> Result<hisyocode_core::pending::PendingQueue, &'static str> {
-        hisyocode_core::pending::PendingQueue::load(&hisyocode_core::sys::home_dir())
+    fn load_pending(&self) -> Result<hisyocode_core::queue::pending::PendingQueue, &'static str> {
+        hisyocode_core::queue::pending::PendingQueue::load(&hisyocode_core::sys::home_dir())
     }
 
     fn save_pending(
         &mut self,
-        queue: &hisyocode_core::pending::PendingQueue,
+        queue: &hisyocode_core::queue::pending::PendingQueue,
     ) -> Result<(), &'static str> {
         queue.save(&hisyocode_core::sys::home_dir())
     }
@@ -386,7 +386,7 @@ pub struct MemoryBackend {
     #[cfg(test)]
     pub(crate) phone_home: Option<std::path::PathBuf>,
     #[cfg(test)]
-    pub(crate) phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
+    pub(crate) phone_sidebar: Option<crate::phone::phone_sidebar::PhoneSidebar>,
     #[cfg(test)]
     pub(crate) thread_load_fails: bool,
     sessions: Vec<Session>,
@@ -401,7 +401,7 @@ pub struct MemoryBackend {
     queue: hisyocode_core::queue::QueueStore,
     queue_save_fails: bool,
     events: Vec<hisyocode_core::agent::ThreadEvent>,
-    pending: hisyocode_core::pending::PendingQueue,
+    pending: hisyocode_core::queue::pending::PendingQueue,
 }
 
 impl Default for MemoryBackend {
@@ -425,7 +425,7 @@ impl Default for MemoryBackend {
             queue: hisyocode_core::queue::QueueStore::default(),
             queue_save_fails: false,
             events: Vec::new(),
-            pending: hisyocode_core::pending::PendingQueue {
+            pending: hisyocode_core::queue::pending::PendingQueue {
                 version: 1,
                 items: Vec::new(),
             },
@@ -486,7 +486,7 @@ impl Backend for MemoryBackend {
     fn phone_home(&self) -> Option<std::path::PathBuf> { self.phone_home.clone() }
 
     #[cfg(test)]
-    fn phone_sidebar(&self) -> Option<crate::phone_sidebar::PhoneSidebar> { self.phone_sidebar.clone() }
+    fn phone_sidebar(&self) -> Option<crate::phone::phone_sidebar::PhoneSidebar> { self.phone_sidebar.clone() }
 
     fn sessions(&self) -> Vec<Session> {
         self.sessions.clone()
@@ -559,13 +559,13 @@ impl Backend for MemoryBackend {
         Ok(hisyocode_core::events::window(records, seq))
     }
 
-    fn load_pending(&self) -> Result<hisyocode_core::pending::PendingQueue, &'static str> {
+    fn load_pending(&self) -> Result<hisyocode_core::queue::pending::PendingQueue, &'static str> {
         Ok(self.pending.clone())
     }
 
     fn save_pending(
         &mut self,
-        queue: &hisyocode_core::pending::PendingQueue,
+        queue: &hisyocode_core::queue::pending::PendingQueue,
     ) -> Result<(), &'static str> {
         self.pending = queue.clone();
         Ok(())

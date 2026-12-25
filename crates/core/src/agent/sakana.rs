@@ -17,7 +17,7 @@ use super::{
     ItemOutcome, ItemPhase, Live, PromptPart, ProviderId, RunStatus, StartParams, TurnOptions,
     TurnOutcome, ITEM_TEXT_MAX_BYTES, SEND_ITEM_PREFIX,
 };
-use crate::provider_login::{self, ProviderLogin};
+use crate::providers::provider_login::{self, ProviderLogin};
 use crate::session::{PermissionMode, TokenUsage};
 
 const PROVIDER: &str = "sakana";
@@ -39,7 +39,7 @@ impl Adapter for SakanaAdapter {
 
     fn probe(&self) -> Availability {
         if let Ok(Some(program)) = program_at(&Location::Native) {
-            let probe = crate::provider_probe::probe(PROVIDER, &program);
+            let probe = crate::providers::provider_probe::probe(PROVIDER, &program);
             Availability::Ready {
                 version: probe.version.unwrap_or_else(|| PROVIDER.into()),
             }

@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui::Context;
-use hisyocode_core::{github::Data, project_files, terminal::ProjectDirectory};
+use hisyocode_core::{git::github::Data, project::project_files, terminal::ProjectDirectory};
 
 use super::{Focus, InputField, RootView, ThreadKey};
 

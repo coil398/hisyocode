@@ -28,18 +28,18 @@ impl RootView {
         sessions
             .sort_by_key(|session| std::cmp::Reverse(session.updated_at.or(session.started_at)));
         let mut recent: Vec<_> = self.recent_folders.folders(&location, remote_id).iter()
-            .filter(|folder| !hisyocode_core::worktrees::is_scratch_path_str(folder))
+            .filter(|folder| !hisyocode_core::git::worktrees::is_scratch_path_str(folder))
             .cloned()
             .collect();
         for folder in sessions.iter().filter_map(|session| session.cwd.as_ref()) {
-            if hisyocode_core::worktrees::is_scratch_path_str(&folder.display().to_string()) {
+            if hisyocode_core::git::worktrees::is_scratch_path_str(&folder.display().to_string()) {
                 continue;
             }
             if recent.len() == 10 {
                 break;
             }
             let folder = folder.display().to_string();
-            if !recent.iter().any(|item| hisyocode_core::workspaces::same_folder(item, &folder, &location)) {
+            if !recent.iter().any(|item| hisyocode_core::project::workspaces::same_folder(item, &folder, &location)) {
                 recent.push(folder);
             }
         }

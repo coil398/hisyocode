@@ -12,12 +12,12 @@ use gpui::{
     Point, ScrollWheelEvent, Size, StrikethroughStyle, TextRun, UnderlineStyle, Window,
 };
 use hisyocode_core::agent::location::{HostOs, Location};
-use hisyocode_core::project_actions::ProjectAction;
+use hisyocode_core::project::project_actions::ProjectAction;
 use hisyocode_core::terminal::{
     spawn_shell, ProjectDirectory, ProjectTerminal, SearchOptions, ShellChoice, TerminalCursorShape, TerminalFlags,
     TerminalLink, TerminalMode,
 };
-use hisyocode_server::agent_rpc::RemoteDirectory;
+use hisyocode_server::rpc::agent_rpc::RemoteDirectory;
 use serde::{Deserialize, Serialize};
 
 use super::terminal_worker::{self, Command, Event, Frame, Grid, Handle, Mark, Message, Started, Target};
@@ -601,7 +601,7 @@ impl RootView {
         let local = local.clone();
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let registered = !Self::registered_tabs(&local).is_empty();
-        match hisyocode_core::project_actions::permission(&home, &local) {
+        match hisyocode_core::project::project_actions::permission(&home, &local) {
             Ok(Some(true)) if registered => self.open_preset_tabs(local),
             Ok(None) if registered => {
                 self.spawn_shell_tab(Some(project), TabLaunch::Shell(None), None)?;
@@ -614,8 +614,8 @@ impl RootView {
 
     /// 実行タイミングを `terminal` にしたアクション。
     fn registered_tabs(project: &ProjectDirectory) -> Vec<ProjectAction> {
-        hisyocode_core::project_actions::config_root(project).map(|root| {
-            hisyocode_core::project_actions::for_when(&hisyocode_core::project_actions::load(&root), "terminal")
+        hisyocode_core::project::project_actions::config_root(project).map(|root| {
+            hisyocode_core::project::project_actions::for_when(&hisyocode_core::project::project_actions::load(&root), "terminal")
         }).unwrap_or_default()
     }
 
@@ -634,9 +634,9 @@ impl RootView {
 
     /// 許可のあとに、保存したコマンドを新しいタブで動かす。
     pub(in crate::root) fn start_terminal_action(&mut self, project: ProjectDirectory, id: &str) -> Result<(), String> {
-        let root = hisyocode_core::project_actions::config_root(&project)?;
-        let list = hisyocode_core::project_actions::load(&root);
-        let action = hisyocode_core::project_actions::find(&list, id).ok_or("アクションがありません")?.clone();
+        let root = hisyocode_core::project::project_actions::config_root(&project)?;
+        let list = hisyocode_core::project::project_actions::load(&root);
+        let action = hisyocode_core::project::project_actions::find(&list, id).ok_or("アクションがありません")?.clone();
         self.spawn_shell_tab(Some(ProjectTarget::Local(project)), TabLaunch::Action(action), None)?;
         self.focus = Focus::Terminal;
         Ok(())
@@ -696,7 +696,7 @@ impl RootView {
             && matches!(&project, Some(ProjectTarget::Local(project)) if matches!(project.location, Location::Wsl { .. }));
         let worker = self.terminal_workers.start(Target::Panel(key.clone(), id), move || {
             if let TabLaunch::GitLogin { query, cwd } = launch {
-                use hisyocode_core::githost;
+                use hisyocode_core::git::githost;
                 let host = if let Some(named) = githost::host_from_name(&query) {
                     named
                 } else if let Some(cwd) = &cwd {
@@ -735,11 +735,11 @@ impl RootView {
             let mut env = Vec::new();
             let (choice, cwd) = match (project, &launch) {
                 (Some(ProjectTarget::Local(project)), TabLaunch::Action(action)) => {
-                    let io = hisyocode_core::project_actions::open_terminal(&project, action)?;
+                    let io = hisyocode_core::project::project_actions::open_terminal(&project, action)?;
                     return Ok((ProjectTerminal::new(io), Some(Started::Project(action.label.clone(), project_wsl))));
                 }
                 (Some(ProjectTarget::Local(project)), _) => {
-                    env = hisyocode_core::project_ports::project_env(&home, &project);
+                    env = hisyocode_core::project::project_ports::project_env(&home, &project);
                     (project.shell_with(preferred.as_deref())?, Some(project.cwd))
                 }
                 (Some(ProjectTarget::Remote { directory, agent, .. }), _) => {
@@ -1013,7 +1013,7 @@ impl RootView {
                             self.focus = pending.previous_focus;
                         }
                         let logout_key = logout.and_then(|(kind, location)| {
-                            hisyocode_core::provider_status::providers()
+                            hisyocode_core::providers::provider_status::providers()
                                 .find(|(_, provider)| *provider == kind)
                                 .map(|(display_name, _)| crate::root::provider_updates::terminal_key(display_name, &location))
                         });

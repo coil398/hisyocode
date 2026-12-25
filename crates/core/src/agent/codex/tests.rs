@@ -294,7 +294,7 @@ fn auto_review_open_and_turn_overrides() {
 #[test]
 fn codex_plan_prefix_is_removed_from_live_user_messages() {
     let original = "  計画してください\n\n- 条件\n";
-    for text in [crate::plan_doc::wrap_planning_prompt(original), original.to_owned()] {
+    for text in [crate::session::plan_doc::wrap_planning_prompt(original), original.to_owned()] {
         let item = json!({"id": "user-1", "type": "userMessage", "content": [
             {"type": "text", "text": text}
         ]});
@@ -384,7 +384,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
     assert_eq!(requests.len(), 5);
     for (row, text) in [&requests[0], &requests[1], &requests[3]].into_iter().zip(["plan this", "answer", "plan again"]) {
         let params = &row["params"];
-        assert_eq!(params["input"][0]["text"], crate::plan_doc::wrap_planning_prompt(text));
+        assert_eq!(params["input"][0]["text"], crate::session::plan_doc::wrap_planning_prompt(text));
         assert_eq!(params["approvalPolicy"], "untrusted");
         assert_eq!(params["sandboxPolicy"], json!({"type":"readOnly"}));
         assert_eq!(params["approvalsReviewer"], "user");
@@ -1294,8 +1294,8 @@ fn model_switch_applies_to_next_codex_request_and_usage() {
         let seq = events.len() as u64 + 1;
         events.push(ThreadEvent { thread_id: ThreadId("local".into()), seq, at_ms: seq, event });
     }
-    let (session, history) = crate::usage_history::from_events("local", None, &events, 0);
-    for usage in [history, crate::usage_history::ThreadUsage::from_session(&session)] {
+    let (session, history) = crate::usage::usage_history::from_events("local", None, &events, 0);
+    for usage in [history, crate::usage::usage_history::ThreadUsage::from_session(&session)] {
         let totals = usage.breakdown("codex", None, &Default::default(), None);
         assert_eq!(totals.total.tokens.input, 60);
         assert_eq!(totals.models[&Some("gpt-test".into())].tokens.input, 10);

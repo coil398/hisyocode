@@ -65,7 +65,7 @@ fn project_settings_only_show_content_for_the_selected_folder(cx: &mut gpui::Tes
     let home = hisyocode_core::sys::home_dir();
     let project = home.join("project-settings-qa");
     std::fs::create_dir_all(&project).unwrap();
-    hisyocode_core::project_actions::add(&project, "確認", "echo", vec![]).unwrap();
+    hisyocode_core::project::project_actions::add(&project, "確認", "echo", vec![]).unwrap();
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(Vec::new());
         root.dispatch("settings.open").unwrap();
