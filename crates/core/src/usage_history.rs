@@ -883,7 +883,7 @@ mod tests {
         });
         let prefs = ModelPrefs::default();
         let rates = serde_json::from_value(json!({"priced": {
-            "input_cost_per_token": 0.125, "provider_specific_entry": {"fast": 2},
+            "input_cost_per_token": 0.125, "output_cost_per_token": 0.25, "provider_specific_entry": {"fast": 2},
         }})).unwrap();
         let offset = |at| Some(if at >= now - 28 * day { 0 } else { 3_600 });
         let (summary, reports, next) = collect_reports(threads(), now, offset, &prefs, Some(&rates));
