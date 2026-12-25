@@ -24,8 +24,6 @@ pub enum Provider {
 }
 
 impl Provider {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Cursor, Self::Antigravity];
-
     pub fn for_agent(agent: &AgentKind) -> Option<Self> {
         match agent {
             AgentKind::Claude => Some(Self::Claude),

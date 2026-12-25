@@ -761,7 +761,6 @@ pub fn discard_hunk(project: &ProjectDirectory, file: &FileDiff, index: usize) -
 }
 
 pub struct StagedCommitContext {
-    pub files: Vec<PathBuf>,
     pub stat: String,
     pub diff: String,
 }
@@ -777,15 +776,14 @@ pub fn staged_file_count(project: &ProjectDirectory) -> Result<usize, String> {
 
 pub fn staged_commit_context(project: &ProjectDirectory) -> Result<StagedCommitContext, String> {
     let repo = repo_directory(project)?;
-    let files = staged_paths(&repo)?;
-    if files.is_empty() {
+    if staged_file_count(&repo)? == 0 {
         return Err("ステージした変更がありません".into());
     }
     let stat = git_text(&repo, &["diff", "--cached", "--stat", "--no-color", "--"])?;
     let raw = git(&repo, &["diff", "--cached", "--patch", "--no-color", "--no-ext-diff", "--no-textconv", "--"])?;
     let mut diff = String::from_utf8_lossy(&raw).into_owned();
     diff.truncate(diff.floor_char_boundary(16 * 1024));
-    Ok(StagedCommitContext { files, stat, diff })
+    Ok(StagedCommitContext { stat, diff })
 }
 
 pub fn commit_staged(project: &ProjectDirectory, message: &str) -> Result<String, String> {
@@ -1731,7 +1729,7 @@ mod tests {
         stage_file(&root, path).unwrap();
         std::fs::write(&target, "unstaged\n").unwrap();
         let context = staged_commit_context(&root).unwrap();
-        assert_eq!(context.files, vec![path.to_path_buf()]);
+        assert_eq!(staged_paths(&root).unwrap(), [path]);
         assert!(context.stat.contains("file.txt"));
         assert!(context.diff.contains("+staged"));
         assert!(context.diff.len() <= 16 * 1024 && context.diff.ends_with('文'));
