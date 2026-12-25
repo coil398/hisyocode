@@ -4965,7 +4965,9 @@ mod tests {
         release.send(()).unwrap();
         fixture.join().unwrap();
         let (_link, token) = hisyocode_core::links::background_credential().unwrap();
-        assert!(matches!(resident_http(silent_addr, &token, &Call::ReserveThreadId, IO_TIMEOUT, false),
+        // Another test can take over a port that was just closed. Nothing can listen on port 0.
+        let nowhere = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        assert!(matches!(resident_http(nowhere, &token, &Call::ReserveThreadId, IO_TIMEOUT, false),
             Err(AgentError::SupervisorUnavailable { .. })));
     }
 
