@@ -63,7 +63,8 @@ impl Server {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        if let Some(supervisor) = &self.supervisor {
+        // 接続先を出したのはループバックで待ち受けたときだけ。別のアプリが出した分は消さない。
+        if let Some(supervisor) = self.supervisor.as_ref().filter(|_| self.has_loopback) {
             Self::clear_own_mcp(supervisor)?;
         }
         Ok(())
@@ -632,7 +633,7 @@ impl Settings {
 
     fn start_with_port(&mut self, supervisor: Supervisor, port: u16, address_wait: Duration) -> Result<(), String> {
         if self.server_transition.is_some() {
-            if !self.server_toggle_on() {
+            if !self.starting() && self.restart_after_stop.is_none() {
                 self.restart_after_stop = Some((supervisor, !address_wait.is_zero()));
             }
             return Ok(());
@@ -652,6 +653,7 @@ impl Settings {
         let serve = Arc::new(ServeProcess::default());
         let worker_serve = serve.clone();
         let (tx, result) = mpsc::channel();
+        let previous_error = self.listen_error.clone();
         std::thread::Builder::new().name("share-start".into()).spawn(move || {
             let _span = hisyocode_core::dlog::slow("server.start");
             let started = (|| {
@@ -677,7 +679,10 @@ impl Settings {
                 }
                 Ok(started)
             })();
-            hisyocode_core::dlog::ok_err("connection.start", &started);
+            // 同じ失敗の再試行は書かない。
+            if previous_error.is_none() || started.as_ref().err() != previous_error.as_ref() {
+                hisyocode_core::dlog::ok_err("connection.start", &started);
+            }
             if let Err(mpsc::SendError(Ok(started))) = tx.send(started) {
                 let result = started.server.shutdown();
                 hisyocode_core::dlog::ok_err("mcp.own_endpoint.clear", &result);
@@ -875,10 +880,15 @@ impl Settings {
                 if self.server.is_none() {
                     if self.listen_retry.as_ref().is_some_and(|(at, _, _, _)| Instant::now() >= *at) {
                         let (_, supervisor, port, address_wait) = self.listen_retry.take().unwrap();
+                        let shown = self.listen_error.clone();
                         if let Err(error) = self.start_with_port(supervisor, port, address_wait) {
                             self.fail_listen(error);
+                            return true;
                         }
-                        return true;
+                        // つながるまでは、前の失敗を出したままにする。
+                        self.listen_error = shown;
+                        self.status = "停止中".into();
+                        return false;
                     }
                 }
                 let Some(server) = &mut self.server else { return false };
@@ -972,25 +982,12 @@ impl Settings {
     /// Lets agents started from hisyocode manage hisyocode's threads through its MCP server.
     fn offer_own_mcp(auth: &hisyocode_server::mcp_auth::Authorization, supervisor: &Supervisor, port: u16) -> Result<(), String> {
         use hisyocode_core::mcp_selection::Endpoint;
-        use hisyocode_server::mcp_auth::Scope;
 
-        const NAME: &str = "hisyocode 内のエージェント";
-        let now = std::time::SystemTime::now();
-        for grant in auth.grants(now).unwrap_or_default() {
-            if grant.client_name == NAME && !grant.oauth {
-                let _ = auth.revoke(&grant.id);
-            }
-        }
-        let endpoint = (|| -> Result<Endpoint, &'static str> {
-            Ok(Endpoint {
-                url: format!("http://127.0.0.1:{port}/mcp"),
-                supervised_token: auth.issue_bearer(NAME, Scope::Supervised, now)?,
-                full_token: auth.issue_bearer(NAME, Scope::Full, now)?,
-            })
-        })();
-        match endpoint {
-            Ok(endpoint) => {
-                if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), Some(&endpoint)) {
+        let home = hisyocode_core::sys::home_dir();
+        match Self::own_mcp_tokens(&home, auth, std::time::SystemTime::now()) {
+            Ok((supervised_token, full_token)) => {
+                let endpoint = Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), supervised_token, full_token };
+                if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&home, Some(&endpoint)) {
                     hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
                 }
                 supervisor.set_mcp_endpoint(Some(endpoint)).map_err(|error| error.to_string())
@@ -1000,6 +997,36 @@ impl Settings {
                 supervisor.set_mcp_endpoint(None).map_err(|error| error.to_string())
             }
         }
+    }
+
+    /// 動いているエージェントは起動時のトークンを持ち続けるので、アプリを開き直しても同じものを使う。
+    /// 「確認あり」用と「すべて許可」用の順に返す。
+    fn own_mcp_tokens(
+        home: &Path, auth: &hisyocode_server::mcp_auth::Authorization, now: std::time::SystemTime,
+    ) -> Result<(String, String), &'static str> {
+        use hisyocode_server::mcp_auth::Scope;
+
+        const NAME: &str = "hisyocode 内のエージェント";
+        let dir = home.join(".hisyocode");
+        let path = dir.join("mcp-agent-tokens.json");
+        let saved = fs::read(&path).ok()
+            .and_then(|bytes| serde_json::from_slice::<(String, String)>(&bytes).ok());
+        if let Some(tokens) = saved {
+            if auth.renew_bearer(&tokens.0, Scope::Supervised, now)? && auth.renew_bearer(&tokens.1, Scope::Full, now)? {
+                return Ok(tokens);
+            }
+        }
+        for grant in auth.grants(now)? {
+            if grant.client_name == NAME && !grant.oauth {
+                auth.revoke(&grant.id)?;
+            }
+        }
+        let tokens = (auth.issue_bearer(NAME, Scope::Supervised, now)?, auth.issue_bearer(NAME, Scope::Full, now)?);
+        let bytes = serde_json::json!(tokens).to_string();
+        if let Err(error) = hisyocode_core::events::save_atomic(&dir, &path, bytes.as_bytes()) {
+            hisyocode_core::dlog::err("mcp.own_tokens", error);
+        }
+        Ok(tokens)
     }
 
     fn clear_share(&mut self) {
@@ -1016,8 +1043,20 @@ impl Settings {
     }
 
     pub(crate) fn server_toggle_on(&self) -> bool {
-        self.is_running() || self.restart_after_stop.is_some() || matches!(&self.server_transition, Some(ServerTransition::Starting { stop, .. })
-            if !stop.load(Ordering::SeqCst))
+        self.is_running() || self.restart_after_stop.is_some() || (self.starting() && !self.retrying())
+    }
+
+    fn starting(&self) -> bool {
+        matches!(&self.server_transition, Some(ServerTransition::Starting { stop, .. }) if !stop.load(Ordering::SeqCst))
+    }
+
+    /// 前の失敗を出したまま、もう一度待ち受けを試している。
+    fn retrying(&self) -> bool {
+        self.listen_error.is_some() && matches!(self.server_transition, Some(ServerTransition::Starting { .. }))
+    }
+
+    fn switching(&self) -> bool {
+        self.server_transition.is_some() && !self.retrying()
     }
 }
 
@@ -1232,7 +1271,10 @@ fn start_server(
                 let _ = tx.send(Ok((server.local_addr(), server.relay_claimer(), server.has_v4_loopback())));
             }, server_auth);
         if let Err(error) = outcome {
-            hisyocode_core::dlog::err("connection.listen", error);
+            // 呼び出し元が下の文を記録する。5秒ごとに再試行するので、ここでは重ねて書かない。
+            if !matches!(error, "bind failed" | "refused address") {
+                hisyocode_core::dlog::err("connection.listen", error);
+            }
             let message = if error == "bind failed" {
                 port_in_use_message(bind.rsplit(':').next().unwrap_or("?"))
             } else if error == "refused address" {
@@ -3232,7 +3274,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             .gap_2()
             .child(
                 setting_value(
-                    if settings.server_transition.is_some() {
+                    if settings.switching() {
                         ui_label(lang, "切り替え中")
                     } else if settings.is_running() {
                         ui_label(lang, "待ち受け中")
@@ -5055,9 +5097,23 @@ mod tests {
         assert_eq!(settings.listen_error.as_deref(), Some(port_in_use_message(port).as_str()));
         assert!(settings.listen_retry.is_some());
 
+        // ふさがったままの再試行では、表示を行き来させない。
+        settings.listen_retry.as_mut().unwrap().0 = Instant::now() - Duration::from_millis(1);
+        settings.poll_server();
+        assert!(settings.server_transition.is_some());
+        assert_eq!(settings.listen_error.as_deref(), Some(port_in_use_message(port).as_str()));
+        assert_eq!(settings.status, "停止中");
+        assert!(!settings.switching() && !settings.server_toggle_on());
+        let deadline = Instant::now() + LISTEN_WAIT;
+        while settings.listen_retry.is_none() {
+            settings.poll_server();
+            assert!(Instant::now() < deadline, "bind failure did not schedule another retry");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
         drop(occupied);
         settings.listen_retry.as_mut().unwrap().0 = Instant::now() - Duration::from_millis(1);
-        assert!(settings.poll_server());
+        settings.poll_server();
         assert!(matches!(settings.server_transition,
             Some(ServerTransition::Starting { address_wait: STARTUP_ADDRESS_WAIT, .. })));
         let deadline = Instant::now() + LISTEN_WAIT;
@@ -5068,6 +5124,7 @@ mod tests {
         }
         assert_eq!(settings.listen_port(), Some(port));
         assert!(settings.listen_retry.is_none());
+        assert_eq!(settings.listen_error, None);
 
         settings.stop().unwrap();
         assert!(settings.listen_retry.is_none());
@@ -5962,6 +6019,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(!s.is_running());
+    }
+
+    #[test]
+    fn own_mcp_tokens_survive_a_restart_until_they_are_revoked() {
+        use hisyocode_server::mcp_auth::{Authorization, Scope};
+
+        let home = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let first = Settings::own_mcp_tokens(home.path(), &Authorization::persisted(home.path()), now).unwrap();
+        // アプリを開き直しても、動いているエージェントが持つトークンを使い続ける。
+        let auth = Authorization::persisted(home.path());
+        assert_eq!(Settings::own_mcp_tokens(home.path(), &auth, now).unwrap(), first);
+        assert!(auth.renew_bearer(&first.0, Scope::Supervised, now).unwrap());
+        assert!(auth.renew_bearer(&first.1, Scope::Full, now).unwrap());
+
+        let revoked = auth.grants(now).unwrap().into_iter().find(|grant| grant.scope == Scope::Full).unwrap();
+        auth.revoke(&revoked.id).unwrap();
+        let next = Settings::own_mcp_tokens(home.path(), &auth, now).unwrap();
+        assert_ne!(next.1, first.1);
+        assert!(auth.renew_bearer(&next.1, Scope::Full, now).unwrap());
+        assert_eq!(auth.grants(now).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stopping_a_listener_without_loopback_keeps_the_mcp_endpoint_of_another_app() {
+        use hisyocode_core::agent::supervisor_rpc::SupervisorCall;
+
+        for has_loopback in [false, true] {
+            let cleared = Arc::new(AtomicBool::new(false));
+            let seen = cleared.clone();
+            let supervisor = Supervisor::resident(move |call, _| {
+                if matches!(call, SupervisorCall::SetMcpEndpoint { endpoint: None }) { seen.store(true, Ordering::SeqCst); }
+                Ok(serde_json::json!({"Ok": null}))
+            }).unwrap();
+            Server {
+                stop: Arc::default(), thread: None, share_codes: None, serve: Arc::default(), https_origin: None,
+                supervisor: Some(supervisor), has_loopback, late_serve_attempt: None, late_serve_starting: false,
+            }.shutdown().unwrap();
+            assert_eq!(cleared.load(Ordering::SeqCst), has_loopback);
+        }
     }
 
     #[test]

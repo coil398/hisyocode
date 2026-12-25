@@ -135,6 +135,9 @@ fn route(
             Some(Ok(Some(scope))) => scope,
             Some(Err(error)) => return oauth_error(error),
             _ => {
+                if token.is_some() {
+                    hisyocode_core::dlog::err("mcp.auth", "トークンを照合できませんでした");
+                }
                 let challenge = if tls_or_loopback {
                     format!("Bearer resource_metadata=\"{origin}{RESOURCE_META}\"")
                 } else {

@@ -302,6 +302,17 @@ impl Authorization {
         Ok(token)
     }
 
+    /// 発行済みのトークンがまだ有効なら期限を延ばす。取り消し済みや期限切れなら `false`。
+    pub fn renew_bearer(&self, token: &str, scope: Scope, now: SystemTime) -> AuthResult<bool> {
+        let now = now_s(now);
+        let renewed = self.lock().db()?.execute(
+            "UPDATE grants SET expires = ?1, access_expires = ?1
+             WHERE access = ?2 AND scope = ?3 AND access_expires > ?4 AND expires > ?4",
+            params![now + SIGN_IN_TTL, hash(token), scope.as_str(), now],
+        ).map_err(db_error)?;
+        Ok(renewed == 1)
+    }
+
     pub fn revoke(&self, id: &str) -> AuthResult<()> {
         self.lock()
             .db()?
