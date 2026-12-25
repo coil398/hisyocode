@@ -1,9 +1,8 @@
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const HISYOCODE: &str = include_str!("../secretary-agent/hisyocode");
@@ -69,61 +68,11 @@ fn save_fleet(home: &Path, rows: &[Value]) -> Result<(), String> {
     crate::events::save_atomic(&dir, &path, &bytes).map_err(str::to_owned)
 }
 
-static LOCK: Mutex<()> = Mutex::new(());
-
 pub fn capable(id: &str) -> bool {
     matches!(
         id,
         "auto" | "pi" | "xai" | "codex" | "claude" | ""
     )
-}
-
-pub fn run(append: &str, user: &str, model: &str, provider: &str) -> Result<String, String> {
-    if !available() {
-        return Err("pi がありません。npm i -g @mariozechner/pi-coding-agent で入れてください".into());
-    }
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    ensure()?;
-    let home = crate::secretary::home_dir();
-    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(home.join("bin")).chain(std::env::split_paths(&inherited_path)),
-    )
-    .map_err(|error| error.to_string())?;
-    let cont = home.join(".pi/session").exists();
-    let mut args: Vec<String> = vec![
-        "-p".into(),
-        "--mode".into(),
-        "json".into(),
-        "--approve".into(),
-        "--name".into(),
-        "hisyocode-secretary".into(),
-        "--tools".into(),
-        "read,write,edit,bash".into(),
-    ];
-    args.extend(skill_args(crate::skills::enabled_skill_files()?));
-    if cont {
-        args.push("--continue".into());
-    }
-    if !provider.is_empty() {
-        args.push("--provider".into());
-        args.push(provider.into());
-    }
-    if !model.trim().is_empty() {
-        args.push("--model".into());
-        args.push(model.trim().into());
-    }
-    if !append.trim().is_empty() {
-        args.push("--append-system-prompt".into());
-        args.push(append.into());
-    }
-    args.push(user.into());
-    let raw = spawn(&home, &path, &args)?;
-    if raw.trim().is_empty() {
-        return Err("pi から応答がありませんでした".into());
-    }
-    let _ = fs::write(home.join(".pi/session"), "1");
-    Ok(extract(&raw))
 }
 
 pub(crate) fn propose_work_split(prompt: &str, model: &str, provider: &str) -> Result<String, String> {
@@ -238,15 +187,6 @@ fn text_of(v: &Value) -> String {
     String::new()
 }
 
-fn skill_args(paths: Vec<PathBuf>) -> Vec<String> {
-    let mut args = vec!["--no-skills".into()];
-    for path in paths {
-        args.push("--skill".into());
-        args.push(path.to_string_lossy().into_owned());
-    }
-    args
-}
-
 fn write_changed(path: &Path, body: &str) -> Result<(), String> {
     if fs::read(path).is_ok_and(|old| old == body.as_bytes()) {
         return Ok(());
@@ -286,23 +226,5 @@ mod tests {
         let mut pi = crate::sys::cmd("python3");
         pi.args(["-c", "import sys; sys.stderr.write('e' * 1048576); sys.stdout.write('a' * 1048576)"]);
         assert_eq!(run_pi(&mut pi, Duration::from_secs(10)).unwrap(), "a".repeat(1048576));
-    }
-
-    #[test]
-    fn secretary_pi_passes_explicit_skill_file_arguments() {
-        let args = skill_args(vec![
-            PathBuf::from("home with spaces/skills/hisyocode-ops/SKILL.md"),
-            PathBuf::from("home with spaces/skills/my-skill/SKILL.md"),
-        ]);
-        assert_eq!(
-            args,
-            [
-                "--no-skills",
-                "--skill",
-                "home with spaces/skills/hisyocode-ops/SKILL.md",
-                "--skill",
-                "home with spaces/skills/my-skill/SKILL.md",
-            ]
-        );
     }
 }

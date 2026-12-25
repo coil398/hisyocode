@@ -62,31 +62,6 @@ pub fn resolve(pref: &str) -> String {
     String::new()
 }
 
-pub fn chat(
-    pref: &str,
-    system: &str,
-    history: &[(String, String)],
-    user: &str,
-    model: &str,
-    images: &[crate::xai::ImagePart],
-) -> Result<String, String> {
-    let id = resolve(pref);
-    if id.is_empty() {
-        return Err("契約がありません。設定で選んでください".into());
-    }
-    match id.as_str() {
-        "xai" => crate::xai::chat_ex(system, history, user, model, images),
-        "codex" => crate::openai::chat_ex(system, history, user, model, images)
-            .or_else(|_| cli("codex", model, &format!("{system}\n\n{user}"), false)),
-        _ => cli(
-            cli_runtime(&id)?,
-            model,
-            &format!("{system}\n\n{user}"),
-            false,
-        ),
-    }
-}
-
 pub(crate) fn propose_work_split(
     id: &str,
     system: &str,
@@ -95,10 +70,10 @@ pub(crate) fn propose_work_split(
 ) -> Result<String, String> {
     let prompt = format!("{system}\n\n{input}");
     match id {
-        "xai" => crate::xai::chat_ex(system, &[], input, model, &[]),
-        "codex" => crate::openai::chat_ex(system, &[], input, model, &[])
-            .or_else(|_| cli("codex", model, &prompt, true)),
-        _ => cli(cli_runtime(id)?, model, &prompt, true),
+        "xai" => crate::xai::chat(system, input, model),
+        "codex" => crate::openai::chat(system, input, model)
+            .or_else(|_| cli("codex", model, &prompt)),
+        _ => cli(cli_runtime(id)?, model, &prompt),
     }
 }
 
@@ -123,61 +98,57 @@ fn has(bin: &str) -> bool {
     crate::sys::has_bin(bin)
 }
 
-fn cli_args(bin: &str, proposal: bool) -> Result<Vec<String>, String> {
+fn cli_args(bin: &str) -> Result<Vec<String>, String> {
     let base = match bin {
         "claude" => &["-p", "--output-format", "text"][..],
         "codex" => &["exec", "--skip-git-repo-check"][..],
-        "grok" if proposal => &[][..],
-        "grok" | "cursor" => &["-p"][..],
+        "grok" => &[][..],
+        "cursor" => &["-p"][..],
         "opencode" => &["run"][..],
         _ => return Err("未対応のプロバイダーです".into()),
     };
-    let planning = if proposal {
-        match bin {
-            "claude" => &[
-                "--tools",
-                "",
-                "--strict-mcp-config",
-                "--mcp-config",
-                r#"{"mcpServers":{}}"#,
-                "--no-session-persistence",
-                "--setting-sources",
-                "",
-                "--settings",
-                r#"{"disableAllHooks":true}"#,
-            ][..],
-            "codex" => &[
-                "--ignore-user-config",
-                "--ephemeral",
-                "--sandbox",
-                "read-only",
-                "-c",
-                r#"approval_policy="never""#,
-                "--disable",
-                "shell_tool",
-                "--disable",
-                "unified_exec",
-                "--disable",
-                "hooks",
-            ][..],
-            "cursor" => &["--mode", "ask", "--sandbox", "enabled"][..],
-            "opencode" => &["--agent", "hisyocode-proposal"][..],
-            "grok" => &[
-                "--tools",
-                "read_file",
-                "--disallowed-tools",
-                "Agent",
-                "--deny",
-                "Read",
-                "--deny",
-                "MCPTool",
-                "--max-turns",
-                "1",
-            ][..],
-            _ => &[],
-        }
-    } else {
-        &[]
+    let planning = match bin {
+        "claude" => &[
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--no-session-persistence",
+            "--setting-sources",
+            "",
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
+        ][..],
+        "codex" => &[
+            "--ignore-user-config",
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "-c",
+            r#"approval_policy="never""#,
+            "--disable",
+            "shell_tool",
+            "--disable",
+            "unified_exec",
+            "--disable",
+            "hooks",
+        ][..],
+        "cursor" => &["--mode", "ask", "--sandbox", "enabled"][..],
+        "opencode" => &["--agent", "hisyocode-proposal"][..],
+        "grok" => &[
+            "--tools",
+            "read_file",
+            "--disallowed-tools",
+            "Agent",
+            "--deny",
+            "Read",
+            "--deny",
+            "MCPTool",
+            "--max-turns",
+            "1",
+        ][..],
+        _ => &[],
     };
     Ok(base
         .iter()
@@ -186,68 +157,52 @@ fn cli_args(bin: &str, proposal: bool) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn cli(bin: &str, model: &str, prompt: &str, proposal: bool) -> Result<String, String> {
+fn cli(bin: &str, model: &str, prompt: &str) -> Result<String, String> {
     let exe = if bin == "cursor" { "cursor-agent" } else { bin };
     if !has(exe) {
         return Err(format!("{exe} がありません"));
     }
-    let mut args = cli_args(bin, proposal)?;
-    let workspace = proposal
-        .then(tempfile::tempdir)
-        .transpose()
-        .map_err(|error| error.to_string())?;
-    if let Some(workspace) = &workspace {
-        match bin {
-            "cursor" => {
-                std::fs::create_dir(workspace.path().join(".cursor"))
-                    .map_err(|error| error.to_string())?;
-                std::fs::write(workspace.path().join(".cursor/cli.json"),
-                    r#"{"permissions":{"allow":[],"deny":["Shell(**)","Write(**)","Mcp(*:*)","WebFetch(**)"]}}"#)
-                    .map_err(|error| error.to_string())?;
-            }
-            "opencode" => {
-                let current = command(exe, vec!["--version".into()])
-                    .output()
-                    .map_err(|error| error.to_string())?;
-                let version = String::from_utf8_lossy(&current.stdout);
-                let major = version
-                    .trim()
-                    .split_whitespace()
-                    .last()
-                    .and_then(|value| value.trim_start_matches('v').split('.').next())
-                    .and_then(|value| value.parse::<u32>().ok())
-                    .ok_or("OpenCode のバージョンを確認できませんでした")?;
-                let config = if major >= 2 {
-                    args.extend(["--standalone".into(), "--archived".into()]);
-                    r#"{"agents":{"hisyocode-proposal":{"mode":"primary","steps":1,"permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}"#
-                } else {
-                    r#"{"agent":{"hisyocode-proposal":{"mode":"primary","steps":1,"permission":{"*":"deny"}}}}"#
-                };
-                std::fs::write(workspace.path().join("opencode.json"), config)
-                    .map_err(|error| error.to_string())?;
-            }
-            _ => {}
+    let mut args = cli_args(bin)?;
+    let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+    match bin {
+        "cursor" => {
+            std::fs::create_dir(workspace.path().join(".cursor"))
+                .map_err(|error| error.to_string())?;
+            std::fs::write(workspace.path().join(".cursor/cli.json"),
+                r#"{"permissions":{"allow":[],"deny":["Shell(**)","Write(**)","Mcp(*:*)","WebFetch(**)"]}}"#)
+                .map_err(|error| error.to_string())?;
         }
+        "opencode" => {
+            let current = command(exe, vec!["--version".into()])
+                .output()
+                .map_err(|error| error.to_string())?;
+            let version = String::from_utf8_lossy(&current.stdout);
+            let major = version
+                .trim()
+                .split_whitespace()
+                .last()
+                .and_then(|value| value.trim_start_matches('v').split('.').next())
+                .and_then(|value| value.parse::<u32>().ok())
+                .ok_or("OpenCode のバージョンを確認できませんでした")?;
+            let config = if major >= 2 {
+                args.extend(["--standalone".into(), "--archived".into()]);
+                r#"{"agents":{"hisyocode-proposal":{"mode":"primary","steps":1,"permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}"#
+            } else {
+                r#"{"agent":{"hisyocode-proposal":{"mode":"primary","steps":1,"permission":{"*":"deny"}}}}"#
+            };
+            std::fs::write(workspace.path().join("opencode.json"), config)
+                .map_err(|error| error.to_string())?;
+        }
+        _ => {}
     }
     if !model.trim().is_empty() {
         args.push("--model".into());
         args.push(model.into());
     }
-    args.push(
-        if proposal && bin == "grok" {
-            "-p"
-        } else {
-            "--"
-        }
-        .into(),
-    );
+    args.push(if bin == "grok" { "-p" } else { "--" }.into());
     args.push(prompt.into());
-    let home = crate::secretary::home_dir();
-    let cwd = workspace
-        .as_ref()
-        .map_or(home.as_path(), |workspace| workspace.path());
     let out = command(exe, args)
-        .current_dir(cwd)
+        .current_dir(workspace.path())
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -293,32 +248,17 @@ mod tests {
             ("grok", "--disallowed-tools"),
         ] {
             let runtime = cli_runtime(&resolve(id)).unwrap().to_owned();
-            assert!(
-                cli_args(&runtime, true)
-                    .unwrap()
-                    .iter()
-                    .any(|arg| arg == flag),
-                "{id}"
-            );
-            assert!(
-                cli_args(&runtime, false)
-                    .unwrap()
-                    .iter()
-                    .all(|arg| arg != flag),
-                "{id}"
-            );
+            assert!(cli_args(&runtime).unwrap().iter().any(|arg| arg == flag), "{id}");
         }
     }
 
     #[test]
     fn claude_proposal_disables_user_settings_and_hooks() {
-        let args = cli_args("claude", true).unwrap();
+        let args = cli_args("claude").unwrap();
         assert!(args.windows(2).any(|pair| pair == ["--setting-sources", ""]));
         assert!(args
             .windows(2)
             .any(|pair| pair == ["--settings", r#"{"disableAllHooks":true}"#]));
-        let regular = cli_args("claude", false).unwrap();
-        assert!(!regular.iter().any(|arg| arg == "--setting-sources" || arg == "--settings"));
     }
 
     #[test]

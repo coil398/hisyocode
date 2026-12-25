@@ -106,11 +106,15 @@ mod tests {
         })
         .unwrap();
 
-        crate::extra::enqueue_secretary_op(serde_json::json!({
-            "op": "note", "id": "memory", "text": "キューの確認用メモ",
-        }))
-        .unwrap();
-        crate::secretary::enqueue_do(&format!("send:{}:要確認: 本文", thread.0)).unwrap();
+        // 秘書ホームの CLI と同じ形で受付箱に書く。
+        let enqueue = |ops: &[serde_json::Value]| {
+            let body: String = ops.iter().map(|op| format!("{op}\n")).collect();
+            std::fs::write(home.join("inbox.jsonl"), body).unwrap();
+        };
+        enqueue(&[
+            serde_json::json!({"op": "note", "id": "memory", "text": "キューの確認用メモ"}),
+            serde_json::json!({"op": "send", "id": thread.0, "text": "要確認: 本文"}),
+        ]);
         secretary_queue_tick(&supervisor);
         assert!(supervisor.pending_requests(&thread).is_empty());
         assert!(home.join("inbox.jsonl").is_file());
@@ -130,8 +134,10 @@ mod tests {
             .unwrap()
             .contains("キューの確認用メモ"));
 
-        crate::secretary::enqueue_do(&format!("permit:{}:allow", thread.0)).unwrap();
-        crate::secretary::enqueue_do(&format!("whip:{}", thread.0)).unwrap();
+        enqueue(&[
+            serde_json::json!({"op": "permit", "id": thread.0, "action": "allow"}),
+            serde_json::json!({"op": "whip", "id": thread.0}),
+        ]);
         secretary_queue_tick(&supervisor);
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut approved = false;

@@ -262,65 +262,6 @@ pub fn save_config(home: &Path, cfg: &Config) -> Result<(), String> {
     crate::events::save_atomic(&dir, &path, &bytes).map_err(|e| e.to_string())
 }
 
-pub fn save_plugin_settings(
-    id: &str,
-    model: Option<String>,
-    effort: Option<String>,
-    enabled: bool,
-    mode: Option<String>,
-) -> Result<Vec<Plugin>, String> {
-    save_plugin_settings_at(id, model, effort, enabled, mode, &crate::agent::location::Location::Native)
-}
-
-pub fn save_plugin_settings_at(
-    id: &str,
-    model: Option<String>,
-    effort: Option<String>,
-    enabled: bool,
-    mode: Option<String>,
-    location: &crate::agent::location::Location,
-) -> Result<Vec<Plugin>, String> {
-    let home = crate::sys::home_dir();
-    let mut cfg = load_config(&home);
-    cfg.plugins.insert(
-        id.to_string(),
-        PluginSettings {
-            model: model.as_ref().filter(|s| !s.is_empty()).cloned(),
-            effort: effort.as_ref().filter(|s| !s.is_empty()).cloned(),
-            mode: mode.as_ref().filter(|s| !s.is_empty()).cloned(),
-        },
-    );
-    cfg.disabled.retain(|d| d != id);
-    if !enabled {
-        cfg.disabled.push(id.to_string());
-    }
-    if let Some(m) = mode.as_deref() {
-        crate::permit::apply_mode_at(id, m, location)?;
-    }
-    save_config(&home, &cfg)?;
-    Ok(load(&home))
-}
-
-pub fn save_secretary_settings(runtime: Option<String>, model: Option<String>) -> Result<(), String> {
-    let home = crate::sys::home_dir();
-    let mut cfg = load_config(&home);
-    if let Some(runtime) = runtime {
-        cfg.secretary_runtime = if runtime.is_empty() || runtime == "auto" {
-            Some("auto".into())
-        } else {
-            Some(crate::providers::normalize_runtime_id(&runtime).to_string())
-        };
-    }
-    if let Some(model) = model {
-        cfg.secretary_model = if model.trim().is_empty() {
-            None
-        } else {
-            Some(model.trim().to_string())
-        };
-    }
-    save_config(&home, &cfg)
-}
-
 pub fn expand_root(home: &Path, spec: &str) -> PathBuf {
     if let Some(rest) = spec.strip_prefix("~/") {
         return home.join(rest);
@@ -329,54 +270,6 @@ pub fn expand_root(home: &Path, spec: &str) -> PathBuf {
         return home.to_path_buf();
     }
     PathBuf::from(spec)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoopSettings {
-    pub poll_ms: u64,
-    pub update_ms: u64,
-    pub whip_on: bool,
-    pub whip_keywords: Vec<String>,
-    pub whip_message: String,
-    pub whip_stall_ms: u64,
-    pub whip_check_ms: u64,
-    pub agent_max_age_ms: u64,
-}
-
-pub fn get_loop() -> LoopSettings {
-    let home = crate::sys::home_dir();
-    loop_settings(load_config(&home))
-}
-
-fn loop_settings(c: Config) -> LoopSettings {
-    let saved = c.loop_saved;
-    LoopSettings {
-        poll_ms: if !saved && c.poll_ms == 0 { 60_000 } else { c.poll_ms },
-        update_ms: if !saved && c.update_ms == 0 { 300_000 } else { c.update_ms },
-        whip_on: c.whip_on,
-        whip_keywords: c.whip_keywords,
-        whip_message: c.whip_message,
-        whip_stall_ms: if c.whip_stall_ms == 0 { 120_000 } else { c.whip_stall_ms },
-        whip_check_ms: if c.whip_check_ms == 0 { 30_000 } else { c.whip_check_ms },
-        agent_max_age_ms: c.agent_max_age_ms.unwrap_or_default(),
-    }
-}
-
-pub fn save_loop(s: LoopSettings) -> Result<LoopSettings, String> {
-    let home = crate::sys::home_dir();
-    let mut cfg = load_config(&home);
-    cfg.poll_ms = s.poll_ms;
-    cfg.update_ms = s.update_ms;
-    cfg.whip_on = s.whip_on;
-    cfg.whip_keywords = s.whip_keywords.clone();
-    cfg.whip_message = s.whip_message.clone();
-    cfg.whip_stall_ms = s.whip_stall_ms;
-    cfg.whip_check_ms = s.whip_check_ms;
-    cfg.agent_max_age_ms = Some(s.agent_max_age_ms);
-    cfg.loop_saved = true;
-    save_config(&home, &cfg)?;
-    Ok(s)
 }
 
 #[cfg(test)]
@@ -410,15 +303,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod loop_settings_tests {
-    use super::*;
-
-    #[test]
-    fn missing_agent_age_is_unlimited_and_explicit_age_is_preserved() {
-        let read = |json| loop_settings(serde_json::from_str(json).unwrap()).agent_max_age_ms;
-        assert_eq!(read("{}"), 0);
-        assert_eq!(read(r#"{"agent_max_age_ms":0}"#), 0);
-        assert_eq!(read(r#"{"agent_max_age_ms":10800000}"#), 10_800_000);
-    }
-}

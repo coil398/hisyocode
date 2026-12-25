@@ -1,7 +1,7 @@
 #[path = "../../test_home.rs"]
 mod test_home;
 
-use hisyocode_core::{pi, secretary, skills};
+use hisyocode_core::{pi, secretary};
 use std::fs;
 
 #[test]
@@ -30,20 +30,6 @@ fn secretary_home_seeds_current_skills_and_refreshes_managed_files() {
     let ids = [
         "bug", "db", "extend", "guide", "inspect", "memory", "ops", "voice",
     ];
-    for id in ids {
-        let path = dir.join(format!("hisyocode-{id}/SKILL.md"));
-        let raw = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
-        fs::write(path, raw.replace('\n', "\r\n")).unwrap();
-    }
-    let installed = skills::list().unwrap();
-    let context = skills::context_block();
-    for id in ids {
-        let id = format!("hisyocode-{id}");
-        let skill = installed.iter().find(|skill| skill.id == id).unwrap();
-        assert_eq!(skill.name, id);
-        assert!(!skill.description.is_empty());
-        assert!(context.contains(&format!("\n# SKILL {id}\n")), "{id}");
-    }
     assert!(home.join("bin/hisyocode").is_file());
 
     for path in [
@@ -58,10 +44,14 @@ fn secretary_home_seeds_current_skills_and_refreshes_managed_files() {
     ] {
         fs::write(home.join(path), "古い内容").unwrap();
     }
-    for id in ["memory", "ops", "voice"] {
+    for id in ["memory", "ops"] {
         fs::write(dir.join(format!("hisyocode-{id}/SKILL.md")), "古い内容").unwrap();
     }
-    skills::set_enabled("hisyocode-voice", false).unwrap();
+    fs::write(
+        dir.join("hisyocode-voice/SKILL.md"),
+        "---\nname: hisyocode-voice\nenabled: false\n---\n古い内容",
+    )
+    .unwrap();
     let custom = dir.join("my-skill/SKILL.md");
     fs::create_dir_all(custom.parent().unwrap()).unwrap();
     fs::write(
@@ -87,11 +77,10 @@ fn secretary_home_seeds_current_skills_and_refreshes_managed_files() {
         let mut lines = skill.lines();
         assert_eq!(lines.next(), Some("---"));
         assert_eq!(lines.next(), Some(format!("name: hisyocode-{id}").as_str()));
+        assert!(lines.next().is_some_and(|line| line.starts_with("description: ")), "{id}");
+        assert_eq!(skill.contains("\nenabled: false\n"), id == "voice", "{id}");
+        assert!(!skill.contains("古い内容"), "{id}");
     }
-    let voice = skills::list().unwrap().into_iter()
-        .find(|skill| skill.id == "hisyocode-voice").unwrap();
-    assert!(!voice.enabled);
-    assert!(!skills::context_block().contains("\n# SKILL hisyocode-voice\n"));
     assert!(!dropped.exists());
     assert_eq!(
         fs::read_to_string(dir.join("hisyocode-guide/docs/local.md")).unwrap(),

@@ -226,12 +226,6 @@ mod tests {
     }
 
     #[test]
-    fn halt_reports_that_an_external_turn_cannot_be_interrupted() {
-        let result = halt("claude".into(), "external".into(), String::new(), "stop".into());
-        assert_eq!(result.unwrap_err(), "外の端末には割り込みを送れません");
-    }
-
-    #[test]
     fn auto_compact_waits_for_threshold_and_known_max() {
         assert!(!should_auto_compact(false, 80, 90, Some(100), false));
         assert!(!should_auto_compact(true, 80, 90, None, false));
@@ -293,189 +287,6 @@ pub fn save_in(home: &std::path::Path, f: Features) -> Result<Features, String> 
     Ok(f)
 }
 
-pub fn pins() -> Vec<String> {
-    read_json::<Vec<String>>(&home().join(".hisyocode/pins.json")).unwrap_or_default()
-}
-
-pub fn set_pin(id: String, on: bool) -> Result<Vec<String>, String> {
-    let mut p = pins();
-    p.retain(|x| x != &id);
-    if on {
-        p.insert(0, id);
-    }
-    write_json(&home().join(".hisyocode/pins.json"), &p)?;
-    Ok(p)
-}
-
-pub fn closed() -> Vec<String> {
-    read_json::<Vec<String>>(&home().join(".hisyocode/closed.json")).unwrap_or_default()
-}
-
-pub fn set_closed(id: String, on: bool) -> Result<Vec<String>, String> {
-    let mut p = closed();
-    p.retain(|x| x != &id);
-    if on {
-        p.insert(0, id);
-    }
-    if p.len() > 400 {
-        p.truncate(400);
-    }
-    write_json(&home().join(".hisyocode/closed.json"), &p)?;
-    Ok(p)
-}
-
-pub fn set_closed_many(ids: Vec<String>, on: bool) -> Result<Vec<String>, String> {
-    let mut p = closed();
-    if on {
-        for id in ids.into_iter().rev() {
-            p.retain(|x| x != &id);
-            p.insert(0, id);
-        }
-        p.truncate(400);
-    } else {
-        let set: std::collections::HashSet<&String> = ids.iter().collect();
-        p.retain(|x| !set.contains(x));
-    }
-    write_json(&home().join(".hisyocode/closed.json"), &p)?;
-    Ok(p)
-}
-
-pub fn halt(runtime: String, session_id: String, cwd: String, action: String) -> Result<String, String> {
-    if action != "kill" {
-        return Err("外の端末には割り込みを送れません".into());
-    }
-    let hit = crate::permit::find_proc(&runtime, &session_id, &cwd).ok_or("プロセスがありません")?;
-    let st = crate::sys::cmd("kill")
-        .args(["-TERM", &hit.pid])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !st.success() {
-        return Err("kill できません".into());
-    }
-    audit("kill", &format!("{} {}", runtime, session_id));
-    Ok("止めました".into())
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Hit {
-    pub id: String,
-    pub name: String,
-    pub snippet: String,
-}
-
-pub fn search(q: String) -> Vec<Hit> {
-    let q = q.trim().to_lowercase();
-    if q.is_empty() {
-        return vec![];
-    }
-    let mut out = Vec::new();
-    for s in crate::scan::last_list() {
-        let blob = format!(
-            "{} {} {} {} {} {}",
-            s.name, s.task, s.goal, s.last_event, s.cwd, s.model
-        )
-        .to_lowercase();
-        if blob.contains(&q) {
-            out.push(Hit {
-                id: s.id.clone(),
-                name: s.name.clone(),
-                snippet: s.task.clone(),
-            });
-            continue;
-        }
-        if let Some(d) = crate::scan::detail(&s.id) {
-            if d.turns.iter().any(|t| t.text.to_lowercase().contains(&q)) {
-                out.push(Hit {
-                    id: s.id,
-                    name: s.name,
-                    snippet: "会話".into(),
-                });
-            }
-        }
-        if out.len() >= 40 {
-            break;
-        }
-    }
-    out
-}
-
-pub fn write_memory(kind: String, text: String) -> Result<(), String> {
-    let root = crate::secretary::home_dir();
-    let path = match kind.as_str() {
-        "user" => root.join("memories/USER.md"),
-        "soul" => root.join("SOUL.md"),
-        _ => root.join("memories/MEMORY.md"),
-    };
-    fs::create_dir_all(path.parent().unwrap_or(&root)).map_err(|e| e.to_string())?;
-    fs::write(&path, text).map_err(|e| e.to_string())?;
-    audit("memory", &kind);
-    Ok(())
-}
-
-pub fn briefing() -> Result<String, String> {
-    let fleet = crate::scan::last_list();
-    let n = fleet.len();
-    let run = fleet.iter().filter(|s| s.status == "running").count();
-    let wait = fleet.iter().filter(|s| s.status == "waiting").count();
-    let text = format!("朝のブリーフィングを書いて。エージェント{n} 実行中{run} 要対応{wait}。短く。");
-    let reply = crate::secretary::ask(text, serde_json::to_string(&fleet).unwrap_or_default(), false, vec![])?.text;
-    let path = crate::secretary::home_dir()
-        .join("memories/journal")
-        .join(format!("{}-brief.md", today()));
-    let _ = fs::create_dir_all(path.parent().unwrap());
-    let _ = fs::write(&path, &reply);
-    audit("briefing", "");
-    Ok(reply)
-}
-
-pub fn import_github(url: String) -> Result<Vec<crate::skills::Skill>, String> {
-    let url = url.trim();
-    if url.is_empty() {
-        return Err("URLがありません".into());
-    }
-    let dest = crate::skills::root();
-    fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    let name = url
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("skill")
-        .trim_end_matches(".git");
-    let dir = dest.join(name);
-    if dir.exists() {
-        return Err("すでにあります".into());
-    }
-    let st = crate::sys::cmd("git")
-        .args(["clone", "--depth", "1", url, &dir.to_string_lossy()])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !st.success() {
-        return Err("clone できません".into());
-    }
-    audit("skill-github", url);
-    crate::skills::list()
-}
-
-pub fn export_settings() -> Result<String, String> {
-    let path = home().join(".hisyocode/config.json");
-    fs::read_to_string(path).map_err(|e| e.to_string())
-}
-
-pub fn inbox_image(name: String, b64: String) -> Result<String, String> {
-    let dir = home().join(".hisyocode/inbox");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let safe: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-        .collect();
-    let safe = if safe.is_empty() { format!("img-{}.png", now()) } else { safe };
-    let path = dir.join(&safe);
-    let bytes = b64_decode(&b64)?;
-    fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into())
-}
-
 pub fn audit(kind: &str, text: &str) {
     if !get().audit {
         return;
@@ -493,27 +304,6 @@ pub fn audit(kind: &str, text: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());
     }
-}
-
-pub fn audit_read() -> Vec<serde_json::Value> {
-    let raw = fs::read_to_string(home().join(".hisyocode/audit.jsonl")).unwrap_or_default();
-    raw.lines()
-        .rev()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .take(80)
-        .collect()
-}
-
-pub(crate) fn enqueue_secretary_op(mut op: Value) -> Result<(), String> {
-    ensure_op_id(&mut op);
-    let path = crate::secretary::home_dir().join("inbox.jsonl");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| error.to_string())?;
-    file.write_all(format!("{op}\n").as_bytes())
-        .map_err(|error| error.to_string())
 }
 
 fn ensure_op_id(op: &mut Value) -> bool {
@@ -967,10 +757,6 @@ fn home() -> PathBuf {
     crate::sys::home_dir()
 }
 
-fn today() -> String {
-    crate::sys::local_date(now() as u64)
-}
-
 fn now() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -980,58 +766,6 @@ fn now() -> u128 {
 
 fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
-}
-
-fn write_json<T: Serialize>(path: &PathBuf, v: &T) -> Result<(), String> {
-    if let Some(d) = path.parent() {
-        fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    fs::write(path, serde_json::to_string_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
-}
-
-fn read_json<T: for<'de> Deserialize<'de>>(path: &PathBuf) -> Option<T> {
-    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
-}
-
-pub(crate) fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut map = [0u8; 256];
-    for (i, b) in table.iter().enumerate() {
-        map[*b as usize] = i as u8;
-    }
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    if !bytes
-        .iter()
-        .all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=')
-    {
-        return Err("base64 ではありません".into());
-    }
-    let mut i = 0;
-    while i + 3 < bytes.len() + 1 && i < bytes.len() {
-        let chunk: Vec<u8> = bytes[i..bytes.len().min(i + 4)]
-            .iter()
-            .cloned()
-            .filter(|&c| c != b'=')
-            .collect();
-        if chunk.len() < 2 {
-            break;
-        }
-        let a = map[chunk[0] as usize] as u32;
-        let b = map[chunk[1] as usize] as u32;
-        out.push(((a << 2) | (b >> 4)) as u8);
-        if chunk.len() > 2 {
-            let c = map[chunk[2] as usize] as u32;
-            out.push((((b & 0xf) << 4) | (c >> 2)) as u8);
-            if chunk.len() > 3 {
-                let d = map[chunk[3] as usize] as u32;
-                out.push((((c & 0x3) << 6) | d) as u8);
-            }
-        }
-        i += 4;
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

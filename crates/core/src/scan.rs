@@ -13,10 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 fn keep_ms() -> u128 {
-    match crate::plugins::get_loop().agent_max_age_ms {
-        0 => 0,
-        n => n as u128,
-    }
+    let config = crate::plugins::load_config(&crate::sys::home_dir());
+    u128::from(config.agent_max_age_ms.unwrap_or_default())
 }
 
 fn walk_ms() -> u128 {
@@ -10150,8 +10148,6 @@ mod tests {
         let opened = detail(&listed.id).unwrap();
         let messages: Vec<_> = opened.turns.iter().map(|turn| (turn.role.as_str(), turn.text.as_str())).collect();
         assert_eq!(messages, [("user", "prompt from DB"), ("assistant", "answer from DB")]);
-        let hits = crate::extra::search("answer from DB".into());
-        assert_eq!(hits.iter().map(|hit| &hit.id).collect::<Vec<_>>(), [&listed.id]);
         let session = crate::session::from_agent(&opened);
         assert!(matches!(session.turns[0].items.as_slice(), [TurnItem::UserMessage { .. }, TurnItem::AssistantMessage { .. }]));
         pending.rollback().unwrap();

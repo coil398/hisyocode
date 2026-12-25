@@ -6,13 +6,13 @@ use std::{fs, path::Path, process::Command};
 use hisyocode_core::{
     agent::{location::Location, AgentEvent, ThreadEvent, ThreadId},
     event_replay::{self, ThreadMeta},
-    plugins, scan,
+    scan,
     session_hooks::{self, Filesystems, Provider},
     session_prompts::{self, Query},
 };
 
 #[test]
-fn native_provider_overrides_reach_scan_tabs_replay_and_writes() {
+fn native_provider_overrides_reach_scan_tabs_and_replay() {
     const CHILD: &str = "HISYOCODE_PROVIDER_PATHS_TEST_CHILD";
     if let Some(home) = std::env::var_os(CHILD) {
         let home = Path::new(&home);
@@ -42,7 +42,7 @@ fn native_provider_overrides_reach_scan_tabs_replay_and_writes() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "native_provider_overrides_reach_scan_tabs_replay_and_writes",
+            "native_provider_overrides_reach_scan_tabs_and_replay",
             "--test-threads=1",
         ])
         .env(CHILD, home.path())
@@ -187,18 +187,4 @@ fn check_overrides(home: &Path) {
     .unwrap();
     let replayed = event_replay::replay(home, thread).unwrap();
     assert!(replayed.title.unwrap().contains("claude-ok"));
-
-    plugins::save_plugin_settings("claude", None, None, true, Some("acceptEdits".into())).unwrap();
-    plugins::save_plugin_settings("codex", None, None, true, Some("on-request".into())).unwrap();
-    let claude_settings: serde_json::Value =
-        serde_json::from_slice(&fs::read(claude.join("settings.json")).unwrap()).unwrap();
-    assert_eq!(
-        claude_settings.pointer("/permissions/defaultMode").unwrap(),
-        "acceptEdits"
-    );
-    assert!(fs::read_to_string(codex.join("config.toml"))
-        .unwrap()
-        .contains("approval_policy = \"on-request\""));
-    assert!(!home.join(".claude/settings.json").exists());
-    assert!(!home.join(".codex/config.toml").exists());
 }
