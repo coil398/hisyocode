@@ -44,6 +44,14 @@ impl DiffEdit {
             Self::Discard => "破棄",
         }
     }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Stage => Icon::Plus,
+            Self::Unstage => Icon::Minus,
+            Self::Discard => Icon::Undo2,
+        }
+    }
 }
 
 enum EditTarget {

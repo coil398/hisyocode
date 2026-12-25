@@ -186,8 +186,14 @@ impl RootView {
         let enabled = self.diff_action_available();
         let label = edit.label();
         let path = path.to_path_buf();
-        ui::compact_button(label, label, ButtonVariant::Ghost, false, enabled, Theme::current())
-            .flex_shrink_0()
+        let theme = Theme::current();
+        // ファイルの見出しは名前に幅を残すため、アイコンだけにする。
+        let button = if hunk.is_some() {
+            ui::compact_button(label, label, ButtonVariant::Ghost, false, enabled, theme)
+        } else {
+            ui::icon_button(label, edit.icon(), label, ButtonVariant::Ghost, false, enabled, theme)
+        };
+        button.flex_shrink_0()
             .debug_selector(move || format!("diff-{}-{label}", if hunk.is_some() { "hunk" } else { "file" }))
             .when(enabled, |button| button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.queue_diff_edit(edit, index, &path, hunk);
@@ -290,7 +296,9 @@ impl RootView {
         let open_path = path.clone();
         let open = state.open(file, count);
         let untracked = file.untracked;
-        let name = hisyocode_core::project::project_files::relative_label(&path);
+        let label = hisyocode_core::project::project_files::relative_label(&path);
+        let (folder, name) = label.rsplit_once('/').unwrap_or(("", &label));
+        let (folder, name) = (folder.to_owned(), name.to_owned());
         let patch = state.patch(file);
         let filtered = self.fill.prefs.diff_ignore_whitespace
             .then(|| patch.and_then(Result::ok).map(project_git::ignore_whitespace)).flatten();
@@ -299,10 +307,12 @@ impl RootView {
         div().id(("diff-file", index)).border_b_1().border_color(rgb(theme.line))
             .child(div().flex().items_center().gap_1().px_1().h(theme::DIFF_FILE_H).bg(rgb(theme.bg[1]))
                 .child(ui::button_shell(("diff-collapse", index), ButtonVariant::Ghost, false, true, theme)
-                    .tooltip(theme::tooltip(name.clone()))
+                    .tooltip(theme::tooltip(label))
                     .child(ui::animated_disclosure_icon(open, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
                     .child(ui::icon(Icon::FileDiff, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
-                    .child(crate::theme::single_line(name.clone()))
+                    .child(theme::single_line(name).debug_selector(move || format!("diff-file-name-{index}")))
+                    .child(theme::single_line(folder).flex_1()
+                        .text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])))
                     .justify_start().flex_1().flex_shrink().min_w_0()
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         let state = &mut root.project_git;
@@ -340,7 +350,7 @@ impl RootView {
                 .when(self.panel_tab() == Some(PanelTab::Diff), |header| header
                     .children(self.diff_edits(false).iter().map(|&edit| self.diff_edit_button(edit, index, &file.path, None, cx))))
                 .when(!file.deleted && !self.terminal_remote(), |header| header.child(
-                    toolbar_button(("diff-view-file", index), "ファイルを開く", "ファイルを開く", theme)
+                    ui::icon_button(("diff-view-file", index), Icon::File, "ファイルを開く", ButtonVariant::Ghost, false, true, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.last_error = root.open_diff_file(&open_path).err();
                             cx.notify();

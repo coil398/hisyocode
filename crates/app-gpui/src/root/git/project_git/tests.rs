@@ -1030,6 +1030,35 @@ fn project_git_long_diff_lines_scroll_sideways_in_both_layouts(cx: &mut gpui::Te
 }
 
 #[gpui::test]
+fn diff_headers_show_the_whole_file_name_in_a_narrow_panel(cx: &mut gpui::TestAppContext) {
+    let (_dir, cwd) = git_fixture();
+    let nested = cwd.join("crates/app-gpui/src/root/git");
+    std::fs::create_dir_all(&nested).unwrap();
+    for text in ["first\n", "second\n"] {
+        for folder in [&nested, &cwd] {
+            std::fs::write(folder.join("note.md"), text).unwrap();
+        }
+        if text == "first\n" {
+            fixture_git(&cwd, &["add", "--", "."]);
+            fixture_git(&cwd, &["commit", "-qm", "initial"]);
+        }
+    }
+    let (_view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![fixture_session(&cwd, "diff-names")]);
+        root.list.select(0);
+        root.select_diff_mode(DiffMode::Working).unwrap();
+        root
+    });
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    assert!(cx.debug_bounds("diff-file-破棄").is_some());
+    let [nested, top] = ["diff-file-name-0", "diff-file-name-1"].map(|name| cx.debug_bounds(name).unwrap());
+    assert!(top.size.width > px(40.), "{top:?}");
+    assert_eq!(nested.size.width, top.size.width, "the folder gives way before the name");
+}
+
+#[gpui::test]
 fn project_git_diff_comment_click_and_shift_save_range(cx: &mut gpui::TestAppContext) {
     let home = tempfile::tempdir().unwrap();
     let cwd = home.path().canonicalize().unwrap();
