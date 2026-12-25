@@ -4762,25 +4762,16 @@ fn render_markdown_blocks(
                             )
                         },
                     )
-                    .child({
-                        let mut scroll = div()
-                            .id(gpui::SharedString::from(format!("{id}-scroll")))
-                            .flex()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .whitespace_nowrap()
-                            .font_family(theme::font_mono())
-                            .text_size(theme::TEXT_XS)
-                            .px(theme::SP_3)
-                            .py(theme::SP_2);
-                        scroll.style().restrict_scroll_to_axis = Some(true);
-                        scroll.child(
+                    .child(
+                        ui::HorizontalScroll::new(gpui::SharedString::from(format!("{id}-scroll")), theme).content(
                             div()
                                 .flex()
                                 .flex_col()
-                                .flex_shrink_0()
-                                .min_w(gpui::relative(1.))
+                                .whitespace_nowrap()
+                                .font_family(theme::font_mono())
+                                .text_size(theme::TEXT_XS)
+                                .px(theme::SP_3)
+                                .py(theme::SP_2)
                                 .children(lines.iter().map(|line| {
                                     div().child(if line.text.is_empty() {
                                         " ".into()
@@ -4788,8 +4779,8 @@ fn render_markdown_blocks(
                                         line.text.clone()
                                     })
                                 })),
-                        )
-                    })
+                        ),
+                    )
                     .into_any_element(),
                 Block::Table {
                     align,
@@ -4800,17 +4791,10 @@ fn render_markdown_blocks(
                     .id(gpui::SharedString::from(id.clone()))
                     .w_full()
                     .min_w_0()
-                    .child({
-                        let mut scroll = div()
-                            .id(gpui::SharedString::from(format!("{id}-scroll")))
-                            .debug_selector(|| "github-markdown-table-scroll".into())
-                            .flex()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_x_scroll();
-                        scroll.style().restrict_scroll_to_axis = Some(true);
-                        scroll.child(
-                            div()
+                    .debug_selector(|| "github-markdown-table-scroll".into())
+                    .child(
+                        ui::HorizontalScroll::new(gpui::SharedString::from(format!("{id}-scroll")), theme).content(
+                            div().flex().child(div()
                                 .debug_selector(|| "github-markdown-table-grid".into())
                                 .flex()
                                 .flex_col()
@@ -4869,9 +4853,9 @@ fn render_markdown_blocks(
                                             )))
                                     }))
                             }),
+                        )),
                         ),
-                        )
-                    })
+                    )
                     .into_any_element(),
                 Block::Rule => div()
                     .id(gpui::SharedString::from(id.clone()))
@@ -6344,7 +6328,7 @@ mod tests {
                         number: 42,
                         title: "Markdown 詳細".into(),
                         url: "https://github.com/coil398/hisyocode/issues/42".into(),
-                        body: "## 見出し\n\n```rust\nlet x = 1;\n```\n\n> 引用\n\n| 数 | 説明長めの列 | 列3 | 列4 | 列5 | 列6 | 列7 | 列8 | 列9 | 列10 |\n| ---: | :--- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 12 | **[`foo`](https://example.com)** | alpha | bravo | charlie | delta | echo | foxtrot | golf | hotel |".into(),
+                        body: "## 見出し\n\n```rust\nlet value = \"とても長い文字列をひとつの行に書いたコードブロックの例です。折り返さずに横へ動かして読みます。\";\n```\n\n> 引用\n\n| 数 | 説明長めの列 | 列3 | 列4 | 列5 | 列6 | 列7 | 列8 | 列9 | 列10 |\n| ---: | :--- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 12 | **[`foo`](https://example.com)** | alpha | bravo | charlie | delta | echo | foxtrot | golf | hotel |".into(),
                         comments: vec![sample_comment("コメント本文", None)],
                         state: "OPEN".into(),
                         author: None,
@@ -6370,6 +6354,10 @@ mod tests {
                 let grid = cx.debug_bounds("github-markdown-table-grid").unwrap();
                 assert!(grid.size.width > scroll.size.width);
             }
+        }
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(760.)));
+        for id in ["github-issue-body-1-scroll", "github-issue-body-3-scroll"] {
+            crate::ui::scroll_tests::assert_scrolls_sideways(cx, id, 0);
         }
         let first_row_second_cell = cx
             .debug_bounds("github-issue-body-3-cell-0-1")
@@ -6435,6 +6423,25 @@ mod tests {
                 assert!(cx.debug_bounds("github-react-アクティビティ-0-THUMBS_UP").is_some());
             }
         }
+
+        view.update(cx, |root, cx| {
+            let key = RepoKey::from(root.github.repo().unwrap());
+            let diff = format!("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-old {}\n+new\n same\n", "x".repeat(300));
+            root.github.cache.entry(key).or_default().insert(Query::PullDiff(18), Cached {
+                refresh: Refresh { busy: true, ..Refresh::default() },
+                data: Some(Data::PullDiff(hisyocode_core::pr_diff::parse(&diff))),
+                error: None,
+                used: None,
+            });
+            root.show_pull_diff(18, Some("src/a.rs".into()), cx);
+            cx.notify();
+        });
+        crate::ui::scroll_tests::assert_scrolls_sideways(cx, "github-diff-lines-0", 0);
+        view.update(cx, |root, cx| {
+            root.github.detail = Some(Query::Pull(18));
+            cx.notify();
+        });
+        draw(cx);
 
         if let Some(pill) = cx.debug_bounds("thread-info-pill") {
             cx.simulate_click(pill.center(), gpui::Modifiers::default());

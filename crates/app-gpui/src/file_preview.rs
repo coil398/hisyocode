@@ -107,7 +107,15 @@ struct PreviewLines {
 struct LineIndex {
     ranges: Vec<Range<usize>>,
     widest: usize,
-    fenced: Vec<bool>,
+    /// 行が入っているコードの囲みの番号。囲みの外なら `None`。
+    fenced: Vec<Option<usize>>,
+    fences: Vec<Fence>,
+}
+
+struct Fence {
+    lines: Range<usize>,
+    widest: usize,
+    width: usize,
 }
 
 impl LineIndex {
@@ -123,7 +131,11 @@ impl LineIndex {
                 let count = line.chars().take_while(|c| *c == ch).count();
                 (count >= 3).then(|| (ch, count, line[count..].trim().is_empty()))
             }).flatten();
-            index.fenced.push(fence.is_some() || marker.is_some());
+            let line_index = index.ranges.len();
+            if fence.is_none() && marker.is_some() {
+                index.fences.push(Fence { lines: line_index..line_index, widest: line_index, width: 0 });
+            }
+            index.fenced.push((fence.is_some() || marker.is_some()).then(|| index.fences.len() - 1));
             match (fence, marker) {
                 (None, Some((ch, count, _))) => fence = Some((ch, count)),
                 (Some((open, min)), Some((ch, count, true))) if ch == open && count >= min => fence = None,
@@ -143,8 +155,15 @@ impl LineIndex {
                 })
                 .sum();
             if width > max_width {
-                index.widest = index.ranges.len();
+                index.widest = line_index;
                 max_width = width;
+            }
+            if let Some(fence) = index.fenced[line_index] {
+                let fence = &mut index.fences[fence];
+                fence.lines.end = line_index + 1;
+                if width > fence.width {
+                    (fence.widest, fence.width) = (line_index, width);
+                }
             }
             index.ranges.push(start..end);
             start += line.len() + 1;
@@ -845,10 +864,15 @@ impl RootView {
                             .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
                         .children(can_request.then(|| Self::file_line_revision_button(index, &preview, &view, lang, theme)))
                         .child(Self::preview_line_number(index, digits, can_comment, &preview, &view, theme))
-                        .child(if lines.index.fenced[index] {
-                            div().id(("file-preview-code", index)).flex_1().min_w_0().overflow_x_scroll()
-                                .font_family(crate::theme::font_mono()).whitespace_nowrap()
-                                .child(span.file_line(line, line.replace('\t', "    "), Vec::new())).into_any_element()
+                        .child(if let Some(fence) = lines.index.fenced[index] {
+                            let code = || div().font_family(crate::theme::font_mono()).whitespace_nowrap();
+                            let Fence { lines: rows, widest, .. } = &lines.index.fences[fence];
+                            let widest = preview.text[lines.index.ranges[*widest].clone()].replace('\t', "    ");
+                            div().flex_1().min_w_0().child(
+                                ui::HorizontalScroll::new(("file-preview-code", fence), theme)
+                                    .group(code().child(widest), index == rows.start, index + 1 == rows.end)
+                                    .content(code().child(span.file_line(line, line.replace('\t', "    "), Vec::new()))),
+                            ).into_any_element()
                         } else {
                             div().flex_1().min_w_0().child(crate::prose::Prose::new(line, Vec::new()).selectable(span)).into_any_element()
                         })
@@ -866,72 +890,73 @@ impl RootView {
                 let preview = preview.clone();
                 let selection = selection.clone();
                 let (blame, ai_marks, view) = (blame.clone(), ai_marks.clone(), view.clone());
-                uniform_list(
-                    std::sync::Arc::<Path>::from(file.path.as_path()),
-                    lines.index.ranges.len(),
-                    move |range, _, _| {
-                        let lines = &preview.lines;
-                        range
-                            .filter_map(|index| {
-                                let range = lines.index.ranges.get(index)?.clone();
-                                let line = preview.text.get(range.clone())?;
-                                let display = line.replace('\t', "    ");
-                                let highlight = syntax.map_or_else(Vec::new, |syntax| {
-                                    syntax.highlights(&display, theme)
-                                });
-                                Some(
-                                    div()
-                                        .flex()
-                                        .flex_shrink_0()
-                                        .gap_3()
-                                        .pr_3()
-                                        .h(crate::theme::text_units(19.))
-                                        .when(lines.target == Some(index), |row| row
-                                            .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
-                                        .children(blame.as_ref().and_then(|blame| blame.get(index)).map(|entry| {
-                                            let sha = entry.sha.clone();
-                                            let view = view.clone();
-                                            let label = if entry.committed() {
-                                                format!("{} {}", entry.author, crate::mcp_settings::relative_age(u64::try_from(entry.time).unwrap_or(0)))
-                                            } else {
-                                                "未コミット".to_owned()
-                                            };
-                                            let tip = if entry.committed() {
-                                                format!("{}\n{}", entry.summary, &entry.sha[..entry.sha.len().min(10)])
-                                            } else {
-                                                label.clone()
-                                            };
-                                            div().id(("blame-line", index)).w(crate::theme::text_units(176.)).flex_shrink_0()
-                                                .overflow_hidden().whitespace_nowrap().text_size(crate::theme::TEXT_MICRO)
-                                                .text_color(rgb(theme.fg[1])).child(label).tooltip(crate::theme::tooltip(tip))
-                                                .when(entry.committed(), |cell| cell.cursor_pointer().on_click(move |_, _, cx| {
-                                                    let sha = sha.clone();
-                                                    view.update(cx, |root, cx| root.open_commit(sha, cx));
-                                                }))
-                                        }))
-                                        .children(ai_marks.as_ref().map(|marks| {
-                                            let ai = super::git_flow_view::key_of(line).is_some_and(|key| marks.contains(&key));
-                                            div().w(crate::theme::text_units(20.)).flex_shrink_0()
-                                                .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.accent))
-                                                .children(ai.then_some("AI"))
-                                        }))
-                                        .children(can_request.then(|| Self::file_line_revision_button(index, &preview, &view, lang, theme)))
-                                        .child(Self::preview_line_number(index, digits, can_comment, &preview, &view, theme))
-                                        .child(selection.span(range).file_line(line, display, highlight)),
-                                )
-                            })
-                            .collect()
-                    },
-                )
-                .track_scroll(lines.code_scroll.clone())
-                .with_width_from_item(Some(lines.index.widest))
-                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                .font_family(crate::theme::font_mono())
-                .text_size(crate::theme::TEXT_XS)
-                .flex_1()
-                .w_full()
-                .min_h_0()
-                .into_any_element()
+                let row = move |index: usize| {
+                    let lines = &preview.lines;
+                    let range = lines.index.ranges.get(index)?.clone();
+                    let line = preview.text.get(range.clone())?;
+                    let display = line.replace('\t', "    ");
+                    let highlight = syntax.map_or_else(Vec::new, |syntax| {
+                        syntax.highlights(&display, theme)
+                    });
+                    Some(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .gap_3()
+                            .pr_3()
+                            .h(crate::theme::text_units(19.))
+                            .when(lines.target == Some(index), |row| row
+                                .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
+                            .children(blame.as_ref().and_then(|blame| blame.get(index)).map(|entry| {
+                                let sha = entry.sha.clone();
+                                let view = view.clone();
+                                let label = if entry.committed() {
+                                    format!("{} {}", entry.author, crate::mcp_settings::relative_age(u64::try_from(entry.time).unwrap_or(0)))
+                                } else {
+                                    "未コミット".to_owned()
+                                };
+                                let tip = if entry.committed() {
+                                    format!("{}\n{}", entry.summary, &entry.sha[..entry.sha.len().min(10)])
+                                } else {
+                                    label.clone()
+                                };
+                                div().id(("blame-line", index)).w(crate::theme::text_units(176.)).flex_shrink_0()
+                                    .overflow_hidden().whitespace_nowrap().text_size(crate::theme::TEXT_MICRO)
+                                    .text_color(rgb(theme.fg[1])).child(label).tooltip(crate::theme::tooltip(tip))
+                                    .when(entry.committed(), |cell| cell.cursor_pointer().on_click(move |_, _, cx| {
+                                        let sha = sha.clone();
+                                        view.update(cx, |root, cx| root.open_commit(sha, cx));
+                                    }))
+                            }))
+                            .children(ai_marks.as_ref().map(|marks| {
+                                let ai = super::git_flow_view::key_of(line).is_some_and(|key| marks.contains(&key));
+                                div().w(crate::theme::text_units(20.)).flex_shrink_0()
+                                    .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.accent))
+                                    .children(ai.then_some("AI"))
+                            }))
+                            .children(can_request.then(|| Self::file_line_revision_button(index, &preview, &view, lang, theme)))
+                            .child(Self::preview_line_number(index, digits, can_comment, &preview, &view, theme))
+                            .child(selection.span(range).file_line(line, display, highlight)),
+                    )
+                };
+                let widest = row(lines.index.widest);
+                let bar = lines.code_scroll.0.borrow().base_handle.clone();
+                div().flex().flex_col().flex_1().w_full().min_w_0().min_h_0()
+                    .font_family(crate::theme::font_mono())
+                    .text_size(crate::theme::TEXT_XS)
+                    .child(uniform_list(
+                        std::sync::Arc::<Path>::from(file.path.as_path()),
+                        lines.index.ranges.len(),
+                        move |range, _, _| range.filter_map(|index| row(index)).collect(),
+                    )
+                    .track_scroll(lines.code_scroll.clone())
+                    .with_width_from_item(Some(lines.index.widest))
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .flex_1()
+                    .w_full()
+                    .min_h_0())
+                    .child(ui::HorizontalScrollbarRow::new("file-code", bar, div().children(widest), theme))
+                    .into_any_element()
             }
         });
         let content = if use_line_selection {
@@ -1191,6 +1216,45 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[gpui::test]
+    fn wide_file_previews_scroll_sideways(cx: &mut gpui::TestAppContext) {
+        use crate::ui::scroll_tests::{assert_bar_row_drags, assert_scrolls_sideways};
+        let folder = tempfile::tempdir().unwrap();
+        let wide = "wide_value ".repeat(60);
+        for (name, source, ids) in [
+            ("code.rs", format!("fn main() {{}}\n// {wide}\n"), &[][..]),
+            ("table.csv", format!("{}\n{}\n", vec!["列"; 30].join(","), vec!["値"; 30].join(",")), &[]),
+            ("page.html", format!("<h1>表</h1><table><tr>{0}</tr><tr>{0}</tr></table><pre>{wide}</pre>", "<td>値</td>".repeat(20)),
+                &["file-html-scroll-1", "file-html-scroll-3"]),
+        ] {
+            let path = folder.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            let (_, cx) = open_document_at(cx, folder.path(), &path, (name == "code.rs").then_some(2), None);
+            for id in ids {
+                assert_scrolls_sideways(cx, id, 0);
+            }
+            match name {
+                "code.rs" => assert_bar_row_drags(cx, "file-code", "file-preview-target", "file-preview-target"),
+                "table.csv" => assert_bar_row_drags(cx, "file-table-bar", "file-table-line-1", "file-table-cell-1-30"),
+                _ => {}
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn fenced_lines_in_a_prose_preview_scroll_together(cx: &mut gpui::TestAppContext) {
+        use crate::ui::scroll_tests::{assert_scrolls_sideways, draw};
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("notes.md");
+        std::fs::write(&path, format!("説明\n```sh\nshort\n{}\n```\n続き\n", "long-argument ".repeat(60))).unwrap();
+        let (_, cx) = open_document(cx, folder.path(), &path);
+        if cx.debug_bounds("file-markdown").is_some() {
+            click_preview(cx, "file-toggle-source");
+        }
+        draw(cx);
+        assert_scrolls_sideways(cx, "file-preview-code-0", 0);
     }
 
     #[gpui::test]
@@ -1546,6 +1610,11 @@ mod tests {
             root.fill.prefs.language = hisyocode_core::ui_prefs::UiLanguage::En;
             cx.notify();
         });
+        view.update(cx, |root, cx| {
+            apply(root, vec![document::Page::Text(format!("{}\n{}", "wide ".repeat(300), "行\n".repeat(200))), document::Page::Text("Conclusion".into())]);
+            cx.notify();
+        });
+        crate::ui::scroll_tests::assert_scrolls_sideways(cx, "file-pdf-text-0", 0);
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         click_preview(cx, "file-pdf-next");
         click_preview(cx, "file-pdf-revision");
@@ -2003,7 +2072,8 @@ mod tests {
 ````
 続きの文章";
         let lines = LineIndex::new(text, true);
-        assert_eq!(lines.fenced, [false, true, true, true, true, true, false]);
+        assert_eq!(lines.fenced, [None, Some(0), Some(0), Some(0), Some(0), Some(0), None]);
+        assert_eq!((lines.fences[0].lines.clone(), lines.fences[0].widest), (1..6, 2));
         assert_eq!(&text[lines.ranges[0].clone()], "日本語の文章");
         assert_eq!(&text[lines.ranges[6].clone()], "続きの文章");
     }

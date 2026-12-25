@@ -2001,11 +2001,11 @@ impl RootView {
                         .text_color(rgb(theme.fg[0]))
                         .font_family(theme::font_mono())
                         .text_size(theme::TEXT_XS)
-                        .children(diff.lines().map(|line| {
+                        .child(ui::HorizontalScroll::new("child-approval-diff-lines", theme).content(
+                            div().flex().flex_col().children(diff.lines().map(|line| {
                             div()
                                 .px(theme::SP_2)
                                 .whitespace_nowrap()
-                                .min_w_full()
                                 .when(line.starts_with('+'), |row| {
                                     row.bg(Theme::mix(theme.success, theme.card, 13))
                                 })
@@ -2016,7 +2016,8 @@ impl RootView {
                                     row.text_color(rgb(theme.fg[1]))
                                 })
                                 .child(line.to_owned())
-                        })),
+                            })),
+                        )),
                 )
             });
         let mut actions = div().flex().w_full().flex_wrap().justify_end().gap_1();
@@ -2464,13 +2465,10 @@ mod tests {
     #[gpui::test]
     fn collapsed_local_card_answers_child_and_keeps_parent(cx: &mut gpui::TestAppContext) {
         let home = tempfile::tempdir().unwrap();
+        let mut plan = request("exit", ApprovalKind::Other { summary: "ExitPlanMode".into() });
+        plan.diff = Some(format!("@@ -1 +1 @@\n-old\n+new {}", "x".repeat(400)));
         let (mut root, ids, events) = fixture(
-            prompted(request(
-                "exit",
-                ApprovalKind::Other {
-                    summary: "ExitPlanMode".into(),
-                },
-            )),
+            prompted(plan),
             &[None, Some(0)],
         );
         let child = ids[1].clone();
@@ -2493,6 +2491,7 @@ mod tests {
         cx.simulate_resize(gpui::size(px(1050.), px(850.)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("child-approval").is_some());
+        crate::ui::scroll_tests::assert_scrolls_sideways(cx, "child-approval-diff-lines", 0);
         let deny = cx.debug_bounds("child-approval-deny").unwrap().center();
         cx.simulate_click(deny, gpui::Modifiers::default());
         view.update(cx, |root, cx| {

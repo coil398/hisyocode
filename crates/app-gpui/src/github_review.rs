@@ -369,7 +369,9 @@ impl RootView {
             )
             .when(open && file.binary, |card| card.child(message("バイナリ", theme)))
             .when(open && !file.binary, |card| {
-                let mut lines = div().flex().flex_col().text_size(theme::TEXT_XS).font_family(theme::font_mono());
+                let block = || div().flex().flex_col().text_size(theme::TEXT_XS).font_family(theme::font_mono());
+                let mut scroll = ui::HorizontalScroll::new(("github-diff-lines", index), theme);
+                let mut lines = Vec::new();
                 for (line_index, line) in file.lines.iter().enumerate().take(limit) {
                     let target = line.target().filter(|_| can_review);
                     let selected = target.is_some_and(|(number, side)| {
@@ -389,7 +391,6 @@ impl RootView {
                         .id(gpui::SharedString::from(format!("github-diff-line-{index}-{line_index}")))
                         .flex()
                         .whitespace_nowrap()
-                        .min_w_full()
                         .when(line.kind == LineKind::Hunk, |row| row.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[1])))
                         .when(line.kind == LineKind::Add, |row| row.bg(Theme::mix(theme.success, theme.card, 13)))
                         .when(line.kind == LineKind::Remove, |row| row.bg(Theme::mix(theme.danger, theme.card, 13)))
@@ -411,21 +412,28 @@ impl RootView {
                                 cx.notify();
                             }))
                         });
-                    lines = lines.child(row);
+                    lines.push(row);
+                    let mut notes = Vec::new();
                     if let Some((line_number, side)) = line.target() {
                         for (comment_index, comment) in pending
                             .iter()
                             .enumerate()
                             .filter(|(_, comment)| comment.path == file.path && comment.line == line_number && comment.side == side)
                         {
-                            lines = lines.child(self.render_line_comment(number, comment_index, comment, theme, cx));
+                            notes.push(self.render_line_comment(number, comment_index, comment, theme, cx));
                         }
                         if selected {
-                            lines = lines.child(self.render_line_editor(number, theme, cx));
+                            notes.push(self.render_line_editor(number, theme, cx));
                         }
                     }
+                    if !notes.is_empty() {
+                        scroll = scroll.content(block().children(lines.drain(..))).pinned(block().children(notes));
+                    }
                 }
-                card.child(lines.overflow_x_hidden()).when(file.lines.len() > limit, |card| {
+                if !lines.is_empty() {
+                    scroll = scroll.content(block().children(lines));
+                }
+                card.child(scroll).when(file.lines.len() > limit, |card| {
                     card.child(
                         actions().p(theme::SP_2).child(
                             ui::compact_button(

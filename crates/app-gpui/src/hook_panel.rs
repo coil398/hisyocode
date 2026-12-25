@@ -806,26 +806,18 @@ fn code_block(
     content: &str,
     theme: Theme,
     cx: &mut Context<RootView>,
-) -> Stateful<Div> {
-    let mut scroll = div()
-        .id(id)
+) -> Div {
+    div()
         .debug_selector(move || id.into())
-        .flex()
         .min_w_0()
         .w_full()
-        .overflow_x_scroll()
         .rounded(R_SM)
         .bg(rgb(theme.log))
         .font_family(font_mono())
         .text_size(TEXT_XS)
-        .whitespace_nowrap();
-    scroll.style().restrict_scroll_to_axis = Some(true);
-    scroll.child(
-        div()
-            .flex_shrink_0()
-            .p_2()
-            .child(selectable_text(region, content, true, cx)),
-    )
+        .whitespace_nowrap()
+        .child(ui::HorizontalScroll::new(id, theme)
+            .content(div().p_2().child(selectable_text(region, content, true, cx))))
 }
 
 fn local_clock(at: u64) -> Option<String> {
@@ -1333,6 +1325,32 @@ mod tests {
         cx.simulate_click(event, gpui::Modifiers::default());
         draw(cx);
         assert!(cx.debug_bounds("hook-provider-toggle").is_none());
+    }
+
+    #[gpui::test]
+    fn long_hook_command_scrolls_sideways(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".claude/settings.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, serde_json::json!({"hooks":{"PreToolUse":[{
+            "matcher":"Bash", "hooks":[{"type":"command", "command":format!("echo {}", "long-argument ".repeat(40))}]
+        }]}}).to_string()).unwrap();
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut thread = session("wide-hook", "フック", TurnStatus::Completed);
+            thread.agent = AgentKind::Claude;
+            let mut root = RootView::with_sessions(vec![thread]);
+            root.term_base = Some(home.path().into());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Hooks);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        crate::ui::scroll_tests::draw(cx);
+        cx.run_until_parked();
+        crate::ui::scroll_tests::draw(cx);
+        let details = cx.debug_bounds("hook-detail-toggle").unwrap().center();
+        cx.simulate_click(details, gpui::Modifiers::default());
+        crate::ui::scroll_tests::assert_scrolls_sideways(cx, "hook-full-command", 0);
     }
 
     #[gpui::test]

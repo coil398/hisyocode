@@ -1980,17 +1980,13 @@ fn code_block(
     if let Some(lang) = lang.filter(|name| !name.is_empty()) {
         block = block.child(div().px_3().pt_2().text_color(rgb(theme.fg[2])).child(lang));
     }
-    let mut scroll = div().id(SharedString::from(id))
-        .debug_selector(|| "transcript-code".into())
-        .flex().w_full().min_w_0()
-        .overflow_x_scroll();
-    scroll.style().restrict_scroll_to_axis = Some(true);
-    block.child(scroll.child(
-        div().id("code-text").debug_selector(|| "transcript-code-text".into())
-            .flex().flex_col().flex_shrink_0().min_w(gpui::relative(1.)).px_3().py_2()
-            .children(text.split('\n').map(|line| {
-                highlight_line(line, theme, find_query).whitespace_nowrap().w_auto()
-            })),
+    block.child(div().w_full().min_w_0().debug_selector(|| "transcript-code".into()).child(
+        crate::ui::HorizontalScroll::new(SharedString::from(id), theme).content(
+            div().debug_selector(|| "transcript-code-text".into()).flex().flex_col().px_3().py_2()
+                .children(text.split('\n').map(|line| {
+                    highlight_line(line, theme, find_query).whitespace_nowrap().w_auto()
+                })),
+        ),
     ))
 }
 

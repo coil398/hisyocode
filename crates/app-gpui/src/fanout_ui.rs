@@ -38,6 +38,7 @@ pub(super) struct FanoutUi {
     load: Option<refresh::ThreadJob<FanoutStore>>,
     diff: Option<ComparisonCache>,
     select: Option<(u64, ThreadKey, Option<String>)>,
+    columns_scroll: gpui::ScrollHandle,
 }
 
 impl FanoutUi {
@@ -1240,6 +1241,8 @@ impl RootView {
         let group = self.fanout_ui.store.groups.iter().find(|group| &group.id == id)?;
         let rows = self.fanout_rows(group);
         let theme = Theme::current();
+        let count = group.entries.len() as f32;
+        let columns_width = theme::RIGHT_PANEL_W_MIN * count + theme::SP_3 * (count - 1.);
         Some(
             fanout_overlay("fanout-compare-modal", cx)
                 .child(
@@ -1278,14 +1281,15 @@ impl RootView {
                                     )),
                                 ),
                         )
-                        .child(
-                            div()
+                        .child({
+                            let mut columns = div()
                                 .id("fanout-columns")
                                 .flex()
-                                .gap_3()
+                                .gap(theme::SP_3)
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_x_scroll()
+                                .track_scroll(&self.fanout_ui.columns_scroll)
                                 .children(group.entries.iter().enumerate().map(|(index, entry)| {
                                     let key = entry.key.clone();
                                     let row = rows.get(index);
@@ -1370,8 +1374,13 @@ impl RootView {
                                                     }),
                                                 ),
                                         )
-                                })),
-                        ),
+                                }));
+                            columns.style().restrict_scroll_to_axis = Some(true);
+                            columns
+                        })
+                        .child(ui::HorizontalScrollbarRow::new(
+                            "fanout-columns-bar", self.fanout_ui.columns_scroll.clone(), div().w(columns_width), theme,
+                        )),
                 )
                 .into_any_element(),
         )
@@ -1710,6 +1719,32 @@ mod tests {
         assert!(status.success());
         root.open_fanout_dialog();
         assert!(root.fanout_ui.dialog.as_ref().unwrap().use_worktree);
+    }
+
+    #[gpui::test]
+    fn fanout_comparison_columns_scroll_sideways_with_a_bar(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.fanout_ui.store.groups.push(FanoutGroup {
+                id: "wide".into(), prompt: "直す".into(), created_at: 1, base_rev: None, source_cwd: "/work".into(),
+                entries: (0..6).map(|index| FanoutEntry {
+                    launch_computer: None, launch_route: None, key: None, provider: "claude".into(), model: None,
+                    location: Location::Native, remote: None, cwd: "/work".into(), branch: None,
+                    error: Some(format!("起動できませんでした {index}")),
+                }).collect(),
+            });
+            root.fanout_ui.compare = Some("wide".into());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+        crate::ui::scroll_tests::draw(cx);
+        let columns = view.read_with(cx, |root, _| root.fanout_ui.columns_scroll.clone());
+        let first = cx.debug_bounds("fanout-column-0").unwrap();
+        crate::ui::scroll_tests::wheel(cx, first.center(), 0., -50.);
+        assert_eq!(columns.offset().x, px(0.), "a vertical wheel does not move the columns");
+        crate::ui::scroll_tests::wheel(cx, first.center(), -50., 0.);
+        assert_eq!(cx.debug_bounds("fanout-column-0").unwrap().left(), first.left() - px(50.));
+        crate::ui::scroll_tests::assert_bar_row_drags(cx, "fanout-columns-bar", "fanout-column-0", "fanout-column-5");
     }
 
     #[gpui::test]

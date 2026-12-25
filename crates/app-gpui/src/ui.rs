@@ -3,9 +3,10 @@
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::{Duration, Instant}};
 
 use gpui::{
-    div, img, prelude::*, px, rgb, svg, AnyElement, App, AssetSource, Bounds, Div, Element,
-    ElementId, FontWeight, GlobalElementId, InspectorElementId, LayoutId, Pixels,
-    SharedString, Stateful, Svg, Window,
+    canvas, div, img, point, prelude::*, px, rgb, size, svg, AnyElement, App, AssetSource, AvailableSpace,
+    Bounds, Canvas, DispatchPhase, Div, Element, ElementId, FontWeight, GlobalElementId, Hitbox,
+    HitboxBehavior, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, ScrollHandle, ScrollWheelEvent, SharedString, Stateful, Svg, Window,
 };
 
 use crate::theme::{
@@ -931,6 +932,333 @@ impl TabStrip {
     }
 }
 
+/// 横スクロールのバーが取る高さ。つまみより広くして掴みやすくする。
+const SCROLLBAR_H: Pixels = theme::SP_4;
+
+/// 横スクロールの位置と、ドラッグ中につまみのどこを持っているか。
+#[derive(Clone, Default)]
+pub(crate) struct HorizontalScrollState {
+    pub(crate) scroll: ScrollHandle,
+    drag: Rc<Cell<Option<Pixels>>>,
+}
+
+/// 横スクロールのつまみ。置いた枠いっぱいで操作を受け、あふれていなければ何も描かない。
+pub(crate) fn horizontal_scrollbar(state: HorizontalScrollState, theme: Theme) -> Canvas<Hitbox> {
+    let HorizontalScrollState { scroll, drag } = state;
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _| {
+            let max = scroll.max_offset().width;
+            if max <= px(0.) || bounds.size.width <= px(0.) {
+                return;
+            }
+            let visible = scroll.bounds().size.width;
+            let thumb_width = (bounds.size.width * (visible / (visible + max)))
+                .clamp(theme::SP_8.min(bounds.size.width / 2.), bounds.size.width);
+            let travel = bounds.size.width - thumb_width;
+            if travel <= px(0.) {
+                return;
+            }
+            window.set_cursor_style(gpui::CursorStyle::PointingHand, &hitbox);
+            let thumb_left = bounds.left() + travel * (-scroll.offset().x / max);
+            let track = Bounds::new(
+                point(bounds.left(), bounds.center().y - theme::SP_2 / 2.),
+                size(bounds.size.width, theme::SP_2),
+            );
+            window.paint_quad(gpui::fill(track, rgb(theme.line)).corner_radii(theme::R_FULL));
+            window.paint_quad(gpui::fill(
+                Bounds::new(point(thumb_left, track.top()), size(thumb_width, track.size.height)),
+                rgb(theme.fg[2]),
+            ).corner_radii(theme::R_FULL));
+
+            let view = window.current_view();
+            let scroll_to = move |x: Pixels, grab: Pixels, cx: &mut App| {
+                let fraction = ((x - bounds.left() - grab) / travel).clamp(0., 1.);
+                scroll.set_offset(point(-max * fraction, scroll.offset().y));
+                cx.notify(view);
+            };
+            window.on_mouse_event({
+                let drag = drag.clone();
+                let scroll_to = scroll_to.clone();
+                move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left
+                        || !hitbox.is_hovered(window)
+                    {
+                        return;
+                    }
+                    let grab = event.position.x - thumb_left;
+                    let grab = if (px(0.)..=thumb_width).contains(&grab) { grab } else { thumb_width / 2. };
+                    drag.set(Some(grab));
+                    scroll_to(event.position.x, grab, cx);
+                    cx.stop_propagation();
+                }
+            });
+            window.on_mouse_event({
+                let drag = drag.clone();
+                move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.dragging() {
+                        if let Some(grab) = drag.get() {
+                            scroll_to(event.position.x, grab, cx);
+                        }
+                    }
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    drag.set(None);
+                }
+            });
+        },
+    )
+}
+
+/// 中身が枠より広いときだけ、バーの高さを取る。幅が決まるのと同じレイアウトで決めるので、後からずれない。
+struct ScrollbarSpace {
+    content_width: Pixels,
+}
+
+impl IntoElement for ScrollbarSpace {
+    type Element = Self;
+
+    fn into_element(self) -> Self { self }
+}
+
+impl Element for ScrollbarSpace {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        window: &mut Window, _: &mut App,
+    ) -> (LayoutId, ()) {
+        let content = self.content_width;
+        let mut style = gpui::Style::default();
+        style.flex_shrink = 0.;
+        (window.request_measured_layout(style, move |known, available, _, _| {
+            let width = known.width.unwrap_or(match available.width {
+                AvailableSpace::Definite(width) => width,
+                AvailableSpace::MinContent | AvailableSpace::MaxContent => px(0.),
+            });
+            size(width, if overflows(content, width) { SCROLLBAR_H } else { px(0.) })
+        }), ())
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App,
+    ) {}
+
+    fn paint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), _: &mut (), _: &mut Window, _: &mut App,
+    ) {}
+}
+
+/// 端数の丸めで 1px 未満だけ広いときは、あふれたとみなさない。
+fn overflows(content: Pixels, visible: Pixels) -> bool {
+    content >= visible + px(1.)
+}
+
+/// 自分でスクロールする枠（`uniform_list` など）のすぐ下に置く横スクロールバー。
+#[derive(IntoElement)]
+pub(crate) struct HorizontalScrollbarRow {
+    id: ElementId,
+    scroll: ScrollHandle,
+    widest: AnyElement,
+    theme: Theme,
+}
+
+impl HorizontalScrollbarRow {
+    /// `widest` はいちばん幅の広い行と同じ幅になる要素。幅を測るだけで描かない。
+    pub(crate) fn new(id: impl Into<ElementId>, scroll: ScrollHandle, widest: impl IntoElement, theme: Theme) -> Self {
+        Self { id: id.into(), scroll, widest: widest.into_any_element(), theme }
+    }
+}
+
+impl RenderOnce for HorizontalScrollbarRow {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let content_width = natural_size(&mut self.widest, window, cx).width;
+        let drag = window.use_keyed_state(self.id.clone(), cx, |_, _| Rc::<Cell<Option<Pixels>>>::default()).read(cx).clone();
+        let selector = self.id;
+        div().relative().w_full().flex_shrink_0()
+            .child(ScrollbarSpace { content_width })
+            .child(horizontal_scrollbar(HorizontalScrollState { scroll: self.scroll, drag }, self.theme)
+                .absolute().inset_0())
+            .debug_selector(move || format!("{selector}-scrollbar"))
+    }
+}
+
+fn natural_size(element: &mut AnyElement, window: &mut Window, cx: &mut App) -> gpui::Size<Pixels> {
+    element.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx)
+}
+
+enum ScrollRow {
+    Cells(Vec<AnyElement>),
+    Pinned(AnyElement),
+}
+
+struct ScrollGroup {
+    widest: AnyElement,
+    first: bool,
+    last: bool,
+}
+
+/// 折り返さない中身を横に動かす枠。あふれるときだけ下にバーを出し、横の位置は `id` ごとに覚える。
+///
+/// 枠の下端が画面の外にあるときは、バーを見えている範囲の下端に重ねる。
+#[derive(IntoElement)]
+pub(crate) struct HorizontalScroll {
+    id: ElementId,
+    theme: Theme,
+    rows: Vec<ScrollRow>,
+    group: Option<ScrollGroup>,
+}
+
+impl HorizontalScroll {
+    pub(crate) fn new(id: impl Into<ElementId>, theme: Theme) -> Self {
+        Self { id: id.into(), theme, rows: Vec::new(), group: None }
+    }
+
+    /// 一緒に横へ動く中身。何度足しても、いちばん広い中身に幅をそろえて同じ位置で動く。
+    pub(crate) fn content(self, content: impl IntoElement) -> Self {
+        self.cells([content.into_any_element()])
+    }
+
+    /// 横に並べ、列ごとに動かす中身。
+    pub(crate) fn cells(mut self, cells: impl IntoIterator<Item = AnyElement>) -> Self {
+        self.rows.push(ScrollRow::Cells(cells.into_iter().collect()));
+        self
+    }
+
+    /// 枠の幅のまま横に動かさない中身。
+    pub(crate) fn pinned(mut self, content: impl IntoElement) -> Self {
+        self.rows.push(ScrollRow::Pinned(content.into_any_element()));
+        self
+    }
+
+    /// 仮想リストの行に分かれた 1 つの中身。同じ `id` の行をまとめて動かし、バーは見えている最後の行に出す。
+    pub(crate) fn group(mut self, widest: impl IntoElement, first: bool, last: bool) -> Self {
+        self.group = Some(ScrollGroup { widest: widest.into_any_element(), first, last });
+        self
+    }
+}
+
+impl RenderOnce for HorizontalScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { id, theme, rows, group } = self;
+        let columns = rows.iter().map(|row| match row {
+            ScrollRow::Cells(cells) => cells.len(),
+            ScrollRow::Pinned(_) => 0,
+        }).max().unwrap_or(0);
+        let states = window.use_keyed_state((id.clone(), format!("columns-{columns}")), cx, |_, _| {
+            (0..columns).map(|_| HorizontalScrollState::default()).collect::<Vec<_>>()
+        }).read(cx).clone();
+
+        let mut widths = vec![px(0.); columns];
+        let grouped = group.is_some();
+        let (first, last) = group.map_or((true, true), |mut group| {
+            widths[0] = natural_size(&mut group.widest, window, cx).width;
+            (group.first, group.last)
+        });
+        let mut measured = Vec::with_capacity(rows.len());
+        for (index, row) in rows.into_iter().enumerate() {
+            measured.push(match row {
+                ScrollRow::Pinned(content) => Err(content),
+                ScrollRow::Cells(cells) => Ok(cells.into_iter().enumerate().map(|(column, cell)| {
+                    let cell_id = ElementId::from((id.clone(), format!("{index}-{column}")));
+                    let selector = format!("{id}-content-{column}");
+                    let mut content = div().flex().flex_col().w_full()
+                        .debug_selector(move || selector.clone()).child(cell).into_any_element();
+                    // Prepaint runs inside the viewport, so measure under the same element ID.
+                    let natural = window.with_id(cell_id.clone(), |window| natural_size(&mut content, window, cx));
+                    if !grouped {
+                        widths[column] = widths[column].max(natural.width);
+                    }
+                    (cell_id, content, natural)
+                }).collect::<Vec<_>>()),
+            });
+        }
+
+        let divider = || div().w(px(1.)).flex_shrink_0().bg(rgb(theme.line));
+        let split = |cells: Vec<AnyElement>| div().flex().w_full().flex_shrink_0()
+            .children(cells.into_iter().enumerate().flat_map(|(column, cell)| {
+                [(column > 0).then(|| divider().into_any_element()), Some(cell)].into_iter().flatten()
+            }));
+        let body: Vec<AnyElement> = measured.into_iter().map(|row| match row {
+            Err(content) => content,
+            Ok(cells) => split(cells.into_iter().enumerate().map(|(column, (cell_id, mut content, natural))| {
+                let mut viewport = div().id(cell_id).flex().flex_1().min_w_0()
+                    .overflow_x_scroll().track_scroll(&states[column].scroll);
+                viewport.style().restrict_scroll_to_axis = Some(true);
+                viewport.child(canvas(
+                    move |bounds, window, cx| {
+                        // The widest content already has its final layout from the measurement.
+                        if overflows(bounds.size.width, natural.width) {
+                            content.layout_as_root(bounds.size.into(), window, cx);
+                        }
+                        content.prepaint_at(bounds.origin, window, cx);
+                        content
+                    },
+                    |_, mut content, window, cx| content.paint(window, cx),
+                ).w(widths[column]).min_w(gpui::relative(1.)).h(natural.height).flex_shrink_0()).into_any_element()
+            }).collect()).into_any_element(),
+        }).collect();
+
+        let scrolls: Vec<_> = states.iter().map(|state| state.scroll.clone()).collect();
+        div().relative().flex().flex_col().w_full().min_w_0()
+            // The viewport has already moved. Keep a vertical ancestor from reading the same delta.
+            .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
+                let delta = event.delta.pixel_delta(window.line_height());
+                if delta.x.abs() > delta.y.abs() && scrolls.iter().any(|scroll| scroll.max_offset().width > px(0.)) {
+                    cx.stop_propagation();
+                }
+            })
+            .children(body)
+            .when(last, |root| root.child(split(widths.iter().map(|&content_width| {
+                div().flex_1().min_w_0().child(ScrollbarSpace { content_width }).into_any_element()
+            }).collect())))
+            .child(split(states.into_iter().enumerate().map(|(column, state)| {
+                floating_scrollbar(format!("{id}-scrollbar-{column}"), state, first, last, theme)
+                    .flex_1().h_full().into_any_element()
+            }).collect()).absolute().inset_0())
+    }
+}
+
+/// `HorizontalScroll` の上に重ね、見えている下端にバーを置く。
+fn floating_scrollbar(
+    selector: String, state: HorizontalScrollState, first: bool, last: bool, theme: Theme,
+) -> Canvas<Option<AnyElement>> {
+    canvas(
+        move |bounds, window, cx| {
+            let edge = window.content_mask().bounds.bottom();
+            let clipped = bounds.bottom() > edge;
+            let enough_room = edge - bounds.top() >= if first { SCROLLBAR_H * 2. } else { px(1.) };
+            let ends_here = last || bounds.bottom() == edge;
+            if !overflows(state.scroll.max_offset().width, px(0.)) || !(if clipped { enough_room } else { ends_here }) {
+                return None;
+            }
+            let bottom = bounds.bottom().min(edge);
+            let mut bar = div().size_full().block_mouse_except_scroll().debug_selector(move || selector.clone())
+                .when(clipped || !last, |bar| bar.bg(rgb(theme.log)))
+                .child(horizontal_scrollbar(state, theme).size_full())
+                .into_any_element();
+            bar.prepaint_as_root(
+                point(bounds.left(), bottom - SCROLLBAR_H),
+                size(bounds.size.width, SCROLLBAR_H).into(), window, cx,
+            );
+            Some(bar)
+        },
+        |_, bar, window, cx| {
+            if let Some(mut bar) = bar {
+                bar.paint(window, cx);
+            }
+        },
+    )
+}
+
 struct Tween<T> {
     from: T,
     to: T,
@@ -1193,6 +1521,186 @@ impl Element for SurfaceMotion {
             }
         }
         self.child.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod scroll_tests {
+    use super::*;
+    use gpui::{Modifiers, Render, ScrollDelta, VisualTestContext};
+
+    fn bounds_of(cx: &mut VisualTestContext, selector: String) -> Bounds<Pixels> {
+        let name: &'static str = Box::leak(selector.into_boxed_str());
+        cx.debug_bounds(name).unwrap_or_else(|| panic!("missing {name}"))
+    }
+
+    pub(crate) fn draw(cx: &mut VisualTestContext) {
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+    }
+
+    pub(crate) fn wheel(cx: &mut VisualTestContext, position: gpui::Point<Pixels>, x: f32, y: f32) {
+        cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(x), px(y))),
+            ..Default::default()
+        });
+        draw(cx);
+    }
+
+    /// つまみを左端から右端、また左端へ動かす。`content` が枠の右端とそろい、元に戻ることを確かめる。
+    fn drag_to_both_ends(cx: &mut VisualTestContext, bar: String, content: impl Fn(&mut VisualTestContext) -> Bounds<Pixels>) {
+        let bar = bounds_of(cx, bar);
+        assert!(bar.size.height >= theme::SP_4 && bar.size.width > theme::SP_8, "{bar:?}");
+        let at = |x| point(x, bar.center().y);
+        let right = at(bar.right() + px(40.));
+        // Start clear of the panel edges, which have their own resize handles.
+        for (from, to) in [(at(bar.left() + px(12.)), right), (at(bar.right() - px(12.)), at(bar.left() - px(40.)))] {
+            cx.simulate_mouse_move(from, None, Modifiers::default());
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            draw(cx);
+            draw(cx);
+            let content = content(cx);
+            if to == right {
+                assert!((content.right() - bar.right()).abs() <= px(1.5), "right end: {content:?} {bar:?}");
+            } else {
+                assert!((content.left() - bar.left()).abs() <= px(1.5), "left end: {content:?} {bar:?}");
+            }
+        }
+    }
+
+    /// `HorizontalScroll` の `column` 列目が、横ホイールとバーのドラッグの両方で動き、描き直しても戻らない。
+    pub(crate) fn assert_scrolls_sideways(cx: &mut VisualTestContext, id: &str, column: usize) {
+        draw(cx);
+        let content = |cx: &mut VisualTestContext| bounds_of(cx, format!("{id}-content-{column}"));
+        let bar = bounds_of(cx, format!("{id}-scrollbar-{column}"));
+        let start = content(cx);
+        assert!(start.right() > bar.right() + px(80.), "{start:?} {bar:?}");
+        wheel(cx, point(bar.center().x, bar.top() - px(3.)), -40., 0.);
+        assert_eq!(content(cx).left(), start.left() - px(40.), "{id}: wheel");
+        draw(cx);
+        assert_eq!(content(cx).left(), start.left() - px(40.), "{id}: redraw");
+        drag_to_both_ends(cx, format!("{id}-scrollbar-{column}"), content);
+    }
+
+    /// 自分でスクロールする枠の下に置いたバーのドラッグで、中身が両端まで動く。`first` は左端、`last` は右端の部品。
+    pub(crate) fn assert_bar_row_drags(cx: &mut VisualTestContext, id: &str, first: &'static str, last: &'static str) {
+        draw(cx);
+        drag_to_both_ends(cx, format!("{id}-scrollbar"), |cx| {
+            cx.debug_bounds(first).unwrap().union(&cx.debug_bounds(last).unwrap())
+        });
+    }
+
+    struct Page {
+        columns: usize,
+        width: Pixels,
+        rows: usize,
+        scroll: ScrollHandle,
+        renders: usize,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let theme = Theme::current();
+            let block = |width| div().h(px(20.) * self.rows).w(width).into_any_element();
+            div().id("page").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(
+                div().h(px(2000.)).child(div().debug_selector(|| "block".into()).child(
+                    HorizontalScroll::new("wide", theme)
+                        .cells((0..self.columns).map(|column| block(self.width * (column + 1) as f32)))
+                        .pinned(div().debug_selector(|| "pinned".into()).h(px(10.)).child("コメント".repeat(80)))
+                        .cells((0..self.columns).map(|_| block(px(10.)))),
+                )),
+            )
+        }
+    }
+
+    fn page(cx: &mut gpui::TestAppContext, columns: usize, width: f32, rows: usize)
+        -> (gpui::Entity<Page>, &mut VisualTestContext)
+    {
+        let (view, cx) = cx.add_window_view(|_, _| Page {
+            columns, width: px(width), rows, scroll: ScrollHandle::new(), renders: 0,
+        });
+        cx.simulate_resize(size(px(400.), px(300.)));
+        draw(cx);
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn a_wide_block_scrolls_sideways_without_taking_the_vertical_wheel(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = page(cx, 1, 900., 5);
+        let vertical = |cx: &mut VisualTestContext| view.read_with(cx, |page, _| page.scroll.offset().y);
+        assert_scrolls_sideways(cx, "wide", 0);
+        assert_eq!(vertical(cx), px(0.), "a sideways wheel leaves the page alone");
+        assert_eq!(cx.debug_bounds("pinned").unwrap().size.width, px(400.), "notes keep the visible width");
+
+        wheel(cx, point(px(200.), px(30.)), -60., 0.);
+        let moved = bounds_of(cx, "wide-content-0".into()).left();
+        wheel(cx, point(px(200.), px(30.)), 0., -70.);
+        assert_eq!((vertical(cx), bounds_of(cx, "wide-content-0".into()).left()), (px(-70.), moved));
+    }
+
+    #[gpui::test]
+    fn columns_scroll_separately(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = page(cx, 2, 500., 5);
+        let other = bounds_of(cx, "wide-content-1".into());
+        assert_scrolls_sideways(cx, "wide", 0);
+        assert_eq!(bounds_of(cx, "wide-content-1".into()), other);
+        assert_scrolls_sideways(cx, "wide", 1);
+
+        for columns in [0, 1] {
+            view.update(cx, |page, cx| { page.columns = columns; cx.notify(); });
+            draw(cx);
+        }
+        assert_scrolls_sideways(cx, "wide", 0);
+    }
+
+    #[gpui::test]
+    fn the_bar_takes_room_only_when_the_block_overflows(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = page(cx, 1, 390., 5);
+        assert!(cx.debug_bounds("wide-scrollbar-0").is_none());
+        assert_eq!(cx.debug_bounds("block").unwrap().size.height, px(210.));
+
+        // The first frame already has the final height, so nothing below shifts afterwards.
+        let before = view.read_with(cx, |page, _| page.renders);
+        view.update(cx, |page, cx| { page.width = px(900.); cx.notify(); });
+        assert_eq!(view.read_with(cx, |page, _| page.renders), before + 1);
+        assert_eq!(cx.debug_bounds("block").unwrap().size.height, px(210.) + SCROLLBAR_H);
+        assert!(cx.debug_bounds("wide-scrollbar-0").is_some());
+    }
+
+    #[gpui::test]
+    fn the_bar_stays_in_view_when_the_block_is_taller_than_the_page(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = page(cx, 1, 900., 40);
+        assert_eq!(bounds_of(cx, "wide-scrollbar-0".into()).bottom(), px(300.));
+        assert_scrolls_sideways(cx, "wide", 0);
+        wheel(cx, point(px(200.), px(30.)), 0., -1500.);
+        let block = cx.debug_bounds("block").unwrap();
+        assert!(block.bottom() < px(300.));
+        assert_eq!(bounds_of(cx, "wide-scrollbar-0".into()).bottom(), block.bottom());
+    }
+
+    #[test]
+    fn the_thumb_stands_out_from_the_track_and_surfaces() {
+        fn luminance(color: u32) -> f64 {
+            let channel = |shift: u32| {
+                let srgb = f64::from((color >> shift) & 0xff) / 255.0;
+                if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        for preset in theme::ThemePreset::ALL {
+            for light in [false, true] {
+                let theme = preset.theme(light);
+                let thumb = luminance(theme.fg[2]);
+                for behind in [theme.line, theme.log, theme.card, theme.bg[1]] {
+                    let behind = luminance(behind);
+                    let ratio = (thumb.max(behind) + 0.05) / (thumb.min(behind) + 0.05);
+                    assert!(ratio >= 3.0, "{preset:?} light={light} ratio={ratio:.2}");
+                }
+            }
+        }
     }
 }
 

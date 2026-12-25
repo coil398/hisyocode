@@ -2612,108 +2612,121 @@ impl RootView {
             '-' => Some(Theme::mix(theme.danger, theme.card, 13)),
             _ => None,
         };
+        let mono = || div().flex().flex_col().font_family(crate::theme::font_mono()).text_size(crate::theme::TEXT_XS);
+        let notes = |old, new, cx: &mut Context<Self>| -> Vec<AnyElement> {
+            let mut notes = Self::inline_diff_comments(&comments, old, new, cx);
+            notes.extend(self.inline_review_findings(&review_items, old, new, cx));
+            notes
+        };
+        let mut scroll = ui::HorizontalScroll::new(if split { "diff-split-lines" } else { "diff-lines" }, theme);
+        for (hunk_index, lines) in hunks {
+            let hunk = &file.hunks[hunk_index];
+            let selected = selected.filter(|hit| hit.hunk_index == hunk_index)
+                .and_then(|hit| hunk.lines.get(hit.line_index));
+            let is_selected = |line: &project_git::Line| selected.is_some_and(|target| std::ptr::eq(target, line));
+            let path = file.path.clone();
+            let target = lines.iter().find(|line| line.mark == '+').and_then(|line| line.new)
+                .or_else(|| lines.iter().find_map(|line| line.new))
+                .map(|line| (line, CommentSide::New))
+                .or_else(|| lines.iter().find_map(|line| line.old).map(|line| (line, CommentSide::Old)));
+            scroll = scroll.pinned(div().id(("diff-hunk", hunk_index))
+                .child(div().flex().items_center().gap_1().px_2().h(theme::DIFF_HUNK_H).bg(rgb(theme.bg[2]))
+                    .text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
+                    .child(crate::theme::single_line(hunk.header.clone()).flex_1().min_w_0())
+                    .when(commit.is_none() && self.panel_tab() == Some(PanelTab::Diff)
+                        && !self.diff_edits(true).is_empty() && project_git::can_apply_hunk(file, hunk_index), |header| {
+                            header.children(self.diff_edits(true).iter().map(|&edit| {
+                                self.diff_edit_button(edit, index, &file.path, Some(hunk_index), cx)
+                            }))
+                        })
+                    .when_some(target.filter(|_| can_comment), |header, (line, side)| header.child(
+                        toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
+                            .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                root.last_error = root.comment_at_diff_line(&path, line, side, false).err();
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }))))));
+            if split {
+                let (mut old_rows, mut new_rows) = (Vec::new(), Vec::new());
+                for (left, right) in project_git::split_rows(lines) {
+                    let mut cell = |line: Option<&project_git::Line>, side: CommentSide| {
+                        let old = side == CommentSide::Old;
+                        div().flex().h(theme::DIFF_LINE_H).whitespace_nowrap()
+                            .when_some(line.and_then(|line| tint(line.mark)), |cell, color| cell.bg(color))
+                            .when(line.is_some_and(|line| review_hit(
+                                old.then_some(line.old).flatten(), (!old).then_some(line.new).flatten())),
+                                |cell| cell.bg(rgb(theme.bg[2])))
+                            .when(line.is_some_and(is_selected), |cell| cell.bg(highlight))
+                            .when_some(line, |cell, line| cell
+                                .child(Self::diff_line_number(&file.path, side, side_line(line, side), can_comment, cx))
+                                .when(show_owner && !old, |cell| {
+                                    let owner = (line.mark == '+').then(|| flow.is_ai(&file.path, &line.text)).flatten();
+                                    cell.child(div().w(px(22.)).flex_shrink_0()
+                                        .text_size(crate::theme::TEXT_MICRO)
+                                        .text_color(rgb(if owner == Some(true) { theme.accent } else { theme.fg[1] }))
+                                        .children(owner.map(|ai| if ai { "AI" } else { "手" })))
+                                })
+                                .child(prepare(line)))
+                    };
+                    let old = left.and_then(|line| line.old);
+                    let new = right.and_then(|line| line.new);
+                    let review_hit = review_hit(old, new);
+                    let hit = left.is_some_and(is_selected) || right.is_some_and(is_selected);
+                    old_rows.push(cell(left, CommentSide::Old)
+                        .when(hit, |row| row.relative().debug_selector(|| "diff-search-highlight".into())
+                            .child(reveal_diff_row(self.project_git.search.reveal.clone())))
+                        .when(review_hit, |row| row.relative().debug_selector(|| "diff-review-highlight".into())
+                            .child(reveal_diff_row(review.reveal.clone()))));
+                    new_rows.push(cell(right, CommentSide::New));
+                    let notes = notes(old, new, cx);
+                    if !notes.is_empty() {
+                        scroll = scroll.cells([mono().children(old_rows.drain(..)).into_any_element(), mono().children(new_rows.drain(..)).into_any_element()])
+                            .pinned(mono().children(notes));
+                    }
+                }
+                if !old_rows.is_empty() {
+                    scroll = scroll.cells([mono().children(old_rows).into_any_element(), mono().children(new_rows).into_any_element()]);
+                }
+                if let Some(line) = selected.filter(|line| line.mark == '\\' && lines.iter().any(|item| is_selected(item))) {
+                    scroll = scroll.pinned(mono().child(div().relative().h(theme::DIFF_LINE_H).bg(highlight)
+                        .debug_selector(|| "diff-search-highlight".into()).child(prepare(line))
+                        .child(reveal_diff_row(self.project_git.search.reveal.clone()))));
+                }
+            } else {
+                let mut rows = Vec::new();
+                for line in lines {
+                    let owner = (line.mark == '+').then(|| flow.is_ai(&file.path, &line.text)).flatten();
+                    let review_hit = review_hit(line.old, line.new);
+                    rows.push(div().flex().items_center().h(theme::DIFF_LINE_H).whitespace_nowrap()
+                        .when_some(if is_selected(line) { Some(highlight) } else { tint(line.mark) }, |row, color| row.bg(color))
+                        .when(review_hit, |row| row.bg(rgb(theme.bg[2])).relative()
+                            .debug_selector(|| "diff-review-highlight".into())
+                            .child(reveal_diff_row(review.reveal.clone())))
+                        .when(is_selected(line), |row| row.relative()
+                            .debug_selector(|| "diff-search-highlight".into())
+                            .child(reveal_diff_row(self.project_git.search.reveal.clone())))
+                        .child(Self::diff_line_number(&file.path, CommentSide::Old, line.old, can_comment, cx))
+                        .child(Self::diff_line_number(&file.path, CommentSide::New, line.new, can_comment, cx))
+                        .when(show_owner, |row| row.child(div().w(px(22.)).flex_shrink_0()
+                            .text_size(crate::theme::TEXT_MICRO)
+                            .text_color(rgb(if owner == Some(true) { theme.accent } else { theme.fg[1] }))
+                            .children(owner.map(|ai| if ai { "AI" } else { "手" }))))
+                        .child(div().w(px(18.)).flex_shrink_0().child(line.mark.to_string()))
+                        .child(prepare(line)));
+                    let notes = notes(line.old, line.new, cx);
+                    if !notes.is_empty() {
+                        scroll = scroll.content(mono().children(rows.drain(..))).pinned(mono().children(notes));
+                    }
+                }
+                if !rows.is_empty() {
+                    scroll = scroll.content(mono().children(rows));
+                }
+            }
+        }
         div()
             .children(file.summary.iter().map(|line| div().h(theme::DIFF_LINE_H).flex().items_center().px_2()
                 .text_size(crate::theme::TEXT_XS).child(line.clone())))
-            .children(hunks.into_iter().map(|(hunk_index, lines)| {
-                let hunk = &file.hunks[hunk_index];
-                let selected = selected.filter(|hit| hit.hunk_index == hunk_index)
-                    .and_then(|hit| hunk.lines.get(hit.line_index));
-                let is_selected = |line: &project_git::Line| selected.is_some_and(|target| std::ptr::eq(target, line));
-                let path = file.path.clone();
-                let target = lines.iter().find(|line| line.mark == '+').and_then(|line| line.new)
-                    .or_else(|| lines.iter().find_map(|line| line.new))
-                    .map(|line| (line, CommentSide::New))
-                    .or_else(|| lines.iter().find_map(|line| line.old).map(|line| (line, CommentSide::Old)));
-                div().id(("diff-hunk", hunk_index))
-                    .child(div().flex().items_center().gap_1().px_2().h(theme::DIFF_HUNK_H).bg(rgb(theme.bg[2]))
-                        .text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
-                        .child(crate::theme::single_line(hunk.header.clone()).flex_1().min_w_0())
-                        .when(commit.is_none() && self.panel_tab() == Some(PanelTab::Diff)
-                            && !self.diff_edits(true).is_empty() && project_git::can_apply_hunk(file, hunk_index), |header| {
-                                header.children(self.diff_edits(true).iter().map(|&edit| {
-                                    self.diff_edit_button(edit, index, &file.path, Some(hunk_index), cx)
-                                }))
-                            })
-                        .when_some(target.filter(|_| can_comment), |header, (line, side)| header.child(
-                            toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
-                                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                                    root.last_error = root.comment_at_diff_line(&path, line, side, false).err();
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                })))))
-                    .child(if split {
-                        div().id("diff-lines")
-                            .font_family(crate::theme::font_mono())
-                            .text_size(crate::theme::TEXT_XS)
-                            .children(project_git::split_rows(lines).into_iter().map(|(left, right)| {
-                                let mut cell = |line: Option<&project_git::Line>, side: CommentSide| {
-                                    let old = side == CommentSide::Old;
-                                    div().flex().flex_1().min_w_0().h_full().overflow_hidden().whitespace_nowrap()
-                                        .when_some(line.and_then(|line| tint(line.mark)), |cell, color| cell.bg(color))
-                                        .when(line.is_some_and(|line| review_hit(
-                                            old.then_some(line.old).flatten(), (!old).then_some(line.new).flatten())),
-                                            |cell| cell.bg(rgb(theme.bg[2])))
-                                        .when(line.is_some_and(is_selected), |cell| cell.bg(highlight))
-                                        .when_some(line, |cell, line| cell
-                                            .child(Self::diff_line_number(&file.path, side, side_line(line, side), can_comment, cx))
-                                            .when(show_owner && !old, |cell| {
-                                                let owner = (line.mark == '+').then(|| flow.is_ai(&file.path, &line.text)).flatten();
-                                                cell.child(div().w(px(22.)).flex_shrink_0()
-                                                    .text_size(crate::theme::TEXT_MICRO)
-                                                    .text_color(rgb(if owner == Some(true) { theme.accent } else { theme.fg[1] }))
-                                                    .children(owner.map(|ai| if ai { "AI" } else { "手" })))
-                                            })
-                                            .child(prepare(line)))
-                                };
-                                let old = left.and_then(|line| line.old);
-                                let new = right.and_then(|line| line.new);
-                                let review_hit = review_hit(old, new);
-                                let hit = left.is_some_and(is_selected) || right.is_some_and(is_selected);
-                                let row = div().flex().w_full().h(theme::DIFF_LINE_H)
-                                    .when(review_hit, |row| row.relative().child(reveal_diff_row(review.reveal.clone())))
-                                    .when(hit, |row| row.relative().child(reveal_diff_row(self.project_git.search.reveal.clone())))
-                                    .child(cell(left, CommentSide::Old))
-                                    .child(div().w(px(1.)).h_full().flex_shrink_0().bg(rgb(theme.line)))
-                                    .child(cell(right, CommentSide::New));
-                                div()
-                                    .when(hit, |row| row.debug_selector(|| "diff-search-highlight".into()))
-                                    .when(review_hit, |row| row.debug_selector(|| "diff-review-highlight".into()))
-                                    .child(row).children(Self::inline_diff_comments(&comments, old, new, cx))
-                                    .children(self.inline_review_findings(&review_items, old, new, cx))
-                            }))
-                            .when_some(selected.filter(|line| line.mark == '\\' && lines.iter().any(|item| is_selected(item))), |rows, line| {
-                                rows.child(div().relative().h(theme::DIFF_LINE_H).bg(highlight)
-                                    .debug_selector(|| "diff-search-highlight".into()).child(prepare(line))
-                                    .child(reveal_diff_row(self.project_git.search.reveal.clone())))
-                            }).into_any_element()
-                    } else {
-                        div().id("diff-lines").overflow_x_scroll()
-                            .font_family(crate::theme::font_mono())
-                            .text_size(crate::theme::TEXT_XS)
-                            .children(lines.iter().map(|line| {
-                                let owner = (line.mark == '+').then(|| flow.is_ai(&file.path, &line.text)).flatten();
-                                let review_hit = review_hit(line.old, line.new);
-                                let row = div().flex().items_center().h(theme::DIFF_LINE_H).whitespace_nowrap().min_w_full()
-                                    .when_some(if is_selected(line) { Some(highlight) } else { tint(line.mark) }, |row, color| row.bg(color))
-                                    .when(review_hit, |row| row.bg(rgb(theme.bg[2])).relative().child(reveal_diff_row(review.reveal.clone())))
-                                    .when(is_selected(line), |row| row.relative().child(reveal_diff_row(self.project_git.search.reveal.clone())))
-                                    .child(Self::diff_line_number(&file.path, CommentSide::Old, line.old, can_comment, cx))
-                                    .child(Self::diff_line_number(&file.path, CommentSide::New, line.new, can_comment, cx))
-                                    .when(show_owner, |row| row.child(div().w(px(22.)).flex_shrink_0()
-                                        .text_size(crate::theme::TEXT_MICRO)
-                                        .text_color(rgb(if owner == Some(true) { theme.accent } else { theme.fg[1] }))
-                                        .children(owner.map(|ai| if ai { "AI" } else { "手" }))))
-                                    .child(div().w(px(18.)).flex_shrink_0().child(line.mark.to_string()))
-                                    .child(prepare(line));
-                                div()
-                                    .when(is_selected(line), |row| row.debug_selector(|| "diff-search-highlight".into()))
-                                    .when(review_hit, |row| row.debug_selector(|| "diff-review-highlight".into()))
-                                    .child(row).children(Self::inline_diff_comments(&comments, line.old, line.new, cx))
-                                    .children(self.inline_review_findings(&review_items, line.old, line.new, cx))
-                            })).into_any_element()
-                    })
-            }))
+            .child(scroll)
             .when(total > PATCH_PAGE_LINES, |body| body.child(
                 div().flex().items_center().gap_1().p_1()
                     .children([
@@ -3688,6 +3701,48 @@ mod tests {
             });
             cx.update(crate::ui_diagnostics::draw_for_bounds);
             assert!(cx.debug_bounds("diff-search-highlight").is_some());
+        }
+    }
+
+    #[gpui::test]
+    fn project_git_long_diff_lines_scroll_sideways_in_both_layouts(cx: &mut gpui::TestAppContext) {
+        use crate::ui::scroll_tests::assert_scrolls_sideways;
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().canonicalize().unwrap();
+        diff_comments::add_range(&cwd, &cwd, "src/a.rs", 9, None, Some(CommentSide::New), None, &"長いコメント".repeat(60)).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = super::super::tests::session("wide-diff", "差分", TurnStatus::Completed);
+            session.cwd = Some(cwd.clone());
+            let mut root = RootView::with_sessions(vec![session]);
+            root.term_base = Some(cwd.clone());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Diff);
+            root.refresh.frame.comment_cwd = Some(cwd.clone());
+            root.refresh.frame.comments = diff_comments::list(&cwd, &cwd);
+            root.project_git.project = root.project_target().ok();
+            root.project_git.last_read = Some(Instant::now());
+            root.project_git.set_files(Ok(vec![FileDiff {
+                path: "src/a.rs".into(), deleted: false, untracked: false, added: 3, removed: 3,
+                summary: Vec::new(),
+                hunks: [8, 40].map(|start| project_git::Hunk {
+                    header: format!("@@ -{start},3 +{start},3 @@"),
+                    lines: (start..start + 3).map(|n| project_git::Line {
+                        old: Some(n), new: None, mark: '-', text: format!("old {n} {}", "a".repeat(300)),
+                    }).chain((start..start + 3).map(|n| project_git::Line {
+                        old: None, new: Some(n), mark: '+', text: format!("new {n} {}", "b".repeat(n as usize * 10)),
+                    })).collect(),
+                }).into(),
+            }]), &mut Vec::new());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        assert_scrolls_sideways(cx, "diff-lines", 0);
+        view.update(cx, |root, cx| {
+            root.fill.prefs.diff_split = true;
+            cx.notify();
+        });
+        for column in [0, 1] {
+            assert_scrolls_sideways(cx, "diff-split-lines", column);
         }
     }
 

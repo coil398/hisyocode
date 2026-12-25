@@ -9,7 +9,7 @@ use gpui::{
 };
 use hisyocode_core::{
     context_chips,
-    file_view::{self, FileDraft, HtmlBlockKind, Kind, PdfPage, TextFile},
+    file_view::{self, FileDraft, HtmlBlock, HtmlBlockKind, Kind, PdfPage, TextFile},
     i18n::{format_error, ui_label},
     ui_prefs::UiLanguage,
 };
@@ -1109,6 +1109,8 @@ impl RootView {
                 .flex_1()
                 .min_h_0()
                 .w_full();
+                let bar = state.table_scroll.0.borrow().base_handle.clone();
+                let width = theme::text_units(48. + 152. * columns as f32);
                 let body = div()
                     .id("file-table")
                     .debug_selector(|| "file-table".into())
@@ -1120,7 +1122,8 @@ impl RootView {
                     .w_full()
                     .p_3()
                     .when(truncated, |body| body.child(tr("表の一部を表示しています")))
-                    .child(rows);
+                    .child(rows)
+                    .child(ui::HorizontalScrollbarRow::new("file-table-bar", bar, div().w(width), theme));
                 selection.with_context_menu(selection.wrap(body, cx), None)
             }
             Document::Table(Err(error)) => surface.child(tr(error)),
@@ -1144,7 +1147,7 @@ impl RootView {
                 }).collect();
                 let plain: Arc<str> = plain.into();
                 let selection = SelectableText::new(TextRegion::File(path), plain.clone(), None, cx);
-                let body = div().flex().flex_col().gap_2().children(blocks.iter().zip(&spans).map(|(block, ranges)| {
+                let render = |(block, ranges): (&HtmlBlock, &Vec<Range<usize>>)| {
                     if block.kind == HtmlBlockKind::TableRow {
                         return div()
                             .flex()
@@ -1182,7 +1185,20 @@ impl RootView {
                         })
                         .child(crate::prose::Prose::new(&plain[range.clone()], Vec::new())
                             .selectable(selection.span(range)))
-                }));
+                };
+                let mut body = div().flex().flex_col().gap_2();
+                let mut index = 0;
+                // Consecutive table rows form one table and move together.
+                for run in blocks.chunk_by(|a, b| a.kind == HtmlBlockKind::TableRow && b.kind == HtmlBlockKind::TableRow) {
+                    let rows = run.iter().zip(&spans[index..]).map(render);
+                    body = if matches!(run[0].kind, HtmlBlockKind::TableRow | HtmlBlockKind::Preformatted) {
+                        body.child(ui::HorizontalScroll::new(("file-html-scroll", index), theme)
+                            .content(div().flex().flex_col().gap_2().children(rows)))
+                    } else {
+                        body.children(rows)
+                    };
+                    index += run.len();
+                }
                 let surface = selection.wrap(surface.debug_selector(|| "file-html".into()).child(body), cx);
                 selection.with_context_menu(surface, None)
             }
@@ -1254,10 +1270,11 @@ impl RootView {
                     .overflow_scroll()
                     .track_scroll(&state.scroll)
                     .child(match page {
-                        Page::Text(text) => div()
-                            .font_family(theme::font_mono())
-                            .whitespace_nowrap()
-                            .child(text.clone())
+                        Page::Text(text) => ui::HorizontalScroll::new(("file-pdf-text", state.page), theme)
+                            .content(div()
+                                .font_family(theme::font_mono())
+                                .whitespace_nowrap()
+                                .child(text.clone()))
                             .into_any_element(),
                         Page::Image(image) => img(image.clone())
                             .size_full()

@@ -1,11 +1,9 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, point, px, rgb, size, App, Bounds, ClickEvent, Context, DispatchPhase,
-    Div, FontWeight, HitboxBehavior, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, RenderOnce,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, px, rgb, App, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use hisyocode_core::agent::location::{unc_linux, Location};
 use hisyocode_core::conversation_image::ConversationImage;
@@ -484,86 +482,15 @@ struct HorizontalMarkdownBlock {
 
 impl RenderOnce for HorizontalMarkdownBlock {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_state(cx, |_, _| (ScrollHandle::new(), Rc::new(Cell::new(None))));
-        let (scroll, drag) = state.read(cx).clone();
-        let mut viewport = self.viewport.flex().w_full().min_w_0().overflow_x_scroll().track_scroll(&scroll);
+        let state = window.use_state(cx, |_, _| crate::ui::HorizontalScrollState::default()).read(cx).clone();
+        let mut viewport = self.viewport.flex().w_full().min_w_0().overflow_x_scroll().track_scroll(&state.scroll);
         viewport.style().restrict_scroll_to_axis = Some(true);
-        let theme = self.theme;
         let scrollbar = div()
             .debug_selector(|| "markdown-horizontal-scrollbar".into())
             .flex_1()
             .min_w_0()
             .h(theme::CONTROL_SM_H)
-            .child(canvas(
-                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                move |bounds, hitbox, window, _| {
-                    let max = scroll.max_offset().width;
-                    if max <= px(0.) || bounds.size.width <= px(0.) {
-                        return;
-                    }
-                    let visible = scroll.bounds().size.width;
-                    let thumb_width = (bounds.size.width * (visible / (visible + max)))
-                        .clamp(theme::SP_4.min(bounds.size.width / 2.), bounds.size.width);
-                    let travel = bounds.size.width - thumb_width;
-                    if travel <= px(0.) {
-                        return;
-                    }
-                    window.set_cursor_style(gpui::CursorStyle::PointingHand, &hitbox);
-                    let thumb_left = bounds.left() + travel * (-scroll.offset().x / max);
-                    let track = Bounds::new(
-                        point(bounds.left(), bounds.center().y - theme::SP_1_5 / 2.),
-                        size(bounds.size.width, theme::SP_1_5),
-                    );
-                    window.paint_quad(gpui::fill(track, rgb(theme.line)).corner_radii(theme::R_FULL));
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(point(thumb_left, track.top()), size(thumb_width, track.size.height)),
-                        rgb(theme.fg[2]),
-                    ).corner_radii(theme::R_FULL));
-
-                    let view = window.current_view();
-                    let scroll_to = move |x: Pixels, grab: Pixels, cx: &mut App| {
-                        let fraction = ((x - bounds.left() - grab) / travel).clamp(0., 1.);
-                        scroll.set_offset(point(-max * fraction, px(0.)));
-                        cx.notify(view);
-                    };
-                    window.on_mouse_event({
-                        let drag = drag.clone();
-                        let scroll_to = scroll_to.clone();
-                        move |event: &MouseDownEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left
-                                || !hitbox.is_hovered(window)
-                            {
-                                return;
-                            }
-                            let grab = event.position.x - thumb_left;
-                            let grab = if (px(0.)..=thumb_width).contains(&grab) {
-                                grab
-                            } else {
-                                thumb_width / 2.
-                            };
-                            drag.set(Some(grab));
-                            scroll_to(event.position.x, grab, cx);
-                            cx.stop_propagation();
-                        }
-                    });
-                    window.on_mouse_event({
-                        let drag = drag.clone();
-                        move |event: &MouseMoveEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Capture && event.dragging() {
-                                if let Some(grab) = drag.get() {
-                                    scroll_to(event.position.x, grab, cx);
-                                }
-                            }
-                        }
-                    });
-                    let drag = drag.clone();
-                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
-                        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                            drag.set(None);
-                        }
-                    });
-                },
-            ).size_full());
+            .child(crate::ui::horizontal_scrollbar(state, self.theme).size_full());
         div().w_full().min_w_0().flex().flex_col()
             .child(self.toolbar.child(scrollbar).child(self.copy.flex_shrink_0()))
             .child(viewport)

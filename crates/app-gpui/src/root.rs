@@ -12846,14 +12846,15 @@ impl RootView {
                 .min_w_0().w_full().max_h(px(220.)).overflow_y_scroll().rounded(crate::theme::R_SM)
                 .border_1().border_color(rgb(theme.line)).bg(rgb(theme.log))
                 .font_family(crate::theme::font_mono()).text_size(crate::theme::TEXT_XS)
-                .children(diff.lines().map(|line| {
+                .child(crate::ui::HorizontalScroll::new("approval-diff-lines", theme).content(
+                    div().flex().flex_col().children(diff.lines().map(|line| {
                     let mark = line.chars().next();
-                    div().px_2().whitespace_nowrap().min_w_full()
+                    div().px_2().whitespace_nowrap()
                         .when(mark == Some('+'), |row| row.bg(Theme::mix(theme.success, theme.card, 13)))
                         .when(mark == Some('-'), |row| row.bg(Theme::mix(theme.danger, theme.card, 13)))
                         .when(line.starts_with("@@"), |row| row.text_color(rgb(theme.fg[1])))
                         .child(SharedString::from(line.to_owned()))
-                })));
+                })))));
         }
         if let Some((approval_id, question, _, chosen, options)) = question_options {
             dock = dock.child(div().flex().flex_col()
@@ -19420,6 +19421,60 @@ mod tests {
             let scaled = cx.debug_bounds("transcript-code-text").unwrap();
             assert!((scaled.size.height - content.size.height * factor).abs() <= px(1.));
         }
+    }
+
+    #[gpui::test]
+    fn long_tool_command_and_output_scroll_sideways_in_the_conversation(cx: &mut gpui::TestAppContext) {
+        use crate::ui::scroll_tests::{assert_scrolls_sideways, draw, wheel};
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("wide-tool", "ツール", TurnStatus::Completed);
+            row.turns[0].items.push(TurnItem::Command {
+                context: Default::default(),
+                command: format!("cargo test {}", "--long-argument ".repeat(30)),
+                exit_code: Some(0),
+                output: Some(format!("{}\n{}", "とても長い出力 ".repeat(40), "短い行\n".repeat(60))),
+                end: hisyocode_core::session::CommandEnd::Finished,
+            });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.focus = Focus::List;
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        draw(cx);
+        for selector in ["work-log", "tool-row"] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(gpui::point(bounds.left() + px(20.), bounds.top() + px(8.)), gpui::Modifiers::default());
+            draw(cx);
+        }
+        let offset = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| root.detail_scroll.offset().y);
+        let output = cx.debug_bounds("transcript-code").unwrap();
+        let detail = cx.debug_bounds("detail").unwrap();
+        wheel(cx, gpui::point(output.center().x, detail.center().y), 0., 5000.);
+        let top = offset(cx);
+        for id in ["tool-command-0-0", "tool-output-0-0"] {
+            assert_scrolls_sideways(cx, id, 0);
+        }
+        assert_eq!(offset(cx), top, "sideways moves leave the conversation in place");
+        wheel(cx, gpui::point(detail.center().x, detail.bottom() - px(40.)), 0., -120.);
+        assert!(offset(cx) < top, "a vertical wheel over the output scrolls the conversation");
+    }
+
+    #[gpui::test]
+    fn long_approval_diff_scrolls_sideways_with_its_bar_in_view(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let (mut live, id) = start_waiting_child();
+            live.pending[0].1.diff = Some(format!("@@ -1 +1 @@\n-old {}\n{}", "x".repeat(400), "+new\n".repeat(60)));
+            let mut root = RootView::with_sessions(vec![session(&id.0, "承認", TurnStatus::WaitingApproval)]);
+            root.live = live;
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(900.)));
+        crate::ui::scroll_tests::assert_scrolls_sideways(cx, "approval-diff-lines", 0);
+        let panel = cx.debug_bounds("approval-diff").unwrap();
+        let bar = cx.debug_bounds("approval-diff-lines-scrollbar-0").unwrap();
+        assert!(bar.bottom() <= panel.bottom() && bar.top() > panel.center().y, "{bar:?} {panel:?}");
     }
 
     #[gpui::test]
