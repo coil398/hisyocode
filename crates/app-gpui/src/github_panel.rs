@@ -5931,7 +5931,11 @@ mod tests {
 
     #[test]
     fn github_panel_uses_theme_tokens_and_has_no_decorative_border_or_text_glyphs() {
-        let source = include_str!("github_panel.rs");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let sources: Vec<_> = crate::test_sources::production(&src).into_iter()
+            .filter(|source| source.path.strip_prefix(&src).unwrap().to_string_lossy().contains("github_panel"))
+            .collect();
+        assert!(!sources.is_empty());
         for banned in [
             [".", "border_l", "("].concat(),
             [".", "border_l_1", "("].concat(),
@@ -5944,7 +5948,9 @@ mod tests {
             "\u{2717}".to_owned(),
             "\u{2022}".to_owned(),
         ] {
-            assert!(!source.contains(&banned), "unexpected {banned}");
+            for source in &sources {
+                assert!(!source.text.contains(&banned), "unexpected {banned} in {}", source.path.display());
+            }
         }
     }
 
