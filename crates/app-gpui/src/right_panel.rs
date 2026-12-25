@@ -180,6 +180,33 @@ enum PanelSource<T> {
     Remote(RemoteThread),
 }
 
+/// 接続や休止で変わる native_id を除いて比べる。同じ会話なら、読めた内容を残したまま読み直す。
+trait SameThread {
+    fn same_thread(&self, other: &Self) -> bool;
+}
+
+impl<T: SameThread> SameThread for PanelSource<T> {
+    fn same_thread(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(old), Self::Local(new)) => old.same_thread(new),
+            (Self::Remote(old), Self::Remote(new)) => old == new,
+            _ => false,
+        }
+    }
+}
+
+impl SameThread for session_prompts::Query {
+    fn same_thread(&self, other: &Self) -> bool {
+        Self { native_id: other.native_id.clone(), ..self.clone() } == *other
+    }
+}
+
+impl SameThread for AgySource {
+    fn same_thread(&self, other: &Self) -> bool {
+        Self { native_id: other.native_id.clone(), ..self.clone() } == *other
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct HookSource {
     thread: Option<String>,
@@ -192,6 +219,8 @@ struct HookPanel {
     source: Option<PanelSource<HookSource>>,
     reader: Option<session_hooks::Reader>,
     reading: bool,
+    /// 次に表示したとき、同じ会話でも読み直す。
+    stale: bool,
     rows: Vec<HookRow>,
     toggled: BTreeSet<Disclosure>,
     error: bool,
@@ -207,6 +236,7 @@ impl Default for HookPanel {
             source: None,
             reader: None,
             reading: false,
+            stale: false,
             rows: Vec::new(),
             toggled: BTreeSet::new(),
             error: false,
@@ -701,14 +731,14 @@ impl RootView {
 
     pub(super) fn refresh_provider_config_panels(&mut self, cx: &mut Context<Self>) {
         self.right_panel.prompts.checked_at = None;
-        self.right_panel.hooks.source = None;
+        self.right_panel.hooks.stale = true;
         self.sync_session_prompts(cx);
         self.sync_session_hooks(cx);
         self.notify_right_panel(cx);
     }
 
     fn hook_source(&self) -> Option<PanelSource<HookSource>> {
-        if self.panel_tab() != Some(PanelTab::Hooks) || self.displaying_hermes() {
+        if self.displaying_hermes() {
             return None;
         }
         if let Some(session) = self.panel_session() {
@@ -738,25 +768,28 @@ impl RootView {
     }
 
     pub(super) fn sync_session_hooks(&mut self, cx: &mut Context<Self>) {
+        if self.panel_tab() != Some(PanelTab::Hooks) {
+            self.right_panel.hooks.stale = true;
+            return;
+        }
         let source = self.hook_source();
         let remote = match &source {
             Some(PanelSource::Remote(source)) => self.panel_remote_agent(source),
             _ => None,
         };
         let state = &mut self.right_panel.hooks;
-        if state.source == source {
+        if state.source != source {
+            state.rows.clear();
+            state.toggled.clear();
+            state.reset_list.set(true);
+            state.error = false;
+            state.source = source.clone();
+            state.stale = true;
+        }
+        // Retry for the current selection once the cache returns.
+        if state.reading || !std::mem::take(&mut state.stale) {
             return;
         }
-        state.rows.clear();
-        state.toggled.clear();
-        state.reset_list.set(true);
-        state.error = false;
-        if state.reading {
-            // Retry for the current selection once the cache returns.
-            state.source = None;
-            return;
-        }
-        state.source = source.clone();
         let Some(source) = source else { return };
         let home = self.term_base.clone();
         let filesystems = self.right_panel.filesystems.clone();
@@ -780,14 +813,15 @@ impl RootView {
                 (reader, rows)
             }).await;
             let _ = view.update(cx, |root, cx| {
-                let current = root.hook_source();
                 let state = &mut root.right_panel.hooks;
                 state.reader = Some(reader);
                 state.reading = false;
-                if current.as_ref() == Some(&source) {
-                    state.source = current;
+                if state.source.as_ref() == Some(&source) && !state.stale {
                     match rows {
-                        Ok(rows) => state.rows = rows,
+                        Ok(rows) => {
+                            state.rows = rows;
+                            state.error = false;
+                        }
                         Err(error) => {
                             hisyocode_core::dlog::err("remote.session_hooks", &error);
                             state.error = true;
@@ -821,16 +855,14 @@ impl RootView {
     pub(super) fn thread_context_breakdown(&self) -> Option<&session_prompts::ContextBreakdown> {
         let state = &self.right_panel.prompts;
         let source = self.prompt_source()?;
-        (state.source.as_ref() == Some(&source))
+        state.source.as_ref().is_some_and(|loaded| loaded.same_thread(&source))
             .then_some(state.data.context_breakdown.as_ref())
             .flatten()
             .filter(|data| !data.categories.is_empty())
     }
 
     fn prompt_source(&self) -> Option<PanelSource<session_prompts::Query>> {
-        if (self.panel_tab() != Some(PanelTab::Prompts) && !self.thread_context_breakdown_visible())
-            || self.displaying_hermes()
-        {
+        if self.displaying_hermes() {
             return None;
         }
         let session = self.panel_session()?;
@@ -849,6 +881,9 @@ impl RootView {
     }
 
     pub(super) fn sync_session_prompts(&mut self, cx: &mut Context<Self>) {
+        if self.panel_tab() != Some(PanelTab::Prompts) && !self.thread_context_breakdown_visible() {
+            return;
+        }
         let source = self.prompt_source();
         let interval = if self.panel_tab() == Some(PanelTab::Prompts)
             || self.thread_info_open || self.context_gauge_hovered
@@ -863,10 +898,12 @@ impl RootView {
         };
         let state = &mut self.right_panel.prompts;
         if state.source != source {
+            if !state.source.as_ref().zip(source.as_ref()).is_some_and(|(old, new)| old.same_thread(new)) {
+                state.data = Prompts::default();
+                state.error = false;
+            }
             state.source = source.clone();
             state.checked_at = None;
-            state.data = Prompts::default();
-            state.error = false;
         }
         if state.reading || state.checked_at.is_some_and(|at| at.elapsed() < interval) {
             return;
@@ -892,11 +929,10 @@ impl RootView {
                 (reader, data)
             }).await;
             let _ = view.update(cx, |root, cx| {
-                let current = root.prompt_source();
                 let state = &mut root.right_panel.prompts;
                 state.reader = Some(reader);
                 state.reading = false;
-                if current.as_ref() != Some(&source) {
+                if state.source.as_ref() != Some(&source) {
                     root.sync_session_prompts(cx);
                     return;
                 }
@@ -1012,7 +1048,8 @@ impl RootView {
 
     pub(super) fn agy_plan_for_panel(&self) -> Option<&agy::Handoff> {
         let state = &self.right_panel.agy;
-        if state.source.as_ref()? != &self.agy_source(self.agy_tab())? { return None; }
+        self.agy_tab()?;
+        if !state.source.as_ref()?.same_thread(&self.agy_source()?) { return None; }
         state.worker.as_ref()?.latest_plan.as_ref()
     }
 
@@ -1025,12 +1062,12 @@ impl RootView {
         }
     }
 
-    fn agy_source(&self, tab: Option<PanelTab>) -> Option<PanelSource<AgySource>> {
-        if !matches!(tab, Some(PanelTab::Subagents | PanelTab::Worker | PanelTab::Plan)) || !self.is_agy_panel_session() {
+    fn agy_source(&self) -> Option<PanelSource<AgySource>> {
+        if !self.is_agy_panel_session() {
             return None;
         }
         if let Some(remote) = self.panel_remote_thread() {
-            return matches!(tab, Some(PanelTab::Worker | PanelTab::Plan)).then_some(PanelSource::Remote(remote));
+            return Some(PanelSource::Remote(remote));
         }
         let session = self.panel_session()?;
         let info = self.live.thread_info(&session.id.0);
@@ -1048,12 +1085,20 @@ impl RootView {
         }
 
         let tab = self.agy_tab();
-        let source = self.agy_source(tab);
+        if tab.is_none() {
+            return;
+        }
+        let source = self.agy_source();
         let remote = match &source {
             Some(PanelSource::Remote(source)) => self.panel_remote_agent(source),
             _ => None,
         };
         let state = &mut self.right_panel.agy;
+        if state.source.as_ref().zip(source.as_ref()).is_some_and(|(old, new)| old != new && old.same_thread(new)) {
+            state.source = source.clone();
+            state.reader = None;
+            state.checked_at = None;
+        }
         if state.source != source {
             *state = AgySubagents {
                 source: source.clone(),
@@ -1073,10 +1118,14 @@ impl RootView {
         }
         let Some(source) = source else { return };
         let home = self.term_base.clone();
-        if matches!(source, PanelSource::Local(_)) && home.is_none() {
+        let want_worker = matches!(tab, Some(PanelTab::Worker | PanelTab::Plan));
+        let readable = match &source {
+            PanelSource::Local(_) => home.is_some(),
+            PanelSource::Remote(_) => want_worker,
+        };
+        if !readable {
             return;
         }
-        let want_worker = matches!(tab, Some(PanelTab::Worker | PanelTab::Plan));
         state.reading = true;
         let reader = state.reader.take();
         let previous_error = state.error.as_ref().map(ToString::to_string);
@@ -1244,6 +1293,31 @@ impl RootView {
         .detach();
     }
 
+    fn accept_browser_ports(
+        &mut self, project: &PanelSource<ProjectDirectory>, ports: Result<BTreeMap<u16, String>, String>,
+        actions: Result<Vec<(PathBuf, project_actions::ProjectAction)>, String>, cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.right_panel;
+        state.port_reading = false;
+        if state.port_project.as_ref() != Some(project) {
+            self.notify_right_panel(cx);
+            return;
+        }
+        state.port_read_at = Some(Instant::now());
+        let error = ports.as_ref().err().cloned();
+        let mut changed = state.ports.accept(ports);
+        if let Some(error) = error.filter(|_| changed) {
+            hisyocode_core::dlog::err("project_ports.listen", &error);
+        }
+        if let Ok(actions) = actions {
+            changed |= state.browser_actions != actions;
+            state.browser_actions = actions;
+        }
+        if changed {
+            self.notify_right_panel(cx);
+        }
+    }
+
     fn open_browser_address(&self) -> Result<(), String> {
         if self.is_open_html_url(&self.right_panel.address) {
             return hisyocode_core::sys::open_url(&self.right_panel.address);
@@ -1293,31 +1367,6 @@ impl RootView {
                 let id = action.id.clone();
                 rows = rows.child(div().flex().items_center().gap(theme::SP_1)
                     .child(single_line(action.label.clone()).flex_1().min_w_0())
-    fn accept_browser_ports(
-        &mut self, project: &PanelSource<ProjectDirectory>, ports: Result<BTreeMap<u16, String>, String>,
-        actions: Result<Vec<(PathBuf, project_actions::ProjectAction)>, String>, cx: &mut Context<Self>,
-    ) {
-        let state = &mut self.right_panel;
-        state.port_reading = false;
-        if state.port_project.as_ref() != Some(project) {
-            self.notify_right_panel(cx);
-            return;
-        }
-        state.port_read_at = Some(Instant::now());
-        let error = ports.as_ref().err().cloned();
-        let mut changed = state.ports.accept(ports);
-        if let Some(error) = error.filter(|_| changed) {
-            hisyocode_core::dlog::err("project_ports.listen", &error);
-        }
-        if let Ok(actions) = actions {
-            changed |= state.browser_actions != actions;
-            state.browser_actions = actions;
-        }
-        if changed {
-            self.notify_right_panel(cx);
-        }
-    }
-
                     .child(preview_button(("preview-action", index), self.label(if running { "停止" } else { "起動" }), true, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.last_error = root.toggle_preview_action(id.clone()).err();
@@ -1445,12 +1494,6 @@ impl RootView {
 
     pub(super) fn sync_artifacts(&mut self, cx: &mut Context<Self>) {
         if self.panel_tab() != Some(PanelTab::Artifacts) {
-            let artifacts = &mut self.right_panel.artifacts;
-            if artifacts.source.take().is_some() {
-                artifacts.generation += 1;
-                artifacts.job = None;
-                artifacts.rows.clear();
-            }
             return;
         }
         let source = self.artifact_query();
@@ -1487,13 +1530,14 @@ impl RootView {
                 load_artifacts(session.as_deref(), location, remote, git)
             }).await;
             let _ = root.update(cx, |root, cx| {
-                if !root.current_artifact_rows(generation) {
+                let artifacts = &mut root.right_panel.artifacts;
+                if artifacts.generation != generation {
                     return;
                 }
-                root.right_panel.artifacts.rows = rows;
-                root.right_panel.artifacts.rows_generation = generation;
-                root.right_panel.artifacts.job = None;
-                cx.notify();
+                artifacts.rows = rows;
+                artifacts.rows_generation = generation;
+                artifacts.job = None;
+                root.notify_right_panel(cx);
             });
         }));
     }
@@ -1635,6 +1679,9 @@ impl RootView {
                 .into_any_element();
         }
 
+        if agy.error.is_some() {
+            rows = rows.child(panel_message("サブエージェントを更新できませんでした", theme));
+        }
         let elapsed = |status: RowStatus, start: Option<Timestamp>, end: Option<Timestamp>| {
             if let Some(start) = start.filter(|_| status == RowStatus::Running) {
                 Some(self.elapsed_label(start, super::live_duration::Format::Japanese))
@@ -2747,6 +2794,164 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].label, "second.png");
             assert_eq!(rows[0].thumb.as_deref(), Some(home.path().join("second.png").as_path()));
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_keeps_servers_after_a_failed_read_and_redraws_only_on_changes(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let cwd = folder.path().to_owned();
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut thread = session("ports", "Ports", TurnStatus::Completed);
+            thread.cwd = Some(cwd);
+            let mut root = RootView::with_sessions(vec![thread]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Browser);
+            root.right_panel.port_project = root.terminal_project().ok().map(PanelSource::Local);
+            root.right_panel.port_read_at = Some(Instant::now());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let count = crate::root::root_regions::NotifyCount::watch(&view, cx);
+        let accept = |cx: &mut gpui::VisualTestContext, ports: Result<BTreeMap<u16, String>, String>| {
+            view.update(cx, |root, cx| {
+                let project = root.right_panel.port_project.clone().unwrap();
+                root.right_panel.port_read_at = Some(Instant::now());
+                root.accept_browser_ports(&project, ports, Ok(Vec::new()), cx);
+            });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            count.take()
+        };
+        let ports = BTreeMap::from([(5173, "http://localhost:5173".to_owned())]);
+        assert_eq!(accept(cx, Ok(ports.clone())), (0, 1));
+        assert!(cx.debug_bounds("browser-local-port-5173").is_some());
+        assert_eq!(accept(cx, Ok(ports.clone())), (0, 0));
+        assert_eq!(accept(cx, Err("失敗".into())), (0, 1));
+        assert!(cx.debug_bounds("browser-local-port-5173").is_some());
+        assert!(cx.debug_bounds("ports-error").is_some());
+        assert_eq!(accept(cx, Err("失敗".into())), (0, 0));
+        assert_eq!(accept(cx, Ok(ports)), (0, 1));
+        view.read_with(cx, |root, _| assert!(root.right_panel.ports.error.is_none()));
+    }
+
+    #[gpui::test]
+    fn panel_contents_survive_hiding_and_reconnecting_but_not_a_thread_switch(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::session_prompts::{ContextBreakdown, ContextBreakdownSource, ContextCategory};
+        let home = tempfile::tempdir().unwrap();
+        let mut agy_thread = session("agy", "Antigravity", TurnStatus::Completed);
+        agy_thread.agent = AgentKind::Other("agy".into());
+        let view = cx.new(|_| {
+            let claude = |id: &str| {
+                let mut session = session(id, id, TurnStatus::Completed);
+                session.agent = AgentKind::Claude;
+                session
+            };
+            let mut root = RootView::with_sessions(vec![claude("one"), claude("two"), agy_thread]);
+            root.term_base = Some(home.path().to_owned());
+            root.fill.prefs.thread_info.visible = false;
+            root.list.select(0);
+            root
+        });
+        view.update(cx, |root, cx| {
+            // ホバーを外して載せ直しても、最初の描画から内訳を出す。
+            root.context_gauge_hovered = true;
+            root.right_panel.prompts.source = root.prompt_source();
+            root.right_panel.prompts.checked_at = Some(Instant::now());
+            root.right_panel.prompts.data.context_breakdown = Some(ContextBreakdown {
+                source: ContextBreakdownSource::Reported,
+                categories: vec![ContextCategory { id: "messages".into(), label: "Messages".into(), tokens: 10 }],
+                total_tokens: None, window_tokens: None,
+            });
+            root.sync_session_prompts(cx);
+            assert!(root.thread_context_breakdown().is_some());
+            root.context_gauge_hovered = false;
+            root.sync_session_prompts(cx);
+            root.context_gauge_hovered = true;
+            assert!(root.thread_context_breakdown().is_some());
+            // 接続して native_id が分かっても同じ会話なら残す。
+            if let Some(PanelSource::Local(query)) = &mut root.right_panel.prompts.source {
+                query.native_id = Some("native".into());
+            }
+            root.sync_session_prompts(cx);
+            assert!(root.thread_context_breakdown().is_some());
+            root.list.select(1);
+            assert!(root.thread_context_breakdown().is_none());
+            root.sync_session_prompts(cx);
+            assert!(root.right_panel.prompts.data.context_breakdown.is_none());
+
+            // 成果物の一覧はタブを離れて戻っても残す。
+            root.show_panel_tab(PanelTab::Artifacts);
+            root.sync_artifacts(cx);
+            root.right_panel.artifacts.rows = vec![ArtifactRow {
+                index: 0, label: "a.png".into(), detail: String::new(), glyph: Icon::File, path: None, thumb: None, git: false,
+            }];
+            root.show_panel_tab(PanelTab::Diff);
+            root.sync_artifacts(cx);
+            root.show_panel_tab(PanelTab::Artifacts);
+            root.sync_artifacts(cx);
+            assert_eq!(root.right_panel.artifacts.rows.len(), 1);
+            root.list.select(0);
+            root.sync_artifacts(cx);
+            assert!(root.right_panel.artifacts.rows.is_empty());
+
+            // Antigravity の子一覧は接続が始まっても残す。
+            root.list.select(2);
+            root.show_panel_tab(PanelTab::Subagents);
+            root.sync_agy_subagents(cx);
+            root.right_panel.agy.children = vec![agy::Child {
+                id: "child".into(), role: String::new(), type_name: String::new(), state: String::new(),
+                transcript: Default::default(),
+            }];
+            if let Some(PanelSource::Local(source)) = &mut root.right_panel.agy.source {
+                source.native_id = Some("native".into());
+            }
+            root.sync_agy_subagents(cx);
+            assert_eq!(root.right_panel.agy.children.len(), 1);
+            root.show_panel_tab(PanelTab::Files);
+            root.sync_agy_subagents(cx);
+            root.show_panel_tab(PanelTab::Subagents);
+            root.sync_agy_subagents(cx);
+            assert_eq!(root.right_panel.agy.children.len(), 1);
+            root.list.select(0);
+            root.sync_agy_subagents(cx);
+            assert!(root.right_panel.agy.children.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn hooks_stay_listed_after_leaving_and_returning_to_the_tab(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".claude")).unwrap();
+        fs::write(home.path().join(".claude/settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo done"}]}]}}"#).unwrap();
+        let view = cx.new(|_| {
+            let claude = |id: &str| {
+                let mut session = session(id, id, TurnStatus::Completed);
+                session.agent = AgentKind::Claude;
+                session.cwd = None;
+                session
+            };
+            let mut root = RootView::with_sessions(vec![claude("one"), claude("two")]);
+            root.term_base = Some(home.path().to_owned());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Hooks);
+            root
+        });
+        view.update(cx, |root, cx| root.sync_session_hooks(cx));
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert_eq!(root.right_panel.hooks.rows.len(), 1);
+            root.show_panel_tab(PanelTab::Diff);
+            root.sync_session_hooks(cx);
+            root.show_panel_tab(PanelTab::Hooks);
+            root.sync_session_hooks(cx);
+            assert_eq!(root.right_panel.hooks.rows.len(), 1);
+            // 戻ったときは読み直す。
+            assert!(root.right_panel.hooks.reading);
+            root.list.select(1);
+            root.sync_session_hooks(cx);
+            assert!(root.right_panel.hooks.rows.is_empty());
         });
     }
 
