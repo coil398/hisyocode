@@ -25,3 +25,6 @@ Div style composition merges only the text properties explicitly set by each ref
 straight-alpha BGRA before creating a render image.
 
 Tooltips for hovered `div` elements are placed 4px below the owner's bounds, or above them when they do not fit in the window. When neither placement fits, and for `InteractiveText`, tooltips use the cursor position.
+
+The `image` dependency enables only the formats the app displays (BMP, GIF, ICO, JPEG, PNG, TIFF, and WebP),
+which leaves the AVIF encoder and the EXR, HDR, and other decoders out of the binary.

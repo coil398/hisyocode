@@ -17,6 +17,10 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 dirs = "6"
 notify = "8"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [profile.dev]
 debug = "line-tables-only"
 
