@@ -23,7 +23,7 @@ const listLoading = new Error("スレッド一覧を読み込み中");
 const target = thread => ({ key: thread.key, threadId: thread.threadId });
 const state = {
   connected: false, sidebar: null, detail: null, earlier: [], route: "", target: null,
-  marked: null, timer: null, revision: 0, drafts: new Map(), pendingSends: new Map(), collapsed: new Set(),
+  marked: null, timer: null, revision: 0, drafts: new Map(), outbox: [], collapsed: new Set(), opened: new Set(),
   online: false, following: true, renderedQuery: null,
   visibleTimes: new Set(), elapsedTimer: null,
   connectionTimer: null, connectionSince: 0, connectionNotice: 0, connectionNoticeRemaining: 0,
@@ -299,7 +299,7 @@ let appliedSidebarRequest = 0;
 async function fetchSidebar(read, isCurrent = () => true, project = null) {
   const request = ++sidebarRequest;
   const lastSavedPin = savedPinChanges.at(-1);
-  const reply = await read("phone.list", project ? { project } : {});
+  const reply = await read("phone.list", { ...(project && { project }), open: [...state.opened] });
   if (request <= appliedSidebarRequest || !isCurrent()) return false;
   appliedSidebarRequest = request;
   const coveredPins = savedPinChanges.indexOf(lastSavedPin) + 1;
@@ -461,11 +461,12 @@ function showPair() {
   state.project = null;
   state.marked = null;
   state.drafts.clear();
-  state.pendingSends.clear();
+  state.outbox.forEach(dropSent);
   sidebarEdits.length = 0;
   savedPinChanges.length = 0;
   appliedSidebarRequest = sidebarRequest;
   state.collapsed.clear();
+  state.opened.clear();
   turnOptions.clear();
   state.revision += 1;
   cache.sidebar = null;
@@ -477,7 +478,7 @@ function showPair() {
   clearTimeout(state.timer);
   socket?.close();
   socket = null;
-  for (const id of ["turns", "approvals", "pending", "queue", "list", "diff-files", "project-board"]) $(id).replaceChildren();
+  for (const id of ["turns", "approvals", "pending", "outbox", "queue", "list", "diff-files", "project-board"]) $(id).replaceChildren();
   if (history.state?.settings) history.replaceState(null, "", "/");
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   setPromptText($("prompt"), "");
@@ -612,7 +613,7 @@ function markCurrent() {
 }
 
 function updateListActions() {
-  const hasThreads = state.sidebar.sections.some(section => section.threads.length || agentProjectId(section));
+  const hasThreads = state.sidebar.sections.some(section => section.threads.length || section.collapsed || agentProjectId(section));
   const canLaunch = state.sidebar.projects.length > 0;
   show("empty-list", !hasThreads);
   show("empty-new-thread", canLaunch);
@@ -659,7 +660,7 @@ function drawSidebar(sections, query) {
   for (const section of visible) {
     const hasChildren = groupIds.has(section.id);
     const hidden = Boolean(section.group && !query && state.collapsed.has(section.group));
-    const expanded = Boolean(query) || !state.collapsed.has(section.id);
+    const expanded = Boolean(query) || sectionOpen(section);
     const signature = JSON.stringify([section, hasChildren]);
     let node = old.get(section.id);
     if (node?.dataset.content !== signature && isPinSection(section.id) &&
@@ -708,6 +709,25 @@ function drawSidebar(sections, query) {
   }
 }
 
+// Sections closed on the desktop arrive without rows until this device asks for them.
+const sectionOpen = section => section.collapsed ? state.opened.has(section.id) : !state.collapsed.has(section.id);
+
+function toggleSection(id) {
+  const section = state.sidebar.sections.find(section => section.id === id);
+  if (!section) return;
+  if (sectionOpen(section)) {
+    state.opened.delete(id);
+    state.collapsed.add(id);
+  } else {
+    state.collapsed.delete(id);
+    if (section.collapsed) {
+      state.opened.add(id);
+      restartRefresh();
+    }
+  }
+  drawSidebar(state.sidebar.sections, state.renderedQuery);
+}
+
 // Retain the existing links and focus when only the ranks change.
 const rowContent = ({ pin, ...thread }) => JSON.stringify(thread);
 
@@ -741,12 +761,8 @@ function sidebarSection(section, hasChildren, previousRows, reuseStatus) {
   if (section.name) {
     const header = element("div", null, "project-heading");
     const heading = element(section.group ? "h3" : "h2");
-    if (hasChildren || section.threads.length) {
-      const toggle = button(null, () => {
-        if (state.collapsed.has(section.id)) state.collapsed.delete(section.id);
-        else state.collapsed.add(section.id);
-        drawSidebar(state.sidebar.sections, state.renderedQuery);
-      }, "project-toggle quiet");
+    if (hasChildren || section.threads.length || section.collapsed) {
+      const toggle = button(null, () => toggleSection(section.id), "project-toggle quiet");
       const chevron = icon("chevron-right");
       chevron.classList.add("chevron");
       toggle.append(chevron, element("span", section.name, "section-name"));
@@ -777,7 +793,8 @@ function sidebarSection(section, hasChildren, previousRows, reuseStatus) {
     }
     node.append(header);
   }
-  if (section.threads.length) {
+  if (section.threads.length || section.collapsed) {
+    if (section.collapsed) group.append(element("li", state.online ? "読み込み中" : "PC と切断中", "muted section-loading"));
     for (const thread of section.threads) {
       const previous = previousRows.get(thread.key);
       const item = element("li", null, "thread-entry");
@@ -979,7 +996,7 @@ function routeToLocation({ freshList = false } = {}) {
   $("photos").value = "";
   photosChanged();
   followTranscript();
-  for (const id of ["turns", "approvals", "pending", "queue"]) {
+  for (const id of ["turns", "approvals", "pending", "outbox", "queue"]) {
     $(id).replaceChildren();
     delete $(id).dataset.content;
   }
@@ -1121,7 +1138,10 @@ function applyDetail(detail, fresh = true) {
   updateElapsed();
   renderValue("approvals", detail.approvals, drawApprovals);
   renderValue("pending", detail.approvals, container => drawApprovals(container, true));
-  renderValue("queue", [detail.queue, detail.canSendNow, detail.canSendDuringTurn, detail.canInterrupt, detail.thread.status], drawQueue);
+  settleOutbox();
+  drawOutbox();
+  const queue = detail.queue.filter(row => !state.outbox.some(item => item.id === row.id));
+  renderValue("queue", [queue, detail.canSendNow, detail.canSendDuringTurn, detail.canInterrupt, detail.thread.status], container => drawQueue(container, queue));
   followTranscript();
   if (!fresh) return;
   if (changed) cacheDetail(detail);
@@ -1582,8 +1602,13 @@ async function answerApproval(fields) {
   }
 }
 
-function drawQueue(container) {
-  container.replaceChildren(...state.detail.queue.map(item => {
+function drawQueue(container, queue) {
+  container.replaceChildren(...queue.map(item => {
+    if (item.sending) {
+      const turn = element("div", null, "turn");
+      turn.append(sentMessage(item.text || "写真 " + item.images + " 枚"));
+      return turn;
+    }
     const card = element("div", null, "queued");
     card.append(element("strong", "キュー"), element("p", item.text || ("写真 " + item.images + " 枚")));
     if (item.error) card.append(element("p", item.error, "status-error"));
@@ -1706,53 +1731,145 @@ async function promptParts(text, files) {
 const turnOptions = new Map();
 let picker = null;
 
-async function send() {
-  if (!state.online || !state.detail?.canSend || $("send").disabled) return;
+const sameThread = (a, b) => Boolean(a && b) && (a.key && a.key === b.key || a.threadId && a.threadId === b.threadId);
+const retryable = ["PC が応答しませんでした", "PC が処理中です", "PC に接続できません"];
+
+// Where each message sits in the conversation, so an older message with the same text is not mistaken for this one.
+function userMessages() {
+  return [...state.earlier, ...state.detail.turns].flatMap(turn => turn.items.filter(item => item.kind === "user")
+    .map((item, order) => ({ text: (item.text || "").trim(), at: [turn.index, turn.part || 0, order] })));
+}
+
+const isAfter = (a, b) => {
+  const index = a.findIndex((value, index) => value !== b[index]);
+  return index >= 0 && a[index] > b[index];
+};
+
+// Show the prompt at once and deliver it in the background, as the desktop does.
+function send() {
+  if (!state.online || !state.detail?.canSend) return;
   const text = promptText($("prompt"));
   const files = Array.from($("photos").files);
   if (!text.trim() && files.length === 0) return;
-  const now = state.detail.preferSteer && state.detail.canInterrupt && state.detail.canSendNow;
-  const fields = state.target;
-  const route = state.route;
-  const { model, effort } = turnOptions.get(route) || {};
-  const options = { model, effort };
-  $("send").disabled = true;
-  show("activity", true);
-  statusLabel($("activity-label"), "送信中", true);
-  try {
-    const parts = await promptParts(text, files);
-    let attempt = state.pendingSends.get(route);
-    if (!attempt || attempt.text !== text || attempt.files.length !== files.length ||
-        !files.every((file, index) => file === attempt.files[index])) {
-      // getRandomValues also works on the LAN HTTP origin used for phone pairing.
-      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
-      attempt = { id, text, files };
-      state.pendingSends.set(route, attempt);
-    }
-    await rpc("phone.send", { ...fields, parts, options, now, sendId: attempt.id });
-    state.pendingSends.delete(route);
-    if (state.route === route) {
-      if (promptText($("prompt")) === text) setPromptText($("prompt"), "");
-      if (files.every((file, index) => $("photos").files[index] === file) &&
-          $("photos").files.length === files.length) {
-        $("photos").value = "";
-        photosChanged();
+  if (files.length > 4) return errorMessage(new Error("写真は 4 枚まで"));
+  const { model, effort } = turnOptions.get(state.route) || {};
+  const previous = state.outbox.findLast(item => sameThread(item.target, state.target));
+  const item = {
+    // getRandomValues also works on the LAN HTTP origin used for phone pairing.
+    id: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join(""),
+    target: state.target, text, files, urls: files.map(file => URL.createObjectURL(file)),
+    options: { model, effort },
+    now: state.detail.preferSteer && state.detail.canInterrupt && state.detail.canSendNow,
+    after: userMessages().at(-1)?.at || [-1, 0, 0], accepted: 0, error: null,
+  };
+  state.outbox.push(item);
+  setPromptText($("prompt"), "");
+  $("photos").value = "";
+  photosChanged();
+  errorMessage(null);
+  state.following = true;
+  drawOutbox();
+  item.done = Promise.resolve(previous?.done).then(() => deliver(item));
+}
+
+async function deliver(item) {
+  const deadline = Date.now() + 30000;
+  while (state.outbox.includes(item)) {
+    try {
+      item.parts ??= await promptParts(item.text, item.files);
+      const { target, parts, options, now, id } = item;
+      await rpc("phone.send", { ...target, parts, options, now, sendId: id });
+      item.accepted = Date.now();
+      if (sameThread(item.target, state.target)) restartRefresh();
+      return;
+    } catch (error) {
+      if (!state.outbox.includes(item)) return;
+      if (error === revoked) return handleError(error);
+      // The PC recognizes the same sendId, so trying again never sends the prompt twice.
+      if ((error === unreachable || error === invalidReply || retryable.includes(error.message)) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        continue;
       }
-      updateComposer();
-      state.following = true;
-      followTranscript();
-    } else if (state.drafts.get(route) === text) {
-      state.drafts.delete(route);
+      item.error = error === unreachable ? "PC に届きませんでした" : error.message;
+      if (sameThread(item.target, state.target)) drawOutbox();
+      else errorMessage(new Error("送信できませんでした: " + item.error));
+      return;
     }
-    errorMessage(null);
-    restartRefresh();
-  } catch (error) {
-    handleError(error);
-  } finally {
-    $("send").disabled = false;
-    if (state.detail) drawActivity(state.detail);
-    else show("activity", false);
   }
+}
+
+function dropSent(item) {
+  state.outbox = state.outbox.filter(other => other !== item);
+  item.urls.forEach(url => URL.revokeObjectURL(url));
+}
+
+// Hand over to the conversation or the queue as soon as either shows the prompt.
+function settleOutbox() {
+  const queue = new Map(state.detail.queue.map(row => [row.id, row]));
+  const messages = userMessages();
+  let claimed = [-1, 0, 0];
+  for (const item of state.outbox.filter(item => sameThread(item.target, state.target))) {
+    const row = queue.get(item.id);
+    if (row?.sending) {
+      item.accepted = Date.now();
+      continue;
+    }
+    const text = item.text.trim();
+    const shown = messages.find(message => isAfter(message.at, item.after) && isAfter(message.at, claimed) &&
+      (message.text === text || item.files.length && message.text.includes(text)));
+    if (shown) claimed = shown.at;
+    // Commands and rewritten prompts never appear with the text that was sent.
+    if (row || shown || item.accepted && Date.now() - item.accepted > 15000) dropSent(item);
+  }
+}
+
+function sentMessage(text, urls = []) {
+  const message = element("div", null, "message user");
+  if (text.trim()) message.append(element("p", text));
+  if (urls.length) {
+    const images = element("div", null, "sent-images");
+    images.append(...urls.map(url => {
+      const image = element("img");
+      image.src = url;
+      image.alt = "写真";
+      return image;
+    }));
+    message.append(images);
+  }
+  return message;
+}
+
+function drawOutbox() {
+  const items = state.outbox.filter(item => sameThread(item.target, state.target));
+  renderValue("outbox", items.map(item => [item.id, item.error]), container => {
+    container.replaceChildren(...items.map(item => {
+      const message = sentMessage(item.text, item.urls);
+      if (!item.error) return message;
+      const actions = element("div", null, "actions");
+      actions.append(button("再送", () => {
+        item.error = null;
+        drawOutbox();
+        item.done = deliver(item);
+      }), button("入力欄に戻す", () => restoreSent(item)));
+      message.append(element("p", item.error, "status-error"), actions);
+      return message;
+    }));
+  });
+  followTranscript();
+}
+
+function restoreSent(item) {
+  dropSent(item);
+  const draft = promptText($("prompt"));
+  setPromptText($("prompt"), [draft, item.text].filter(text => text.trim()).join("\n\n"));
+  if (item.files.length && !$("photos").files.length) {
+    const transfer = new DataTransfer();
+    for (const file of item.files) transfer.items.add(file);
+    $("photos").files = transfer.files;
+  }
+  photosChanged();
+  drawOutbox();
+  focusPromptEnd($("prompt"));
 }
 
 function drawPatch(patch, text) {
@@ -2563,7 +2680,7 @@ async function moveToHttps() {
     await fetch(origin + "/webapp/icon-192.png", {
       mode: "no-cors", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(4000),
     });
-    if (promptText($("prompt")).trim() || $("photos").files.length || document.querySelector("dialog[open]")) return false;
+    if (promptText($("prompt")).trim() || $("photos").files.length || state.outbox.length || document.querySelector("dialog[open]")) return false;
     const route = new URLSearchParams(location.hash.slice(1));
     if (!route.has("k")) {
       const { code } = await ask({ move: true });

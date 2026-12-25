@@ -756,7 +756,7 @@ impl RootView {
             .collect();
         let mut mirror = Vec::new();
         for (name, label, keys) in sections {
-            if name.starts_with('@') || !self.sidebar_section_visible(name) {
+            if name.starts_with('@') {
                 continue;
             }
             let group = workspaces::sidebar_group(name);
@@ -768,7 +768,7 @@ impl RootView {
                 }
                 mirror.push(SidebarSection {
                     id: name.clone(), name: label.clone(), group: None,
-                    unread_count: unread.groups.get(name).copied().unwrap_or(0), threads: Vec::new(),
+                    unread_count: unread.groups.get(name).copied().unwrap_or(0), collapsed: false, threads: Vec::new(),
                 });
                 continue;
             }
@@ -776,7 +776,7 @@ impl RootView {
                 && !keys.iter().any(|key| local(key) && !parents.contains_key(key)) {
                 continue;
             }
-            let threads = self.section_rows(name, keys, parents, children, &index.statuses)
+            let threads = self.expanded_section_rows(keys, parents, children, &index.statuses, true)
                 .into_iter().filter(|(_, key, _, _, _)| local(key)).filter_map(|(_, key, depth, _, _)| {
                     let session = self.sidebar_session(&key)?;
                     let status = index.statuses.get(&key);
@@ -820,6 +820,7 @@ impl RootView {
                 name: if self.sidebar_section_heading(name, self.section_open(name)) { label.clone() } else { String::new() },
                 group: group.map(str::to_owned),
                 unread_count: unread.sections.get(name).copied().unwrap_or(0),
+                collapsed: false,
                 threads,
             });
         }
@@ -1539,7 +1540,17 @@ mod phone_tests {
         root.fill.sidebar = hisyocode_core::sidebar_layout::load(home.path());
         root.publish_phone_sidebar(&root.compute_sidebar_index());
         assert_eq!(groups(&rpc("phone.list", json!({}))), order);
-        for hidden in ["codex/h-archive", "codex/h-deleted", "codex/h-hidden-project", "claude/external"] {
+        assert!(rpc("phone.list", json!({}))["body"]["sections"].as_array().unwrap().iter()
+            .any(|section| section["id"] == ARCHIVE_SECTION && section["collapsed"] == true && section["threads"] == json!([])));
+        let opened = rpc("phone.list", json!({ "open": [ARCHIVE_SECTION] }));
+        let archive = opened["body"]["sections"].as_array().unwrap().iter()
+            .find(|section| section["id"] == ARCHIVE_SECTION).unwrap();
+        assert_eq!(archive["collapsed"], Value::Null);
+        assert_eq!(archive["threads"][0]["key"], "codex/h-archive");
+        let archived = rpc("phone.detail", json!({"key": "codex/h-archive"}));
+        assert_eq!(archived["body"]["archived"], true, "{archived}");
+        assert_eq!(archived["body"]["canSend"], false);
+        for hidden in ["codex/h-deleted", "codex/h-hidden-project", "claude/external"] {
             assert_eq!(rpc("phone.detail", json!({"key": hidden}))["error"], "スレッドが見つかりません");
         }
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));

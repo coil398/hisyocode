@@ -544,7 +544,10 @@ fieldset.actions { border: 0; padding: 0; margin: 0; min-inline-size: 0; justify
 #pending:empty { display: none; }
 #pending .approval { margin-block: var(--sp-1) var(--sp-2); }
 .queued { background: var(--bg-elevated); }
-.queued p { white-space: pre-wrap; }
+.queued p, #outbox p { white-space: pre-wrap; }
+#outbox:empty { display: none; }
+.sent-images { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-1); }
+.sent-images img { width: 72px; height: 72px; object-fit: cover; border-radius: var(--r-md); }
 .activity {
   display: flex;
   padding-block: var(--sp-2);
