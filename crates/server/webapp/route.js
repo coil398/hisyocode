@@ -1,7 +1,7 @@
 import { $, element, errorMessage, setText, show } from "./dom.js";
 import { cache, isActive, state, target, wide } from "./session.js";
 import { closeImage } from "./images.js";
-import { handleError, liveRead, listLoading, rpc, setOnline, unreachable } from "./connection.js";
+import { handleError, liveRead, listLoading, readChanges, rpc, setOnline, unreachable } from "./connection.js";
 import { fetchSidebar, flushSidebarEdits, markCurrent, sidebarThreads, updateListActions } from "./list.js";
 import { agentProjectId } from "./project.js";
 import { applyDetail, followTranscript } from "./conversation.js";
@@ -122,7 +122,7 @@ async function refresh() {
   try {
     if (selected) {
       const read = state.detail ? liveRead : rpc;
-      const detail = await read("phone.detail", { ...selected, web: true });
+      const detail = await readChanges(read, "phone.detail", { ...selected, web: true });
       if (revision !== state.revision) return;
       setOnline(true);
       applyDetail(detail);

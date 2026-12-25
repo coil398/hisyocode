@@ -13,7 +13,6 @@ pub mod agent;
 pub mod agent_projects;
 pub mod app_control;
 pub mod automation;
-pub mod bridge;
 pub mod checkpoint;
 pub mod cli;
 pub mod config_edit;

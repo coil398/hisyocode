@@ -3,9 +3,8 @@
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt as _;
-#[cfg(unix)]
 use std::process::Stdio;
 
 /// 呼び出しスレッドのシグナルマスクを空にする。
@@ -1430,6 +1429,41 @@ pub fn listen_ips() -> Result<Vec<String>, String> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn listen_ips() -> Result<Vec<String>, String> { Ok(Vec::new()) }
+
+pub fn tailscale_bin() -> Option<std::path::PathBuf> {
+    for p in [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+    ] {
+        let path = std::path::PathBuf::from(p);
+        if p.contains('/') {
+            if path.is_file() {
+                return Some(path);
+            }
+        } else {
+            let ok = cmd(p)
+                .arg("version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                return Some(path);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("ProgramFiles")
+        .map(|dir| std::path::PathBuf::from(dir).join("Tailscale/tailscale.exe"))
+        .filter(|path| path.is_file())
+    {
+        return Some(path);
+    }
+    None
+}
 
 /// 持っている間は PC をスリープさせない。手放すか、アプリが終わると戻る。
 pub struct KeepAwake(KeepAwakeInner);

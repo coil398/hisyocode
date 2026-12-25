@@ -10,7 +10,7 @@ import { heading, restartRefresh } from "./route.js";
 
 export function applyDetail(detail, fresh = true) {
   const previous = state.detail;
-  const changed = !previous || JSON.stringify(previous) !== JSON.stringify(detail);
+  const changed = previous !== detail && (!previous || JSON.stringify(previous) !== JSON.stringify(detail));
   const first = detail.turns[0]?.index;
   if (previous && detail.totalTurns < previous.totalTurns) state.earlier = [];
   else if (previous && first != null) {

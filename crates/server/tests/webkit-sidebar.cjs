@@ -92,12 +92,20 @@ async function archivePreview(page) {
   await page.unroute("**/phone", visibilityDuringCheck);
 }
 
+// Edited replies start from the whole body and drop its etag, so later reads get a whole body too.
+function fullReply(route) {
+  const frame = route.request().postDataJSON();
+  delete frame.body.known;
+  return route.fetch({ postData: JSON.stringify(frame) });
+}
+
 async function refreshMenuPins(page) {
   await page.locator('[data-thread="codex/h-pinned-second"]').click();
   const reorder = async route => {
     if (route.request().postDataJSON()?.method !== "phone.list") return route.continue();
-    const response = await route.fetch();
+    const response = await fullReply(route);
     const reply = await response.json();
+    delete reply.body.etag;
     const pinSection = reply.body.sections.find(section => section.id.endsWith("/pinned"));
     const threads = pinSection.threads.filter(thread => pins.includes(thread.key));
     assert.equal(threads.length, pins.length);
@@ -117,7 +125,8 @@ async function refreshMenuPins(page) {
   const badge = page.locator('[data-section="closed"] .unread-count');
   await badge.waitFor();
   assert.equal(await badge.textContent(), "2");
-  await page.unroute("**/phone", reorder);
+  // A reply can still be on its way while the badge is already shown.
+  await page.unrouteAll({ behavior: "wait" });
 }
 
 async function queueSidebarEdits(page) {

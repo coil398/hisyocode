@@ -54,6 +54,7 @@ export function resetConnection() {
   clearTimeout(noticeTimer);
   show("connection", false);
   everOnline = false;
+  replies.clear();
   socket?.close();
   socket = null;
 }
@@ -153,6 +154,19 @@ function socketRead(method, body) {
     if (connection.readyState === WebSocket.OPEN) send();
     else connection.addEventListener("open", send, { once: true });
   });
+}
+
+// The last full reply for each method. The server answers with its etag alone while nothing changed.
+const replies = new Map();
+
+export async function readChanges(read, method, body) {
+  const query = JSON.stringify(body);
+  const last = replies.get(method);
+  const known = last?.query === query ? last.reply : null;
+  const reply = await read(method, known ? { ...body, known: known.etag } : body);
+  if (known && reply?.unchanged) return known;
+  if (reply?.etag) replies.set(method, { query, reply });
+  return reply;
 }
 
 export async function liveRead(method, body) {

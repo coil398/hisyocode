@@ -3119,8 +3119,11 @@ mod tests {
                     await page.route("**/phone", async route => {
                         const { method, id, body } = route.request().postDataJSON();
                         if (method === "phone.detail" && busy) {
-                            const reply = await (await route.fetch()).json();
+                            delete body.known;
+                            const postData = JSON.stringify({ method, id, body });
+                            const reply = await (await route.fetch({ postData })).json();
                             reply.body.thread.status = "running";
+                            delete reply.body.etag;
                             return route.fulfill({ json: reply });
                         }
                         if (method === "phone.send") {

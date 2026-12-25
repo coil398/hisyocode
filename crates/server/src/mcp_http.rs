@@ -772,7 +772,7 @@ mod tests {
         let _home = crate::backend::IsolatedHome::new();
         let mut bind_ips = vec![Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED];
         bind_ips.extend(
-            hisyocode_core::bridge::listen_ips()
+            hisyocode_core::sys::listen_ips().unwrap_or_default()
                 .into_iter()
                 .filter_map(|ip| ip.parse::<Ipv4Addr>().ok())
                 .filter(|ip| {

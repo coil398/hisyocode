@@ -3931,7 +3931,7 @@ mod tests {
             root.refresh.frame.comments = diff_comments::list(&cwd, &cwd);
             root.project_git.project = root.project_target().ok();
             root.project_git.last_read = Some(Instant::now());
-            root.project_git.set_files(Ok(vec![FileDiff {
+            root.project_git.set_files(vec![FileDiff {
                 path: "src/a.rs".into(), deleted: false, untracked: false, added: 3, removed: 3,
                 summary: Vec::new(),
                 hunks: [8, 40].map(|start| project_git::Hunk {
@@ -3942,7 +3942,7 @@ mod tests {
                         old: None, new: Some(n), mark: '+', text: format!("new {n} {}", "b".repeat(n as usize * 10)),
                     })).collect(),
                 }).into(),
-            }]), &mut Vec::new());
+            }], &mut Vec::new());
             root
         });
         cx.simulate_resize(gpui::size(px(1440.), px(900.)));

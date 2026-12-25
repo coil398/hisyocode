@@ -88,7 +88,7 @@ pub(crate) struct Tailnet {
 
 /// Tailscale が無い、またはつながっていないと分かったときは `Ok(None)`。
 fn read_tailnet() -> Result<Option<(std::path::PathBuf, Tailnet)>, String> {
-    let Some(cli) = hisyocode_core::bridge::tailscale_bin() else { return Ok(None) };
+    let Some(cli) = hisyocode_core::sys::tailscale_bin() else { return Ok(None) };
     let output = hisyocode_core::sys::cmd(&cli).args(["status", "--json"]).output().map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());

@@ -1,6 +1,6 @@
 import { $, arrange, button, chevron, element, icon, iconButton, setText, setThreadStatus, show } from "./dom.js";
 import { cache, providerName, providers, saveCache, state, threadStatusName, wide } from "./session.js";
-import { RpcRejection, handleError, liveRead, listLoading, rpc, setOnline, unreachable } from "./connection.js";
+import { RpcRejection, handleError, liveRead, listLoading, readChanges, rpc, setOnline, unreachable } from "./connection.js";
 import { agentProjectId, openProjectLaunch, renderProjectBoard, showProjectError } from "./project.js";
 import { openThread, routeToLocation } from "./route.js";
 
@@ -18,7 +18,7 @@ let appliedSidebarRequest = 0;
 export async function fetchSidebar(read, isCurrent = () => true, project = null) {
   const request = ++sidebarRequest;
   const lastSavedPin = savedPinChanges.at(-1);
-  const reply = await read("phone.list", project ? { project } : {});
+  const reply = await readChanges(read, "phone.list", project ? { project } : {});
   if (request <= appliedSidebarRequest || !isCurrent()) return false;
   appliedSidebarRequest = request;
   const coveredPins = savedPinChanges.indexOf(lastSavedPin) + 1;
@@ -160,6 +160,7 @@ export function updateSidebar(sidebar, persist = true) {
   const previous = state.sidebar;
   state.sidebar = sidebar;
   const query = $("search").value.trim().toLocaleLowerCase();
+  if (sidebar === previous && query === state.renderedQuery) return updateListActions();
   const serialized = JSON.stringify(sidebar);
   badge(new Set(sidebarThreads().filter(thread => thread.unread).map(thread => thread.key)).size);
   if (persist && JSON.stringify(cache.sidebar) !== serialized) {

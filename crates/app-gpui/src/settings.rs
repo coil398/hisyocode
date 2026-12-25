@@ -294,7 +294,7 @@ impl Settings {
                 hisyocode_core::dlog::err("connection.load", &error.to_string());
             }
         }
-        (load_theme_pref(&theme_file_for(pairing_file)), hisyocode_core::bridge::listen_ips(),
+        (load_theme_pref(&theme_file_for(pairing_file)), hisyocode_core::sys::listen_ips().unwrap_or_default(),
             connection.unwrap_or_default())
     }
 
@@ -669,7 +669,8 @@ impl Settings {
             let _span = hisyocode_core::dlog::slow("server.start");
             let started = (|| {
                 let (ips, selected) = wait_for_listen_ips(
-                    lan, address.as_deref(), address_wait, &worker_stop, hisyocode_core::bridge::listen_ips,
+                    lan, address.as_deref(), address_wait, &worker_stop,
+                    || hisyocode_core::sys::listen_ips().unwrap_or_default(),
                 )?;
                 let host = server_host(lan, &ips, selected).ok_or(LISTEN_ADDRESS_UNAVAILABLE)?;
                 let bind = format!("{host}:{port}");
@@ -5059,7 +5060,7 @@ mod tests {
 
     #[gpui::test]
     fn phone_bind_failure_clears_preparing_and_shows_port_error(cx: &mut gpui::TestAppContext) {
-        let ips = hisyocode_core::bridge::listen_ips();
+        let ips = hisyocode_core::sys::listen_ips().unwrap_or_default();
         let host = server_host(true, &ips, select_address(&ips, None)).unwrap();
         let occupied = std::net::TcpListener::bind((host, 0)).unwrap();
         let port = occupied.local_addr().unwrap().port();
