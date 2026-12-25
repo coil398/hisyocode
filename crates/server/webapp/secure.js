@@ -1,4 +1,5 @@
 import { $ } from "./dom.js";
+import { state } from "./session.js";
 import { request } from "./connection.js";
 import { promptText } from "./composer.js";
 
@@ -15,7 +16,7 @@ export async function moveToHttps() {
     await fetch(origin + "/webapp/icon-192.png", {
       mode: "no-cors", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(4000),
     });
-    if (promptText($("prompt")).trim() || $("photos").files.length || document.querySelector("dialog[open]")) return false;
+    if (promptText($("prompt")).trim() || $("photos").files.length || state.outbox.length || document.querySelector("dialog[open]")) return false;
     const route = new URLSearchParams(location.hash.slice(1));
     if (!route.has("k")) {
       const { code } = await ask({ move: true });

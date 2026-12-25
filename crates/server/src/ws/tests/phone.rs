@@ -393,14 +393,16 @@ fn phone_queue_retry_webkit() {
                     const send = page.locator("#send");
                     await prompt.fill("もう一件");
                     await send.click();
-                    await page.getByText("応答がタイムアウトしました").waitFor();
-                    assert.equal(await prompt.innerText(), "もう一件");
-                    await send.click();
-                    await page.waitForFunction(() => !document.querySelector("#prompt").innerText);
+                    const outbox = page.locator("#outbox");
+                    await outbox.getByText("応答がタイムアウトしました").waitFor();
+                    assert.equal(await prompt.innerText(), "");
+                    await outbox.getByRole("button", { name: "再送" }).click();
+                    await outbox.getByText("応答がタイムアウトしました").waitFor({ state: "detached" });
+                    while (sends.length < 2) await page.waitForTimeout(20);
                     await prompt.fill("もう一件");
                     await send.click();
                     await page.waitForFunction(() => !document.querySelector("#prompt").innerText);
-                    assert.equal(sends.length, 3);
+                    while (sends.length < 3) await page.waitForTimeout(20);
                     assert.ok(sends[0]);
                     assert.equal(sends[0], sends[1]);
                     assert.notEqual(sends[1], sends[2]);
@@ -733,6 +735,25 @@ fn phone_live_updates_webkit() {
 
 #[test]
 #[ignore = "requires Node.js and Playwright WebKit"]
+fn phone_send_webkit() {
+    let home = tempfile::tempdir().unwrap();
+    let mut backend = MemoryBackend::new();
+    backend.phone_home = Some(home.path().to_owned());
+    for id in ["send"] {
+        backend.insert_session(fixture_session(id, id, AgentKind::Codex));
+    }
+    let (server, _) = started_with(backend);
+    let qr = server.relay_claimer().issue_phone_invite().url(&format!("http://{}", server.local_addr()));
+    let status = std::process::Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-send.cjs"))
+        .arg(qr)
+        .status()
+        .unwrap();
+    assert!(status.success(), "WebKit send failed");
+}
+
+#[test]
+#[ignore = "requires Node.js and Playwright WebKit"]
 fn phone_tool_labels_webkit() {
     use hisyocode_core::session::{CommandEnd, Turn, TurnItem, TurnStatus};
 
@@ -867,7 +888,7 @@ fn phone_webkit_long_thread() {
     sidebar.publish(SidebarSnapshot {
         host_pins: true, collapsed_sections: Default::default(), groups: Vec::new(),
         sections: vec![SidebarSection {
-            id: "working".into(), name: "実行中".into(), group: None, unread_count: 0,
+            id: "working".into(), name: "実行中".into(), group: None, unread_count: 0, collapsed: false,
             threads: sessions.iter().zip(&keys).map(|(session, key)| SidebarThread {
                 key: key.clone(), thread_id: session.id.0.clone(), title: session.title.clone().unwrap(),
                 provider: "codex".into(), agent: "Codex".into(), subtitle: String::new(),

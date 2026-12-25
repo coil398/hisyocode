@@ -40,7 +40,7 @@ function clearConversation() {
   $("photos").value = "";
   photosChanged();
   followTranscript();
-  for (const id of ["turns", "approvals", "pending", "queue", "phone-progress"]) {
+  for (const id of ["turns", "approvals", "pending", "outbox", "queue", "phone-progress"]) {
     $(id).replaceChildren();
     delete $(id).dataset.content;
   }

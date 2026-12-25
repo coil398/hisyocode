@@ -466,7 +466,17 @@ fn web_api_matches_desktop_sidebar_and_reads_cached_history() {
     root.fill.sidebar = hisyocode_core::settings::sidebar_layout::load(home.path());
     root.publish_phone_sidebar(&root.compute_sidebar_index());
     assert_eq!(groups(&rpc("phone.list", json!({}))), order);
-    for hidden in ["codex/h-archive", "codex/h-deleted", "codex/h-hidden-project", "claude/external"] {
+    assert!(rpc("phone.list", json!({}))["body"]["sections"].as_array().unwrap().iter()
+        .any(|section| section["id"] == ARCHIVE_SECTION && section["collapsed"] == true && section["threads"] == json!([])));
+    let opened = rpc("phone.list", json!({ "open": [ARCHIVE_SECTION] }));
+    let archive = opened["body"]["sections"].as_array().unwrap().iter()
+        .find(|section| section["id"] == ARCHIVE_SECTION).unwrap();
+    assert_eq!(archive["collapsed"], Value::Null);
+    assert_eq!(archive["threads"][0]["key"], "codex/h-archive");
+    let archived = rpc("phone.detail", json!({"key": "codex/h-archive"}));
+    assert_eq!(archived["body"]["archived"], true, "{archived}");
+    assert_eq!(archived["body"]["canSend"], false);
+    for hidden in ["codex/h-deleted", "codex/h-hidden-project", "claude/external"] {
         assert_eq!(rpc("phone.detail", json!({"key": hidden}))["error"], "スレッドが見つかりません");
     }
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use hisyocode_core::agent::{
@@ -38,7 +39,7 @@ use diff::{diff, turn_diff};
 use diff::diff_file;
 use project::{GeneratedTitles, phone_options, remember_permission};
 pub(crate) use project::{project_board, project_task};
-use thread::{DeliveryError, SendNow, approve, deliver, matches_target, prepare_send_now};
+use thread::{DeliveryError, SendNow, approve, begin_snapshot, delivery, matches_target, prepare_send_now};
 use view::{
     approvals, before_part, busy, current_status, decode, find, hidden, ok, owned, page_turns,
     phone_limits, progress, provider, queue_row, summary, turn, Detail, DiffFile, Project, TurnDiffFile,
@@ -85,6 +86,7 @@ pub(crate) struct Phone {
     scanned: Option<Instant>,
     titles: GeneratedTitles,
     queue: VecDeque<Queued>,
+    delivering: Vec<Delivering>,
     queue_load_failed: bool,
     recent_sends: VecDeque<(String, Value)>,
     notices: Option<HashMap<String, NoticeState>>,
@@ -105,7 +107,26 @@ struct NoticeState {
     unread: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Reading the conversation must keep working while an agent is slow to accept a prompt.
+const DELIVERY_GRACE: Duration = Duration::from_millis(300);
+const DELIVERY_LOST: &str = "届いたか確認できませんでした";
+
+type Outcome = (Option<TurnSnapshot>, Result<(), String>);
+
+enum Job {
+    Done(Result<(), String>),
+    Later(Box<dyn FnOnce() -> Outcome + Send>),
+}
+
+/// A prompt on its way to the agent. It returns to the queue if delivery fails.
+struct Delivering {
+    item: Queued,
+    session: SessionId,
+    result: mpsc::Receiver<Outcome>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Queued {
     id: String,
@@ -161,7 +182,11 @@ impl Phone {
             return Err(error.into());
         }
         let dir = home.join(".hisyocode");
-        let bytes = serde_json::to_vec(&self.queue).map_err(|_| error)?;
+        // If the app exits before these finish, the user decides whether to send them again.
+        let saved: Vec<_> = self.delivering.iter()
+            .map(|delivery| Queued { error: Some(DELIVERY_LOST.into()), ..delivery.item.clone() })
+            .chain(self.queue.iter().cloned()).collect();
+        let bytes = serde_json::to_vec(&saved).map_err(|_| error)?;
         ensure_dir(&dir)
             .and_then(|()| save_atomic(&dir, &dir.join("phone-queue.json"), &bytes))
             .map_err(|reason| {
@@ -170,58 +195,82 @@ impl Phone {
             })
     }
 
-    fn begin_snapshot(
-        &self,
-        cwd: &Path,
-        location: &Location,
-        id: &SessionId,
-        index: u32,
-    ) -> Option<TurnSnapshot> {
-        let repo = snapshot_repo(cwd, location)?;
-        if self
-            .snapshots
-            .values()
-            .any(|snapshot| snapshot.repo == repo)
-        {
-            return None;
-        }
-        let started = Instant::now();
-        let baseline = checkpoint::save_safety(&repo, id);
-        log_snapshot(id, index, "start", baseline.is_ok(), started);
-        Some(TurnSnapshot {
-            repo,
-            index,
-            baseline: baseline.ok()?,
-        })
-    }
-
-    fn snapshot_for_delivery(
-        &self,
-        backend: &impl Backend,
-        session: &Session,
-        live: Option<&ThreadInfo>,
-        steer: bool,
-    ) -> Option<TurnSnapshot> {
-        if steer
-            || !(live.is_some_and(|row| !row.status.is_exited())
-                || resume_capabilities(backend, session).is_some())
-        {
-            return None;
-        }
-        self.begin_snapshot(
-            session.cwd.as_deref()?,
-            &session.location.clone().unwrap_or_default(),
-            &session.id,
-            session
-                .turns
-                .last()
-                .map_or(0, |turn| turn.index.saturating_add(1)),
-        )
+    fn snapshot_repos(&self) -> Vec<PathBuf> {
+        self.snapshots.values().map(|snapshot| snapshot.repo.clone()).collect()
     }
 
     fn record_snapshot(&mut self, id: SessionId, snapshot: Option<TurnSnapshot>, sent: bool) {
-        if let Some(snapshot) = snapshot.filter(|_| sent) {
+        let recorded = |repo: &Path| self.snapshots.values().any(|snapshot| snapshot.repo == repo);
+        if let Some(snapshot) = snapshot.filter(|snapshot| sent && !recorded(&snapshot.repo)) {
             self.snapshots.insert(id, snapshot);
+        }
+    }
+
+    fn is_delivering(&self, key: &str, thread_id: Option<&ThreadId>) -> bool {
+        self.delivering.iter().any(|delivery| matches_target(&delivery.item, key, thread_id))
+    }
+
+    /// Fast deliveries report their result here. Slow ones continue in the background, in order.
+    fn dispatch(&mut self, home: &Path, session: SessionId, item: Queued, job: Job) -> Result<(), DeliveryError> {
+        let failed = |item, message| Err(DeliveryError { item: Box::new(item), message });
+        let job = match job {
+            Job::Done(Ok(())) => return Ok(()),
+            Job::Done(Err(message)) => return failed(item, message),
+            Job::Later(job) => job,
+        };
+        let previous = self.delivering.iter_mut().rev()
+            .find(|delivery| delivery.session == session).and_then(|delivery| delivery.thread.take());
+        let (reply, result) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            if let Some(previous) = previous {
+                let _ = previous.join();
+            }
+            let _span = hisyocode_core::dlog::slow("phone.deliver");
+            let _ = reply.send(job());
+        });
+        match result.recv_timeout(DELIVERY_GRACE) {
+            Ok((snapshot, result)) => {
+                self.record_snapshot(session, snapshot, result.is_ok());
+                result.or_else(|message| failed(item, message))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => failed(item, DELIVERY_LOST.into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.delivering.push(Delivering { item, session, result, thread: Some(thread) });
+                // The prompt is already on its way, so a failed save must not report it as unsent.
+                let _ = self.save_queue(home);
+                Ok(())
+            }
+        }
+    }
+
+    fn collect_deliveries(&mut self, home: &Path) {
+        let mut failed = Vec::new();
+        let mut finished = false;
+        let mut index = 0;
+        while index < self.delivering.len() {
+            let (snapshot, result) = match self.delivering[index].result.try_recv() {
+                Ok(outcome) => outcome,
+                Err(mpsc::TryRecvError::Disconnected) => (None, Err(DELIVERY_LOST.into())),
+                Err(mpsc::TryRecvError::Empty) => {
+                    index += 1;
+                    continue;
+                }
+            };
+            finished = true;
+            let Delivering { mut item, session, .. } = self.delivering.remove(index);
+            self.record_snapshot(session, snapshot, result.is_ok());
+            if let Err(message) = result {
+                hisyocode_core::dlog::err("phone.deliver", &message);
+                item.error = Some(message);
+                failed.push(item);
+            }
+        }
+        if finished {
+            for item in failed.into_iter().rev() {
+                self.queue.push_front(item);
+            }
+            self.scanned = None;
+            let _ = self.save_queue(home);
         }
     }
 
@@ -359,6 +408,7 @@ impl Phone {
         kind: DeviceKind,
     ) -> RpcResponse {
         let RpcRequest { id, method, body } = request;
+        self.collect_deliveries(home);
         if method == "phone.archiveStatus" {
             return match self.prepare_archive(loopback, home, body, kind) {
                 Ok(inspection) => json_ok(id, inspection.inspect()),
@@ -693,7 +743,7 @@ impl Phone {
         if !parts.is_empty() {
             let id: String = decode(started["threadId"].clone())?;
             let session_id = SessionId(id.clone());
-            let snapshot = self.begin_snapshot(&incoming.cwd, &incoming.location, &session_id, 0);
+            let snapshot = begin_snapshot(&self.snapshot_repos(), &incoming.cwd, &incoming.location, &session_id, 0);
             let result = deliver_prompt(
                 supervisor,
                 AgentPromptBody {
@@ -879,11 +929,12 @@ impl Phone {
                     turns,
                     approvals: approvals(&session, backend.supervisor(), live),
                     total_turns: total_turns.unwrap_or(session.turns.len()),
-                    queue: self
-                        .queue
-                        .iter()
-                        .filter(|item| matches_target(item, &session_key.0, thread_id.as_ref()))
-                        .map(queue_row)
+                    queue: self.delivering.iter().filter(|_| web)
+                        .filter(|delivery| matches_target(&delivery.item, &session_key.0, thread_id.as_ref()))
+                        .map(|delivery| view::QueueRow { sending: true, ..queue_row(&delivery.item) })
+                        .chain(self.queue.iter()
+                            .filter(|item| matches_target(item, &session_key.0, thread_id.as_ref()))
+                            .map(queue_row))
                         .collect(),
                     supports_images: supports_images(backend, &session, live),
                     can_steer: caps.as_ref().is_some_and(|caps| caps.steer)
@@ -1086,7 +1137,7 @@ impl Phone {
         }
         let key = ThreadKey::of(session).0;
         let item = Queued {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: send_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             key,
             thread_id,
             parts,
@@ -1094,15 +1145,18 @@ impl Phone {
             error: None,
         };
         let running = current_status(session, live);
-        let steer = now_requested || (force_interrupt && matches!(running, "running" | "waitingApproval"));
-        if steer && running != "running" && !(force_interrupt && running == "waitingApproval") {
-            return Err("実行中のターンがありません".into());
-        }
+        // The turn may end while the request is on its way. Send the prompt as the next turn.
+        let steer = match running {
+            "running" => now_requested || force_interrupt,
+            "waitingApproval" => force_interrupt,
+            _ => false,
+        };
         let waiting = matches!(running, "running" | "waitingApproval");
         let earlier = self
             .queue
             .iter()
-            .any(|queued| matches_target(queued, &item.key, live.map(|row| &row.thread_id)));
+            .any(|queued| matches_target(queued, &item.key, live.map(|row| &row.thread_id)))
+            || self.is_delivering(&item.key, live.map(|row| &row.thread_id));
         let now = if steer { Some(prepare_send_now(backend, live, force_interrupt)?) } else { None };
         let reply = if matches!(now, Some(SendNow::Wait | SendNow::Interrupted)) || (!steer && (waiting || earlier)) {
             let id = item.id.clone();
@@ -1114,10 +1168,8 @@ impl Phone {
             }
             json!({ "queued": true, "id": id })
         } else {
-            let snapshot = self.snapshot_for_delivery(backend, session, live, steer);
-            let result = deliver(backend, session, live, item, now == Some(SendNow::Steer));
-            self.record_snapshot(session.id.clone(), snapshot, result.is_ok());
-            result.map_err(|error| error.message)?;
+            let job = delivery(self.snapshot_repos(), backend, session, live, &item, now == Some(SendNow::Steer), steer);
+            self.dispatch(home, session.id.clone(), item, job).map_err(|error| error.message)?;
             self.scanned = None;
             json!({ "queued": false })
         };
@@ -1187,10 +1239,9 @@ impl Phone {
             return Ok(ok());
         }
         let item = self.queue.remove(pos).expect("queue position");
-        let snapshot = self.snapshot_for_delivery(backend, session, info, status == "running");
         let id = session.id.clone();
-        let result = deliver(backend, session, info, item, now == Some(SendNow::Steer));
-        self.record_snapshot(id, snapshot, result.is_ok());
+        let job = delivery(self.snapshot_repos(), backend, session, info, &item, now == Some(SendNow::Steer), status == "running");
+        let result = self.dispatch(home, id, item, job);
         self.finish_delivery(home, pos, result)
     }
 
@@ -1241,6 +1292,7 @@ impl Phone {
         let Some(home) = backend.phone_home() else {
             return Vec::new();
         };
+        self.collect_deliveries(&home);
         self.activities.clear();
         let apns = crate::phone::phone_push::configured(&home);
         let devices = crate::phone::phone_auth::list(&home).unwrap_or_default();
@@ -1251,7 +1303,7 @@ impl Phone {
         if !push {
             self.notices = None;
         }
-        if !push && activity_keys.is_empty() && self.queue.is_empty() && self.snapshots.is_empty() {
+        if !push && activity_keys.is_empty() && self.queue.is_empty() && self.delivering.is_empty() && self.snapshots.is_empty() {
             return Vec::new();
         }
         self.refresh(backend);
@@ -1275,6 +1327,7 @@ impl Phone {
             let key = switches.resolve_anchor(&ThreadKey::of(session));
             visited.insert(key.clone())
                 && item.error.is_none()
+                && !self.is_delivering(&item.key, item.thread_id.clone().map(ThreadId).as_ref())
                 && !hidden(&meta, &key)
                 && !matches!(
                     current_status(session, owned(session, &live)),
@@ -1289,10 +1342,9 @@ impl Phone {
             };
             let session = find(&self.sessions, &target, &live).expect("queue target");
             let info = owned(session, &live);
-            let snapshot = self.snapshot_for_delivery(backend, session, info, false);
             let id = session.id.clone();
-            let result = deliver(backend, session, info, item, false);
-            self.record_snapshot(id, snapshot, result.is_ok());
+            let job = delivery(self.snapshot_repos(), backend, session, info, &item, false, false);
+            let result = self.dispatch(&home, id, item, job);
             if self.finish_delivery(&home, pos, result).is_err() {
                 hisyocode_core::dlog::err("phone.queue", "delivery failed");
             }

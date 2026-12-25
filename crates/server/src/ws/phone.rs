@@ -52,7 +52,9 @@ fn phone_reply<I, B: Backend + 'static>(
                         let now = (shared.clock)().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
                         match hisyocode_core::threads::MetaStore::load(home) {
                             Ok(meta) => {
-                                let mut body = snapshot.response(now.as_millis() as u64, &meta);
+                                let opened: Vec<String> = request.body.get("open")
+                                    .and_then(|open| serde_json::from_value(open.clone()).ok()).unwrap_or_default();
+                                let mut body = snapshot.response(now.as_millis() as u64, &meta, &opened);
                                 if let Some(project) = request.body.get("project") {
                                     match crate::phone::phone_rpc::project_board(
                                         home, &serde_json::json!({ "id": project }), Some(&snapshot), &[],

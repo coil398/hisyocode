@@ -67,95 +67,110 @@ pub(super) struct DeliveryError {
     pub(super) message: String,
 }
 
-pub(super) fn deliver(
-    backend: &mut impl Backend,
-    session: &Session,
-    live: Option<&ThreadInfo>,
-    item: Queued,
-    steer: bool,
-) -> Result<(), DeliveryError> {
-    let result = deliver_parts(backend, session, live, &item, steer);
-    result.map_err(|message| DeliveryError {
-        item: Box::new(item),
-        message,
+pub(super) fn begin_snapshot(
+    used: &[PathBuf],
+    cwd: &Path,
+    location: &Location,
+    id: &SessionId,
+    index: u32,
+) -> Option<TurnSnapshot> {
+    let repo = snapshot_repo(cwd, location)?;
+    if used.contains(&repo) {
+        return None;
+    }
+    let started = Instant::now();
+    let baseline = checkpoint::save_safety(&repo, id);
+    log_snapshot(id, index, "start", baseline.is_ok(), started);
+    Some(TurnSnapshot {
+        repo,
+        index,
+        baseline: baseline.ok()?,
     })
 }
 
-fn deliver_parts(
+/// Anything that can wait for the agent, git, or the event log runs inside `Job::Later`.
+pub(super) fn delivery(
+    used_repos: Vec<PathBuf>,
     backend: &mut impl Backend,
     session: &Session,
     live: Option<&ThreadInfo>,
     item: &Queued,
     steer: bool,
-) -> Result<(), String> {
+    during_turn: bool,
+) -> Job {
+    let prompt = |thread: String| AgentPromptBody {
+        thread_id: thread,
+        parts: item.parts.clone(),
+        options: item.options.clone(),
+    };
+    let snapshot = {
+        let (cwd, location, id) = (session.cwd.clone(), session.location.clone().unwrap_or_default(), session.id.clone());
+        let index = session.turns.last().map_or(0, |turn| turn.index.saturating_add(1));
+        move || begin_snapshot(&used_repos, cwd.as_deref()?, &location, &id, index)
+    };
     if let (Some(info), Some(supervisor)) = (
         live.filter(|info| !info.status.is_exited()),
         backend.supervisor(),
     ) {
-        return deliver_prompt(
-            supervisor,
-            AgentPromptBody {
-                thread_id: info.thread_id.0.clone(),
-                parts: item.parts.clone(),
-                options: item.options.clone(),
-            },
-            steer,
-        );
+        let (supervisor, prompt) = (supervisor.handle(), prompt(info.thread_id.0.clone()));
+        return Job::Later(Box::new(move || {
+            let snapshot = if during_turn { None } else { snapshot() };
+            (snapshot, deliver_prompt(&supervisor, prompt, steer))
+        }));
     }
     if steer {
-        return Err("今すぐ送れません".into());
+        return Job::Done(Err("今すぐ送れません".into()));
     }
-    let text = queue_row(item).text;
-    let cwd = session.cwd.as_ref().ok_or("作業フォルダが見つかりません")?;
-    let provider = provider(session);
+    let Some(cwd) = session.cwd.clone() else {
+        return Job::Done(Err("作業フォルダが見つかりません".into()));
+    };
     if let (Some(supervisor), Some(home)) = (backend.supervisor(), backend.phone_home()) {
         if let Some(meta) = hisyocode_core::event_replay::load_meta(&home, &session.id.0) {
-            let native_id = hisyocode_core::event_replay::native_session_id(&home, &session.id.0)
-                .ok_or("会話を再開できません")?;
-            let provider = hisyocode_core::agent::ProviderId(meta.agent);
-            let thread = ThreadId(session.id.0.clone());
-            let seq = hisyocode_core::events::load(&home, &thread.0)
-                .map_err(|_| "会話を読めません")?
-                .last()
-                .map_or(0, |event| event.seq);
-            let mode = backend
-                .load_threads()
-                .map_err(str::to_owned)?
+            let store = match backend.load_threads() {
+                Ok(store) => store,
+                Err(error) => return Job::Done(Err(error.into())),
+            };
+            let mode = store
                 .threads
                 .get(&ThreadKey::of(session))
                 .and_then(|meta| meta.permission_mode.clone())
                 .unwrap_or(hisyocode_core::session::PermissionMode::Supervised);
-            let params = hisyocode_core::agent::StartParams {
-                project: None,
-                side_session: meta.side_session,
-                account_profile: meta.account_profile,
-                cwd: cwd.clone(),
-                additional_folders: Vec::new(),
-                model: item
-                    .options
-                    .model
-                    .clone()
-                    .or_else(|| session.model.model.clone()),
-                permission_mode: mode,
-                initial_prompt: None,
-                resume_native_id: Some(native_id),
-                service_tier: item.options.service_tier,
-                fork_from_native_id: None,
-                effort: item.options.effort.clone(),
-                location: session.location.clone().unwrap_or_default(),
-            };
-            supervisor
-                .resume_owned(&provider, params, thread.clone(), seq)
-                .map_err(|error| error.to_string())?;
-            return deliver_prompt(
-                supervisor,
-                AgentPromptBody {
-                    thread_id: thread.0,
-                    parts: item.parts.clone(),
-                    options: item.options.clone(),
-                },
-                false,
-            );
+            let can_resume = resume_capabilities(backend, session).is_some();
+            let (supervisor, thread) = (supervisor.handle(), ThreadId(session.id.0.clone()));
+            let prompt = prompt(thread.0.clone());
+            let model = item.options.model.clone().or_else(|| session.model.model.clone());
+            let location = session.location.clone().unwrap_or_default();
+            return Job::Later(Box::new(move || {
+                let resume = || {
+                    let native_id = hisyocode_core::event_replay::native_session_id(&home, &thread.0)
+                        .ok_or("会話を再開できません")?;
+                    let seq = hisyocode_core::events::load(&home, &thread.0)
+                        .map_err(|_| "会話を読めません")?
+                        .last()
+                        .map_or(0, |event| event.seq);
+                    let params = hisyocode_core::agent::StartParams {
+                        project: None,
+                        side_session: meta.side_session,
+                        account_profile: meta.account_profile,
+                        cwd,
+                        additional_folders: Vec::new(),
+                        model,
+                        permission_mode: mode,
+                        initial_prompt: None,
+                        resume_native_id: Some(native_id),
+                        service_tier: prompt.options.service_tier,
+                        fork_from_native_id: None,
+                        effort: prompt.options.effort.clone(),
+                        location,
+                    };
+                    supervisor
+                        .resume_owned(&hisyocode_core::agent::ProviderId(meta.agent), params, thread, seq)
+                        .map_err(|error| error.to_string())?;
+                    deliver_prompt(&supervisor, prompt, false)
+                };
+                let snapshot = if can_resume { snapshot() } else { None };
+                (snapshot, resume())
+            }));
         }
     }
     if item
@@ -163,18 +178,18 @@ fn deliver_parts(
         .iter()
         .any(|part| matches!(part, AgentPromptPart::Image { .. }))
     {
-        return Err("このスレッドに写真を送れません".into());
+        return Job::Done(Err("このスレッドに写真を送れません".into()));
     }
-    backend
+    Job::Done(backend
         .send(hisyocode_core::send::SendReq {
-            runtime: provider,
+            runtime: provider(session),
             session_id: session.id.0.clone(),
             cwd: cwd.display().to_string(),
-            text,
+            text: queue_row(item).text,
             client_id: item.id.clone(),
             ..Default::default()
         })
-        .map(drop)
+        .map(drop))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

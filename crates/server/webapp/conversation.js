@@ -5,6 +5,7 @@ import { handleError, rpc } from "./connection.js";
 import { sidebarThreads } from "./list.js";
 import { drawApprovals, drawQueue } from "./approvals.js";
 import { drawTurns } from "./turns.js";
+import { settleOutbox } from "./outbox.js";
 import { updateComposer } from "./composer.js";
 import { heading, restartRefresh } from "./route.js";
 
@@ -52,7 +53,10 @@ export function applyDetail(detail, fresh = true) {
   drawProgress(detail);
   renderValue("approvals", detail.approvals, drawApprovals);
   renderValue("pending", detail.approvals, container => drawApprovals(container, true));
-  renderValue("queue", [detail.queue, detail.canSendNow, detail.canSendDuringTurn, detail.canInterrupt, detail.thread.status], drawQueue);
+  settleOutbox();
+  const queue = detail.queue.filter(row => !state.outbox.some(item => item.id === row.id));
+  renderValue("queue", [queue, detail.canSendNow, detail.canSendDuringTurn, detail.canInterrupt, detail.thread.status],
+    container => drawQueue(container, queue));
   followTranscript();
   if (!fresh) return;
   if (changed) cacheDetail(detail);
@@ -72,14 +76,14 @@ function markRead(detail) {
   });
 }
 
-export function drawActivity(detail) {
+function drawActivity(detail) {
   const active = ["starting", "running"].includes(detail.thread.status) && !$("turns").querySelector(".work.is-running");
   const activity = detail.thread.status === "running" ? detail.turns.at(-1)?.activity : null;
   const text = activity?.text || (detail.thread.status === "starting" ? threadStatusName(detail.thread) : "考え中");
   showActivity(active ? text : null);
 }
 
-export function showActivity(text) {
+function showActivity(text) {
   statusLabel($("activity-label"), text || "", Boolean(text));
   show("activity", Boolean(text));
 }

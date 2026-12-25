@@ -2,7 +2,7 @@ import { $, arrange, button, chevron, element, icon, iconButton, setText, setThr
 import { cache, providerName, providers, saveCache, state, threadStatusName, wide } from "./session.js";
 import { RpcRejection, handleError, liveRead, listLoading, readChanges, rpc, setOnline, unreachable } from "./connection.js";
 import { agentProjectId, openProjectLaunch, renderProjectBoard, showProjectError } from "./project.js";
-import { openThread, routeToLocation } from "./route.js";
+import { openThread, restartRefresh, routeToLocation } from "./route.js";
 
 export function threadHash(thread) {
   const route = new URLSearchParams({ thread: thread.key });
@@ -18,7 +18,7 @@ let appliedSidebarRequest = 0;
 export async function fetchSidebar(read, isCurrent = () => true, project = null) {
   const request = ++sidebarRequest;
   const lastSavedPin = savedPinChanges.at(-1);
-  const reply = await readChanges(read, "phone.list", project ? { project } : {});
+  const reply = await readChanges(read, "phone.list", { ...(project && { project }), open: [...state.opened] });
   if (request <= appliedSidebarRequest || !isCurrent()) return false;
   appliedSidebarRequest = request;
   const coveredPins = savedPinChanges.indexOf(lastSavedPin) + 1;
@@ -40,6 +40,7 @@ export function forgetSidebar() {
   savedPinChanges.length = 0;
   appliedSidebarRequest = sidebarRequest;
   state.collapsed.clear();
+  state.opened.clear();
   state.openThreads.clear();
   $("list").replaceChildren();
   badge(0);
@@ -183,7 +184,7 @@ export function markCurrent() {
 }
 
 export function updateListActions() {
-  const hasThreads = state.sidebar.sections.some(section => section.threads.length || agentProjectId(section));
+  const hasThreads = state.sidebar.sections.some(section => section.threads.length || section.collapsed || agentProjectId(section));
   const canLaunch = state.sidebar.projects.length > 0;
   const listVisible = !state.project && !state.target || wide.matches;
   show("empty-list", !hasThreads);
@@ -219,6 +220,25 @@ function visibleSections(sections, query) {
     groupMatches.has(section.group) || groupsWithMatches.has(section.id));
 }
 
+// Sections closed on the desktop arrive without rows until this device asks for them.
+const sectionOpen = section => section.collapsed ? state.opened.has(section.id) : !state.collapsed.has(section.id);
+
+function toggleSection(id) {
+  const section = state.sidebar.sections.find(section => section.id === id);
+  if (!section) return;
+  if (sectionOpen(section)) {
+    state.opened.delete(id);
+    state.collapsed.add(id);
+  } else {
+    state.collapsed.delete(id);
+    if (section.collapsed) {
+      state.opened.add(id);
+      restartRefresh();
+    }
+  }
+  drawSidebar(state.sidebar.sections, state.renderedQuery);
+}
+
 const childrenOpen = thread => state.openThreads.get(thread.key) ?? thread.childrenOpen;
 
 // The sidebar always carries every child, so a phone can open what the desktop keeps closed.
@@ -251,7 +271,7 @@ function drawSidebar(sections, query) {
   const old = new Map(Array.from(list.children, node => [node.dataset.section, node]));
   arrange(list, visible.map(section => {
     const hasChildren = groupIds.has(section.id);
-    const expanded = Boolean(query) || !state.collapsed.has(section.id);
+    const expanded = Boolean(query) || sectionOpen(section);
     const node = sidebarSection(old.get(section.id), section, hasChildren);
     node.hidden = Boolean(section.group && !query && state.collapsed.has(section.group));
     node.querySelector(".project-toggle")?.setAttribute("aria-expanded", String(expanded));
@@ -279,14 +299,14 @@ function sidebarSection(existing, section, hasChildren) {
   if (section.group) node.dataset.group = section.group;
   else delete node.dataset.group;
   const total = hasChildren ? 0 : section.threads.filter(thread => !thread.depth).length;
-  const heading = JSON.stringify([section.name, section.unreadCount, total, hasChildren, section.threads.length > 0, section.group]);
+  const heading = JSON.stringify([section.name, section.unreadCount, total, hasChildren, section.threads.length > 0 || section.collapsed, section.group]);
   if (node.dataset.heading !== heading) {
     node.dataset.heading = heading;
     node.querySelector(":scope > .project-heading")?.remove();
     if (section.name) node.prepend(sectionHeading(section, hasChildren, total));
   }
   let shell = node.querySelector(":scope > .thread-group-shell");
-  if (!section.threads.length) {
+  if (!section.threads.length && !section.collapsed) {
     shell?.remove();
     return node;
   }
@@ -301,7 +321,9 @@ function sidebarSection(existing, section, hasChildren) {
   }
   const group = shell.querySelector(".thread-group");
   const rows = new Map(Array.from(group.children, item => [item.dataset.key, item]));
-  arrange(group, section.threads.map(thread => threadRow(rows.get(thread.key), thread, rows.size > 0)));
+  const threads = section.threads.map(thread => threadRow(rows.get(thread.key), thread, rows.size > 0));
+  if (section.collapsed) threads.push(element("li", state.online ? "読み込み中" : "PC と切断中", "section-loading muted"));
+  arrange(group, threads);
   return node;
 }
 
@@ -309,12 +331,8 @@ function sectionHeading(section, hasChildren, total) {
   const header = element("div", null, "project-heading");
   const heading = element(section.group ? "h3" : "h2");
   const unread = section.unreadCount > 0 && element("span", section.unreadCount, "unread-count");
-  if (hasChildren || section.threads.length) {
-    const toggle = button(null, () => {
-      if (state.collapsed.has(section.id)) state.collapsed.delete(section.id);
-      else state.collapsed.add(section.id);
-      drawSidebar(state.sidebar.sections, state.renderedQuery);
-    }, "project-toggle quiet");
+  if (hasChildren || section.threads.length || section.collapsed) {
+    const toggle = button(null, () => toggleSection(section.id), "project-toggle quiet");
     toggle.append(chevron(), element("span", section.name, "section-name"));
     if (unread) toggle.append(unread);
     if (total) {

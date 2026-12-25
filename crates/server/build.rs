@@ -23,6 +23,7 @@ const SCRIPTS: &[(&str, &[&str])] = &[
             "project",
             "turns",
             "approvals",
+            "outbox",
             "conversation",
             "composer",
             "launch",

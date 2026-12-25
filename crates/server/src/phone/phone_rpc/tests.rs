@@ -443,8 +443,7 @@ fn web_turn_diff_uses_the_saved_turn_instead_of_the_current_worktree() {
     row.cwd = Some(repo.path().to_owned());
     row.turns[0].status = TurnStatus::Completed;
     let mut phone = Phone::default();
-    let snapshot = phone
-        .begin_snapshot(repo.path(), &Location::Native, &row.id, 1)
+    let snapshot = begin_snapshot(&[], repo.path(), &Location::Native, &row.id, 1)
         .unwrap();
     let temporary_ref = snapshot.baseline.git_ref.clone();
     phone.record_snapshot(row.id.clone(), Some(snapshot), true);
@@ -1307,6 +1306,86 @@ fn phone_mark_read_preserves_new_activity_and_desktop_updates() {
     assert!(saved.0[&second].unread());
     ThreadReads::mark_from_remote(home.path(), second.clone(), Some((704, 9)), false).unwrap();
     assert!(ThreadReads::load(home.path()).0[&second].unread());
+}
+
+#[test]
+fn slow_delivery_is_accepted_shown_and_kept_when_it_fails() {
+    let home = tempfile::tempdir().unwrap();
+    let mut row = session();
+    row.pending_approvals.clear();
+    row.turns[0].status = TurnStatus::Completed;
+    let key = ThreadKey::of(&row).0;
+    let id = row.id.clone();
+    let mut backend = MemoryBackend::new();
+    backend.phone_home = Some(home.path().to_path_buf());
+    backend.insert_session(row);
+    let mut backend = Loopback::new(backend);
+    let mut phone = Phone::default();
+    let item = |name: &str| Queued {
+        id: name.into(), key: key.clone(), thread_id: None, options: Default::default(), error: None,
+        parts: vec![AgentPromptPart::Text { text: name.into() }],
+    };
+    let (tx, order) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let first = tx.clone();
+    let started = Instant::now();
+    phone.dispatch(home.path(), id.clone(), item("first"), Job::Later(Box::new(move || {
+        gate.recv().unwrap();
+        first.send("first").unwrap();
+        (None, Err("届きませんでした".into()))
+    }))).map_err(|error| error.message).unwrap();
+    phone.dispatch(home.path(), id, item("second"), Job::Later(Box::new(move || {
+        tx.send("second").unwrap();
+        (None, Ok(()))
+    }))).map_err(|error| error.message).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let detail = |phone: &mut Phone, backend: &mut Loopback<MemoryBackend>| call(phone, backend, home.path(),
+        "phone.detail", json!({ "key": key, "web": true })).body.unwrap()["queue"].clone();
+    let rows = detail(&mut phone, &mut backend);
+    assert_eq!(rows[0]["id"], "first");
+    assert_eq!(rows[0]["sending"], true);
+    assert_eq!(rows[1]["id"], "second");
+    let later = call(&mut phone, &mut backend, home.path(), "phone.send", json!({
+        "key": key, "sendId": "third", "parts": [{ "type": "text", "text": "third" }]
+    })).body.unwrap();
+    assert_eq!(later, json!({ "queued": true, "id": "third" }));
+    phone.tick(&mut backend.backend);
+    assert_eq!(phone.queue.len(), 1, "a later prompt must wait for the ones on their way");
+    let saved = Phone::load(Some(home.path()));
+    assert_eq!(saved.queue.iter().map(|item| (item.id.as_str(), item.error.as_deref())).collect::<Vec<_>>(),
+        [("first", Some(DELIVERY_LOST)), ("second", Some(DELIVERY_LOST)), ("third", None)]);
+
+    release.send(()).unwrap();
+    assert_eq!(order.recv_timeout(Duration::from_secs(3)), Ok("first"));
+    assert_eq!(order.recv_timeout(Duration::from_secs(3)), Ok("second"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !phone.delivering.is_empty() {
+        assert!(Instant::now() < deadline, "deliveries did not finish");
+        phone.collect_deliveries(home.path());
+    }
+    let rows = detail(&mut phone, &mut backend);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["id"], "first");
+    assert_eq!(rows[0]["error"], "届きませんでした");
+    assert_eq!(rows[1]["id"], "third");
+}
+
+#[test]
+fn send_during_a_turn_that_just_ended_starts_the_next_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let mut row = session();
+    row.pending_approvals.clear();
+    row.turns[0].status = TurnStatus::Completed;
+    let key = ThreadKey::of(&row).0;
+    let mut backend = MemoryBackend::new();
+    backend.insert_session(row);
+    let mut backend = Loopback::new(backend);
+    let reply = call(&mut Phone::default(), &mut backend, home.path(), "phone.send", json!({
+        "key": key, "now": true, "parts": [{ "type": "text", "text": "続けて" }]
+    }));
+    assert_eq!(reply.body, Some(json!({ "queued": false })), "{:?}", reply.error);
+    assert_eq!(backend.backend.recorded_sends().len(), 1);
 }
 
 #[test]

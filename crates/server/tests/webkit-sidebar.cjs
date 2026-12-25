@@ -305,6 +305,26 @@ async function main() {
       await page.locator("#back").click();
       if (theme === "light") await page.locator("#back").click();
       await page.locator(chat).waitFor();
+      if (theme === "dark") {
+        const archive = page.locator('[data-section="archive"]');
+        const toggle = archive.locator(".project-toggle");
+        const archived = archive.locator('[data-thread="codex/h-archive"]');
+        assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+        await toggle.click();
+        await archived.waitFor();
+        assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+        await screenshot(page, "archive-open");
+        await archived.click();
+        await page.locator("#conversation").waitFor();
+        await page.waitForFunction(() => document.querySelector("#turns .message"));
+        assert.equal(await page.locator("#compose").isVisible(), false);
+        await page.locator("#back").click();
+        await archived.waitFor();
+        await toggle.click();
+        await archived.waitFor({ state: "hidden" });
+        await page.waitForTimeout(1500);
+        assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      }
       if (theme === "dark") assert.ok(navigationWithinBudget, "QR to list exceeds 0.5 seconds");
     }
 

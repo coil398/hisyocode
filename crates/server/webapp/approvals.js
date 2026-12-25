@@ -1,6 +1,7 @@
 import { $, button, element, errorMessage, icon } from "./dom.js";
 import { isActive, state } from "./session.js";
 import { handleError, rpc } from "./connection.js";
+import { sentMessage } from "./outbox.js";
 import { act, restartRefresh } from "./route.js";
 
 export function drawApprovals(container, docked = false) {
@@ -102,8 +103,9 @@ async function answerApproval(fields) {
   }
 }
 
-export function drawQueue(container) {
-  container.replaceChildren(...state.detail.queue.map(item => {
+export function drawQueue(container, queue) {
+  container.replaceChildren(...queue.map(item => {
+    if (item.sending) return sentMessage(item.text || `写真 ${item.images} 枚`);
     const card = element("div", null, "queued");
     card.append(element("strong", "キュー"), element("p", item.text || ("写真 " + item.images + " 枚")));
     if (item.error) card.append(element("p", item.error, "status-error"));

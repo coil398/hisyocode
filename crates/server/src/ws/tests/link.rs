@@ -516,7 +516,7 @@ fn desktop_phone_list_reflects_saved_pin_edits_before_sidebar_republishes() {
         collapsed_sections: Default::default(),
         groups: vec![SidebarGroup { id: "folder:example".into(), name: "example".into(), open: true }],
         sections: vec![SidebarSection {
-            id: "host/pinned".into(), name: "ピン留め".into(), group: None, unread_count: 0,
+            id: "host/pinned".into(), name: "ピン留め".into(), group: None, unread_count: 0, collapsed: false,
             threads: sessions.iter().zip(&keys).map(|(session, key)| SidebarThread {
                 key: key.clone(), thread_id: session.id.0.clone(), title: session.id.0.clone(),
                 provider: "codex".into(), agent: "Codex".into(), subtitle: String::new(),

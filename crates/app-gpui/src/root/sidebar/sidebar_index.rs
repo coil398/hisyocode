@@ -804,7 +804,7 @@ impl RootView {
             .collect();
         let mut mirror = Vec::new();
         for (name, label, keys) in sections {
-            if name.starts_with('@') || !self.sidebar_section_visible(name) {
+            if name.starts_with('@') {
                 continue;
             }
             let group = workspaces::sidebar_group(name);
@@ -816,7 +816,7 @@ impl RootView {
                 }
                 mirror.push(SidebarSection {
                     id: name.clone(), name: label.clone(), group: None,
-                    unread_count: unread.groups.get(name).copied().unwrap_or(0), threads: Vec::new(),
+                    unread_count: unread.groups.get(name).copied().unwrap_or(0), collapsed: false, threads: Vec::new(),
                 });
                 continue;
             }
@@ -825,10 +825,8 @@ impl RootView {
                 continue;
             }
             let mut rows = Vec::new();
-            if self.section_open(name) {
-                for key in keys.iter().filter(|key| !parents.contains_key(*key)) {
-                    self.phone_thread_rows(key, 0, index, &mut rows);
-                }
+            for key in keys.iter().filter(|key| !parents.contains_key(*key)) {
+                self.phone_thread_rows(key, 0, index, &mut rows);
             }
             let threads = rows.into_iter().filter(|(key, _, _)| local(key)).filter_map(|(key, depth, children_open)| {
                     let session = self.sidebar_session(&key)?;
@@ -873,6 +871,7 @@ impl RootView {
                 name: if self.sidebar_section_heading(name, self.section_open(name)) { label.clone() } else { String::new() },
                 group: group.map(str::to_owned),
                 unread_count: unread.sections.get(name).copied().unwrap_or(0),
+                collapsed: false,
                 threads,
             });
         }

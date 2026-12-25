@@ -36,7 +36,8 @@ export function drawTurns() {
     const block = prior || element("div", null, "turn");
     block.dataset.index = index;
     block.dataset.content = content;
-    block.toggleAttribute("data-enter", !prior && last && old.size > 0);
+    // A prompt sent from here is already on screen, so its turn takes over in place.
+    block.toggleAttribute("data-enter", !prior && last && old.size > 0 && !state.outbox.length);
     drawTurn(block, turn, view);
     return block;
   }));

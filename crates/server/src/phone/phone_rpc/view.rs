@@ -254,6 +254,8 @@ pub(super) struct QueueRow {
     pub(super) text: String,
     pub(super) images: usize,
     pub(super) error: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) sending: bool,
 }
 
 #[derive(Serialize)]
@@ -678,5 +680,6 @@ pub(super) fn queue_row(item: &Queued) -> QueueRow {
             .filter(|part| matches!(part, AgentPromptPart::Image { .. }))
             .count(),
         error: item.error.clone(),
+        sending: false,
     }
 }

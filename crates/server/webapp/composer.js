@@ -1,9 +1,8 @@
 import { $, element, errorMessage, icon, show } from "./dom.js";
 import { providerName, providers, state } from "./session.js";
-import { handleError, rpc } from "./connection.js";
-import { drawActivity, followTranscript, showActivity } from "./conversation.js";
+import { queueSend } from "./outbox.js";
 import { turnOptions, updateLaunchDraft } from "./launch.js";
-import { act, restartRefresh } from "./route.js";
+import { act } from "./route.js";
 
 const touchPrimary = matchMedia("(hover: none) and (pointer: coarse)").matches;
 
@@ -104,52 +103,19 @@ export async function promptParts(text, files) {
   return text.trim() ? [{ type: "text", text }, ...images] : images;
 }
 
-async function send() {
-  if (!state.online || !state.detail?.canSend || $("send").disabled) return;
+function send() {
+  if (!state.online || !state.detail?.canSend) return;
   const text = promptText($("prompt"));
   const files = Array.from($("photos").files);
   if (!text.trim() && files.length === 0) return;
-  const now = state.detail.preferSteer && state.detail.canInterrupt && state.detail.canSendNow;
-  const fields = state.target;
-  const route = state.route;
-  const { model, effort } = turnOptions.get(route) || {};
-  const options = { model, effort };
-  $("send").disabled = true;
-  showActivity("送信中");
-  try {
-    const parts = await promptParts(text, files);
-    let attempt = state.pendingSends.get(route);
-    if (!attempt || attempt.text !== text || attempt.files.length !== files.length ||
-        !files.every((file, index) => file === attempt.files[index])) {
-      // getRandomValues also works on the LAN HTTP origin used for phone pairing.
-      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
-      attempt = { id, text, files };
-      state.pendingSends.set(route, attempt);
-    }
-    await rpc("phone.send", { ...fields, parts, options, now, sendId: attempt.id });
-    state.pendingSends.delete(route);
-    if (state.route === route) {
-      if (promptText($("prompt")) === text) setPromptText($("prompt"), "");
-      if (files.every((file, index) => $("photos").files[index] === file) &&
-          $("photos").files.length === files.length) {
-        $("photos").value = "";
-        photosChanged();
-      }
-      updateComposer();
-      state.following = true;
-      followTranscript();
-    } else if (state.drafts.get(route) === text) {
-      state.drafts.delete(route);
-    }
-    errorMessage(null);
-    restartRefresh();
-  } catch (error) {
-    handleError(error);
-  } finally {
-    $("send").disabled = false;
-    if (state.detail) drawActivity(state.detail);
-    else showActivity(null);
-  }
+  if (files.length > 4) return errorMessage(new Error("写真は 4 枚まで"));
+  const { model, effort } = turnOptions.get(state.route) || {};
+  setPromptText($("prompt"), "");
+  $("photos").value = "";
+  photosChanged();
+  errorMessage(null);
+  state.following = true;
+  queueSend(text, files, { model, effort });
 }
 
 for (const [input, submit, photos, photoButton, errorId, changed] of [

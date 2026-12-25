@@ -6,6 +6,7 @@ import { observeGalleries } from "./images.js";
 import { fetchSidebar, forgetSidebar, updateSidebar } from "./list.js";
 import { setPromptText } from "./composer.js";
 import { followTranscript } from "./conversation.js";
+import { clearOutbox } from "./outbox.js";
 import { turnOptions } from "./launch.js";
 import { heading, restartRefresh, routeToLocation } from "./route.js";
 import { moveToHttps } from "./secure.js";
@@ -18,7 +19,7 @@ export function showPair() {
   state.revision += 1;
   clearTimeout(state.timer);
   state.drafts.clear();
-  state.pendingSends.clear();
+  clearOutbox();
   turnOptions.clear();
   forgetSidebar();
   clearCache();

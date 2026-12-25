@@ -7,7 +7,7 @@ export const pairingFailed = "PC につながりません。共有 URL と PC �
 export const revoked = new Error("接続が解除されました");
 export const unreachable = new Error(pairingFailed);
 export const listLoading = new Error("スレッド一覧を読み込み中");
-const invalidReply = new Error("PC の応答を読めません");
+export const invalidReply = new Error("PC の応答を読めません");
 export class RpcRejection extends Error {}
 
 const waitingDelay = 300;

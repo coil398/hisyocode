@@ -45,7 +45,7 @@ async function main() {
     await page.getByRole("button", { name: "設定", exact: true }).click();
     await showWorking.waitFor();
     assert.equal(await showWorking.isChecked(), true);
-    assert.equal(await settings.evaluate(node => node.getBoundingClientRect().width), 390);
+    assert.equal(Math.round(await settings.evaluate(node => node.getBoundingClientRect().width)), 390);
     assert.equal(await tab("一般").evaluate(node => node.getBoundingClientRect().height >= 44), true);
     assert.deepEqual(await settings.getByRole("navigation").getByRole("button").allTextContents(),
       ["一般", "フォルダ", "プロバイダー", "プラグイン", "この端末", "接続"]);

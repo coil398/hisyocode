@@ -193,6 +193,7 @@ pub struct ProjectBoardThreads {
 }
 
 pub struct SidebarSnapshot {
+    /// Includes the rows of closed sections. `response` leaves those out until the client opens them.
     pub sections: Vec<SidebarSection>,
     pub host_pins: bool,
     pub collapsed_sections: BTreeSet<String>,
@@ -234,7 +235,9 @@ impl SidebarSnapshot {
         })
     }
 
-    pub(crate) fn response(&self, now: u64, meta: &MetaStore) -> serde_json::Value {
+    pub(crate) fn response(&self, now: u64, meta: &MetaStore, opened: &[String]) -> serde_json::Value {
+        let closed = |id: &str| !opened.iter().any(|open| open == id)
+            && (self.collapsed_sections.contains(id) || self.groups.iter().any(|group| group.id == id && !group.open));
         let mut sections = self.sections.clone();
         let sessions: HashMap<_, _> = self.sessions.iter().map(|session| (ThreadKey::of(session), session)).collect();
         let mut moved = Vec::new();
@@ -317,15 +320,12 @@ impl SidebarSnapshot {
                         }).unwrap_or(sections.len());
                         sections.insert(index, SidebarSection {
                             id: group.clone(), name: heading.name.clone(),
-                            group: None, unread_count: 0, threads: Vec::new(),
+                            group: None, unread_count: 0, collapsed: false, threads: Vec::new(),
                         });
                         index
                     });
                     if changed_group {
                         sections[index].unread_count += unread;
-                    }
-                    if !heading.open {
-                        continue;
                     }
                 }
             }
@@ -360,17 +360,20 @@ impl SidebarSnapshot {
                         _ => "要対応",
                     };
                     sections.insert(index, SidebarSection {
-                        id, name: name.into(), group, unread_count: 0, threads: Vec::new(),
+                        id, name: name.into(), group, unread_count: 0, collapsed: false, threads: Vec::new(),
                     });
                     index
                 }
             };
             sections[index].unread_count += unread;
-            if !self.collapsed_sections.contains(&sections[index].id) {
-                sections[index].threads.extend(block);
-            }
+            sections[index].threads.extend(block);
         }
+        let folded: BTreeSet<_> = sections.iter().filter_map(|section| section.group.clone())
+            .filter(|group| closed(group)).collect();
         sections.retain_mut(|section| {
+            if section.group.as_ref().is_some_and(|group| folded.contains(group)) {
+                return false;
+            }
             if section_kind(&section.id) == "pinned" {
                 if section.threads.is_empty() {
                     return self.collapsed_sections.contains(&section.id)
@@ -385,6 +388,10 @@ impl SidebarSnapshot {
                 }
                 blocks.sort_by(|a, b| (a[0].pin, &a[0].key).cmp(&(b[0].pin, &b[0].key)));
                 section.threads = blocks.into_iter().flatten().collect();
+            }
+            section.collapsed = folded.contains(&section.id) || (closed(&section.id) && !section.threads.is_empty());
+            if section.collapsed {
+                section.threads.clear();
             }
             for row in &mut section.threads {
                 row.sleeping = row.sleeping_since.map(|since| hisyocode_core::session::tool_view::sleeping_text(since, now));
@@ -419,6 +426,9 @@ pub struct SidebarSection {
     pub name: String,
     pub group: Option<String>,
     pub unread_count: u64,
+    /// Closed on the desktop. The client can open it by naming the section in its next request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
     pub threads: Vec<SidebarThread>,
 }
 
@@ -488,7 +498,7 @@ mod tests {
     }
 
     fn section(id: &str, group: Option<&str>, threads: Vec<SidebarThread>) -> SidebarSection {
-        SidebarSection { id: id.into(), name: id.into(), group: group.map(str::to_owned), unread_count: 99, threads }
+        SidebarSection { id: id.into(), name: id.into(), group: group.map(str::to_owned), unread_count: 99, collapsed: false, threads }
     }
 
     #[test]
@@ -502,7 +512,7 @@ mod tests {
             host_pins: true, collapsed_sections: BTreeSet::new(), groups: Vec::new(),
             projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), project_boards: Default::default(), history: None,
         };
-        let response = sidebar.response(now, &MetaStore::default());
+        let response = sidebar.response(now, &MetaStore::default(), &[]);
         let threads = &response["sections"][0]["threads"];
         assert_eq!(threads[0]["sleeping"], "スリープ 47 分");
         assert_eq!(threads[0]["elapsed"], Value::Null);
@@ -528,7 +538,7 @@ mod tests {
         };
         let mut meta = MetaStore::default();
         meta.threads.insert(ThreadKey("project-thread".into()), ThreadMeta { pin: Some(1), ..Default::default() });
-        let response = sidebar.response(5, &meta);
+        let response = sidebar.response(5, &meta, &[]);
         assert_eq!(response["sections"][0]["name"], "Release");
         assert_eq!(response["sections"][1]["group"], group);
         assert_eq!(response["sections"][1]["threads"][0]["key"], "project-thread");
@@ -551,7 +561,7 @@ mod tests {
         };
         let mut meta = MetaStore::default();
         meta.pin(ThreadKey("new-pin".into()), 5);
-        let response = sidebar.response(5, &meta);
+        let response = sidebar.response(5, &meta, &[]);
         let sections = response["sections"].as_array().unwrap();
         assert_eq!(sections[0]["id"], "host/pinned");
         assert_eq!(sections[0]["threads"][0]["key"], "new-pin");
@@ -562,7 +572,7 @@ mod tests {
 
         sidebar.sections.pop();
         sidebar.groups[0].open = false;
-        let response = sidebar.response(5, &MetaStore::default());
+        let response = sidebar.response(5, &MetaStore::default(), &[]);
         assert_eq!(response["sections"].as_array().unwrap().len(), 1);
         assert_eq!(response["sections"][0]["id"], group);
         assert_eq!(response["sections"][0]["unreadCount"], 100);
@@ -570,7 +580,7 @@ mod tests {
         sidebar.sections.remove(0);
         sidebar.sections.push(section("folder:example/working", Some(group), vec![row("new-pin", "running", 0, true)]));
         sidebar.groups[0].open = true;
-        let response = sidebar.response(5, &meta);
+        let response = sidebar.response(5, &meta, &[]);
         assert_eq!(response["sections"][0]["id"], "host/pinned");
         assert_eq!(response["sections"][0]["threads"][0]["key"], "new-pin");
         assert_eq!(response["sections"][1]["unreadCount"], 98);
@@ -595,7 +605,7 @@ mod tests {
                 groups: vec![SidebarGroup { id: group.into(), name: "example".into(), open: true }],
                 projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), project_boards: Default::default(), history: None,
             };
-            let response = sidebar.response(5, &MetaStore::default());
+            let response = sidebar.response(5, &MetaStore::default(), &[]);
             let sections = response["sections"].as_array().unwrap();
             assert_eq!(sections.len(), 2);
             assert_eq!(sections[0]["id"], group);
@@ -604,6 +614,32 @@ mod tests {
             assert_eq!(sections[1]["unreadCount"], if has_working_section { 102 } else { 3 });
             assert_eq!(sections[1]["threads"], json!([]));
         }
+    }
+
+    #[test]
+    fn closed_sections_and_folders_send_rows_only_when_opened() {
+        let group = "folder:example";
+        let active = "folder:example/active";
+        let sidebar = SidebarSnapshot {
+            sections: vec![
+                section(group, None, vec![]),
+                section(active, Some(group), vec![row("inside", "attention", 0, false)]),
+                section("archive", None, vec![row("old", "completed", 0, false)]),
+            ],
+            host_pins: true, collapsed_sections: BTreeSet::from([active.into(), "archive".into()]),
+            groups: vec![SidebarGroup { id: group.into(), name: "example".into(), open: false }],
+            projects: Vec::new(), sessions: Arc::new(Vec::new()), thread_keys: BTreeSet::new(), project_boards: Default::default(), history: None,
+        };
+        let view = |opened: &[&str]| {
+            let opened = opened.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+            json!(sidebar.response(5, &MetaStore::default(), &opened)["sections"].as_array().unwrap().iter()
+                .map(|section| json!([section["id"], section["collapsed"] == true, section["threads"].as_array().unwrap().len()]))
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(view(&[]), json!([[group, true, 0], ["archive", true, 0]]));
+        assert_eq!(view(&["archive"]), json!([[group, true, 0], ["archive", false, 1]]));
+        assert_eq!(view(&[group]), json!([[group, false, 0], [active, true, 0], ["archive", true, 0]]));
+        assert_eq!(view(&[group, active]), json!([[group, false, 0], [active, false, 1], ["archive", true, 0]]));
     }
 
     #[test]
@@ -641,7 +677,7 @@ mod tests {
         ] {
             meta.threads.insert(ThreadKey(key.into()), ThreadMeta { pin: Some(0), placement, ..Default::default() });
         }
-        let response = sidebar.response(5, &meta);
+        let response = sidebar.response(5, &meta, &[]);
         let rows = |section: &Value| -> Value {
             json!(section["threads"].as_array().unwrap().iter().map(|row| {
                 json!([row["key"], row["depth"], row["pin"]])
@@ -668,7 +704,7 @@ mod tests {
         meta.unpin(ThreadKey("a".into()), 6);
         meta.unpin(ThreadKey("b".into()), 6);
         meta.unpin(ThreadKey("still-pinned".into()), 6);
-        assert!(sidebar.response(6, &meta)["sections"].as_array().unwrap().iter()
+        assert!(sidebar.response(6, &meta, &[])["sections"].as_array().unwrap().iter()
             .all(|section| section["id"] != "folder:example/pinned"));
     }
 }
