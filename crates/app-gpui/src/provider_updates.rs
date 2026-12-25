@@ -503,7 +503,8 @@ esac
                     concat!(
                         module_path!(),
                         "::fake_batch_runs_independent_clis_together_and_reprobes_each_result",
-                    ),
+                    )
+                    .trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::")),
                 ])
                 .env(FIXTURE, &dir)
                 .env("PATH", &dir)
@@ -511,10 +512,10 @@ esac
                 .env_remove("HISYOCODE_GROK")
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
             assert!(
-                result.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&result.stdout),
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
                 String::from_utf8_lossy(&result.stderr)
             );
             return;
