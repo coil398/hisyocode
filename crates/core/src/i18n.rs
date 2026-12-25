@@ -435,7 +435,6 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "ブランチ名の付け方" => "Branch naming instructions",
         "作業中は PC をスリープさせない" => "Keep the PC awake while working",
         "作業中は閉じても続ける" => "Keep working when the window closes",
-        "切り替え中…" => "Switching…",
         "再起動前の作業を自動で続ける" => "Resume work on startup",
         "待機が続いた AI のプロセスを止める" => "Stop idle AI processes",
         "待機の時間" => "Idle timeout",

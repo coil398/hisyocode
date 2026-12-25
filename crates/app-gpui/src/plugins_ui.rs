@@ -3170,6 +3170,8 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         for selector in [
+            "settings-row-plugins-visibility",
+            "settings-row-plugins-position",
             "settings-row-hermes",
             "settings-row-notion",
             "settings-row-plugin-muse",
@@ -3181,18 +3183,6 @@ mod tests {
             "settings-row-plugins-custom",
         ] {
             assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
-        }
-
-        view.update(cx, |root, cx| {
-            root.settings.select_page(Page::General);
-            cx.notify();
-        });
-        cx.update(crate::ui_diagnostics::draw_for_bounds);
-        for selector in [
-            "settings-row-plugins-visibility",
-            "settings-row-plugins-position",
-        ] {
-            assert!(cx.debug_bounds(selector).is_some(), "missing {selector} in General");
         }
 
         view.update(cx, |root, cx| {

@@ -854,7 +854,7 @@ impl RootView {
                                     .children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
                                         let is_selected = name.as_deref() == selected;
                                         let label = if is_selected && switching.is_some() {
-                                            self.label("切り替え中…").to_owned()
+                                            self.label("切り替え中").to_owned()
                                         } else {
                                             self.account_label(provider.as_str(), name.as_deref())
                                         };

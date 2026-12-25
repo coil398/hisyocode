@@ -12242,7 +12242,7 @@ impl RootView {
                     .when(branches.is_some() && !fresh, |row| {
                         let switching = self.project_git.switching;
                         row.child(icon_button("composer-branch", Icon::GitBranch,
-                            if switching { "切り替え中…" } else { "ブランチを選ぶ" },
+                            if switching { "切り替え中" } else { "ブランチを選ぶ" },
                             ButtonVariant::Ghost, picker_open, !switching, theme)
                             .debug_selector(|| "composer-branch".into())
                             .when(!switching, |button| button.on_click(
@@ -16863,12 +16863,15 @@ mod tests {
         });
         assert!(cx.debug_bounds("transcript-image-lightbox").is_none());
 
-        view.update(cx, |root, cx| {
-            root.jump_to_message(true);
-            cx.notify();
-        });
-        draw(cx);
-        draw(cx);
+        // The nearest messages are already on screen, so step back until the view leaves the end.
+        for _ in 0..20 {
+            view.update(cx, |root, cx| {
+                root.jump_to_message(true);
+                cx.notify();
+            });
+            draw(cx);
+            draw(cx);
+        }
         assert!(view.read_with(cx, |root, _| root.message_jump.is_some()));
         let latest = cx.debug_bounds("transcript-latest").unwrap().center();
         cx.simulate_click(latest, gpui::Modifiers::default());
@@ -16936,8 +16939,9 @@ mod tests {
                             px(width)
                         };
                         assert!((detail.right() - main_right).abs() <= px(1.), "{state:?}");
+                        let expected_width = (detail.size.width - crate::theme::SP_4 * 2.).min(widest);
                         if card_visible {
-                            let selector = if detail.size.width < crate::theme::CHAT_W + (px(THREAD_INFO_WIDTH) + crate::theme::SP_4 + crate::theme::SP_2) * 2. {
+                            let selector = if detail.size.width < expected_width + (px(THREAD_INFO_WIDTH) + crate::theme::SP_4 + crate::theme::SP_2) * 2. {
                                 "thread-info-pill"
                             } else {
                                 "thread-info-float-card"
@@ -16946,7 +16950,6 @@ mod tests {
                             assert!((card.right() - (detail.right() - crate::theme::SP_4)).abs() <= px(1.), "{state:?}");
                         }
                         let composer = cx.debug_bounds("composer").unwrap();
-                        let expected_width = (detail.size.width - crate::theme::SP_4 * 2.).min(widest);
                         assert!((composer.size.width - expected_width).abs() <= px(1.), "{state:?}");
                         assert!((composer.center().x - detail.center().x).abs() <= px(1.), "{state:?}");
                         for selector in ["transcript-rows", "work-log", "user-message-bubble"] {

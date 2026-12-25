@@ -1743,7 +1743,7 @@ impl RootView {
         } else {
             current
         };
-        let label = if self.project_git.switching { "切り替え中…" } else { branch };
+        let label = if self.project_git.switching { "切り替え中" } else { branch };
         div().id("fresh-git-controls").flex().items_center().gap_1()
             .min_w_0().text_size(crate::theme::TEXT_XS)
             .child(div().relative().min_w_0()
