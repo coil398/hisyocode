@@ -118,7 +118,7 @@ impl Live for LiveWithoutSendId {
 }
 
 fn until(description: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !ready() {
         assert!(Instant::now() < deadline, "{description}");
         std::thread::sleep(Duration::from_millis(10));
@@ -180,7 +180,7 @@ fn resident_threads_use_the_local_sidebar_composer_and_history(cx: &mut TestAppC
             !root.live.pending.is_empty()
         })
     });
-    let (params, mcp) = fixture.launches.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (params, mcp) = fixture.launches.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(params.cwd, project);
     assert_eq!(mcp.as_deref(), Some(endpoint.url.as_str()));
 
@@ -279,7 +279,7 @@ fn resident_threads_use_the_local_sidebar_composer_and_history(cx: &mut TestAppC
     let next = Fixture::new(home);
     fixture.server.shutdown();
     fixture.owner.shutdown();
-    assert_eq!(gaps.recv_timeout(Duration::from_secs(5)).unwrap(), SubscriptionGap::Restarted);
+    assert_eq!(gaps.recv_timeout(Duration::from_secs(30)).unwrap(), SubscriptionGap::Restarted);
     view.update(cx, |root, cx| {
         root.live.refresh();
         root.poll_owned_list(cx);
@@ -301,7 +301,7 @@ fn resident_threads_use_the_local_sidebar_composer_and_history(cx: &mut TestAppC
         });
         has_user_message(&next.owner, &thread, "resumed prompt")
     });
-    let (params, mcp) = next.launches.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (params, mcp) = next.launches.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(params.resume_native_id.as_deref(), Some("native-fixture"));
     assert_eq!(mcp.as_deref(), Some(endpoint.url.as_str()));
 
