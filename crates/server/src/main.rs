@@ -26,6 +26,7 @@ fn main() {
 fn serve(stop: &AtomicBool) -> Result<(), &'static str> {
     let args = args()?;
     if args.as_slice() == ["--desktop-background"] {
+        hisyocode_core::mcp_selection::remove_stale_configs(&hisyocode_core::sys::home_dir());
         let backend = hisyocode_server::backend::CoreBackend::new();
         return hisyocode_server::launch::run_with_mcp(
             hisyocode_server::launch::Launch::desktop_background(),

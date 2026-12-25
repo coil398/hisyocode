@@ -326,7 +326,6 @@ struct ClaudeLive {
     state: Arc<Mutex<LiveState>>,
     prompt_gate: Mutex<()>,
     events: Sender<AgentEvent>,
-    _mcp_config: Option<tempfile::TempPath>,
 }
 
 /// 自動圧縮の今の状態と、起動時に止めたか。
@@ -1195,10 +1194,14 @@ fn start_live(
     let pump_events = events.clone();
     let _ = thread::Builder::new()
         .name("claude-pump".into())
-        .spawn(move || pump(incoming, pump_proc, pump_state, pump_events));
+        .spawn(move || {
+            // 一覧に残る間ではなく、プロセスが動いている間だけ置く。
+            let _mcp_config = mcp_config;
+            pump(incoming, pump_proc, pump_state, pump_events)
+        });
 
     let live = ClaudeLive {
-        proc, state, prompt_gate: Mutex::new(()), events, _mcp_config: mcp_config,
+        proc, state, prompt_gate: Mutex::new(()), events,
     };
     if let Some(prompt) = params.initial_prompt.as_deref() {
         if let Err(err) = live.send(prompt) {
@@ -4552,7 +4555,7 @@ print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"
         handle_control_request(&request, &proc, &state, &tx);
         assert!(rx.try_iter().any(|event| matches!(event, AgentEvent::Approval { .. })));
         let live = ClaudeLive {
-            proc, state, prompt_gate: Mutex::new(()), events: tx, _mcp_config: None,
+            proc, state, prompt_gate: Mutex::new(()), events: tx,
         };
         let answers = BTreeMap::from([
             ("0".to_string(), vec!["  表にして  ".to_string()]),
@@ -4805,6 +4808,23 @@ print(json.dumps({"type":"result","subtype":"api_error","is_error":True,"result"
         } if message.contains("Claude（アカウント「work」）が途中で終了しました"))), "{events:?}");
         assert!(exited, "{events:?}");
         let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_claude_removes_its_mcp_config_while_the_thread_stays_listed() {
+        let config = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let path = config.to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let proc = ChildProc::spawn(&one_prompt_claude("import sys\nsys.stdin.readline()\n")).unwrap();
+        let live = start_live(proc, sample_start("/tmp/example"), tx, None, Some(config), true, None).unwrap();
+        assert!(path.exists());
+        live.send("本文").unwrap();
+        while rx.recv_timeout(Duration::from_secs(5)).is_ok_and(|event| !matches!(event, AgentEvent::Exited { .. })) {}
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while path.exists() && std::time::Instant::now() < deadline { thread::sleep(Duration::from_millis(10)); }
+        assert!(!path.exists());
+        drop(live);
     }
 
     #[cfg(unix)]

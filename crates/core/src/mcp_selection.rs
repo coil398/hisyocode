@@ -1136,6 +1136,22 @@ fn launch_error(error: impl std::fmt::Display) -> AgentError {
     }
 }
 
+/// 前の常駐サーバーが消せずに終わった設定ファイルを片付ける。中には接続のトークンが入っている。
+/// 動いているプロセスが作ったものは残す。
+pub fn remove_stale_configs(home: &Path) {
+    let Ok(dir) = fs::read_dir(home.join(".hisyocode/mcp-config")) else { return };
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_prefix("claude-")) else { continue };
+        let owner = name.split_once('-').and_then(|(pid, _)| pid.parse().ok());
+        if owner.is_none_or(|pid| crate::sys::pid_state(pid) == crate::sys::PidState::Dead) {
+            if let Err(error) = fs::remove_file(entry.path()) {
+                crate::dlog::err("mcp.config.cleanup", &error.to_string());
+            }
+        }
+    }
+}
+
 fn private_config(paths: &Paths, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
     let dir = paths.home.join(".hisyocode/mcp-config");
     if let Location::Wsl { distro } = &paths.location {
@@ -1145,7 +1161,7 @@ fn private_config(paths: &Paths, bytes: &[u8]) -> io::Result<tempfile::TempPath>
     }
     fs::create_dir_all(&dir)?;
     let mut file = tempfile::Builder::new()
-        .prefix("claude-")
+        .prefix(&format!("claude-{}-", std::process::id()))
         .suffix(".json")
         .tempfile_in(dir)?;
     #[cfg(windows)]
@@ -1632,6 +1648,26 @@ mod tests {
         let different_profile = root.join("different-profile");
         let launch = claude_launch(root, &Location::Native, &project, Some(&different_profile), None).unwrap();
         assert!(launch.config.is_none());
+    }
+
+    #[test]
+    fn stale_configs_are_removed_and_running_ones_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::resolve(home.path(), &Location::Native, None).unwrap();
+        let used = private_config(&paths, b"{}").unwrap();
+        let dir = used.parent().unwrap().to_owned();
+        // 終了を待ち終えた子の pid は、もう生きていない。
+        let mut child = crate::sys::cmd(if cfg!(windows) { "whoami" } else { "true" }).spawn().unwrap();
+        let dead = dir.join(format!("claude-{}-abc.json", child.id()));
+        child.wait().unwrap();
+        let old = dir.join("claude-abc123.json");
+        let other = dir.join("note.json");
+        for path in [&dead, &old, &other] { fs::write(path, "{}").unwrap(); }
+
+        remove_stale_configs(home.path());
+
+        assert!(used.exists() && other.exists());
+        assert!(!dead.exists() && !old.exists());
     }
 
     fn denied_names(launch: &ClaudeLaunch) -> Vec<String> {
