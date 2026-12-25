@@ -564,7 +564,7 @@ pub fn trigger_popover(
         let height = max_height.map_or(available, |limit| limit.min(available));
         let shift = Rc::new(Cell::new(point(px(0.), theme::MOTION_SHIFT)));
         let mut panel = SurfaceMotion {
-            id: "trigger-surface".into(),
+            id: Some("trigger-surface".into()),
             child: surface.max_w(width).max_h(height).into_any_element(),
             duration: theme::MOTION_POP,
             shift: shift.clone(),
@@ -1127,17 +1127,18 @@ pub fn surface_motion(
 pub(crate) fn offset_surface_motion(
     id: impl Into<ElementId>, child: impl IntoElement, duration: Duration, shift: gpui::Point<Pixels>,
 ) -> impl IntoElement {
-    SurfaceMotion { id: id.into(), child: child.into_any_element(), duration, shift: Rc::new(Cell::new(shift)), started: None }
+    SurfaceMotion { id: Some(id.into()), child: child.into_any_element(), duration, shift: Rc::new(Cell::new(shift)), started: None }
 }
 
+/// Callers drop this wrapper once the fade ends. It adds no element ID, so the child keeps its state.
 pub(crate) fn timed_appearance(
     child: impl IntoElement, started: std::time::Instant, duration: Duration, shift: Pixels,
 ) -> impl IntoElement {
-    SurfaceMotion { id: "appearance".into(), child: child.into_any_element(), duration, shift: Rc::new(Cell::new(gpui::point(px(0.), shift))), started: Some(started) }
+    SurfaceMotion { id: None, child: child.into_any_element(), duration, shift: Rc::new(Cell::new(gpui::point(px(0.), shift))), started: Some(started) }
 }
 
 struct SurfaceMotion {
-    id: ElementId,
+    id: Option<ElementId>,
     child: AnyElement,
     duration: Duration,
     shift: Rc<Cell<gpui::Point<Pixels>>>,
@@ -1154,7 +1155,7 @@ impl Element for SurfaceMotion {
     type RequestLayoutState = ();
     type PrepaintState = bool;
 
-    fn id(&self) -> Option<ElementId> { Some(self.id.clone()) }
+    fn id(&self) -> Option<ElementId> { self.id.clone() }
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
 
     fn request_layout(
@@ -1275,6 +1276,42 @@ mod motion_tests {
 
         view.update(cx, |view, cx| { view.offscreen = true; view.open = true; cx.notify(); });
         assert!(!motion(cx), "an offscreen surface has no presentation frames");
+    }
+
+    struct Appearing {
+        started: std::time::Instant,
+        initialized: Rc<Cell<usize>>,
+    }
+
+    impl Render for Appearing {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let initialized = self.initialized.clone();
+            let child = div().id("child").child(gpui::canvas(move |_, window, cx| {
+                window.use_keyed_state("state", cx, |_, _| initialized.set(initialized.get() + 1));
+            }, |_, _, _, _| {}).size_full());
+            let elapsed = cx.background_executor().now().saturating_duration_since(self.started);
+            if elapsed < theme::MOTION_BASE {
+                timed_appearance(child, self.started, theme::MOTION_BASE, px(0.)).into_any_element()
+            } else {
+                child.into_any_element()
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn finished_appearance_keeps_the_state_of_its_child(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(theme::MotionPreference { system: false, setting: ReducedMotion::System }));
+        let clock = cx.executor();
+        let initialized = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, cx| Appearing {
+            started: cx.background_executor().now(), initialized: initialized.clone(),
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert_eq!(initialized.get(), 1);
+        clock.advance_clock(theme::MOTION_BASE);
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert_eq!(initialized.get(), 1, "removing the fade rebuilt its child");
     }
 
     #[gpui::test]
