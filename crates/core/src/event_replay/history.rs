@@ -94,6 +94,12 @@ struct ArchivedSearch {
     hits: BTreeMap<usize, (usize, Vec<SessionHit>)>,
 }
 
+/// Events that the running process has reported after `seq`. The journal can receive them a moment later.
+pub fn unread_events(supervisor: Option<&crate::agent::Supervisor>, thread_id: &str, seq: u64) -> Vec<ThreadEvent> {
+    supervisor.and_then(|supervisor| supervisor.events_since(&crate::agent::ThreadId(thread_id.into()), seq).ok())
+        .filter(|window| !window.truncated).map(|window| window.events).unwrap_or_default()
+}
+
 impl History {
     pub fn new(base: &Path, id: &str) -> Self {
         Self {
@@ -673,35 +679,54 @@ impl History {
         &self,
         supervisor: Option<&crate::agent::Supervisor>,
     ) -> (Session, BTreeMap<usize, TurnStub>) {
+        let (mut session, stubs, process_started_seq) = self.snapshot_raw();
+        finish_live(supervisor, &self.id, &mut session, process_started_seq);
+        (session, stubs)
+    }
+
+    /// A snapshot whose open turns still need `finish_live`.
+    pub fn snapshot_raw(&self) -> (Session, BTreeMap<usize, TurnStub>, Option<u64>) {
         let mut session = self.replay.header();
         session.turns.clone_from(&self.replay.session.turns);
-        finish_replay(&self.base, &self.id, supervisor, &mut session, self.replay.process_started_seq, self.legacy_prompt_end(), |pos| {
+        finish_replay(&self.base, &self.id, &mut session, self.legacy_prompt_end(), |pos| {
             !self.stubs.contains_key(&pos)
         }, &mut self.codex_images.lock().unwrap_or_else(|e| e.into_inner()));
-        (session, self.stubs.clone())
+        (session, self.stubs.clone(), self.replay.process_started_seq)
     }
 
     /// Read a page from the existing index without changing the desktop's retained window.
-    pub fn snapshot_page(
+    /// Returns the turn total and the sequence that `finish_live` needs.
+    pub fn snapshot_page(&self, before: Option<u64>, limit: usize) -> Result<(Session, usize, Option<u64>), String> {
+        self.page_of(&self.replay, &self.stubs.keys().copied().collect(), before, limit)
+    }
+
+    /// The last journal event this index has read.
+    pub fn seq(&self) -> u64 {
+        self.seq.unwrap_or(0)
+    }
+
+    /// `snapshot_page` with `unread_events` applied on top of the journal.
+    pub fn snapshot_page_with(
         &self,
-        supervisor: Option<&crate::agent::Supervisor>,
+        unread: &[ThreadEvent],
         before: Option<u64>,
         limit: usize,
-    ) -> Result<(Session, usize), String> {
-        let thread = crate::agent::ThreadId(self.id.clone());
-        let live = supervisor.map_or(Ok(None), |supervisor| supervisor.history_state(&thread));
-        let tail = match (&live, supervisor) {
-            (Ok(Some(_)), Some(supervisor)) => supervisor.events_since(&thread, self.seq.unwrap_or(0)).ok()
-                .filter(|window| !window.truncated).map(|window| window.events).unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        let caught_up;
-        let (replay, evicted) = if tail.is_empty() {
-            (&self.replay, self.stubs.keys().copied().collect())
-        } else {
-            caught_up = self.catch_up(&tail)?;
-            (&caught_up.0, caught_up.1)
-        };
+    ) -> Result<(Session, usize, Option<u64>), String> {
+        let unread = &unread[unread.partition_point(|event| event.seq <= self.seq())..];
+        if unread.is_empty() {
+            return self.snapshot_page(before, limit);
+        }
+        let (replay, evicted) = self.catch_up(unread)?;
+        self.page_of(&replay, &evicted, before, limit)
+    }
+
+    fn page_of(
+        &self,
+        replay: &ReplayState,
+        evicted: &std::collections::BTreeSet<usize>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<(Session, usize, Option<u64>), String> {
         let turns = &replay.session.turns;
         let end = before.map_or(turns.len(), |before| {
             turns.partition_point(|turn| u64::from(turn.index) < before)
@@ -709,10 +734,11 @@ impl History {
         let page = end.saturating_sub(limit)..end;
         let legacy_end = self.legacy_prompt_end();
         if replay.session.id.0 != self.id && page.start < legacy_end {
-            let mut session = replay_with_supervisor(&self.base, &self.id, supervisor)?;
+            let events = events::load(&self.base, &self.id).map_err(|error| error.to_string())?;
+            let (mut session, process_started_seq) = replay_raw(&self.base, &self.id, &events);
             let total = session.turns.len();
             session.turns = session.turns.into_iter().skip(page.start).take(page.len()).collect();
-            return Ok((session, total));
+            return Ok((session, total, process_started_seq));
         }
         let mut session = replay.header();
         let mut file = evicted.range(page.clone()).next().map(|_| self.open_indexed()).transpose()?;
@@ -732,8 +758,7 @@ impl History {
                 restore_codex_images(&mut session, &path, &mut self.codex_images.lock().unwrap_or_else(|e| e.into_inner()));
             }
         }
-        finish_status(live, &mut session, replay.process_started_seq);
-        Ok((session, turns.len()))
+        Ok((session, turns.len(), replay.process_started_seq))
     }
 
     /// Apply events that the running process has reported but this index has not read yet.
@@ -1363,15 +1388,19 @@ mod tests {
         }
         let mut history = History::new(home.path(), &id.0);
         history.refresh().unwrap();
-        let before = history.snapshot_page(Some(&supervisor), None, 2).unwrap();
+        let page = |history: &History| {
+            let unread = unread_events(Some(&supervisor), &id.0, history.seq());
+            history.snapshot_page_with(&unread, None, 2).unwrap()
+        };
+        let before = page(&history);
         supervisor.send(&id, "prompt 6").unwrap();
         settled(7);
 
-        let (page, total) = history.snapshot_page(Some(&supervisor), None, 2).unwrap();
+        let (stale, total, _) = page(&history);
         assert_eq!(total, before.1 + 1);
         let mut fresh = History::new(home.path(), &id.0);
         fresh.refresh().unwrap();
-        assert_eq!(page.turns, fresh.snapshot_page(Some(&supervisor), None, 2).unwrap().0.turns);
+        assert_eq!(stale.turns, page(&fresh).0.turns);
         supervisor.shutdown();
     }
 

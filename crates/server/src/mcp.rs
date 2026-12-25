@@ -1202,7 +1202,11 @@ impl<'a> ThreadPages<'a> {
             history.refresh()?;
             self.own = Some(history);
         }
-        self.own.as_ref().unwrap().snapshot_page(Some(self.supervisor), before, limit)
+        let history = self.own.as_ref().unwrap();
+        let unread = event_replay::unread_events(Some(self.supervisor), &self.id.0, history.seq());
+        let (mut session, total, process_started_seq) = history.snapshot_page_with(&unread, before, limit)?;
+        event_replay::finish_live(Some(self.supervisor), &self.id.0, &mut session, process_started_seq);
+        Ok((session, total))
     }
 }
 

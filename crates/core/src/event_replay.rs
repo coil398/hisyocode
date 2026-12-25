@@ -474,15 +474,21 @@ pub fn replay_with_live_tail(
 fn replay_loaded(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, events: &[ThreadEvent],
 ) -> Session {
+    let (mut session, process_started_seq) = replay_raw(base, thread_id, events);
+    finish_live(supervisor, thread_id, &mut session, process_started_seq);
+    session
+}
+
+fn replay_raw(base: &Path, thread_id: &str, events: &[ThreadEvent]) -> (Session, Option<u64>) {
     let meta = load_meta(base, thread_id);
     let mut session = session_from_events(thread_id, meta.as_ref(), events);
     let legacy_end = session.turns.iter().position(has_user_message).unwrap_or(session.turns.len());
     let process_started_seq = events.iter().rfind(|event| matches!(event.event, AgentEvent::Started { .. }))
         .map(|event| event.seq);
-    finish_replay(base, thread_id, supervisor, &mut session, process_started_seq, legacy_end, |_| true, &mut Default::default());
+    finish_replay(base, thread_id, &mut session, legacy_end, |_| true, &mut Default::default());
     apply_native_title(base, thread_id, &mut session);
     apply_native_effort(base, thread_id, meta.as_ref(), &mut session);
-    session
+    (session, process_started_seq)
 }
 
 fn apply_native_effort(base: &Path, thread_id: &str, meta: Option<&ThreadMeta>, session: &mut Session) {
@@ -528,13 +534,24 @@ pub fn finish_summary(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
     session: &mut Session, process_started_seq: Option<u64>,
 ) {
-    finish_replay(base, thread_id, supervisor, session, process_started_seq, 0, |_| false, &mut Default::default());
+    finish_replay(base, thread_id, session, 0, |_| false, &mut Default::default());
+    finish_live(supervisor, thread_id, session, process_started_seq);
     apply_native_title(base, thread_id, session);
 }
 
+/// Settle open turns and approvals against the running process. This can wait for the resident supervisor.
+pub fn finish_live(
+    supervisor: Option<&crate::agent::Supervisor>, thread_id: &str,
+    session: &mut Session, process_started_seq: Option<u64>,
+) {
+    finish_status(|| supervisor.map_or(Ok(None), |supervisor| {
+        supervisor.history_state(&crate::agent::ThreadId(thread_id.into()))
+    }), session, process_started_seq);
+}
+
 fn finish_replay(
-    base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, session: &mut Session,
-    process_started_seq: Option<u64>, legacy_end: usize, materialized: impl Fn(usize) -> bool,
+    base: &Path, thread_id: &str, session: &mut Session,
+    legacy_end: usize, materialized: impl Fn(usize) -> bool,
     images: &mut crate::scan::CodexImages,
 ) {
     if session.agent == AgentKind::Claude && session.id.0 != thread_id
@@ -578,10 +595,6 @@ fn finish_replay(
             restore_codex_images(session, &path, images);
         }
     }
-    let live = supervisor.map_or(Ok(None), |supervisor| {
-        supervisor.history_state(&crate::agent::ThreadId(thread_id.into()))
-    });
-    finish_status(live, session, process_started_seq);
 }
 
 fn restore_codex_images(session: &mut Session, path: &Path, index: &mut crate::scan::CodexImages) {
@@ -626,10 +639,15 @@ fn legacy_native_prompt<'a>(
 }
 
 fn finish_status(
-    live: Result<Option<(std::collections::BTreeSet<String>, Option<u64>)>, crate::agent::AgentError>,
+    live: impl FnOnce() -> Result<Option<(std::collections::BTreeSet<String>, Option<u64>)>, crate::agent::AgentError>,
     session: &mut Session, process_started_seq: Option<u64>,
 ) {
-    let Ok(live) = live else { return };
+    if session.pending_approvals.is_empty() && session.compacting_since.is_none()
+        && !session.turns.iter().any(|turn| matches!(turn.status, TurnStatus::Running | TurnStatus::WaitingApproval))
+    {
+        return;
+    }
+    let Ok(live) = live() else { return };
     if let Some((pending, resumed_after)) = live {
         if session.agent == AgentKind::Claude && resumed_after.is_some_and(|seq| process_started_seq.unwrap_or(0) <= seq) {
             // Claude can send Running and startup hooks before publishing Started.
@@ -875,7 +893,7 @@ mod body;
 mod history;
 use body::{Change, Index as BodyIndex, Record};
 pub(crate) use history::file_identity;
-pub use history::{ArchivedHooks, History, TurnStub, RECENT_TURNS};
+pub use history::{unread_events, ArchivedHooks, History, TurnStub, RECENT_TURNS};
 
 #[derive(Clone)]
 struct ReplayState {
@@ -3636,8 +3654,10 @@ mod tests {
         assert!(!crate::tool_view::compaction_running(done.compacting_since, &done.turns[0], 0));
 
         let mut stopped = session_from_events("h-1", None, &events[..4]);
-        finish_status(Ok(None), &mut stopped, None);
+        finish_status(|| Ok(None), &mut stopped, None);
         assert_eq!(stopped.compacting_since, None);
+        // Nothing is left for the process to settle, so the supervisor is not asked.
+        finish_status(|| panic!("a settled thread asked the supervisor"), &mut stopped, None);
     }
 
     #[test]
@@ -3758,7 +3778,7 @@ mod tests {
         let mut unavailable = live.clone();
         unavailable.compacting_since = Some(events[0].at_ms);
         let before = unavailable.clone();
-        finish_status(Err(crate::agent::AgentError::SupervisorUnavailable {
+        finish_status(|| Err(crate::agent::AgentError::SupervisorUnavailable {
             message: "応答なし".into(),
         }), &mut unavailable, None);
         assert_eq!(unavailable, before);
@@ -4091,7 +4111,7 @@ mod tests {
         record(5, "ZGVm");
         history.set_window(5..6).unwrap();
         assert_eq!(sources(history.snapshot(None).0), [last.clone()]);
-        assert_eq!(sources(history.snapshot_page(None, None, 6).unwrap().0), [first.clone(), last.clone()]);
+        assert_eq!(sources(history.snapshot_page(None, 6).unwrap().0), [first.clone(), last.clone()]);
         history.set_window(0..1).unwrap();
         assert_eq!(sources(history.snapshot(None).0), [first.clone(), last.clone()]);
         assert_eq!(sources(replay(base, id).unwrap()), [first, last]);
