@@ -179,6 +179,7 @@ pub(super) struct Picker {
     input_generation: u64,
     model_job: Option<gpui::Task<()>>,
     rows: Arc<Vec<PickerRow>>,
+    rows_list: Option<ShownModelList>,
     model_catalog: Option<(Option<String>, u64, Arc<ModelCatalog>)>,
 }
 
@@ -212,6 +213,17 @@ struct ModelFilter {
     recent_order: Vec<FavoriteModel>,
     query: String,
     expanded: BTreeSet<String>,
+}
+
+/// モデルの行を並べている一覧。同じ一覧のうちは、計算し直しの間も前の行を見せる。
+#[derive(PartialEq)]
+struct ShownModelList {
+    target: super::file_preview::FileTabScope,
+    location: Location,
+    remote: Option<String>,
+    tab: Option<ProviderId>,
+    favorites: bool,
+    recent: bool,
 }
 
 struct ModelRowsSource {
@@ -1453,6 +1465,28 @@ impl RootView {
         }
     }
 
+    fn shown_model_list(&self) -> Option<ShownModelList> {
+        (self.composer_menu == Some(ComposerMenu::Model) && !self.picker.location_open).then(|| ShownModelList {
+            target: self.file_tab_scope(),
+            location: self.composer_location(),
+            remote: self.composer_remote().map(|remote| remote.remote.id.clone()),
+            tab: self.picker.tab.clone().or_else(|| self.composer_provider()),
+            favorites: self.picker.favorites,
+            recent: self.picker.recent,
+        })
+    }
+
+    /// 画面に出す行。まだ一度も読めていない一覧なら None。
+    fn displayed_model_rows(&self) -> Option<Arc<Vec<PickerRow>>> {
+        (self.picker.rows_list.is_some() && self.picker.rows_list == self.shown_model_list())
+            .then(|| self.picker.rows.clone())
+    }
+
+    /// 押した行が、いま画面に出ている行か。
+    fn model_rows_displayed(&self, rows: &Arc<Vec<PickerRow>>) -> bool {
+        self.displayed_model_rows().is_some_and(|shown| Arc::ptr_eq(&shown, rows))
+    }
+
     fn account_target(&self) -> Option<AccountTarget> {
         if self.composer_menu != Some(ComposerMenu::Model) {
             return None;
@@ -1648,6 +1682,7 @@ impl RootView {
                 root.picker.model_source = root.model_rows_source();
                 let rows = Arc::new(rows);
                 root.picker.rows = rows.clone();
+                root.picker.rows_list = root.shown_model_list();
                 root.picker.model_job = None;
                 if std::mem::take(&mut root.picker.focus_effort_pending) {
                     root.focus_model_effort(&rows);
@@ -3444,6 +3479,7 @@ mod tests {
         let (_, rows) = source.filter.rows(root.composer_catalog(), &source.prefs);
         root.picker.model_source = Some(source);
         root.picker.rows = Arc::new(rows);
+        root.picker.rows_list = root.shown_model_list();
     }
 
     #[test]
@@ -3536,6 +3572,39 @@ mod tests {
             root.handle_key("ctrl-1").unwrap();
             assert_eq!(root.composer.model.as_deref(), Some("second-model"));
         });
+    }
+
+    #[gpui::test]
+    fn model_rows_stay_visible_and_clickable_while_the_catalog_reloads(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![]);
+            root.live = fake_live();
+            root.open_new_thread().unwrap();
+            catalog(&mut root, "codex", Location::Native, vec![
+                model("first-model", "First Model", true),
+                model("second-model", "Second Model", false),
+            ]);
+            root.open_model_picker();
+            root.picker.tab = Some(ProviderId("codex".into()));
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1024.), px(720.)));
+        view.update(cx, |root, cx| {
+            complete_model_picker_fixture(root, ModelPrefs::default());
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("picker-row-1").is_some());
+
+        view.update(cx, |root, cx| {
+            root.models.revision += 1;
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| assert!(root.picker.model_job.is_some()));
+        let row = cx.debug_bounds("picker-row-1").expect("前の行").center();
+        cx.simulate_click(row, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert_eq!(root.composer.model.as_deref(), Some("second-model")));
     }
 
     fn model(id: &str, name: &str, is_default: bool) -> Model {

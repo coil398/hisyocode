@@ -732,7 +732,9 @@ impl RootView {
         let theme = Theme::current();
         let tabs = self.composer_provider_tabs();
         let missing = tabs.iter().any(|entry| entry.missing);
-        let rows = self.current_model_rows();
+        let shown = self.displayed_model_rows();
+        let unread = shown.is_none();
+        let rows = shown.unwrap_or_default();
         let empty = rows.is_empty();
         let effort_column = self.picker_effort_model(&rows)
             .filter(|(_, row)| !row.model.efforts.is_empty() || !row.model.service_tiers.is_empty())
@@ -741,7 +743,7 @@ impl RootView {
         let tab = self.picker.tab.clone().or_else(|| self.composer_provider());
         let location = self.composer_location();
         let (catalog_loading, catalog_error) = self.model_picker_catalog_status(&tabs, empty);
-        let loading = catalog_loading || !self.model_rows_current(&rows);
+        let loading = catalog_loading || unread;
         let empty_message = if loading {
             "読み込み中…"
         } else if searching {
@@ -1035,6 +1037,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let build = |enabled: bool| menu_row(("picker-row", index), enabled, theme)
+            .debug_selector(move || format!("picker-row-{index}"))
             .when(show_provider, |row| row.h(crate::theme::text_units(42.)))
             .when(highlight == Some(index), |row| row.bg(rgb(theme.bg[2])));
         match &row {
@@ -1045,7 +1048,7 @@ impl RootView {
                 .child(crate::theme::single_line(name.clone()).flex_1())
                 .child(subdued(len.to_string(), theme))
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    if root.model_rows_current(&current_rows) {
+                    if root.model_rows_displayed(&current_rows) {
                         root.activate_model_row(index, row.clone());
                         cx.notify();
                     }
@@ -1115,7 +1118,7 @@ impl RootView {
                                         .on_click(cx.listener(
                                             move |root, _: &ClickEvent, _, cx| {
                                                 cx.stop_propagation();
-                                                if !root.model_rows_current(&favorite_rows) {
+                                                if !root.model_rows_displayed(&favorite_rows) {
                                                     return;
                                                 }
                                                 let home = hisyocode_core::sys::home_dir();
@@ -1136,7 +1139,7 @@ impl RootView {
                     .when(enabled, |button| {
                         button.cursor_pointer().on_click(cx.listener(
                             move |root, _: &ClickEvent, _, cx| {
-                                if root.model_rows_current(&current_rows) {
+                                if root.model_rows_displayed(&current_rows) {
                                     root.activate_model_row(index, row.clone());
                                     cx.notify();
                                 }
@@ -1199,7 +1202,7 @@ impl RootView {
                         let current_rows = current_rows.clone();
                         button.cursor_pointer().on_click(cx.listener(
                             move |root, _: &ClickEvent, _, cx| {
-                                if root.model_rows_current(&current_rows) {
+                                if root.model_rows_displayed(&current_rows) {
                                     root.pick_model_effort(row_index, &row, index);
                                     cx.notify();
                                 }
@@ -1218,7 +1221,7 @@ impl RootView {
                                 .child(div().flex_1().child(speed.label()))
                                 .when(selected == speed, |button| button.child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
                                 .when(can_edit, |button| button.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                    if root.model_rows_current(&rows) {
+                                    if root.model_rows_displayed(&rows) {
                                         root.pick_speed(row_index, &row, speed);
                                         cx.notify();
                                     }
@@ -1241,7 +1244,7 @@ impl RootView {
                             .when(can_edit, |button| {
                                 button.cursor_pointer().on_click(cx.listener(
                                     move |root, _: &ClickEvent, _, cx| {
-                                        if root.model_rows_current(&current_rows) {
+                                        if root.model_rows_displayed(&current_rows) {
                                             root.toggle_model_ultracode(row_index, &row);
                                             cx.notify();
                                         }
