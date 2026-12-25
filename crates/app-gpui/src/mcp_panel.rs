@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, time::Duration};
 
-use gpui::{div, prelude::*, rgb, AnyElement, ClickEvent, Context, Div};
+use gpui::{div, prelude::*, rgb, AnyElement, ClickEvent, Context, Div, Task};
 use hisyocode_core::{
     agent::{location::Location, McpConnection, McpServerStatus, ThreadId},
     mcp_selection::{self, Provider, SessionServer, Source, State},
@@ -14,6 +14,7 @@ use crate::{
     ui,
 };
 
+/// どの設定の一覧か。
 #[derive(Clone, PartialEq, Eq)]
 enum McpSource {
     Local {
@@ -22,8 +23,6 @@ enum McpSource {
         cwd: Option<PathBuf>,
         account: Option<String>,
         selection: Option<String>,
-        live: Option<ThreadId>,
-        live_started_at_ms: Option<u64>,
     },
     Remote { provider: Provider, thread: RemoteThread },
     Cli {
@@ -32,6 +31,43 @@ enum McpSource {
         cwd: Option<PathBuf>,
         selection: Option<String>,
     },
+}
+
+/// 状態を聞く動作中のプロセス。
+#[derive(Clone, PartialEq, Eq)]
+struct McpLive {
+    thread: ThreadId,
+    started_at_ms: u64,
+}
+
+/// 最後に取れた値と、そのあと取れなかった理由。
+struct Fetched<T> {
+    last: Option<T>,
+    error: Option<String>,
+}
+
+impl<T> Default for Fetched<T> {
+    fn default() -> Self {
+        Self { last: None, error: None }
+    }
+}
+
+impl<T: PartialEq> Fetched<T> {
+    /// 表示が変わるときに true。
+    fn apply(&mut self, result: Result<T, String>) -> bool {
+        match result {
+            Ok(value) => {
+                let changed = self.error.take().is_some() || self.last.as_ref() != Some(&value);
+                self.last = Some(value);
+                changed
+            }
+            Err(error) => {
+                let changed = self.error.as_ref() != Some(&error);
+                self.error = Some(error);
+                changed
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,20 +79,34 @@ enum McpAction {
 #[derive(Default)]
 pub(super) struct McpPanel {
     source: Option<McpSource>,
-    generation: u64,
-    rows: Option<Result<Vec<SessionServer>, String>>,
-    runtime: Option<Result<Vec<McpServerStatus>, String>>,
-    cli: Option<Result<Vec<hisyocode_core::provider_status::CliMcpServer>, String>>,
+    live: Option<McpLive>,
+    rows: Fetched<Vec<SessionServer>>,
+    cli: Fetched<Vec<hisyocode_core::provider_status::CliMcpServer>>,
+    runtime: Fetched<Vec<McpServerStatus>>,
     reconnecting: Option<(String, McpAction)>,
+    /// ログインを始めたサーバー。
+    login: Option<String>,
     error: Option<String>,
+    loading: bool,
+    /// 一覧の読み込み。None なら次の描画で読み直す。
+    load: Option<Task<()>>,
+    /// 接続状態の取得。None なら次の描画ですぐ取りに行く。
+    poll: Option<Task<()>>,
 }
 
 impl McpPanel {
     #[cfg(test)]
     pub(super) fn rows(&self) -> &[SessionServer] {
-        self.rows.as_ref().and_then(|rows| rows.as_ref().ok()).map_or(&[], Vec::as_slice)
+        self.rows.last.as_deref().unwrap_or(&[])
     }
 
+    fn status_interval(&self) -> Duration {
+        let settling = self.runtime.error.is_some() || self.runtime.last.iter().flatten().any(|server| {
+            server.connection == Some(McpConnection::Pending)
+                || server.connection == Some(McpConnection::NeedsAuth) && self.login.as_ref() == Some(&server.name)
+        });
+        Duration::from_secs(if settling { 3 } else { 30 })
+    }
 }
 
 fn state_label(state: State) -> Option<&'static str> {
@@ -128,44 +178,13 @@ fn render_mcp_row(
 impl RootView {
     #[cfg(test)]
     pub(super) fn set_cli_mcp_for_test(&mut self, servers: Vec<hisyocode_core::provider_status::CliMcpServer>) {
-        self.right_panel.mcp.source = self.mcp_source();
-        self.right_panel.mcp.generation = self.right_panel.mcp.generation.wrapping_add(1);
-        self.right_panel.mcp.cli = Some(Ok(servers));
-    }
-
-    #[cfg(test)]
-    fn set_local_mcp_for_test(
-        &mut self,
-        runtime: Vec<McpServerStatus>,
-        rows: Vec<SessionServer>,
-    ) {
-        self.right_panel.mcp.source = self.mcp_source();
-        self.right_panel.mcp.generation = self.right_panel.mcp.generation.wrapping_add(1);
-        self.right_panel.mcp.runtime = Some(Ok(runtime));
-        self.right_panel.mcp.rows = Some(Ok(rows));
-    }
-
-    fn apply_live_mcp_status(
-        &mut self,
-        source: &McpSource,
-        generation: u64,
-        result: Result<Vec<McpServerStatus>, String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.right_panel.mcp.generation != generation
-            || self.right_panel.mcp.source.as_ref() != Some(source)
-            || self.mcp_source() != self.right_panel.mcp.source
-        {
-            return;
-        }
+        self.right_panel.mcp = McpPanel { source: self.mcp_target().map(|(source, _)| source), ..Default::default() };
         let state = &mut self.right_panel.mcp;
-        if state.runtime.as_ref() != Some(&result) {
-            state.runtime = Some(result);
-            self.notify_right_panel(cx);
-        }
+        state.cli.last = Some(servers);
+        state.load = Some(Task::ready(()));
     }
 
-    fn mcp_source(&self) -> Option<McpSource> {
+    fn mcp_target(&self) -> Option<(McpSource, Option<McpLive>)> {
         if self.panel_tab() != Some(PanelTab::Mcp) || self.displaying_hermes() {
             return None;
         }
@@ -173,21 +192,20 @@ impl RootView {
             let id = &session.id.0;
             let kind = session.agent.runtime_name();
             if let Some(remote) = self.panel_remote_thread() {
-                return Provider::for_id(kind).map(|provider| McpSource::Remote { provider, thread: remote });
+                return Provider::for_id(kind).map(|provider| (McpSource::Remote { provider, thread: remote }, None));
             }
             let location = self.live.session_location(session);
             let cwd = session.cwd.clone();
             if let Some(provider) = Provider::for_id(kind) {
-                let live_info = self.live.thread_info(id).filter(|thread| !thread.status.is_exited());
-                let live_started_at_ms = live_info.as_ref().map(|thread| thread.started_at_ms);
-                let live = live_info.map(|thread| thread.thread_id.clone());
-                return Some(McpSource::Local {
+                let live = self.live.thread_info(id).filter(|thread| !thread.status.is_exited())
+                    .map(|thread| McpLive { thread: thread.thread_id.clone(), started_at_ms: thread.started_at_ms });
+                return Some((McpSource::Local {
                     provider, location, cwd, account: self.thread_account_profile(session).map(str::to_owned),
-                    selection: Some(id.clone()), live, live_started_at_ms,
-                });
+                    selection: Some(id.clone()),
+                }, live));
             }
             if matches!(kind, "opencode" | "devin" | "cursor" | "agy" | "antigravity" | "grok" | "deepseek") {
-                return Some(McpSource::Cli { provider: kind.into(), location, cwd, selection: Some(id.clone()) });
+                return Some((McpSource::Cli { provider: kind.into(), location, cwd, selection: Some(id.clone()) }, None));
             }
             return None;
         }
@@ -202,165 +220,134 @@ impl RootView {
         let cwd = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
         let Some(provider) = Provider::for_id(provider_name) else {
             if matches!(provider_name, "opencode" | "devin" | "cursor" | "agy" | "antigravity" | "grok" | "deepseek") {
-                return Some(McpSource::Cli { provider: provider_name.into(), location, cwd, selection: None });
+                return Some((McpSource::Cli { provider: provider_name.into(), location, cwd, selection: None }, None));
             }
             return None;
         };
-        Some(McpSource::Local {
+        Some((McpSource::Local {
             provider,
             location,
             cwd,
             account: self.new_thread.account_profile.clone(),
             selection: None,
-            live: None,
-            live_started_at_ms: None,
-        })
+        }, None))
     }
 
     pub(super) fn sync_session_mcp(&mut self, cx: &mut Context<Self>) {
-        let source = self.mcp_source();
-        if self.right_panel.mcp.source == source {
+        let target = self.mcp_target();
+        let state = &mut self.right_panel.mcp;
+        let Some((source, live)) = target else {
+            // 一覧は残し、読み込みだけ止める。
+            state.load = None;
+            state.loading = false;
+            state.poll = None;
             return;
-        }
-        let generation = self.right_panel.mcp.generation.wrapping_add(1);
-        self.right_panel.mcp = McpPanel { source: source.clone(), generation, ..Default::default() };
-        let Some(source) = source else { return };
-        let expected_source = source.clone();
-        let client = self.live.client();
-        let initial_client = client.clone();
-        let home = self.refresh_home();
-        let local_live = match &source {
-            McpSource::Local { live: Some(thread), .. } => Some(thread.clone()),
-            _ => None,
         };
+        if state.source.as_ref() != Some(&source) {
+            *state = McpPanel { source: Some(source.clone()), ..Default::default() };
+        }
+        if state.live != live {
+            if live.is_none() {
+                state.runtime.last = None;
+            }
+            state.runtime.error = None;
+            state.reconnecting = None;
+            state.login = None;
+            state.error = None;
+            state.poll = None;
+            state.live = live.clone();
+        }
+        if state.load.is_none() {
+            state.loading = true;
+            let load = self.load_session_mcp(source, cx);
+            self.right_panel.mcp.load = Some(load);
+        }
+        if let (Some(live), None) = (live, &self.right_panel.mcp.poll) {
+            self.right_panel.mcp.poll = Some(self.poll_mcp_status(live.thread, cx));
+        }
+    }
+
+    /// 表示中の一覧を残したまま読み直す。
+    pub(crate) fn reload_session_mcp(&mut self, cx: &mut Context<Self>) {
+        self.right_panel.mcp.load = None;
+        self.notify_right_panel(cx);
+    }
+
+    fn load_session_mcp(&self, source: McpSource, cx: &mut Context<Self>) -> Task<()> {
+        let home = self.refresh_home();
         let remote = match &source {
             McpSource::Remote { thread, .. } => self.panel_remote_agent(thread),
             _ => None,
         };
         cx.spawn(async move |view, cx| {
-            let (rows, runtime, cli) = cx.background_executor().spawn(async move {
+            let (rows, cli) = cx.background_executor().spawn(async move {
                 match source {
-                    McpSource::Local { provider, location, cwd, account, live, .. } => {
-                        let rows = mcp_selection::session_servers(&home, &location, cwd.as_deref(), provider, account.as_deref());
-                        let runtime = live.map(|thread| initial_client.mcp_status(&thread));
-                        (Some(rows), runtime, None)
+                    McpSource::Local { provider, location, cwd, account, .. } => {
+                        (Some(mcp_selection::session_servers(&home, &location, cwd.as_deref(), provider, account.as_deref())), None)
                     }
                     McpSource::Remote { thread, .. } => {
-                        let rows = remote.ok_or_else(|| "他の PC の MCP を読み込めませんでした".to_owned())
-                            .and_then(|agent| agent.session_mcp(&thread.thread));
-                        (Some(rows), None, None)
+                        (Some(remote.ok_or_else(|| "他の PC の MCP を読み込めませんでした".to_owned())
+                            .and_then(|agent| agent.session_mcp(&thread.thread))), None)
                     }
                     McpSource::Cli { provider, location, cwd, .. } => {
-                        (None, None, Some(hisyocode_core::provider_status::mcp_list(&location, &provider, cwd.as_deref())))
+                        (None, Some(hisyocode_core::provider_status::mcp_list(&location, &provider, cwd.as_deref())))
                     }
                 }
             }).await;
             let _ = view.update(cx, |root, cx| {
-                if root.right_panel.mcp.generation != generation || root.mcp_source() != root.right_panel.mcp.source {
-                    return;
-                }
                 let state = &mut root.right_panel.mcp;
-                state.rows = rows;
-                state.cli = cli;
-                state.runtime = runtime;
+                state.loading = false;
+                if let Some(rows) = rows { state.rows.apply(rows); }
+                if let Some(cli) = cli { state.cli.apply(cli); }
                 root.notify_right_panel(cx);
             });
-            let Some(thread) = local_live else { return };
-            loop {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                let active = view.update(cx, |root, _| {
-                    root.right_panel.mcp.generation == generation
-                        && root.right_panel.mcp.source.as_ref() == Some(&expected_source)
-                        && root.mcp_source() == root.right_panel.mcp.source
-                }).unwrap_or(false);
-                if !active { return; }
-
-                let status_client = client.clone();
-                let status_thread = thread.clone();
-                let runtime = cx.background_executor().spawn(async move {
-                    status_client.mcp_status(&status_thread)
-                }).await;
-                let _ = view.update(cx, |root, cx| {
-                    root.apply_live_mcp_status(&expected_source, generation, runtime, cx);
-                });
-            }
-        }).detach();
+        })
     }
 
-    fn reconnect_session_mcp(&mut self, name: String, cx: &mut Context<Self>) {
-        let state = &mut self.right_panel.mcp;
-        let Some(McpSource::Local { live: Some(thread), .. }) = &state.source else { return };
-        if state.reconnecting.is_some() { return; }
-        state.reconnecting = Some((name.clone(), McpAction::Reconnect));
-        state.error = None;
-        let generation = state.generation;
-        let thread = thread.clone();
+    fn poll_mcp_status(&self, thread: ThreadId, cx: &mut Context<Self>) -> Task<()> {
         let client = self.live.client();
-        cx.spawn(async move |view, cx| {
-            let reconnect = cx.background_executor().spawn(async move {
-                client.reconnect_mcp(&thread, &name)
-            }).await;
-            let _ = view.update(cx, |root, cx| {
-                if root.right_panel.mcp.generation != generation || root.mcp_source() != root.right_panel.mcp.source {
-                    return;
-                }
-                let state = &mut root.right_panel.mcp;
-                state.reconnecting = None;
-                state.error = if let Err(error) = reconnect {
-                    Some(format!("MCP を再接続できませんでした（{error}）"))
-                } else {
-                    None
-                };
-                root.notify_right_panel(cx);
-            });
-        }).detach();
-        self.notify_right_panel(cx);
-    }
-
-    fn login_session_mcp(&mut self, name: String, cx: &mut Context<Self>) {
-        let state = &mut self.right_panel.mcp;
-        let Some(McpSource::Local { live: Some(thread), .. }) = &state.source else { return };
-        if state.reconnecting.is_some() { return; }
-        state.reconnecting = Some((name.clone(), McpAction::Login));
-        state.error = None;
-        let generation = state.generation;
-        let thread = thread.clone();
-        let client = self.live.client();
-        let login_client = client.clone();
-        let login_name = name.clone();
-        cx.spawn(async move |view, cx| {
-            let login = cx.background_executor().spawn(async move {
-                login_client.authenticate_mcp(&thread, &login_name)
-            }).await;
-            let login_error = match login {
-                Err(error) => Some(format!("MCP のログインを始められませんでした（{error}）")),
-                Ok(Some(url)) => match hisyocode_core::thread_details::browser_url(&url) {
-                    Some(url) => hisyocode_core::sys::open_url(&url).err()
-                        .map(|error| format!("MCP のログインを始められませんでした（{error}）")),
-                    None => Some("MCP のログインを始められませんでした（ログイン URL を開けませんでした）".into()),
-                },
-                Ok(None) => None,
-            };
-            let Some(error) = login_error else {
-                let current = view.update(cx, |root, cx| {
-                    if root.right_panel.mcp.generation != generation
-                        || root.mcp_source() != root.right_panel.mcp.source
-                    {
-                        return false;
-                    }
-                    root.right_panel.mcp.reconnecting = None;
+        cx.spawn(async move |view, cx| loop {
+            let (client, thread) = (client.clone(), thread.clone());
+            let result = cx.background_executor().spawn(async move { client.mcp_status(&thread) }).await;
+            let Ok(interval) = view.update(cx, |root, cx| {
+                if root.right_panel.mcp.runtime.apply(result) {
                     root.notify_right_panel(cx);
-                    true
-                }).unwrap_or(false);
-                if !current { return; }
-                return;
-            };
-            let _ = view.update(cx, |root, cx| {
-                if root.right_panel.mcp.generation != generation || root.mcp_source() != root.right_panel.mcp.source {
-                    return;
                 }
-                root.right_panel.mcp.reconnecting = None;
-                root.right_panel.mcp.error = Some(error);
+                root.right_panel.mcp.status_interval()
+            }) else { return };
+            cx.background_executor().timer(interval).await;
+        })
+    }
+
+    fn start_mcp_action(&mut self, name: String, action: McpAction, cx: &mut Context<Self>) {
+        let state = &mut self.right_panel.mcp;
+        let Some(live) = state.live.clone() else { return };
+        if state.reconnecting.is_some() { return; }
+        state.reconnecting = Some((name.clone(), action));
+        state.login = (action == McpAction::Login).then(|| name.clone());
+        state.error = None;
+        let source = state.source.clone();
+        let thread = live.thread.clone();
+        let client = self.live.client();
+        cx.spawn(async move |view, cx| {
+            let error = cx.background_executor().spawn(async move {
+                match action {
+                    McpAction::Reconnect => client.reconnect_mcp(&thread, &name)
+                        .map_err(|error| format!("MCP を再接続できませんでした（{error}）")),
+                    McpAction::Login => client.authenticate_mcp(&thread, &name).and_then(|url| {
+                        let Some(url) = url else { return Ok(()) };
+                        let url = hisyocode_core::thread_details::browser_url(&url)
+                            .ok_or("ログイン URL を開けませんでした")?;
+                        hisyocode_core::sys::open_url(&url)
+                    }).map_err(|error| format!("MCP のログインを始められませんでした（{error}）")),
+                }
+            }).await.err();
+            let _ = view.update(cx, |root, cx| {
+                let state = &mut root.right_panel.mcp;
+                if state.source != source || state.live.as_ref() != Some(&live) { return; }
+                state.reconnecting = None;
+                state.error = error;
+                state.poll = None;
                 root.notify_right_panel(cx);
             });
         }).detach();
@@ -370,36 +357,15 @@ impl RootView {
     pub(super) fn render_mcp_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let empty = |message: &str| ui::empty_message(Some(message.to_owned().into()), theme).into_any_element();
         let state = &self.right_panel.mcp;
-        let Some(source) = &state.source else { return empty("このセッションの MCP は読めません") };
-        if let Some(cli) = &state.cli {
-            return match cli {
-                Ok(servers) if servers.is_empty() => ui::empty_message(None, theme).into_any_element(),
-                Ok(servers) => panel_scroll("session-mcp").gap(theme::SP_1)
-                    .children(servers.iter().enumerate().map(|(index, server)| {
-                        let detail = [server.source.as_deref(), server.transport.as_deref(), server.target.as_deref()]
-                            .into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
-                        let connection = server.connection;
-                        render_mcp_row(
-                            index,
-                            server.name.clone(),
-                            (!detail.is_empty()).then_some(detail),
-                            connection.map(|connection| connection_dot(connection, theme)),
-                            server.status.clone().or_else(|| connection.map(|connection| connection_label(connection).to_owned())).unwrap_or_default(),
-                            server.error.clone(),
-                            None,
-                            theme,
-                        )
-                    })).into_any_element(),
-                Err(error) => empty(error),
-            };
-        }
-        let Some(rows) = &state.rows else { return empty("読み込み中…") };
-        let prefs = &self.fill.prefs.mcp;
-        let (provider, local) = match source {
-            McpSource::Local { provider, .. } => (*provider, true),
-            McpSource::Remote { provider, .. } => (*provider, false),
-            McpSource::Cli { .. } => return empty("読み込み中…"),
+        if self.mcp_target().is_none() { return empty("このセッションの MCP は読めません") }
+        let (provider, local) = match &state.source {
+            Some(McpSource::Local { provider, .. }) => (*provider, true),
+            Some(McpSource::Remote { provider, .. }) => (*provider, false),
+            Some(McpSource::Cli { .. }) => return self.render_cli_mcp(theme, cx),
+            None => return empty("読み込み中…"),
         };
+        if state.rows.last.is_none() && state.rows.error.is_none() { return empty("読み込み中…") }
+        let prefs = &self.fill.prefs.mcp;
         let mut body = panel_scroll("session-mcp").gap(theme::SP_1);
         if local && provider == Provider::Claude {
             body = body.child(div().flex().items_center().justify_between().gap(theme::SP_2).py_1()
@@ -411,25 +377,18 @@ impl RootView {
                         root.notify_right_panel(cx);
                     }))));
         }
-        let runtime = match &state.runtime {
-            Some(Ok(servers)) => servers.as_slice(),
-            Some(Err(error)) => {
-                body = body.child(ui::error_banner_shell(theme)
-                    .child(format!("MCP の接続状態を読み込めませんでした（{error}）")));
-                &[]
-            }
-            None => &[],
-        };
+        if let Some(error) = &state.runtime.error {
+            body = body.child(ui::error_banner_shell(theme)
+                .child(format!("MCP の接続状態を読み込めませんでした（{error}）")));
+        }
+        let runtime = state.runtime.last.as_deref().unwrap_or(&[]);
         if let Some(error) = &state.error {
             body = body.child(ui::error_banner_shell(theme).child(error.clone()));
         }
-        let configured = match rows {
-            Ok(rows) => rows.as_slice(),
-            Err(_) => {
-                body = body.child(ui::error_banner_shell(theme).child("MCP の設定を読み込めませんでした"));
-                &[]
-            }
-        };
+        if state.rows.error.is_some() {
+            body = body.child(ui::error_banner_shell(theme).child("MCP の設定を読み込めませんでした"));
+        }
+        let configured = state.rows.last.as_deref().unwrap_or(&[]);
         let mut remaining: Vec<_> = runtime.iter().collect();
         let mut display = Vec::new();
         for row in configured {
@@ -485,10 +444,7 @@ impl RootView {
                     .debug_selector(|| "mcp-reconnect".into());
                 let button = button.when(state.reconnecting.is_none(), |button| {
                     button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        match action {
-                            McpAction::Login => root.login_session_mcp(name.clone(), cx),
-                            McpAction::Reconnect => root.reconnect_session_mcp(name.clone(), cx),
-                        }
+                        root.start_mcp_action(name.clone(), action, cx);
                     }))
                 });
                 controls = Some(controls.unwrap_or_else(|| div().flex().flex_none().items_center().gap(theme::SP_1)).child(button));
@@ -522,17 +478,52 @@ impl RootView {
         }
         body.into_any_element()
     }
+
+    fn render_cli_mcp(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let state = &self.right_panel.mcp;
+        let cli = &state.cli;
+        if cli.last.is_none() && cli.error.is_none() {
+            return ui::empty_message(Some("読み込み中…".into()), theme).into_any_element();
+        }
+        panel_scroll("session-mcp").gap(theme::SP_1)
+            .child(div().flex().flex_shrink_0().justify_end().child(
+                ui::compact_button("mcp-refresh", if state.loading { "更新中" } else { "更新" },
+                    ui::ButtonVariant::Ghost, false, !state.loading, theme)
+                    .debug_selector(|| "mcp-refresh".into())
+                    .when(!state.loading, |button| button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.reload_session_mcp(cx);
+                    })))))
+            .when_some(cli.error.clone(), |body, error| body.child(ui::error_banner_shell(theme).child(error)))
+            .children(cli.last.iter().flatten().enumerate().map(|(index, server)| {
+                let detail = [server.source.as_deref(), server.transport.as_deref(), server.target.as_deref()]
+                    .into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                let connection = server.connection;
+                render_mcp_row(
+                    index,
+                    server.name.clone(),
+                    (!detail.is_empty()).then_some(detail),
+                    connection.map(|connection| connection_dot(connection, theme)),
+                    server.status.clone().or_else(|| connection.map(|connection| connection_label(connection).to_owned())).unwrap_or_default(),
+                    server.error.clone(),
+                    None,
+                    theme,
+                )
+            })).into_any_element()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::root::tests::session;
+    use crate::live::AgentClient as _;
     use hisyocode_core::{
-        agent::McpConnection,
-        mcp_selection::{Server, Source, State},
-        session::{AgentKind, TurnStatus},
+        agent::{Adapter, AgentError, AgentEvent, ApprovalDecision, Availability, Capabilities, FakeAdapter, FakeScript,
+            Live, McpConnection, ProviderId, StartParams},
+        mcp_selection::{Server, Source},
+        session::{AgentKind, PermissionMode, TurnStatus},
     };
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex};
 
     fn runtime(connection: McpConnection) -> Vec<McpServerStatus> {
         vec![McpServerStatus {
@@ -543,61 +534,258 @@ mod tests {
         }]
     }
 
-    fn rows() -> Vec<SessionServer> {
-        vec![SessionServer {
-            server: Server { source: Source::Project, name: "fixture-mcp".into() },
-            state: State::On,
-            transport: Some("stdio".into()),
-            target: Some("fixture-mcp".into()),
-        }]
+    /// MCP の状態を聞かれた回数を数え、決めた答えを返すエージェント。
+    struct StatusAdapter {
+        inner: FakeAdapter,
+        calls: Arc<AtomicUsize>,
+        answer: Arc<Mutex<Result<McpConnection, String>>>,
+    }
+
+    impl Adapter for StatusAdapter {
+        fn id(&self) -> ProviderId { ProviderId("claude".into()) }
+        fn capabilities(&self) -> Capabilities { self.inner.capabilities() }
+        fn probe(&self) -> Availability { self.inner.probe() }
+        fn start(&self, params: StartParams, events: std::sync::mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+            self.inner.start(params, events).map(|live| {
+                Box::new(StatusLive(live, self.calls.clone(), self.answer.clone())) as _
+            })
+        }
+    }
+
+    struct StatusLive(Box<dyn Live>, Arc<AtomicUsize>, Arc<Mutex<Result<McpConnection, String>>>);
+
+    impl Live for StatusLive {
+        fn native_session_id(&self) -> Option<String> { self.0.native_session_id() }
+        fn send(&self, text: &str) -> Result<(), AgentError> { self.0.send(text) }
+        fn steer(&self, text: &str) -> Result<(), AgentError> { self.0.steer(text) }
+        fn interrupt(&self) -> Result<(), AgentError> { self.0.interrupt() }
+        fn respond(&self, id: &str, decision: ApprovalDecision) -> Result<(), AgentError> { self.0.respond(id, decision) }
+        fn stop(&self) -> Result<(), AgentError> { self.0.stop() }
+        fn reconnect_mcp(&self, _name: &str) -> Result<(), AgentError> { Ok(()) }
+        fn mcp_status(&self) -> Result<Vec<McpServerStatus>, AgentError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.2.lock().unwrap().clone().map(runtime).map_err(|message| AgentError::Io { message })
+        }
+    }
+
+    struct Panel {
+        _project: tempfile::TempDir,
+        calls: Arc<AtomicUsize>,
+        answer: Arc<Mutex<Result<McpConnection, String>>>,
+    }
+
+    /// 動作中の会話で MCP タブを開いた画面。
+    fn live_root() -> (RootView, Panel) {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(".mcp.json"), r#"{"mcpServers":{"fixture-mcp":{"command":"fixture-mcp"}}}"#).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(Ok(McpConnection::Connected)));
+        let agent = crate::live::LocalAgent::new(vec![Arc::new(StatusAdapter {
+            inner: FakeAdapter::new(FakeScript::new("native")), calls: calls.clone(), answer: answer.clone(),
+        })]);
+        let id = agent.start(&ProviderId("claude".into()), StartParams {
+            project: None, side_session: false, account_profile: None, cwd: project.path().to_owned(),
+            location: Location::Native, additional_folders: Vec::new(), model: None, effort: None,
+            permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+            service_tier: None, fork_from_native_id: None,
+        }).unwrap();
+        let mut live = session(&id.0, "Live", TurnStatus::Completed);
+        let mut other = session("mcp-other", "Other", TurnStatus::Completed);
+        for session in [&mut live, &mut other] {
+            session.agent = AgentKind::Claude;
+            session.cwd = Some(project.path().to_owned());
+        }
+        let mut root = RootView::with_sessions(vec![live, other]);
+        root.live = crate::live::LivePanel::new(Box::new(agent));
+        root.list.select(0);
+        root.show_panel_tab(PanelTab::Mcp);
+        (root, Panel { _project: project, calls, answer })
+    }
+
+    fn connection(root: &RootView) -> Option<McpConnection> {
+        root.right_panel.mcp.runtime.last.as_ref().and_then(|servers| servers[0].connection)
     }
 
     #[gpui::test]
-    fn mcp_tab_applies_status_updates_only_to_matching_source(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut first = session("mcp-first", "First", TurnStatus::Completed);
-            first.agent = AgentKind::Claude;
-            let mut second = session("mcp-second", "Second", TurnStatus::Completed);
-            second.agent = AgentKind::Claude;
-            let mut root = RootView::with_sessions(vec![first, second]);
-            root.list.select(0);
-            root.show_panel_tab(PanelTab::Mcp);
-            root.set_local_mcp_for_test(runtime(McpConnection::NeedsAuth), rows());
-            root
+    fn mcp_list_and_status_arrive_separately(cx: &mut gpui::TestAppContext) {
+        let (root, _panel) = live_root();
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| root.sync_session_mcp(cx));
+        let arrived = |cx: &mut gpui::TestAppContext| view.read_with(cx, |root, _| {
+            (!root.right_panel.mcp.rows().is_empty(), connection(root).is_some())
         });
+        while arrived(cx) == (false, false) {
+            assert!(cx.executor().tick(), "nothing was read");
+        }
+        assert_ne!(arrived(cx), (true, true));
+        cx.run_until_parked();
+        assert_eq!(arrived(cx), (true, true));
+    }
+
+    #[gpui::test]
+    fn mcp_status_failure_keeps_the_last_status(cx: &mut gpui::TestAppContext) {
+        let (root, panel) = live_root();
+        *panel.answer.lock().unwrap() = Ok(McpConnection::NeedsAuth);
+        let (view, cx) = cx.add_window_view(|_, _| root);
         cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        *panel.answer.lock().unwrap() = Err("temporary".into());
+        cx.executor().advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| {
+            assert_eq!(connection(root), Some(McpConnection::NeedsAuth));
+            assert!(root.right_panel.mcp.runtime.error.as_ref().unwrap().contains("temporary"));
+        });
         assert!(cx.debug_bounds("mcp-reconnect").is_some());
 
-        let (first_source, first_generation) = view.read_with(cx, |root, _| {
-            (
-                root.right_panel.mcp.source.clone().unwrap(),
-                root.right_panel.mcp.generation,
-            )
+        *panel.answer.lock().unwrap() = Ok(McpConnection::Connected);
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert_eq!(connection(root), Some(McpConnection::Connected));
+            assert_eq!(root.right_panel.mcp.runtime.error, None);
+        });
+    }
+
+    #[gpui::test]
+    fn mcp_rows_stay_while_the_conversation_is_the_same(cx: &mut gpui::TestAppContext) {
+        let (root, panel) = live_root();
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| root.sync_session_mcp(cx));
+        cx.run_until_parked();
+        let calls = || panel.calls.load(Ordering::SeqCst);
+        assert_eq!(calls(), 1);
+
+        // 起動し直すと、一覧を残して接続状態だけ取り直す。
+        view.update(cx, |root, cx| {
+            root.live.threads[0].started_at_ms += 1;
+            root.sync_session_mcp(cx);
+            assert!(!root.right_panel.mcp.rows().is_empty());
+        });
+        cx.run_until_parked();
+        assert_eq!(calls(), 2);
+
+        // 休止中は動作中の状態を出さない。
+        let threads = view.update(cx, |root, cx| {
+            let threads = std::mem::take(&mut root.live.threads);
+            root.sync_session_mcp(cx);
+            assert!(!root.right_panel.mcp.rows().is_empty());
+            assert_eq!(connection(root), None);
+            threads
         });
         view.update(cx, |root, cx| {
-            root.apply_live_mcp_status(&first_source, first_generation, Err("temporary".into()), cx);
-            assert_eq!(root.right_panel.mcp.runtime, Some(Err("temporary".into())));
-            root.apply_live_mcp_status(
-                &first_source,
-                first_generation,
-                Ok(runtime(McpConnection::Connected)),
-                cx,
-            );
-            assert_eq!(root.right_panel.mcp.runtime, Some(Ok(runtime(McpConnection::Connected))));
+            root.live.threads = threads;
+            root.sync_session_mcp(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(calls(), 3);
+
+        // ほかのタブの間は取りに行かず、戻ると前の一覧がすぐ出る。
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(PanelTab::Files);
+            root.sync_session_mcp(cx);
+        });
+        cx.executor().advance_clock(Duration::from_secs(120));
+        cx.run_until_parked();
+        assert_eq!(calls(), 3);
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(PanelTab::Mcp);
+            root.sync_session_mcp(cx);
+            assert!(!root.right_panel.mcp.rows().is_empty());
+            assert!(connection(root).is_some());
         });
 
         view.update(cx, |root, cx| {
             root.list.select(1);
             root.sync_session_mcp(cx);
-            root.set_local_mcp_for_test(runtime(McpConnection::NeedsAuth), rows());
-            root.apply_live_mcp_status(
-                &first_source,
-                first_generation,
-                Ok(runtime(McpConnection::Connected)),
-                cx,
-            );
-            assert_eq!(root.right_panel.mcp.runtime, Some(Ok(runtime(McpConnection::NeedsAuth))));
+            assert!(root.right_panel.mcp.rows().is_empty());
+            assert_eq!(connection(root), None);
         });
+    }
+
+    #[gpui::test]
+    fn mcp_status_is_read_less_often_once_settled(cx: &mut gpui::TestAppContext) {
+        let (root, panel) = live_root();
+        *panel.answer.lock().unwrap() = Ok(McpConnection::Pending);
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| root.sync_session_mcp(cx));
+        cx.run_until_parked();
+        let calls = || panel.calls.load(Ordering::SeqCst);
+        let wait = |cx: &mut gpui::TestAppContext, seconds| {
+            cx.executor().advance_clock(Duration::from_secs(seconds));
+            cx.run_until_parked();
+            calls()
+        };
+        assert_eq!(calls(), 1);
+        *panel.answer.lock().unwrap() = Ok(McpConnection::Failed);
+        assert_eq!(wait(cx, 3), 2);
+        assert_eq!(wait(cx, 27), 2);
+        assert_eq!(wait(cx, 3), 3);
+
+        // 再接続のあとはすぐ読み直す。
+        view.update(cx, |root, cx| root.start_mcp_action("fixture-mcp".into(), McpAction::Reconnect, cx));
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert!(root.right_panel.mcp.reconnecting.is_none());
+            root.sync_session_mcp(cx);
+        });
+        assert_eq!(wait(cx, 0), 4);
+
+        // ログインはブラウザで終えるので、認証待ちの間は短い間隔に戻す。
+        *panel.answer.lock().unwrap() = Ok(McpConnection::NeedsAuth);
+        assert_eq!(wait(cx, 30), 5);
+        assert_eq!(wait(cx, 3), 5);
+        view.update(cx, |root, _| {
+            root.right_panel.mcp.login = Some("fixture-mcp".into());
+            assert_eq!(root.right_panel.mcp.status_interval(), Duration::from_secs(3));
+        });
+    }
+
+    #[gpui::test]
+    fn a_saved_mcp_server_appears_in_the_open_mcp_tab(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(".mcp.json"), r#"{"mcpServers":{"before":{"command":"before-mcp"}}}"#).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut claude = session("claude", "Claude", TurnStatus::Completed);
+            claude.agent = AgentKind::Claude;
+            claude.cwd = Some(project.path().to_owned());
+            let mut root = RootView::with_sessions(vec![claude]);
+            root.list.select(0);
+            root.refresh.home = Some(home.path().to_owned());
+            root.settings.agent_mcp.home = Some(home.path().to_owned());
+            root.show_panel_tab(PanelTab::Mcp);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        };
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(990.)));
+        draw(cx);
+        assert!(cx.debug_bounds("panel-mcp-Project-before").is_some());
+        assert!(cx.debug_bounds("panel-mcp-User-fixture").is_none());
+
+        view.update(cx, |root, _| assert!(root.dispatch("mcp.add").is_ok()));
+        for (field, text) in [("mcp-field-Name", "fixture"), ("mcp-field-Command", "printf")] {
+            draw(cx);
+            let point = cx.debug_bounds(field).unwrap().center();
+            cx.simulate_click(point, gpui::Modifiers::default());
+            view.update(cx, |root, _| root.type_text(text));
+        }
+        draw(cx);
+        let save = cx.debug_bounds("agent-mcp-save").unwrap().center();
+        cx.simulate_click(save, gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            root.settings.open = false;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("panel-mcp-User-fixture").is_some());
     }
 }

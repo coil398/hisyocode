@@ -26,7 +26,7 @@ pub(crate) struct State {
     generation: u64,
     pub(crate) focused: Option<Field>,
     #[cfg(test)]
-    home: Option<PathBuf>,
+    pub(crate) home: Option<PathBuf>,
 }
 
 impl State {

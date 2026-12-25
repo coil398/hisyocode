@@ -182,8 +182,10 @@ fn run(
         let _ = view.update(cx, |root, cx| {
             if updates_prefs && saved {
                 root.fill.prefs.mcp = hisyocode_core::ui_prefs::load(&prefs_home).mcp;
-                root.notify_right_panel(cx);
                 cx.notify();
+            }
+            if saved {
+                root.reload_session_mcp(cx);
             }
             if !root.settings.open || root.settings.page() != Page::Mcp
                 || root.settings.agent_mcp.query.as_ref() != Some(&query)
