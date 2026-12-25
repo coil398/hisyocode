@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use hisyocode_core::announce::TurnNotice;
-use hisyocode_core::event_replay::{History, TurnStub};
+use hisyocode_core::event_replay::{ArchivedHooks, History, TurnStub};
 use hisyocode_core::{diff_comments, extra, project_meta, settings_layers, titles};
 use hisyocode_core::usage_history::{ThreadBreakdown, ThreadUsage};
 
@@ -90,6 +90,8 @@ pub(super) struct RefreshState {
     replay_usage: Option<(ThreadKey, u64, Arc<ThreadUsage>)>,
     history: Option<Arc<WindowedHistory>>,
     recent_details: Vec<Arc<WindowedHistory>>,
+    /// Hook items outside the retained turns, kept only while a panel lists them.
+    hooks: Option<(ThreadKey, ArchivedHooks)>,
     window: Range<usize>,
     /// The window currently shown; the next load keeps it resident so a reversed scroll finds it loaded.
     retain: Range<usize>,
@@ -1005,6 +1007,16 @@ impl RootView {
         (self.displayed_key().as_ref() == Some(&history.key)).then_some(&history.stubs)
     }
 
+    pub(super) fn history_hooks(&self) -> Option<&ArchivedHooks> {
+        let (key, hooks) = self.refresh.hooks.as_ref()?;
+        (self.displayed_key().as_ref() == Some(key)).then_some(hooks)
+    }
+
+    pub(super) fn history_hooks_loading(&self) -> bool {
+        self.history_hooks().is_none()
+            && self.history_stubs().is_some_and(|stubs| stubs.values().any(|stub| stub.hook_count > 0))
+    }
+
     pub(super) fn history_shell_calls(&self, key: &ThreadKey) -> Option<Arc<[hisyocode_core::subagents::external::Call]>> {
         let history = self.refresh.history.as_ref().filter(|history| &history.key == key)?;
         Some(history.shell_calls.clone())
@@ -1069,6 +1081,7 @@ impl RootView {
             return;
         }
         self.refresh.history = None;
+        self.refresh.hooks = None;
         self.refresh.detail = None;
         self.refresh.window = 0..0;
         self.refresh.retain = 0..0;
@@ -1276,7 +1289,9 @@ impl RootView {
             }
         }
         let session = self.list.selected_session().unwrap();
-        let detail_loaded = self.refresh.detail.as_ref() == Some(&(key.clone(), revision));
+        let need_hooks = matches!(self.panel_tab(), Some(PanelTab::Hooks | PanelTab::Prompts));
+        let detail_loaded = self.refresh.detail.as_ref() == Some(&(key.clone(), revision))
+            && (!need_hooks || self.refresh.hooks.as_ref().is_some_and(|(loaded, _)| *loaded == key));
         let detail_failed = self.refresh.detail_failed.as_ref() == Some(&(key.clone(), revision));
         if !self.refresh.detail_busy {
             if let Some(watcher) = &self.refresh.owned_watcher {
@@ -1285,7 +1300,7 @@ impl RootView {
                     let thread = session.id.0.clone();
                     let provider = session_list::runtime_name(&session.agent);
                     let is_agy = hisyocode_core::usage_history::is_agy(provider);
-                    self.load_owned_detail(histories, thread, key, revision, is_agy, cx);
+                    self.load_owned_detail(histories, thread, key, revision, is_agy, need_hooks, cx);
                 }
             } else if !detail_loaded {
                 self.refresh.detail = Some((key, revision));
@@ -1296,7 +1311,7 @@ impl RootView {
 
     fn load_owned_detail(
         &mut self, histories: Arc<Mutex<OwnedHistories>>, thread: String, key: ThreadKey, revision: u64,
-        is_agy: bool, cx: &mut Context<Self>,
+        is_agy: bool, need_hooks: bool, cx: &mut Context<Self>,
     ) {
         self.refresh.detail = None;
         self.refresh.detail_failed = None;
@@ -1341,9 +1356,13 @@ impl RootView {
                         hisyocode_core::dlog::err("app.owned.find", &error);
                         Vec::new()
                     });
+                    let hooks = history.archived_hooks(need_hooks).unwrap_or_else(|error| {
+                        hisyocode_core::dlog::err("app.owned.hooks", &error);
+                        Default::default()
+                    });
                     let (session, stubs) = history.snapshot(supervisor.as_ref());
                     let usage = (need_replay_usage && session.parent.is_none()).then(|| history.thread_usage());
-                    Ok::<_, String>((session, stubs, history.shell_calls(), archived_hits, usage))
+                    Ok::<_, String>((session, stubs, history.shell_calls(), archived_hits, usage, hooks))
                 }));
                 if read.is_err() {
                     detail.history = None;
@@ -1353,7 +1372,7 @@ impl RootView {
                     cache.restore_detail(detail);
                     cache.trim(OWNED_HISTORY_CACHE);
                 }
-                let (session, stubs, shell_calls, archived_hits, usage) = match read {
+                let (session, stubs, shell_calls, archived_hits, usage, hooks) = match read {
                     Ok(Ok(loaded)) => loaded,
                     Ok(Err(error)) => {
                         hisyocode_core::dlog::err("app.owned.window", &error);
@@ -1372,7 +1391,7 @@ impl RootView {
                     key: background_key, stubs, plan, source: session, progress, find_query,
                     shell_calls: shell_calls.into(), archived_hits: archived_hits.into(),
                 };
-                Some((history, usage))
+                Some((history, usage, hooks))
             }).await;
             let _ = this.update(cx, |root, cx| {
                 let _span = ui_diagnostics::span("owned.detail.apply");
@@ -1384,9 +1403,10 @@ impl RootView {
                     if root.refresh.replay_usage.as_ref().is_some_and(|(loaded, rev, _)| loaded != &key || *rev != revision) {
                         root.refresh.replay_usage = None;
                     }
-                    if let Some((history, usage)) = loaded {
+                    if let Some((history, usage, hooks)) = loaded {
                         root.refresh.detail = Some((key.clone(), revision));
                         root.refresh.detail_failed = None;
+                        root.refresh.hooks = need_hooks.then(|| (key.clone(), hooks));
                         if let Some(usage) = usage {
                             root.refresh.replay_usage = Some((key, revision, Arc::new(usage)));
                         }
@@ -7206,6 +7226,74 @@ mod owned_watch_tests {
         assert_eq!(owned_load_logged(false, Duration::from_millis(3)), cfg!(feature = "bench"));
         assert!(owned_load_logged(false, Duration::from_millis(50)));
         assert!(owned_load_logged(true, Duration::ZERO));
+    }
+
+    #[gpui::test]
+    fn hooks_of_old_turns_are_read_only_while_a_panel_lists_them(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{HookStatus, TurnOutcome};
+        let clock = cx.executor();
+        let home = tempfile::tempdir().unwrap();
+        for id in ["h-hooks", "h-other"] {
+            let events = (0..12).flat_map(|turn| {
+                let turn_id = format!("turn-{turn}");
+                [
+                    AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+                    AgentEvent::Item {
+                        turn_id: turn_id.clone(), item_id: "hook".into(), phase: ItemPhase::Completed,
+                        kind: ItemKind::Hook {
+                            event: "PreToolUse".into(), label: "hook".into(), status: HookStatus::Succeeded,
+                            source: None, duration_ms: None,
+                        },
+                        text: format!("output {turn}"), exit_code: Some(0), outcome: None,
+                    },
+                    AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed },
+                ]
+            });
+            for (index, event) in events.enumerate() {
+                let seq = index as u64 + 1;
+                event_replay::append(home.path(), &ThreadEvent { thread_id: ThreadId(id.into()), seq, at_ms: seq, event }).unwrap();
+            }
+        }
+        let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(list.sessions);
+            root.list.select(0);
+            root.desktop_services = true;
+            root.refresh.home = Some(home.path().to_owned());
+            root.refresh.owned_watcher = Some(watcher);
+            root
+        });
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..4 {
+                cx.update(|window, cx| window.draw(cx).clear());
+                cx.run_until_parked();
+                clock.advance_clock(Duration::from_millis(40));
+                cx.run_until_parked();
+            }
+        };
+        let outputs = |root: &RootView| root.panel_turns().flat_map(|(_, items)| items).filter_map(|item| match item {
+            TurnItem::Hook(run) => Some(run.output.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let all: Vec<_> = (0..12).map(|turn| format!("output {turn}")).collect();
+        settle(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.history_stubs().unwrap()[&0].hook_count, 1);
+            assert!(root.refresh.hooks.is_none());
+        });
+
+        view.update(cx, |root, cx| { root.show_panel_tab(PanelTab::Hooks); cx.notify(); });
+        view.read_with(cx, |root, _| assert!(root.history_hooks_loading()));
+        settle(cx);
+        view.read_with(cx, |root, _| {
+            assert!(!root.history_hooks_loading());
+            assert_eq!(outputs(root), all);
+        });
+
+        view.update(cx, |root, cx| { root.fill.prefs.right_panel.open = false; root.list.select(1); cx.notify(); });
+        settle(cx);
+        view.read_with(cx, |root, _| assert!(root.refresh.hooks.is_none()));
     }
 
     #[test]

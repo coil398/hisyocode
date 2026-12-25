@@ -493,6 +493,8 @@ impl RootView {
         }
         if panel.error {
             configured = configured.child(super::panel_message("フックを読めません", theme));
+        } else if self.history_hooks_loading() {
+            configured = configured.child(super::panel_message(self.label("読み込み中"), theme));
         }
         let provider_groups = groups(rows);
         let multiple_providers = provider_groups.len() > 1;

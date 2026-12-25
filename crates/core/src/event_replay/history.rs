@@ -3,9 +3,13 @@ use crate::search::{self, Query, SessionHit};
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 pub const RECENT_TURNS: usize = 4;
+
+/// Hook items of evicted turns, by turn position.
+pub type ArchivedHooks = BTreeMap<usize, Arc<[TurnItem]>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnStub {
@@ -13,7 +17,7 @@ pub struct TurnStub {
     pub title: Option<String>,
     pub usage_limited: bool,
     pub reports: Vec<crate::subagents::Report>,
-    pub hook_items: Option<std::sync::Arc<[TurnItem]>>,
+    pub hook_count: usize,
     shell_calls: Vec<crate::subagents::external::Call>,
     user_message: bool,
     attachment: Option<std::path::PathBuf>,
@@ -82,6 +86,7 @@ pub struct History {
     retain: Range<usize>,
     selected: bool,
     search: Option<ArchivedSearch>,
+    hooks: BTreeMap<usize, (usize, Arc<[TurnItem]>)>,
 }
 
 struct ArchivedSearch {
@@ -111,6 +116,7 @@ impl History {
             retain: 0..0,
             selected: false,
             search: None,
+            hooks: BTreeMap::new(),
         }
     }
 
@@ -193,6 +199,7 @@ impl History {
             self.usage_stamps.clear();
             self.body = BodyIndex::default();
             self.search = None;
+            self.hooks.clear();
             self.stubs.clear();
             self.resident.clear();
             events.sort_by_key(|(event, _)| event.seq);
@@ -234,6 +241,7 @@ impl History {
                 if let Some(search) = &mut self.search {
                     search.hits.split_off(&after);
                 }
+                self.hooks.split_off(&after);
                 self.stubs.split_off(&after);
                 self.resident.split_off(&after);
             } else {
@@ -408,10 +416,41 @@ impl History {
         Ok(hits)
     }
 
+    /// Read the hook items of evicted turns, and release them once they are no longer wanted.
+    pub fn archived_hooks(&mut self, wanted: bool) -> Result<ArchivedHooks, String> {
+        if !wanted {
+            self.hooks.clear();
+            return Ok(ArchivedHooks::new());
+        }
+        let _timer = crate::dlog::slow("events.history.hooks");
+        let mut file = None;
+        let mut found = ArchivedHooks::new();
+        for (&pos, _) in self.stubs.iter().filter(|(_, stub)| stub.hook_count > 0) {
+            let revision = self.body.revision(pos);
+            let known = self.hooks.get(&pos).filter(|(before, _)| *before == revision);
+            let items = if let Some((_, items)) = known {
+                items.clone()
+            } else {
+                if file.is_none() {
+                    file = Some(self.open_indexed()?);
+                }
+                let turn = self.body
+                    .restore(pos, file.as_mut().unwrap(), &self.replay.session.turns[pos])
+                    .map_err(|error| error.to_string())?;
+                let items: Arc<[TurnItem]> = turn.items.into_iter().filter(is_hook).collect();
+                self.hooks.insert(pos, (revision, items.clone()));
+                items
+            };
+            found.insert(pos, items);
+        }
+        Ok(found)
+    }
+
     pub fn deselect(&mut self) {
         self.selected = false;
         self.codex_images = Mutex::default();
         self.search = None;
+        self.hooks.clear();
         self.keep = 0..0;
         self.retain = 0..0;
         self.evict();
@@ -477,10 +516,6 @@ impl History {
                 .parent
                 .as_ref()
                 .and_then(|_| child_preview(turn));
-            let hook_items: Vec<_> = turn.items.iter()
-                .filter(|item| matches!(item, TurnItem::Hook(_) | TurnItem::HookContext(_)))
-                .cloned()
-                .collect();
             self.stubs.insert(
                 pos,
                 TurnStub {
@@ -488,7 +523,7 @@ impl History {
                     title,
                     usage_limited,
                     reports,
-                    hook_items: (!hook_items.is_empty()).then(|| hook_items.into()),
+                    hook_count: turn.items.iter().filter(|item| is_hook(item)).count(),
                     shell_calls: crate::subagents::external::Call::in_turn(turn).collect(),
                     user_message,
                     attachment,
@@ -734,6 +769,10 @@ impl History {
             self.stubs.get(&pos).map_or_else(|| has_user_message(turn), |stub| stub.user_message)
         }).unwrap_or(turns.len())
     }
+}
+
+fn is_hook(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Hook(_) | TurnItem::HookContext(_))
 }
 
 fn tool_preview(item: &TurnItem) -> TurnItem {
@@ -1213,7 +1252,52 @@ mod tests {
         assert_eq!(run.status, crate::agent::HookStatus::Unknown);
         assert_eq!(context.text, "startup context");
         assert_eq!(auto_compaction, "自動圧縮を開始（使用率 90.5%・設定 80%）");
-        assert_eq!(stubs[&0].hook_items.as_deref().unwrap(), &restored.turns[0].items[1..3]);
+        assert_eq!(stubs[&0].hook_count, 2);
+        assert_eq!(&*history.archived_hooks(true).unwrap()[&0], &restored.turns[0].items[1..3]);
+    }
+
+    #[test]
+    fn hooks_of_evicted_turns_are_read_when_listed_and_reread_only_after_a_change() {
+        let (_home, path, mut history) = fixture();
+        let mut seq = 0;
+        let mut write = |events: Vec<AgentEvent>| append(&path, &events.into_iter().map(|event| {
+            seq += 1;
+            ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq, event }
+        }).collect::<Vec<_>>());
+        let hook = |turn: usize, index: usize| AgentEvent::Item {
+            turn_id: format!("turn-{turn}"), item_id: format!("hook-{index}"), phase: ItemPhase::Completed,
+            kind: ItemKind::Hook {
+                event: "PreToolUse".into(), label: "hook".into(), status: crate::agent::HookStatus::Succeeded,
+                source: None, duration_ms: None,
+            },
+            text: format!("output {index}"), exit_code: Some(0), outcome: None,
+        };
+        for turn in 0..RECENT_TURNS + 3 {
+            write(vec![AgentEvent::TurnStarted { turn_id: format!("turn-{turn}") }]);
+            write((0..if turn == 0 { 1000 } else { 1 }).map(|index| hook(turn, index)).collect());
+            write(vec![AgentEvent::TurnCompleted { turn_id: format!("turn-{turn}"), outcome: TurnOutcome::Completed }]);
+        }
+        history.refresh().unwrap();
+        history.set_window(0..0).unwrap();
+        assert_eq!(history.stubs[&0].hook_count, 1000);
+        assert!(history.hooks.is_empty());
+
+        let listed = history.archived_hooks(true).unwrap();
+        assert_eq!(listed.len(), 3);
+        let outputs: Vec<_> = listed[&0].iter().map(|item| match item {
+            TurnItem::Hook(run) => run.output.clone(),
+            _ => panic!("only hooks are listed"),
+        }).collect();
+        assert_eq!(outputs, (0..1000).map(|index| format!("output {index}")).collect::<Vec<_>>());
+
+        // A late hook changes one old turn. The others keep the items already read.
+        write(vec![hook(1, 1)]);
+        history.refresh().unwrap();
+        let again = history.archived_hooks(true).unwrap();
+        assert!(Arc::ptr_eq(&listed[&0], &again[&0]));
+        assert_eq!((listed[&1].len(), again[&1].len()), (1, 2));
+        history.archived_hooks(false).unwrap();
+        assert!(history.hooks.is_empty());
     }
 
     #[test]

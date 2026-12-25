@@ -455,7 +455,7 @@ fn transcript_parts(
 ) {
     for (turn_index, turn) in session.turns.iter().enumerate() {
         if let Some(stub) = stubs.and_then(|stubs| stubs.get(&turn_index)) {
-            if stub.items > stub.hook_items.as_deref().map_or(0, <[_]>::len) {
+            if stub.items > stub.hook_count {
                 append(TranscriptPart::Row(TranscriptRow::History(turn_index)));
             }
             continue;

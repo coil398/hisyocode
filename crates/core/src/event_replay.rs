@@ -875,7 +875,7 @@ mod body;
 mod history;
 use body::{Change, Index as BodyIndex, Record};
 pub(crate) use history::file_identity;
-pub use history::{History, TurnStub, RECENT_TURNS};
+pub use history::{ArchivedHooks, History, TurnStub, RECENT_TURNS};
 
 #[derive(Clone)]
 struct ReplayState {

@@ -800,13 +800,11 @@ impl RootView {
         }).detach();
     }
 
-    fn panel_turns(&self) -> impl DoubleEndedIterator<Item = (&Turn, &[TurnItem])> {
-        let stubs = self.history_stubs();
+    pub(super) fn panel_turns(&self) -> impl DoubleEndedIterator<Item = (&Turn, &[TurnItem])> {
+        let archived = self.history_hooks();
         self.panel_session().into_iter().flat_map(move |session| {
             session.turns.iter().enumerate().map(move |(pos, turn)| {
-                let items = stubs.and_then(|stubs| stubs.get(&pos))
-                    .and_then(|stub| stub.hook_items.as_deref())
-                    .unwrap_or(&turn.items);
+                let items = archived.and_then(|hooks| hooks.get(&pos)).map_or(turn.items.as_slice(), |items| items);
                 (turn, items)
             })
         })
