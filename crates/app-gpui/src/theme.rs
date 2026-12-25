@@ -438,6 +438,7 @@ impl Theme {
     }
 
     pub const DARK: Theme = DEFAULT_DARK;
+    #[cfg(test)]
     pub const LIGHT: Theme = DEFAULT_LIGHT;
 
     /// 透過の薄い色（約 16%）。バッジや選択の下地。
@@ -458,10 +459,6 @@ impl Theme {
         } else {
             rgb(self.bg[2])
         }
-    }
-
-    pub fn chip_fg(&self, on: bool) -> u32 {
-        if on { self.fg[0] } else { self.fg[1] }
     }
 
     pub fn attention(&self) -> u32 {
@@ -524,9 +521,7 @@ pub const R_LG: Pixels = px(12.);
 pub const R_XL: Pixels = px(16.);
 pub const R_FULL: Pixels = px(999.);
 pub const R_CHIP: Pixels = R_FULL;
-pub const R_CTRL: Pixels = R_SM;
 pub const R_CARD: Pixels = R_MD;
-pub const R_SHEET: Pixels = R_LG;
 
 /// 独自テーマの色の選択肢。アクセント色を差し替えた独自テーマを作る。
 pub const ACCENTS: [(&str, u32); 8] = [
@@ -592,8 +587,6 @@ pub const ROW_MIN_H: Rems = text_units(44.);
 pub const SIDEBAR_ROW_MIN_H: Rems = text_units(40.);
 pub const PALETTE_W: Pixels = px(512.);
 pub const PALETTE_TOP: Pixels = px(80.);
-pub const PALETTE_INPUT_H: Rems = text_units(44.);
-pub const PALETTE_ITEM_H: Rems = text_units(36.);
 pub const SHEET_W: Pixels = px(480.);
 pub const DIALOG_W: Pixels = px(560.);
 pub const SETTINGS_W: Pixels = px(640.);

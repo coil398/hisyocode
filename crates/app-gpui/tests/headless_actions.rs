@@ -339,7 +339,7 @@ fn model_price_and_hide_change_prefs(cx: &mut TestAppContext) {
         let prefs = hisyocode_core::model_prefs::load();
         assert_eq!(prefs.prices["demo"].input, "1.5");
         assert!(prefs.is_hidden("demo"));
-        assert!(prefs.visible(["demo", "kept"]) == vec!["kept"]);
+        assert!(!prefs.is_hidden("kept"));
     });
 }
 
@@ -539,8 +539,9 @@ fn schedule_issues_and_probe(cx: &mut TestAppContext) {
         model.dispatch("action.add").unwrap();
         model.palette.query = "tick 10".into();
         model.dispatch("schedule.add").unwrap();
-        let jobs = hisyocode_core::schedule::load(&home.dir, &folder);
-        hisyocode_core::schedule::set_next(&home.dir, &folder, &jobs.jobs[0].id, 0).unwrap();
+        let mut jobs = hisyocode_core::schedule::load(&home.dir, &folder);
+        jobs.jobs[0].next_ms = 0;
+        std::fs::write(hisyocode_core::schedule::path(&folder), serde_json::to_vec(&jobs).unwrap()).unwrap();
         model.poll_schedule();
         assert!(model.last_action.is_none());
         model.handle_key("enter").unwrap();
@@ -789,14 +790,12 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
         assert_eq!(command.0, "ls");
         assert_eq!(command.1, Some(0));
         assert_eq!(command.2.as_deref(), Some("a.rs\n"));
-        let collapsed = tool_view::command_view(&command.0, command.1, &command.2, command.3, false);
-        assert!(!collapsed.live);
-        assert!(!collapsed.body.contains("a.rs"));
-        let expanded = tool_view::command_view(&command.0, command.1, &command.2, command.3, true);
-        assert!(expanded.body.contains("a.rs"));
-        let live = tool_view::command_view("ls", None, &Some("a.rs\n".into()), hisyocode_core::session::CommandEnd::Unspecified, false);
-        assert!(live.live);
-        assert!(live.body.contains("a.rs"));
+        let status = tool_view::command_status(command.1, command.3);
+        assert_ne!(status, tool_view::CommandStatus::Running);
+        assert!(!tool_view::command_summary(&command.0, &status, &command.2).contains("a.rs"));
+        assert!(tool_view::full_text(&command.0, &status, &command.2).contains("a.rs"));
+        let live = tool_view::command_status(None, hisyocode_core::session::CommandEnd::Unspecified);
+        assert_eq!(live, tool_view::CommandStatus::Running);
         model.toggle_tool(0, 1);
         assert!(model.expanded_tools.contains(&(0, 1)));
 
@@ -1342,8 +1341,6 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             .position(|s| s.id.0 == "demo-codex-1")
             .unwrap();
         model.list.select(at);
-        let summary = model.permission_summary();
-        assert_eq!(summary, "選べる承認方法: 毎回確認 / 編集は自動 / 自動審査 / 自動判定 / 確認なし");
         let mut seen = Vec::new();
         for _ in 0..5 {
             model.dispatch("composer.cyclePermission").unwrap();
@@ -1351,17 +1348,6 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
         }
         assert_eq!(seen, vec!["編集は自動", "自動審査", "自動判定", "確認なし", "毎回確認"]);
         assert_eq!(model.fill.status.as_deref(), Some("承認方法: 毎回確認"));
-        // 宣言の無いプロバイダーは監督のみ。偽装しない。
-        let other = model
-            .list
-            .sessions
-            .iter()
-            .position(|s| matches!(s.agent, hisyocode_core::session::AgentKind::OpenCode | hisyocode_core::session::AgentKind::Other(_)))
-            .unwrap_or(at);
-        if other != at {
-            model.list.select(other);
-            assert!(model.permission_summary().contains("毎回確認"));
-        }
     });
 }
 
@@ -1380,13 +1366,9 @@ fn gaps_key_list_and_repo_result_are_shown(cx: &mut TestAppContext) {
         assert!(status.contains("変更 Ctrl+K → 設定"), "{status}");
         // 既定のキーも一覧に載る。
         assert!(status.contains("Ctrl+N → 新規スレッド") || status.contains("⌘N → 新規スレッド"), "{status}");
-        // コマンド ID で返す一覧にも変更が出る。
-        let lines = hisyocode::keys::summary_lines(&hisyocode_core::sys::home_dir(), 5);
-        assert_eq!(lines[0], "変更 ctrl-k → settings.open");
         model.dispatch("keys.reset").unwrap();
-        let lines = hisyocode::keys::summary_lines(&hisyocode_core::sys::home_dir(), 0);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("ほか "));
+        model.dispatch("keys.list").unwrap();
+        assert!(!model.fill.status.as_deref().unwrap().contains("変更 "));
 
         // 新規作成の結果が新規画面と結果の行に出る。
         model.palette.query = project.display().to_string();

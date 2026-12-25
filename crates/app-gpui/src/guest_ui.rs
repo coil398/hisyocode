@@ -615,7 +615,8 @@ mod tests {
             assert_eq!(Some(origin), root.settings.guest_share_origin().as_deref());
             token.to_owned()
         });
-        let link = guest_links::authenticate(home.path(), &token, guest_links::now_ms).unwrap();
+        let (cookie, session, _) = guest_links::open_browser(home.path(), &token, None, guest_links::now_ms).unwrap();
+        let (link, _) = guest_links::browser_view(home.path(), &cookie, &session, guest_links::now_ms).unwrap();
         assert_eq!(
             link.thread_id,
             view.read_with(cx, |root, _| root.selected_key().unwrap().0)
@@ -623,7 +624,7 @@ mod tests {
         assert!(!link.allow_replies);
         assert_eq!(link.expires_at_ms - link.created_at_ms, 86_400_000);
         click(cx, "guest-revoke");
-        assert!(guest_links::authenticate(home.path(), &token, guest_links::now_ms).is_err());
+        assert!(guest_links::open_browser(home.path(), &token, None, guest_links::now_ms).is_err());
         assert!(view.read_with(cx, |root, _| root
             .guest
             .dialog

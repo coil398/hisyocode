@@ -16,7 +16,7 @@ use hisyocode_core::agent::{parse_slash, PromptPart, SlashOp,
     McpServerStatus, SessionStatus, StartParams, Supervisor, ThreadEvent, ThreadId, ThreadInfo, TurnOutcome, UsageState,
 };
 use hisyocode_core::session::{PermissionMode, SessionId};
-use hisyocode_core::session::{ContextWindow, TokenUsage};
+use hisyocode_core::session::ContextWindow;
 
 pub(super) const CACHE_COMPACTION_HISTORY_CHANGED: &str = "履歴が更新されたため圧縮の完了を確認できませんでした";
 
@@ -413,45 +413,6 @@ pub fn context_window_max(context: Option<&ContextWindow>, model: Option<&str>) 
         .or_else(|| model.and_then(hisyocode_core::usage::context_window_max))
 }
 
-pub fn thread_usage_rows(
-    usage: &TokenUsage,
-    context: Option<&ContextWindow>,
-    model: Option<&str>,
-    limits: &UsageState,
-    cost_usd: Option<f64>,
-) -> [String; 3] {
-    let limits = match limits {
-        UsageState::Unknown => "取得できません".to_string(),
-        UsageState::Known { snapshot, .. } if snapshot.windows.is_empty() => "取得できません".to_string(),
-        UsageState::Known { snapshot, .. } => {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as u64).unwrap_or(0);
-            snapshot.windows.iter().map(|window| hisyocode_core::usage::window_summary(window, now))
-                .collect::<Vec<_>>().join(" / ")
-        }
-
-    };
-    let context_max = context_window_max(context, model);
-    let tokens = context.map(|context| {
-        let mut value = match context_max {
-            Some(max) => format!("{} / {}", hisyocode_core::usage::format_context_tokens(Some(context.used)), hisyocode_core::usage::format_context_tokens(Some(max))),
-            None => hisyocode_core::usage::format_context_tokens(Some(context.used)),
-        };
-        if let Some(percent) = hisyocode_core::usage::used_percentage(context.used, context_max) {
-            value.push_str(&format!("（{percent:.0}%）"));
-        }
-        value
-    }).unwrap_or_else(|| "取得できません".to_string());
-    let tokens = if usage.input + usage.output + usage.cached_input + usage.cache_write > 0 {
-        format!("{tokens} · 累計 入力 {} / 出力 {} / キャッシュ {}",
-            hisyocode_core::usage::format_tokens(usage.input),
-            hisyocode_core::usage::format_tokens(usage.output),
-            hisyocode_core::usage::format_tokens(usage.cached_input))
-    } else { tokens };
-    let cost = cost_usd.map(hisyocode_core::usage::format_usd).unwrap_or_else(|| "未計算".to_string());
-    [format!("上限  {limits}"), format!("トークン  {tokens}"), format!("コスト  {cost}")]
-}
-
 pub(crate) fn provider_label(id: &str) -> &str {
     hisyocode_core::settings_catalog::provider_label(id)
 }
@@ -518,7 +479,6 @@ pub struct LivePanel {
     exit_plan_subscription: Option<hisyocode_core::agent::SubscriptionId>,
     pub last_error: Option<String>,
     notify_enabled: bool,
-    os_notify: bool,
     refresh_revision: u64,
     last_status: BTreeMap<String, SessionStatus>,
     last_approval: BTreeMap<String, ()>,
@@ -605,7 +565,6 @@ impl LivePanel {
             exit_plan_subscription,
             last_error: None,
             notify_enabled: false,
-            os_notify: false,
             refresh_revision: 0,
             last_status: BTreeMap::new(),
             last_approval: BTreeMap::new(),
@@ -651,22 +610,6 @@ impl LivePanel {
         self.notify_enabled = enabled;
     }
 
-    pub fn enable_os_notify(&mut self, enabled: bool) {
-        self.notify_enabled = enabled;
-        self.os_notify = enabled && hisyocode_core::notify::os_enabled();
-    }
-
-    pub fn usage_lines(&self) -> Vec<String> {
-        self.usage
-            .iter()
-            .map(|(provider, account, state)| usage_line(provider, account.as_deref(), state))
-            .collect()
-    }
-
-    pub fn location_labels(&self) -> Vec<String> {
-        self.locations.iter().map(location_label).collect()
-    }
-
     pub fn selected_provider_id(&self) -> Option<ProviderId> {
         self.providers.get(self.selected_provider).map(|row| row.id.clone())
     }
@@ -694,12 +637,6 @@ impl LivePanel {
         }
     }
 
-    pub fn select_location(&mut self, index: usize) {
-        if index < self.locations.len() {
-            self.selected_location = index;
-        }
-    }
-
     pub fn start(&mut self) -> Result<ThreadId, String> {
         let id = self.launch(None)?;
         self.refresh();
@@ -723,16 +660,6 @@ impl LivePanel {
         let id = self.launch(Some(self.resume_native_id.clone()))?;
         self.refresh();
         Ok(id)
-    }
-
-    /// 保存済みの会話を同じスレッドで再開する。
-    pub fn resume_session(&mut self, home: &std::path::Path, session: &hisyocode_core::session::Session) -> Result<ThreadId, String> {
-        self.resume_session_with_options(
-            home,
-            session,
-            &hisyocode_core::agent::TurnOptions::default(),
-            PermissionMode::Supervised,
-        )
     }
 
     pub(crate) fn resume_session_with_options(
@@ -914,28 +841,6 @@ impl LivePanel {
         parts
     }
 
-    pub fn compact_thread(&mut self, thread_id: &ThreadId) -> Result<(), String> {
-        match self.client.compact(thread_id) {
-            Ok(()) => {
-                self.last_error = None;
-                self.refresh();
-                Ok(())
-            }
-            Err(err) => self.fail(&err),
-        }
-    }
-
-    pub fn revert_thread(&mut self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String> {
-        match self.client.revert(thread_id, before_turn_id) {
-            Ok(()) => {
-                self.last_error = None;
-                self.refresh();
-                Ok(())
-            }
-            Err(err) => self.fail(&err),
-        }
-    }
-
     pub fn set_thread_name(&mut self, thread_id: &ThreadId, name: &str) -> Result<(), String> {
         match self.client.set_name(thread_id, name) {
             Ok(()) => {
@@ -1104,7 +1009,6 @@ impl LivePanel {
 
     pub(crate) fn emit_notices(&mut self, prefix: &str) {
         use hisyocode_core::notify::Kind;
-        let first_notice = self.notices.len();
         let primed = !self.last_status.is_empty() || !self.last_approval.is_empty();
         let mut current_status = BTreeMap::new();
         for thread in &self.threads {
@@ -1145,15 +1049,6 @@ impl LivePanel {
         }
         self.last_status = current_status;
         self.last_approval = current_approval;
-        if self.os_notify && self.notices.len() > first_notice {
-            let notices = self.notices[first_notice..].to_vec();
-            std::thread::spawn(move || {
-                use hisyocode_core::notify::{self, OsSink};
-                for (kind, body) in notices {
-                    notify::post(true, &mut OsSink, kind, &body);
-                }
-            });
-        }
     }
 
     pub(crate) fn element(&self) -> impl IntoElement {
@@ -1358,6 +1253,7 @@ impl Render for LivePanel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use hisyocode_core::session::TokenUsage;
     use hisyocode_core::agent::{AgentError, Availability, Capabilities, FakeRule, Live, RateLimitSnapshot, RateWindow};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1793,36 +1689,6 @@ exit 1
     }
 
     #[test]
-    fn fake_thread_usage_shows_limits_tokens_and_cost_rows() {
-        let mut panel = ready_panel();
-        let id = panel.start().expect("start");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let rows = loop {
-            panel.refresh();
-            let window = panel.events_since(&id, 0).expect("events");
-            let usage = window.events.iter().find_map(|event| match &event.event {
-                AgentEvent::Usage { usage } => Some(usage.clone()),
-                _ => None,
-            });
-            let context = window.events.iter().find_map(|event| match &event.event {
-                AgentEvent::ContextWindow { context } => Some(context.clone()),
-                _ => None,
-            });
-            if let (Some(usage), Some(context)) = (usage, context) {
-                if matches!(panel.usage.first().map(|(_, _, state)| state), Some(UsageState::Known { .. })) {
-                    break thread_usage_rows(&usage, Some(&context), Some("claude-sonnet-4-6"), &panel.usage[0].2, None);
-                }
-            }
-            if Instant::now() >= deadline { panic!("usage events missing: {:?}", window.events); }
-            thread::sleep(Duration::from_millis(10));
-        };
-        assert!(rows[0].starts_with("上限  5 時間 40.0% 使用"), "{}", rows[0]);
-        assert!(rows[1].contains("1.5k / 200k（1%）"));
-        assert!(rows[1].contains("累計 入力 1.2k / 出力 200 / キャッシュ 300"));
-        assert_eq!(rows[2], "コスト  未計算");
-    }
-
-    #[test]
     fn location_labels_name_native_and_wsl2() {
         assert_eq!(location_label(&Location::Native), "この PC");
         assert_eq!(
@@ -1832,14 +1698,19 @@ exit 1
             "WSL2 Ubuntu"
         );
         let panel = LivePanel::empty();
-        assert!(panel.location_labels().contains(&"この PC".to_string()));
         assert_eq!(panel.locations[0], Location::Native);
+    }
+
+    fn usage_lines(panel: &LivePanel) -> Vec<String> {
+        panel.usage.iter()
+            .map(|(provider, account, state)| usage_line(provider, account.as_deref(), state))
+            .collect()
     }
 
     #[test]
     fn start_send_approve_stop_and_usage() {
         let mut panel = ready_panel();
-        assert_eq!(panel.usage_lines(), ["fake".to_string()]);
+        assert_eq!(usage_lines(&panel), ["fake".to_string()]);
         let thread_id = panel.start().expect("start");
         assert!(thread_id.0.starts_with("h-"));
         let row = wait_native(&mut panel);
@@ -1847,7 +1718,7 @@ exit 1
         assert_eq!(row.native_session_id.as_deref(), Some("native-1"));
         assert_eq!(row.location, Location::Native);
         panel.refresh();
-        assert_eq!(panel.usage_lines(), ["fake Plus 5 時間 40.0% 使用".to_string()]);
+        assert_eq!(usage_lines(&panel), ["fake Plus 5 時間 40.0% 使用".to_string()]);
 
         panel.select_thread(0);
         panel.draft = "hello".into();
@@ -1947,7 +1818,9 @@ exit 1
         assert!(panel.thread_info(&id.0).is_some_and(|row| !row.status.is_exited()),
             "the display copy should still say the conversation is running");
 
-        assert_eq!(panel.resume_session(&home.path(), &session).unwrap(), id);
+        assert_eq!(panel.resume_session_with_options(
+            &home.path(), &session, &hisyocode_core::agent::TurnOptions::default(), PermissionMode::Supervised,
+        ).unwrap(), id);
         let deadline = Instant::now() + Duration::from_secs(2);
         while supervisor.status(&id).is_none_or(|status| status.is_exited()) {
             assert!(Instant::now() < deadline, "supervisor did not reopen the fake conversation");

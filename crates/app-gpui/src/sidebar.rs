@@ -193,10 +193,6 @@ impl Sidebar {
         Self::default()
     }
 
-    pub fn load_from_home() -> Self {
-        Self::load_from(hisyocode_core::sys::home_dir())
-    }
-
     pub fn load_from(base: PathBuf) -> Self {
         // Sample before reading so a concurrent replacement is picked up by the next poll.
         let disk_stamp = DiskStamp::read(&base);
@@ -614,12 +610,6 @@ impl Sidebar {
         Ok(())
     }
 
-
-    pub fn delete(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
-        self.require(sessions, key)?;
-        self.delete_many(std::slice::from_ref(key));
-        Ok(())
-    }
 
     pub(super) fn delete_many(&mut self, keys: &[ThreadKey]) {
         let mut undos = Vec::new();

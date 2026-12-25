@@ -1216,17 +1216,6 @@ impl RootView {
         Ok(())
     }
 
-    /// 作成元のプロバイダーで選べる権限。
-    pub fn permission_summary(&self) -> String {
-        let allowed = self.composer_permissions();
-        let provider = self.composer_provider();
-        let provider = provider.as_ref().map(ProviderId::as_str);
-        let names: Vec<&str> = allowed.iter()
-            .map(|mode| crate::composer::permission_label(provider, mode))
-            .collect();
-        format!("選べる承認方法: {}", names.join(" / "))
-    }
-
     pub(crate) fn cycle_allowed_permission(&mut self) -> Result<(), String> {
         let allowed = self.composer_permissions();
         let mode = hisyocode_core::mode_filter::cycle(self.current_permission(), &allowed);

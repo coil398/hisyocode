@@ -1214,7 +1214,8 @@ mod tests {
         let id = root.list.selected_session().unwrap().id.clone();
         std::fs::write(worktree.join("README"), "メインの記録\n").unwrap();
         std::fs::write(extra.path().join("README"), "追加の記録\n").unwrap();
-        checkpoint::save_for_turn_repos(&paths, &Location::Native, &id, || Ok(2));
+        checkpoint::save_for_turn_repos_background_in(&hisyocode_core::sys::home_dir(), &paths, &Location::Native, &id, || Ok(2));
+        checkpoint::wait_for_background_saves();
         std::fs::write(worktree.join("README"), "メインの変更\n").unwrap();
         std::fs::write(extra.path().join("README"), "追加の変更\n追加行\n").unwrap();
         root.open_rollback_dialog().unwrap();
@@ -1487,7 +1488,8 @@ mod tests {
         root.workspaces.threads.insert(key, 1);
         let paths = [main.clone(), extra.path().to_owned()];
         let short_name = extra.path().file_name().unwrap().to_string_lossy();
-        checkpoint::save_for_turn_repos(&paths, &Location::Native, &id, || Ok(2));
+        checkpoint::save_for_turn_repos_background_in(&hisyocode_core::sys::home_dir(), &paths, &Location::Native, &id, || Ok(2));
+        checkpoint::wait_for_background_saves();
         std::fs::write(main.join("README"), "main changed\n").unwrap();
         std::fs::write(extra.path().join("README"), "extra changed\n").unwrap();
         root.open_rollback_dialog().unwrap();

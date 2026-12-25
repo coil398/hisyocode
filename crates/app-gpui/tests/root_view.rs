@@ -2,9 +2,7 @@
 #[path = "../../test_home.rs"]
 mod test_home;
 
-use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
 
 use gpui::TestAppContext;
 use hisyocode::session_list::{
@@ -375,70 +373,3 @@ fn fixture_session_with_items(
     }
 }
 
-fn home_env_lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|err| err.into_inner())
-}
-
-struct IsolatedHome {
-    dir: PathBuf,
-    prev_home: Option<OsString>,
-    #[cfg(windows)]
-    prev_userprofile: Option<OsString>,
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl IsolatedHome {
-    fn new() -> Self {
-        let lock = home_env_lock();
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("hisyocode-send-{}-{n}", std::process::id()));
-        assert!(
-            !dir.starts_with("/tmp/emptyhome"),
-            "outbox home must not be the cargo HOME sandbox"
-        );
-        std::fs::create_dir_all(&dir).expect("create temp home");
-        let prev_home = std::env::var_os("HOME");
-        set_os_env("HOME", dir.as_os_str());
-        #[cfg(windows)]
-        let prev_userprofile = {
-            let prev = std::env::var_os("USERPROFILE");
-            set_os_env("USERPROFILE", dir.as_os_str());
-            prev
-        };
-        Self {
-            dir,
-            prev_home,
-            #[cfg(windows)]
-            prev_userprofile,
-            _lock: lock,
-        }
-    }
-}
-
-impl Drop for IsolatedHome {
-    fn drop(&mut self) {
-        restore_os_env("HOME", &self.prev_home);
-        #[cfg(windows)]
-        restore_os_env("USERPROFILE", &self.prev_userprofile);
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn set_os_env(key: &str, value: &OsStr) {
-    // SAFETY: IsolatedHome holds home_env_lock and restores the previous value in Drop.
-    unsafe { std::env::set_var(key, value) }
-}
-
-fn restore_os_env(key: &str, prev: &Option<OsString>) {
-    // SAFETY: same lock as set_os_env. remove_var only when the variable was unset.
-    unsafe {
-        match prev {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
-}

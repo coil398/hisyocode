@@ -109,10 +109,6 @@ fn fixture_queue(first: &ThreadEvent) -> Result<QueueStore, &'static str> {
     Ok(queue)
 }
 
-fn generate(home: &Path, start: u64) -> Result<(), String> {
-    generate_scaled(home, start, 1)
-}
-
 fn generate_scaled(home: &Path, start: u64, image_scale: usize) -> Result<(), String> {
     let work = home.join("work");
     let image_dir = work.join("images");
@@ -338,8 +334,8 @@ mod tests {
     fn bench_fixture_counts_size_and_determinism() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
-        generate(a.path(), 1_800_000_000_000).unwrap();
-        generate(b.path(), 1_800_000_000_000).unwrap();
+        generate_scaled(a.path(), 1_800_000_000_000, 1).unwrap();
+        generate_scaled(b.path(), 1_800_000_000_000, 1).unwrap();
         for home in [&a, &b] {
             fs::write(home.path().join(".hisyocode-bench-home"), []).unwrap();
             let fixture = prepare(home.path()).unwrap();

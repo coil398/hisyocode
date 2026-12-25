@@ -129,10 +129,6 @@ pub fn lookup_default(keys: &str) -> Option<&'static str> {
         .map(|binding| binding.command)
 }
 
-pub fn lookup(keys: &str) -> Option<String> {
-    lookup_in(&hisyocode_core::sys::home_dir(), keys)
-}
-
 pub fn lookup_for(keys: &str, focus: &str) -> Option<String> {
     lookup_in_for(&hisyocode_core::sys::home_dir(), keys, focus)
 }
@@ -190,15 +186,6 @@ fn alias(part: &str) -> String {
 }
 
 
-/// この OS の主修飾キーの表示。macOS は ⌘、それ以外は Ctrl。
-pub fn primary_mod() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl"
-    }
-}
-
 /// 主修飾 + キー。例: macOS は `⌘Y`、ほかは `Ctrl+Y`。
 pub fn plus(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -240,20 +227,12 @@ pub fn approval_deny_label() -> String {
 
 pub use hisyocode_core::keybindings::{UserBinding, UserKeys};
 
-pub fn path(home: &Path) -> std::path::PathBuf {
-    hisyocode_core::keybindings::path(home)
-}
-
 pub fn load(home: &Path) -> UserKeys {
     hisyocode_core::keybindings::load(home)
 }
 
 pub fn save(home: &Path, keys: &UserKeys) -> Result<(), String> {
     hisyocode_core::keybindings::save(home, keys)
-}
-
-pub fn lookup_in(home: &Path, keys: &str) -> Option<String> {
-    lookup_in_for(home, keys, "")
 }
 
 pub fn lookup_in_for(home: &Path, keys: &str, focus: &str) -> Option<String> {
@@ -407,10 +386,6 @@ fn defaults_for_this_os() -> Vec<&'static Binding> {
 
 /// 割り当ての一覧。変更（割り当て・外した）を先に、続けて既定を最大 `default_limit` 件。
 /// 残りは「ほか N 件」。
-pub fn summary_lines(home: &Path, default_limit: usize) -> Vec<String> {
-    describe_bindings(home, default_limit, false).into_iter().map(|(_, line)| line).collect()
-}
-
 pub(crate) fn display_lines(home: &Path, default_limit: usize) -> Vec<String> {
     describe_bindings(home, default_limit, true).into_iter().map(|(_, line)| line).collect()
 }
@@ -599,17 +574,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hisyocode-keys-summary-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let plain = summary_lines(&dir, 3);
+        let summary = |limit| describe_bindings(&dir, limit, false).into_iter().map(|(_, line)| line).collect::<Vec<_>>();
+        let plain = summary(3);
         assert_eq!(plain.len(), 4);
         assert!(plain.last().unwrap().starts_with("ほか "), "{plain:?}");
         bind(&dir, "ctrl-k", "settings.open").unwrap();
         unassign(&dir, "ctrl-n").unwrap();
-        let lines = summary_lines(&dir, 3);
+        let lines = summary(3);
         assert_eq!(lines[0], "変更 ctrl-k → settings.open");
         assert_eq!(lines[1], "外した ctrl-n");
         // 変更したキーは既定の側から外れる。
         assert!(!lines.iter().skip(2).any(|l| l.starts_with("ctrl-k →") || l.starts_with("ctrl-n →")), "{lines:?}");
-        let all = summary_lines(&dir, 1000);
+        let all = summary(1000);
         assert!(!all.iter().any(|l| l.starts_with("ほか")));
         assert!(all.len() > 20);
         let _ = fs::remove_dir_all(&dir);
@@ -679,13 +655,13 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(&home).unwrap();
-        assert_eq!(lookup_in(&home, "ctrl-k").as_deref(), Some("palette.open"));
+        assert_eq!(lookup_in_for(&home, "ctrl-k", "").as_deref(), Some("palette.open"));
         unassign(&home, "ctrl-k").unwrap();
-        assert_eq!(lookup_in(&home, "ctrl-k"), None);
+        assert_eq!(lookup_in_for(&home, "ctrl-k", ""), None);
         bind(&home, "ctrl-k", "settings.open").unwrap();
-        assert_eq!(lookup_in(&home, "ctrl-k").as_deref(), Some("settings.open"));
+        assert_eq!(lookup_in_for(&home, "ctrl-k", "").as_deref(), Some("settings.open"));
         reset(&home).unwrap();
-        assert_eq!(lookup_in(&home, "ctrl-k").as_deref(), Some("palette.open"));
+        assert_eq!(lookup_in_for(&home, "ctrl-k", "").as_deref(), Some("palette.open"));
         let _ = fs::remove_dir_all(&home);
     }
 

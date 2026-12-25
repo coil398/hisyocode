@@ -39,10 +39,6 @@ pub struct Attachment {
 impl Attachment {
     pub fn is_image(&self) -> bool { !self.is_dir && is_image(&self.path) }
 
-    pub fn delivery_label(&self) -> &'static str {
-        if self.is_image() { "画像" } else if self.is_dir { "フォルダ参照" } else { "パス参照" }
-    }
-
     pub(crate) fn read(path: &Path, images_supported: bool) -> Result<Self, String> {
         let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがありません".to_string())?;
         if meta.is_dir() {
@@ -226,26 +222,6 @@ impl Composer {
         self.attachments.retain(|item| item.path != path);
     }
 
-    pub fn cycle_permission(&mut self) {
-        self.permission = match self.permission {
-            PermissionMode::Supervised => PermissionMode::AutoEdits,
-            PermissionMode::AutoEdits | PermissionMode::AutoReview => PermissionMode::Auto,
-            PermissionMode::Auto => PermissionMode::FullAccess,
-            PermissionMode::FullAccess => PermissionMode::Supervised,
-        };
-    }
-
-    pub fn cycle_effort(&mut self) {
-        self.effort = match self.effort {
-            None => Some(ReasoningEffort::Minimal),
-            Some(ReasoningEffort::Minimal) => Some(ReasoningEffort::Low),
-            Some(ReasoningEffort::Low) => Some(ReasoningEffort::Medium),
-            Some(ReasoningEffort::Medium) => Some(ReasoningEffort::High),
-            Some(ReasoningEffort::High) => Some(ReasoningEffort::XHigh),
-            Some(ReasoningEffort::XHigh) | Some(ReasoningEffort::Other(_)) => None,
-        };
-    }
-
     pub fn set_model(&mut self, model: Option<String>) {
         let model = model.and_then(|name| {
             let name = name.trim();
@@ -256,14 +232,6 @@ impl Composer {
             }
         });
         self.model = model;
-    }
-
-    pub fn model_line(&self) -> String {
-        let model = self.model.as_deref().unwrap_or("既定");
-        match &self.effort {
-            Some(effort) => format!("{model} {}", effort_label(effort)),
-            None => model.to_string(),
-        }
     }
 
     /// 返信先の抜粋を引用にした文。返信先が無ければ空。
@@ -815,12 +783,9 @@ mod tests {
         composer.attach(&image).unwrap();
         assert!(composer.attachments[0].is_dir);
         assert!(!composer.attachments[0].is_image());
-        assert_eq!(composer.attachments[0].delivery_label(), "フォルダ参照");
         assert!(!composer.attachments[1].is_dir);
         assert!(!composer.attachments[1].is_image());
-        assert_eq!(composer.attachments[1].delivery_label(), "パス参照");
         assert!(composer.attachments[2].is_image());
-        assert_eq!(composer.attachments[2].delivery_label(), "画像");
         assert!(composer.prompt_text().contains(&format!("添付:\n{}", dir.display())));
         assert!(composer.prompt_text().contains(&pdf.display().to_string()));
         assert!(!composer.prompt_text().contains(&image.display().to_string()));
@@ -866,23 +831,6 @@ mod tests {
         assert_eq!(composer.draft, "two");
         composer.recall_next();
         assert_eq!(composer.draft, "draft");
-    }
-
-    #[test]
-    fn cycles_permission_and_effort() {
-        let mut composer = Composer::new();
-        assert_eq!(composer.permission, PermissionMode::Supervised);
-        composer.cycle_permission();
-        assert_eq!(composer.permission, PermissionMode::AutoEdits);
-        composer.cycle_permission();
-        composer.cycle_permission();
-        assert_eq!(composer.permission, PermissionMode::FullAccess);
-        composer.cycle_permission();
-        assert_eq!(composer.permission, PermissionMode::Supervised);
-        composer.cycle_effort();
-        assert_eq!(composer.model_line(), "既定 最小");
-        composer.set_model(Some("demo".into()));
-        assert_eq!(composer.model_line(), "demo 最小");
     }
 
     #[test]

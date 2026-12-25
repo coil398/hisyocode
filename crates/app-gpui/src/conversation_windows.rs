@@ -2489,7 +2489,7 @@ mod tests {
             let mut row = session(&id.0, name, TurnStatus::Completed);
             let cwd = home.path().join(name);
             std::fs::create_dir(&cwd).unwrap();
-            hisyocode_core::diff_comments::add(home.path(), &cwd, "file.rs", 1, name).unwrap();
+            hisyocode_core::diff_comments::add_range(home.path(), &cwd, "file.rs", 1, None, None, None, name).unwrap();
             row.cwd = Some(cwd);
             row
         });
@@ -2539,7 +2539,7 @@ mod tests {
             let mut row = session(name, name, TurnStatus::Completed);
             let cwd = home.path().join(name);
             std::fs::create_dir(&cwd).unwrap();
-            hisyocode_core::diff_comments::add(home.path(), &cwd, "file.rs", 1, name).unwrap();
+            hisyocode_core::diff_comments::add_range(home.path(), &cwd, "file.rs", 1, None, None, None, name).unwrap();
             row.cwd = Some(cwd);
             row
         });
