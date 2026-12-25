@@ -252,7 +252,7 @@ impl RootView {
             let (sampler, supervisor, sample) = cx
                 .background_executor()
                 .spawn(async move {
-                    let sample = sampler.sample(&supervisor.agent_processes());
+                    let sample = sampler.sample(&supervisor.agent_processes(), detail);
                     let disk = hisyocode_core::sys::free_disk_bytes(&hisyocode_core::sys::home_dir());
                     (sampler, supervisor, (sample, disk))
                 })

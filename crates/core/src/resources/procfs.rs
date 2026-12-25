@@ -103,6 +103,7 @@ pub(super) fn sample(
     cpu: &mut CpuDeltas,
     gpu: &mut linux_gpu::Sampler,
     agents: &[AgentProcess],
+    read_gpu: bool,
 ) -> super::Sample {
     use std::fs;
     use std::sync::OnceLock;
@@ -114,7 +115,7 @@ pub(super) fn sample(
             .filter(|release| release.to_ascii_lowercase().contains("microsoft"))
             .map(|_| std::env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "WSL".into()))
     });
-    sample_host(at, cpu, gpu, agents, distro.clone())
+    sample_host(at, cpu, gpu, agents, distro.clone(), read_gpu)
 }
 
 #[cfg(target_os = "linux")]
@@ -124,6 +125,7 @@ fn sample_host(
     gpu: &mut linux_gpu::Sampler,
     agents: &[AgentProcess],
     distro: Option<String>,
+    read_gpu: bool,
 ) -> super::Sample {
     use std::fs;
 
@@ -177,7 +179,11 @@ fn sample_host(
             .lines()
             .find_map(|line| kilobytes(line, "VmRSS:"))
     });
-    gpu.sample(at, &mut host.processes, &proc.ticks);
+    if read_gpu {
+        gpu.sample(at, &mut host.processes, &proc.ticks);
+    } else {
+        gpu.skip();
+    }
     super::Sample {
         host,
         guests: Vec::new(),
@@ -290,9 +296,9 @@ mod tests {
         let mut cpu = CpuDeltas::default();
         let mut gpu = linux_gpu::Sampler::default();
         let agents = std::slice::from_ref(&agent);
-        sample_host(Instant::now(), &mut cpu, &mut gpu, agents, None);
+        sample_host(Instant::now(), &mut cpu, &mut gpu, agents, None, true);
         std::thread::sleep(Duration::from_millis(40));
-        let sample = sample_host(Instant::now(), &mut cpu, &mut gpu, agents, None);
+        let sample = sample_host(Instant::now(), &mut cpu, &mut gpu, agents, None, true);
         child.kill().unwrap();
         child.wait().unwrap();
 

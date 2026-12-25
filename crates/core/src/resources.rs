@@ -119,10 +119,11 @@ pub struct Sampler {
 impl Sampler {
     pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
-    pub fn sample(&mut self, agents: &[AgentProcess]) -> Sample {
+    /// GPU readings can start external commands, so they are taken only for the detail view.
+    pub fn sample(&mut self, agents: &[AgentProcess], gpu: bool) -> Sample {
         let at = Instant::now();
         #[cfg(target_os = "linux")]
-        let sample = procfs::sample(at, &mut self.cpu, &mut self.gpu, agents);
+        let sample = procfs::sample(at, &mut self.cpu, &mut self.gpu, agents, gpu);
         #[cfg(target_os = "macos")]
         let sample = macos::sample(
             at,
@@ -130,12 +131,17 @@ impl Sampler {
             &mut self.cpu,
             &mut self.gpu,
             agents,
+            gpu,
         );
+        // Windows reads every counter from one query without starting a process.
         #[cfg(windows)]
-        let sample = self.windows.sample(at, agents);
+        let sample = {
+            let _ = gpu;
+            self.windows.sample(at, agents)
+        };
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let sample = {
-            let _ = agents;
+            let _ = (agents, gpu);
             Sample {
                 host: Domain {
                     distro: None,
@@ -365,6 +371,20 @@ fn pdh_pid(instance: &str, engine_3d: bool) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn gpu_commands_run_only_for_the_detail_view() {
+        let mut sampler = Sampler::default();
+        let mut commands = |detail| {
+            let before = gpu::COMMANDS.get();
+            sampler.sample(&[], detail);
+            gpu::COMMANDS.get() - before
+        };
+        assert_eq!(commands(false), 0);
+        assert!(commands(true) > 0);
+        assert_eq!(commands(false), 0);
+    }
 
     #[test]
     fn strain_is_reported_once_until_it_recovers() {

@@ -14,6 +14,11 @@ pub(super) struct Sampler {
 }
 
 impl Sampler {
+    /// Forget the last counters, so that the next reading does not average over the pause.
+    pub(super) fn skip(&mut self) {
+        self.drm.finish();
+    }
+
     pub(super) fn sample(
         &mut self,
         at: Instant,

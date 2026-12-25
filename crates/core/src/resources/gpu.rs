@@ -24,8 +24,15 @@ impl<K: Eq + Hash> Deltas<K> {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! {
+    pub(super) static COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn command_output(program: &'static str, args: &[&str]) -> Option<String> {
+    #[cfg(test)]
+    COMMANDS.set(COMMANDS.get() + 1);
     let _slow = crate::dlog::slow(program);
     match crate::sys::cmd(program).args(args).output() {
         Ok(output) if output.status.success() => {

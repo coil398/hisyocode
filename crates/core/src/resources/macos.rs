@@ -59,6 +59,7 @@ pub(super) fn sample(
     cpu: &mut CpuDeltas,
     gpu: &mut GpuSampler,
     agents: &[AgentProcess],
+    read_gpu: bool,
 ) -> Sample {
     static TIMEBASE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     let timebase = TIMEBASE.get_or_init(|| {
@@ -148,7 +149,11 @@ pub(super) fn sample(
         })
         .collect();
     cpu.finish(system);
-    gpu.sample(elapsed as u64, &mut processes, &stats);
+    let registry = read_gpu.then(|| gpu::command_output(
+        "/usr/sbin/ioreg",
+        &["-r", "-l", "-w0", "-c", "IOAccelerator"],
+    )).flatten();
+    gpu.sample(elapsed as u64, &mut processes, &stats, registry.as_deref());
     Sample {
         host: Domain {
             distro: None,
@@ -186,12 +191,9 @@ impl GpuSampler {
         elapsed: u64,
         rows: &mut [Process],
         stats: &HashMap<u32, (u64, u64, u64)>,
+        registry: Option<&str>,
     ) {
-        let text = gpu::command_output(
-            "/usr/sbin/ioreg",
-            &["-r", "-l", "-w0", "-c", "IOAccelerator"],
-        );
-        let clients = text.as_deref().map_or_else(HashMap::new, ioreg_clients);
+        let clients = registry.map_or_else(HashMap::new, ioreg_clients);
         for row in rows {
             if let Some(clients) = clients.get(&row.pid) {
                 row.usage.gpu = self.process(row.pid, stats[&row.pid].0, elapsed, clients);
