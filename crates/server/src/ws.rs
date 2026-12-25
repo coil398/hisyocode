@@ -1629,6 +1629,9 @@ mod tests {
     use tungstenite::http::header::HeaderValue;
     use tungstenite::HandshakeError;
 
+    // Saving a device syncs to disk, which can take longer than the server's own limit on a busy Windows runner.
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+
     fn started() -> (Server<OsIssuer, MemoryBackend>, Arc<AtomicU64>) {
         started_with(MemoryBackend::new())
     }
@@ -4990,7 +4993,7 @@ mod tests {
         let (_link, token) = hisyocode_core::links::background_credential().unwrap();
         // Another test can take over a port that was just closed. Nothing can listen on port 0.
         let nowhere = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        assert!(matches!(resident_http(nowhere, &token, &Call::ReserveThreadId, IO_TIMEOUT, false),
+        assert!(matches!(resident_http(nowhere, &token, &Call::ReserveThreadId, Duration::from_secs(2), false),
             Err(AgentError::SupervisorUnavailable { .. })));
     }
 
