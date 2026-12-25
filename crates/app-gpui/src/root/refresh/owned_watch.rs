@@ -230,7 +230,7 @@ impl OwnedWatcher {
         let histories = Arc::new(Mutex::new(OwnedHistories::default()));
         let watched = histories.clone();
         let mut first = true;
-        let started_at = super::super::unread::now_ms();
+        let started_at = hisyocode_core::sys::now_ms();
         let subscription_owner = supervisor.as_ref().map(|supervisor| supervisor.handle());
         let watcher = hisyocode_core::watch::start_owned_changes(home.clone(), move |changes| {
             let started = Instant::now();

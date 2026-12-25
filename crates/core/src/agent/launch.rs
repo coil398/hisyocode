@@ -8,7 +8,7 @@ use super::{
 };
 use crate::session::{PermissionMode, TurnItem};
 use crate::threads::{MetaStore, ThreadKey};
-use crate::{dlog, event_replay, events, storage};
+use crate::{dlog, event_replay, events};
 
 /// `launcher` はこのスレッドを始めさせたスレッド。一覧で親の下に並べるために保存する。
 #[allow(clippy::too_many_arguments)]
@@ -32,7 +32,7 @@ pub fn start_thread(
     let key = ThreadKey::for_runtime(provider.as_str(), &id.0);
     let save_launcher = |launcher: Option<ThreadKey>| {
         if let Err(error) = MetaStore::edit_saved(home, |store| {
-            let undo = store.set_launched_by(key.clone(), launcher, storage::now_ms());
+            let undo = store.set_launched_by(key.clone(), launcher, crate::sys::now_ms());
             ((), store.threads.get(&key) != undo.previous.as_ref())
         }) {
             dlog::err("thread.launched_by", &format!("thread={} {error}", id.0));
@@ -105,13 +105,13 @@ pub fn start_thread(
         &id,
         provider.as_str(),
         permission,
-        storage::now_ms(),
+        crate::sys::now_ms(),
     ) {
         dlog::err("thread.permission", &format!("thread={} {error}", id.0));
     }
     if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
         if let Err(error) = MetaStore::edit_saved(home, |store| {
-            let undo = store.set_title(key.clone(), title, storage::now_ms());
+            let undo = store.set_title(key.clone(), title, crate::sys::now_ms());
             let changed = store.threads.get(&key) != undo.previous.as_ref();
             ((), changed)
         }) {
@@ -135,7 +135,7 @@ pub fn restore_launched(home: &Path, threads: &[String], launcher: &ThreadKey) -
     let restored = MetaStore::edit_saved(home, |store| {
         launched.retain(|key| store.threads.get(key).is_none_or(|meta| meta.launched_by.is_none()));
         for key in &launched {
-            store.set_launched_by(key.clone(), Some(launcher.clone()), storage::now_ms());
+            store.set_launched_by(key.clone(), Some(launcher.clone()), crate::sys::now_ms());
         }
         let changed = !launched.is_empty();
         (launched, changed)
@@ -263,7 +263,7 @@ pub fn previous_permission(
                     })
                     .flatten()
                     .or_else(|| events::logged_activity_at(home, &id))
-                    .or_else(|| running.then(storage::now_ms))?;
+                    .or_else(|| running.then(crate::sys::now_ms))?;
                 Some((active, id))
             })
             .max()?;

@@ -1,8 +1,8 @@
 //! オフライン中のスレッド操作を後送する。`<base>/.hisyocode/pending.json`。
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -80,9 +80,9 @@ impl PendingQueue {
 
     pub fn save(&self, base: &Path) -> Result<(), &'static str> {
         let dir = base.join(".hisyocode");
-        ensure_dir(&dir)?;
+        crate::events::ensure_dir(&dir).map_err(|_| IO)?;
         let bytes = serde_json::to_vec_pretty(self).map_err(|_| IO)?;
-        save_atomic(&dir, &pending_path(base), &bytes)
+        crate::events::save_atomic(&dir, &pending_path(base), &bytes).map_err(|_| IO)
     }
 
     pub fn enqueue(&mut self, op: PendingOp, at_ms: Timestamp) -> String {
@@ -169,63 +169,6 @@ fn next_id(items: &[PendingItem]) -> String {
         .unwrap_or(0)
         .saturating_add(1);
     format!("p{next}")
-}
-
-fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
-    if dir.exists() && !dir.is_dir() {
-        return Err(IO);
-    }
-    fs::create_dir_all(dir).map_err(|_| IO)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| IO)?;
-    }
-    Ok(())
-}
-
-fn open_private(path: &Path) -> Result<File, &'static str> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(path).map_err(|_| IO)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
-    }
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    fs::rename(tmp, dest).map_err(|_| IO)
-}
-
-#[cfg(not(unix))]
-fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    fs::rename(tmp, dest).map_err(|_| IO)
-}
-
-fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".pending.{}.{n}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = open_private(&tmp)?;
-        file.write_all(bytes).map_err(|_| IO)?;
-        file.sync_all().map_err(|_| IO)?;
-        drop(file);
-        publish(&tmp, dest)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 #[cfg(test)]

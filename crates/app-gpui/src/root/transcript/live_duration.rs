@@ -46,7 +46,7 @@ pub(crate) fn label(durations: Option<&LiveDurations>, start: Timestamp, format:
 pub(in crate::root) fn label_with_highlight(
     durations: Option<&LiveDurations>, start: Timestamp, format: Format, highlight: Option<(u32, u32)>,
 ) -> Div {
-    let now = durations.map_or_else(crate::sidebar::now_ms, LiveDurations::now_ms);
+    let now = durations.map_or_else(hisyocode_core::sys::now_ms, LiveDurations::now_ms);
     let seconds = now.saturating_sub(start) / 1000;
     let slot = div()
         .relative()
@@ -123,7 +123,7 @@ impl LiveDurations {
             #[cfg(test)]
             epoch: (
                 cx.background_executor().now(),
-                Duration::from_millis(crate::sidebar::now_ms()),
+                Duration::from_millis(hisyocode_core::sys::now_ms()),
             ),
             state: Rc::new(RefCell::new(State {
                 labels: Vec::new(),

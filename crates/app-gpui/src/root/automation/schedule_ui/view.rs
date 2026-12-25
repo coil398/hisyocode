@@ -261,7 +261,7 @@ impl RootView {
                                 root.run_schedule_now(
                                     project.clone(),
                                     &now_id,
-                                    crate::sidebar::now_ms(),
+                                    hisyocode_core::sys::now_ms(),
                                 )
                             },
                             cx,
@@ -282,7 +282,7 @@ impl RootView {
                                     &folder,
                                     &pause_id,
                                     !paused,
-                                    crate::sidebar::now_ms(),
+                                    hisyocode_core::sys::now_ms(),
                                 )?;
                                 root.reload_schedule_dialog()
                             },
@@ -574,7 +574,7 @@ impl RootView {
                             "schedule-save",
                             self.label("保存"),
                             false,
-                            |root| root.save_schedule(crate::sidebar::now_ms()),
+                            |root| root.save_schedule(hisyocode_core::sys::now_ms()),
                             cx,
                         )
                         .debug_selector(|| "schedule-save".into()),

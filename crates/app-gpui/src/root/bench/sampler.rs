@@ -25,7 +25,7 @@ impl Writer {
                     &ThreadEvent {
                         thread_id: ThreadId(LONG.into()),
                         seq: seq + 1,
-                        at_ms: fixture::now_ms(),
+                        at_ms: hisyocode_core::sys::now_ms(),
                         event,
                     },
                 )

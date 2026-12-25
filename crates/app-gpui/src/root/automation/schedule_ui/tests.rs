@@ -599,7 +599,7 @@ fn schedule_dialog_runs_new_and_existing_conversations_and_opens_history(
     });
     click(cx, "confirm-yes");
     let job = schedule::load(home.path(), &cwd).jobs.remove(0);
-    assert!(job.next_ms > crate::sidebar::now_ms());
+    assert!(job.next_ms > hisyocode_core::sys::now_ms());
     assert_eq!(
         schedule::registered_projects(home.path()).unwrap(),
         vec![schedule::RegisteredProject {

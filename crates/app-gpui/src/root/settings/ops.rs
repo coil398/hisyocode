@@ -162,7 +162,7 @@ impl RootView {
         cx.spawn(async move |root, cx| {
             let stopped = cx
                 .background_executor()
-                .spawn(async move { supervisor.hibernate_idle(crate::sidebar::now_ms(), idle_ms, &keep) })
+                .spawn(async move { supervisor.hibernate_idle(hisyocode_core::sys::now_ms(), idle_ms, &keep) })
                 .await;
             let stopped = match stopped {
                 Ok(stopped) => stopped,

@@ -414,7 +414,7 @@ pub(super) fn set_thread_permission(
     if !allowed.contains(&mode) {
         return Err("このスレッドでは選べない承認方法です".into());
     }
-    let now = hisyocode_core::storage::now_ms();
+    let now = hisyocode_core::sys::now_ms();
     hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
         let meta = store.threads.entry(key.clone()).or_default();
         let changed = meta.permission_mode.as_ref() != Some(&mode);

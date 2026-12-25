@@ -985,7 +985,7 @@ pub(in crate::root) fn relative_time_label(iso: &str, now_ms: u64) -> Option<(St
             hisyocode_core::session::relative_time(
                 ms,
                 if now_ms == 0 {
-                    crate::sidebar::now_ms()
+                    hisyocode_core::sys::now_ms()
                 } else {
                     now_ms
                 },

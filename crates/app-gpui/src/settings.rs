@@ -583,7 +583,7 @@ impl PanelData {
         }));
         let measured = (request.page == Page::Data).then(|| measured.unwrap_or_else(|| {
             let _span = hisyocode_core::dlog::slow("settings.storage.measure");
-            let now = hisyocode_core::storage::now_ms();
+            let now = hisyocode_core::sys::now_ms();
             Measured {
                 history_files: hisyocode_core::event_replay::usage(home).files,
                 storage: hisyocode_core::storage::locations(home).into_iter()

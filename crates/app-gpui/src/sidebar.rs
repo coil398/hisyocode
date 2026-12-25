@@ -1,5 +1,6 @@
 //! サイドバーの区分とピン・settle・snooze・archive。操作は core の MetaStore。
 
+use hisyocode_core::sys::now_ms;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -953,13 +954,6 @@ impl Sidebar {
             let _ = pending.save(base);
         }
     }
-}
-
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

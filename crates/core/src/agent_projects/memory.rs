@@ -77,7 +77,7 @@ pub fn save(
     transact(home, |dir| {
         super::load(home, project)?.ok_or("プロジェクトが見つかりません")?;
         let mut memory = load(home, project)?;
-        let now = crate::storage::now_ms();
+        let now = crate::sys::now_ms();
         let revision = memory.revision + 1;
         let id = if let Some(id) = id {
             let note = memory

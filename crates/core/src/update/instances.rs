@@ -1,7 +1,6 @@
 //! 同一ドライバーの複数設定。認証ファイルは読まない。実行ファイルのパスと引数だけを持つ。
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -60,20 +59,10 @@ impl InstanceStore {
     pub fn save(&self, base: &Path) -> Result<(), &'static str> {
         let dest = path(base);
         let dir = dest.parent().ok_or(IO)?;
-        fs::create_dir_all(dir).map_err(|_| IO)?;
+        crate::events::ensure_dir(dir).map_err(|_| IO)?;
         let mut body = serde_json::to_vec_pretty(self).map_err(|_| IO)?;
         body.push(b'\n');
-        let tmp = dir.join("instances.json.tmp");
-        let result = (|| {
-            let mut file = File::create(&tmp).map_err(|_| IO)?;
-            file.write_all(&body).map_err(|_| IO)?;
-            file.sync_all().map_err(|_| IO)?;
-            fs::rename(&tmp, &dest).map_err(|_| IO)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
+        crate::events::save_atomic(dir, &dest, &body).map_err(|_| IO)
     }
 
     pub fn upsert(&mut self, item: ProviderInstance) -> Result<(), &'static str> {

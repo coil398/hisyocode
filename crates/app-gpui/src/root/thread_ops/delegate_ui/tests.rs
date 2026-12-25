@@ -621,7 +621,7 @@ fn delegate_waiting_remote_link_protects_unselected_parent_from_hibernation() {
     root.list.selected = None;
     assert!(!root.hibernate_keep_threads().contains(&parent));
     root.remote_delegations.push(link_for_child(key, parent.clone(), ThreadId("child".into()), Some("peer")));
-    let now = crate::sidebar::now_ms() + 60_001;
+    let now = hisyocode_core::sys::now_ms() + 60_001;
     assert!(sup.hibernate_idle(now, 60_000, &root.hibernate_keep_threads()).unwrap().is_empty());
     root.remote_delegations[0].delivered = true;
     assert_eq!(sup.hibernate_idle(now, 60_000, &root.hibernate_keep_threads()).unwrap(), [parent]);

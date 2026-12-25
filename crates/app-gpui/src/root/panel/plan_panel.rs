@@ -236,7 +236,7 @@ impl RootView {
         let Some(key) = self.plan.key.clone().filter(|_| self.plan.dirty()) else { return Ok(()) };
         let next = ThreadPlan {
             content: self.plan.draft.clone(),
-            saved_at: Some(crate::sidebar::now_ms()),
+            saved_at: Some(hisyocode_core::sys::now_ms()),
             edited: self.plan.edited(),
             source_key: self.plan.automatic.as_ref().map(|source| source.key.clone())
                 .or_else(|| self.plan.saved.source_key.clone()),
@@ -250,7 +250,7 @@ impl RootView {
     fn apply_plan_source(&mut self, key: &ThreadKey, source: PlanSource) -> Result<(), String> {
         let next = ThreadPlan {
             content: source.text.clone(),
-            saved_at: Some(crate::sidebar::now_ms()),
+            saved_at: Some(hisyocode_core::sys::now_ms()),
             source_key: Some(source.key.clone()),
             edited: false,
             ..self.plan.saved.clone()

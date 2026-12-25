@@ -143,7 +143,7 @@ impl RootView {
                         projects
                     });
                 (paths.err(), projects.into_iter().map(|project| {
-                    let result = schedule_ui::ScheduleProject::load_automatic(project.clone(), &home, crate::sidebar::now_ms());
+                    let result = schedule_ui::ScheduleProject::load_automatic(project.clone(), &home, hisyocode_core::sys::now_ms());
                     (project, result)
                 }).collect::<Vec<_>>())
             }).await;
@@ -161,7 +161,7 @@ impl RootView {
                             continue;
                         }
                     };
-                    let now = crate::sidebar::now_ms();
+                    let now = hisyocode_core::sys::now_ms();
                     root.observe_schedule(&loaded, now);
                     if root.refresh.schedule_running.iter().any(|job| !job.manual && job.project == project) {
                         continue;
@@ -235,7 +235,7 @@ impl RootView {
                     let change = status.as_ref().ok().filter(|_| closed.is_none())
                         .and_then(|status| watch.step(status));
                     let events = change.as_ref().zip(status.as_ref().ok()).map_or_else(Vec::new, |(change, status)| {
-                        hisyocode_core::automation::pr_events(status, change, crate::sidebar::now_ms())
+                        hisyocode_core::automation::pr_events(status, change, hisyocode_core::sys::now_ms())
                     });
                     let notice = change.map(|event| match event {
                         WatchEvent::ChecksDone { passed, failed, .. } if failed.is_empty() => (
@@ -437,7 +437,7 @@ impl RootView {
                 (root.fill.prefs.storage_auto_cleanup, root.fill.prefs.storage_cleanup_at)
             });
             let Ok((enabled, last)) = state else { break };
-            let now = hisyocode_core::storage::now_ms();
+            let now = hisyocode_core::sys::now_ms();
             if enabled && hisyocode_core::storage::cleanup_due(last, now) {
                 let target_home = home.clone();
                 let _ = cx.background_executor().spawn(async move {

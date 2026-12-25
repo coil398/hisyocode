@@ -1,10 +1,8 @@
 //! スレッドのフォローアップ待ち行列。作業中に打たれた文を、送るまで保持する。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -349,7 +347,7 @@ impl QueueStore {
         apply: impl FnOnce(&mut Self) -> Result<T, &'static str>,
     ) -> Result<(Self, T), &'static str> {
         let dir = base.join(".hisyocode");
-        ensure_dir(&dir)?;
+        crate::events::ensure_dir(&dir).map_err(|_| IO)?;
         let lease = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -369,10 +367,10 @@ impl QueueStore {
         let Some(dir) = path.parent() else {
             return Err(IO);
         };
-        ensure_dir(dir)?;
+        crate::events::ensure_dir(dir).map_err(|_| IO)?;
         let mut body = serde_json::to_vec_pretty(&self.persisted()).map_err(|_| IO)?;
         body.push(b'\n');
-        save_atomic(dir, &path, &body)
+        crate::events::save_atomic(dir, &path, &body).map_err(|_| IO)
     }
 
     fn persisted(&self) -> Self {
@@ -437,60 +435,6 @@ fn normalize_text(text: &str, has_images: bool) -> Result<String, &'static str> 
 
 pub fn queue_path(base: &Path) -> PathBuf {
     base.join(".hisyocode").join("queue.json")
-}
-
-fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
-    if dir.exists() && !dir.is_dir() {
-        return Err(IO);
-    }
-    fs::create_dir_all(dir).map_err(|_| IO)?;
-    if !dir.is_dir() {
-        return Err(IO);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| IO)?;
-    }
-    Ok(())
-}
-
-fn open_private(path: &Path) -> Result<File, &'static str> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(path).map_err(|_| IO)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
-    }
-    Ok(file)
-}
-
-fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
-    let tmp = dir.join(tmp_name());
-    let result = (|| {
-        let mut file = open_private(&tmp)?;
-        file.write_all(bytes).map_err(|_| IO)?;
-        file.sync_all().map_err(|_| IO)?;
-        drop(file);
-        fs::rename(&tmp, dest).map_err(|_| IO)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
-fn tmp_name() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!(".queue.json.{}.{n}.tmp", std::process::id())
 }
 
 #[cfg(test)]

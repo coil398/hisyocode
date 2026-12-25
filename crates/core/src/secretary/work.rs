@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -39,12 +38,12 @@ fn save(rows: &[Job]) {
 pub fn add(title: &str, body: &str) -> Job {
     let mut rows = list();
     let job = Job {
-        id: format!("w-{}", now()),
+        id: format!("w-{}", crate::sys::now_ms()),
         title: title.trim().into(),
         body: body.trim().into(),
         status: "open".into(),
         agent_id: String::new(),
-        at: now(),
+        at: crate::sys::now_ms(),
     };
     rows.insert(0, job.clone());
     if rows.len() > 80 {
@@ -111,13 +110,6 @@ pub fn done(job_id: &str) -> Result<Job, String> {
     let job = job.clone();
     save(&rows);
     Ok(job)
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

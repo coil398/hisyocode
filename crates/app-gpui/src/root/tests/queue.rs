@@ -743,7 +743,7 @@ fn existing_send_waits_for_cache_compaction_and_sends_after_failure() {
         history.agent = AgentKind::Claude;
         history.context = Some(ContextWindow { used: 250_000, max: None, auto_compact_threshold: None });
         history.turns[0].items.push(TurnItem::AssistantMessage { text: "前の応答".into() });
-        history.turns[0].completed_at = Some(crate::sidebar::now_ms() - 61 * 60_000);
+        history.turns[0].completed_at = Some(hisyocode_core::sys::now_ms() - 61 * 60_000);
         root.list = SessionList::new(vec![history]);
         root.list.select(0);
         root.live.refresh();

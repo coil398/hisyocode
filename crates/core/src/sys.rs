@@ -271,6 +271,14 @@ impl Drop for SpeechOutput {
 #[cfg(windows)]
 pub(crate) use windows_speech::SpeechOutput;
 
+/// 1970 年からのミリ秒。
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 /// ユーザーホーム。環境変数があればそれを使う（テストの一時 HOME を含む）。
 /// 未設定なら dirs に倒す。Windows の `dirs` 6 は Known Folder だけを見ます。
 pub fn home_dir() -> std::path::PathBuf {

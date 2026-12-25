@@ -1,3 +1,4 @@
+use hisyocode_core::sys::now_ms;
 use hisyocode_core::{
     agent::{AgentEvent, DeltaStream, ItemKind, ItemPhase, ThreadEvent, ThreadId, TurnOutcome},
     session::conversation_image::ConversationImage,
@@ -28,13 +29,6 @@ const SEED_FILE: &str = "bench-long-seed.jsonl";
 
 pub(super) fn key(id: &str) -> ThreadKey {
     ThreadKey(format!("codex/{id}"))
-}
-
-pub(super) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
 }
 
 pub(super) struct Fixture {

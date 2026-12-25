@@ -18,7 +18,7 @@ impl Driver {
         self.phase = Some(ActivePhase {
             name,
             start: Instant::now(),
-            log_start: fixture::now_ms(),
+            log_start: hisyocode_core::sys::now_ms(),
             disk_start: disk_written(),
             journal_start: self.run.journal_bytes(),
             images: cx
@@ -31,7 +31,7 @@ impl Driver {
     pub(super) async fn end(&mut self, cx: &AsyncApp, timings: Value) {
         let phase = self.phase.take().unwrap();
         let elapsed = phase.start.elapsed();
-        let log_end = fixture::now_ms();
+        let log_end = hisyocode_core::sys::now_ms();
         let disk_end = disk_written();
         let journal_growth_bytes = self.run.journal_bytes() as i64 - phase.journal_start as i64;
         let samples = self.run.sampler.end();

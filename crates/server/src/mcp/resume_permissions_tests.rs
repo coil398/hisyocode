@@ -253,7 +253,7 @@ fn launch_without_mode_inherits_the_previous_thread_for_the_same_target_only() {
         hisyocode_core::threads::MetaStore::edit_saved(home.path(), |store| {
             let meta = store.threads.entry(ThreadKey::for_runtime("claude", &id.0)).or_default();
             meta.permission_mode = Some(mode);
-            meta.changed_at = hisyocode_core::storage::now_ms();
+            meta.changed_at = hisyocode_core::sys::now_ms();
             ((), true)
         }).unwrap();
     };

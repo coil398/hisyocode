@@ -206,7 +206,7 @@ impl RootView {
             conversation_preview_images_to_drop: Vec::new(),
             markdown_cache: Default::default(),
             queue: QueueStore::default(),
-            started_at_ms: unread::now_ms(),
+            started_at_ms: hisyocode_core::sys::now_ms(),
             auto_resume_finished: BTreeSet::new(),
             auto_resume_queue_head: BTreeMap::new(),
             queue_selected: None,
@@ -295,7 +295,7 @@ pub fn open(cx: &mut App, cwd: Option<String>, urls: Rc<RefCell<Vec<String>>>) {
     hisyocode_core::dlog::start_background_writer();
     let monitor = ui_diagnostics::Monitor::start();
     let started = std::time::Instant::now();
-    let started_at = unread::now_ms();
+    let started_at = hisyocode_core::sys::now_ms();
     let load = cx.background_executor().spawn(async move {
         let _span = hisyocode_core::dlog::slow("startup.settings");
         use hisyocode_core::{hermes::Config, project::project_meta, project::project_providers::ProjectProviders, settings::sidebar_plugins};

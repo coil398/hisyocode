@@ -7,7 +7,7 @@ fn storage_cleanup_shows_a_confirmation_and_preserves_user_files() {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("list-cache.json"), "cache").unwrap();
     std::fs::write(data.join("config.json"), "user setting").unwrap();
-    let plan = hisyocode_core::storage::cleanup_plan(home.path(), hisyocode_core::storage::now_ms());
+    let plan = hisyocode_core::storage::cleanup_plan(home.path(), hisyocode_core::sys::now_ms());
     assert!(plan.items.iter().any(|item| item.label.ends_with("list-cache.json")));
     assert!(!plan.items.iter().any(|item| item.label.ends_with("config.json")));
 

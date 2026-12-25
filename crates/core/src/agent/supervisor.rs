@@ -5,13 +5,14 @@
 //! ポンプは購読者一覧をロックの中で複製し、外してから呼ぶ。
 //! 購読者は `shutdown` と `forget` を呼んではいけない。どちらもポンプの終了を待つ。
 
+use crate::sys::now_ms;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::location::{self, HostOs, Location};
 use super::proc::{ChildProc, ProcLine};
@@ -410,13 +411,6 @@ impl Drop for Supervisor {
 
 fn find<'a>(sessions: &'a [SessionRec], thread_id: &ThreadId) -> Option<&'a SessionRec> {
     sessions.iter().find(|session| &session.thread_id == thread_id)
-}
-
-pub(super) fn now_ms() -> Timestamp {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 impl ProjectDelivery {

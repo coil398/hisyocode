@@ -1,5 +1,6 @@
 //! PC 間リンクの保存とリンク URL の解析。
 
+use crate::sys::now_ms;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -168,14 +169,6 @@ fn digest(token: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
 }
 
 pub fn issue(name: &str) -> Result<(String, String), String> {

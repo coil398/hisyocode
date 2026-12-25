@@ -125,7 +125,7 @@ pub fn prepare() -> bool {
         let launch = ActivePhase {
             name: "launch",
             start: Instant::now(),
-            log_start: fixture::now_ms(),
+            log_start: hisyocode_core::sys::now_ms(),
             disk_start: disk_written(),
             journal_start: fixture.long_bytes,
             images: Default::default(),

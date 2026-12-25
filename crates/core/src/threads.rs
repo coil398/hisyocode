@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -603,10 +601,10 @@ impl MetaStore {
         let Some(dir) = path.parent() else {
             return Err(IO);
         };
-        ensure_dir(dir)?;
+        crate::events::ensure_dir(dir).map_err(|_| IO)?;
         let mut body = serde_json::to_vec_pretty(&self.persisted()).map_err(|_| IO)?;
         body.push(b'\n');
-        save_atomic(dir, &path, &body)
+        crate::events::save_atomic(dir, &path, &body).map_err(|_| IO)
     }
 
     /// Another running app may have written the file since we read it.
@@ -1312,7 +1310,7 @@ fn write_lease(base: &Path) -> Result<(File, std::sync::MutexGuard<'static, ()>)
     let guard = META_WRITE.lock().unwrap_or_else(|error| error.into_inner());
     let dir = base.join(".hisyocode");
     if !dir.is_dir() {
-        ensure_dir(&dir)?;
+        crate::events::ensure_dir(&dir).map_err(|_| IO)?;
     }
     let path = threads_path(base).with_extension("lease");
     let lease = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
@@ -1324,70 +1322,6 @@ fn write_lease(base: &Path) -> Result<(File, std::sync::MutexGuard<'static, ()>)
             IO
         })?;
     Ok((lease, guard))
-}
-
-fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
-    if dir.exists() && !dir.is_dir() {
-        return Err(IO);
-    }
-    fs::create_dir_all(dir).map_err(|_| IO)?;
-    if !dir.is_dir() {
-        return Err(IO);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| IO)?;
-    }
-    Ok(())
-}
-
-fn open_private(path: &Path) -> Result<File, &'static str> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(path).map_err(|_| IO)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
-    }
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    fs::rename(tmp, dest).map_err(|_| IO)
-}
-
-#[cfg(not(unix))]
-fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    fs::rename(tmp, dest).map_err(|_| IO)
-}
-
-fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
-    let tmp = dir.join(tmp_name());
-    let result = (|| {
-        let mut file = open_private(&tmp)?;
-        file.write_all(bytes).map_err(|_| IO)?;
-        file.sync_all().map_err(|_| IO)?;
-        drop(file);
-        publish(&tmp, dest)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
-fn tmp_name() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!(".threads.json.{}.{n}.tmp", std::process::id())
 }
 
 #[cfg(test)]

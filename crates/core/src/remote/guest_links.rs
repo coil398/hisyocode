@@ -1,9 +1,5 @@
 //! Persistent capabilities for a single conversation and its guest replies.
-use std::{
-    fs::{self, OpenOptions},
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs::{self, OpenOptions}, path::Path};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -143,13 +139,6 @@ fn locked_access<T>(
         crate::events::save_atomic(&dir, &path, &bytes).map_err(|_| AccessError::StorageError)?;
     }
     Ok(result)
-}
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 fn token(prefix: &str) -> Result<String, &'static str> {

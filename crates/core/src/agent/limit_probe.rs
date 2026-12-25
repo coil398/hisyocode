@@ -39,7 +39,7 @@ pub(super) fn cursor(location: &Location) -> Result<Option<RateLimitSnapshot>, &
         .and_then(|auth| auth.get("accessToken").and_then(Value::as_str).map(str::to_owned))
         .filter(|token| !token.is_empty())
         .ok_or(NOT_SIGNED_IN)?;
-    if jwt_expired(&token, super::supervisor::now_ms()) {
+    if jwt_expired(&token, crate::sys::now_ms()) {
         return Err("auth_expired");
     }
     let request = client()?

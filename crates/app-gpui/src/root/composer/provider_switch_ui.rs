@@ -55,7 +55,7 @@ pub(in crate::root) fn send_provider_switch(
             key: ThreadKey(format!("{prefix}/{}", thread.0)),
             provider: pending.provider.clone(),
             model,
-            started_at: Some(crate::sidebar::now_ms()),
+            started_at: Some(hisyocode_core::sys::now_ms()),
         };
         let anchor_error = failed_anchor.and_then(|(home, meta, error)| {
             client.supervisor_handle().ok_or_else(|| "このスレッドはアプリから操作できません".to_owned())

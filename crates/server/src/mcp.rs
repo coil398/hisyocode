@@ -544,7 +544,7 @@ fn call(
         "thread_unarchive" => {
             let Thread { thread_id } = parse(args)?;
             let key = work_split_parent(supervisor, home, thread_id)?;
-            let now = hisyocode_core::storage::now_ms();
+            let now = hisyocode_core::sys::now_ms();
             hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
                 if !hisyocode_core::threads::is_archived(store.threads.get(&key)) {
                     return (Err("アーカイブされていません".to_owned()), false);
@@ -559,7 +559,7 @@ fn call(
             let Thread { thread_id } = parse(args)?;
             let key = work_split_parent(supervisor, home, thread_id)?;
             let change = if name == "thread_pin" { hisyocode_core::threads::ThreadPin::Pin } else { hisyocode_core::threads::ThreadPin::Unpin };
-            let now = hisyocode_core::storage::now_ms();
+            let now = hisyocode_core::sys::now_ms();
             hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
                 let before = store.threads.get(&key).cloned();
                 store.change_pin(key.clone(), change, now);
@@ -574,7 +574,7 @@ fn call(
                 return Err("タイトルを入力してください".into());
             }
             let key = work_split_parent(supervisor, home, thread_id.clone())?;
-            let now = hisyocode_core::storage::now_ms();
+            let now = hisyocode_core::sys::now_ms();
             let saved_title = hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
                 let undo = store.set_title(key.clone(), title, now);
                 let changed = store.threads.get(&key) != undo.previous.as_ref();

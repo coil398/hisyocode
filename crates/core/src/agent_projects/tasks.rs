@@ -189,7 +189,7 @@ pub enum StartTask {
 
 impl TaskRequest {
     fn into_task(self) -> Task {
-        let now = crate::storage::now_ms();
+        let now = crate::sys::now_ms();
         Task {
             id: UuidString::new_v4(),
             title: self.title,
@@ -298,7 +298,7 @@ pub fn close(home: &Path, project: &UuidString, id: &UuidString) -> Result<Task,
         if task.state != TaskState::Closed || !task.reports.is_empty() {
             task.state = TaskState::Closed;
             task.reports.clear();
-            task.updated_at = crate::storage::now_ms();
+            task.updated_at = crate::sys::now_ms();
         }
         Ok(task.clone())
     })
@@ -320,7 +320,7 @@ pub fn reopen_for_send(
                 None => crate::events::load(home, thread.as_str())?.last().map_or(0, |event| event.seq),
             };
             task.state = TaskState::Open;
-            task.updated_at = crate::storage::now_ms();
+            task.updated_at = crate::sys::now_ms();
         }
         Ok(((thread, reopened), reopened))
     })
@@ -371,7 +371,7 @@ pub fn start(
         }
         task.thread = Some(thread.clone());
         task.state = TaskState::Open;
-        task.updated_at = crate::storage::now_ms();
+        task.updated_at = crate::sys::now_ms();
         if let Some(saved) = board.tasks.iter_mut().find(|saved| saved.id == task.id) {
             *saved = task.clone();
         } else {
@@ -443,7 +443,7 @@ fn select_launch_account(home: &Path, spec: &mut TaskLaunch, allowed: &[String])
         &spec.location,
         &spec.provider,
         spec.model.as_deref(),
-        crate::storage::now_ms(),
+        crate::sys::now_ms(),
     ) {
         let selected = &allowed[selection.index];
         spec.account = (!selected.is_empty()).then(|| selected.clone());

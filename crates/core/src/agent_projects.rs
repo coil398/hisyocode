@@ -128,7 +128,7 @@ pub fn create(
     folders: Vec<ProjectFolder>,
 ) -> Result<AgentProject, String> {
     transact(home, |dir| {
-        let now = crate::storage::now_ms();
+        let now = crate::sys::now_ms();
         let project = AgentProject {
             id: UuidString::new_v4(),
             name,
@@ -169,7 +169,7 @@ pub fn update(
             project.revision += 1;
         }
         if project != previous {
-            project.updated_at = crate::storage::now_ms();
+            project.updated_at = crate::sys::now_ms();
             save_project(dir, &project)?;
         }
         Ok(project)

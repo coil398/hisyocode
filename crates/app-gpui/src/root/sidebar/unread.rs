@@ -1,3 +1,4 @@
+use hisyocode_core::sys::now_ms;
 use std::collections::{BTreeMap, BTreeSet};
 use gpui::{App, Window};
 use hisyocode_core::desktop::notify::{self, Activity, Kind, OsSink};
@@ -117,11 +118,6 @@ impl Default for Unread {
     fn default() -> Self {
         Self::new(ThreadReads::default(), now_ms())
     }
-}
-
-pub(in crate::root) fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_millis() as u64
 }
 
 impl Unread {

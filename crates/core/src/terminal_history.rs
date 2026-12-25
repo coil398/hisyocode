@@ -319,7 +319,7 @@ pub(crate) fn import_conversation(home: &Path, item: &TerminalConversation) -> R
     };
 
     // 保存期間は取り込んだ日から数える。端末での更新時刻は検索結果に表示する。
-    let at_ms = crate::storage::now_ms();
+    let at_ms = crate::sys::now_ms();
     let mut bytes = Vec::new();
     let complete = |turn_id| AgentEvent::TurnCompleted {
         turn_id,
@@ -673,7 +673,7 @@ mod tests {
         let mut store = threads::MetaStore::load(home).unwrap_or_default();
         store.delete(
             ThreadKey(format!("claude/{deleted}")),
-            crate::storage::now_ms(),
+            crate::sys::now_ms(),
         );
         store.save(home).unwrap();
 
@@ -752,7 +752,7 @@ mod tests {
         let mut store = threads::MetaStore::default();
         store.delete(
             ThreadKey(format!("codex/{deleted}")),
-            crate::storage::now_ms(),
+            crate::sys::now_ms(),
         );
         store.save(home).unwrap();
 
@@ -796,7 +796,7 @@ mod tests {
             &ThreadEvent {
                 thread_id: ThreadId(id.clone()),
                 seq: 4,
-                at_ms: crate::storage::now_ms(),
+                at_ms: crate::sys::now_ms(),
                 event: AgentEvent::Started {
                     native_session_id: "codex-id".into(),
                     model: String::new(),
@@ -894,7 +894,7 @@ mod tests {
         assert_eq!(meta.location.as_ref(), Some(&location));
         assert_eq!(meta.native_session_id.as_deref(), Some("claude-id"));
         assert_eq!(
-            crate::events::prune(home.path(), crate::storage::now_ms(), Default::default())
+            crate::events::prune(home.path(), crate::sys::now_ms(), Default::default())
                 .unwrap(),
             0
         );

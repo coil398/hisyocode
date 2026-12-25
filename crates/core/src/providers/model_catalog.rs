@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -306,7 +306,7 @@ fn refresh(first: bool, mode: RefreshMode) {
         let mut state = discovery();
         state.locations_failed = matches!(&locations,
             Err(location::LocationError::Timeout | location::LocationError::Spawn(_)));
-        prepare_refresh(&mut state.catalog, locations, &registered, mode, epoch_ms())
+        prepare_refresh(&mut state.catalog, locations, &registered, mode, crate::sys::now_ms())
     };
     let probes = jobs.len();
 
@@ -330,7 +330,7 @@ fn refresh(first: bool, mode: RefreshMode) {
                         Ok(models) => {
                             entry.state = ModelState::Ready;
                             entry.failure = None;
-                            entry.fetched_at_ms = Some(epoch_ms());
+                            entry.fetched_at_ms = Some(crate::sys::now_ms());
                             entry.models = models;
                             "ok"
                         }
@@ -490,7 +490,7 @@ pub fn refresh_deepseek_from_config(home: &Path) {
                 entry.models.clone_from(models);
                 entry.state = ModelState::Ready;
                 entry.failure = None;
-                entry.fetched_at_ms = Some(epoch_ms());
+                entry.fetched_at_ms = Some(crate::sys::now_ms());
             }
             Err(reason) => {
                 entry.state = ModelState::Unavailable;
@@ -511,13 +511,6 @@ pub fn refresh_deepseek_from_config(home: &Path) {
     if let Err(error) = save_cache(home, &entries) {
         dlog::err("models-cache-save", &error.kind().to_string());
     }
-}
-
-fn epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 fn load_cache(home: &Path) -> io::Result<Vec<ModelList>> {
@@ -556,7 +549,7 @@ fn save_cache(home: &Path, entries: &[ModelList]) -> io::Result<()> {
         .collect();
     let dir = home.join(".hisyocode");
     fs::create_dir_all(&dir)?;
-    let tmp = dir.join(format!("{CACHE}.{}-{}.tmp", std::process::id(), epoch_ms()));
+    let tmp = dir.join(format!("{CACHE}.{}-{}.tmp", std::process::id(), crate::sys::now_ms()));
     let bytes = serde_json::to_vec(&cached).map_err(io::Error::other)?;
     if bytes.len() > CACHE_MAX_BYTES {
         return Err(io::Error::new(

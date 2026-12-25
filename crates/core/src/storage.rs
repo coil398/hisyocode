@@ -1,9 +1,12 @@
 //! ~/.hisyocode の使用量と、安全に再生成・削除できるデータの整理。
 
+use crate::sys::now_ms;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
+#[cfg(test)]
+use std::time::Duration;
 
 const DAY_MS: u64 = 86_400_000;
 const LOG_DAYS: u64 = 14;
@@ -508,13 +511,6 @@ pub fn cleanup_plan(home: &Path, now_ms: u64) -> CleanupPlan {
 
 pub fn cleanup_local(home: &Path, now_ms: u64) -> Result<CleanupResult, String> {
     cleanup_plan(home, now_ms).execute(home)
-}
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_millis() as u64
 }
 
 pub fn cleanup_due(last_cleanup_ms: Option<u64>, now_ms: u64) -> bool {

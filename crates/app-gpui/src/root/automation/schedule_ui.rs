@@ -95,7 +95,7 @@ impl ScheduleAttempt {
     }
 
     pub fn run(self) -> Result<ScheduleResult, String> {
-        self.run_with_clock(crate::sidebar::now_ms)
+        self.run_with_clock(hisyocode_core::sys::now_ms)
     }
 
     pub fn run_with_clock(self, clock: impl Fn() -> u64) -> Result<ScheduleResult, String> {

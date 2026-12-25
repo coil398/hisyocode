@@ -856,7 +856,7 @@ fn cache_evicts_oldest_completed_queries_and_preserves_running_requests() {
 fn github_list_and_detail_views_render_cleanly_at_narrow_and_wide_widths(
     cx: &mut gpui::TestAppContext,
 ) {
-    use crate::sidebar::now_ms;
+    use hisyocode_core::sys::now_ms;
     use hisyocode_core::session::TurnStatus;
 
     fn sample_pr() -> Pull {

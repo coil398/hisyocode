@@ -427,7 +427,7 @@ impl ClaudeLive {
         state.permission_restored = false;
         let sequence = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
         let turn = SubmittedTurn {
-            id: format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()),
+            id: format!("claude-{}-{sequence}", crate::sys::now_ms()),
             text: text.into(),
             send_id,
             images,

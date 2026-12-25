@@ -1,3 +1,4 @@
+use hisyocode_core::sys::now_ms;
 use super::*;
 use gpui::{AnyElement, Div, Stateful};
 use hisyocode_core::automation::{
@@ -100,10 +101,6 @@ impl WorkResult {
             error: Some(error),
         }
     }
-}
-
-fn now_ms() -> u64 {
-    crate::sidebar::now_ms()
 }
 
 impl Runner {

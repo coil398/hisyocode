@@ -684,7 +684,7 @@ impl RootView {
                             .is_some_and(|prompt| matches!(prompt.request(0).kind, ApprovalKind::UserInput { .. }));
                         let kind = if row.waiting && question { Kind::Question }
                             else if row.waiting { Kind::Approval } else { Kind::Completed };
-                        let at = if transition { super::unread::now_ms() } else { row.activity };
+                        let at = if transition { hisyocode_core::sys::now_ms() } else { row.activity };
                         let marker = (at != 0).then_some(Activity { at, seq: 0, kind });
                         Some((key, marker, row.title.clone()))
                     }).collect::<Vec<_>>();
@@ -947,7 +947,7 @@ fn activity_label(at: u64) -> String {
     if at == 0 {
         return String::new();
     }
-    hisyocode_core::session::relative_time(at, crate::sidebar::now_ms())
+    hisyocode_core::session::relative_time(at, hisyocode_core::sys::now_ms())
 }
 
 #[cfg(test)]

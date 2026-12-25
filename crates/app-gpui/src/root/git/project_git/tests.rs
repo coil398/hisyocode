@@ -1003,7 +1003,7 @@ fn project_git_long_diff_lines_scroll_sideways_in_both_layouts(cx: &mut gpui::Te
         root.refresh.frame.comment_cwd = Some(cwd.clone());
         root.refresh.frame.comments = diff_comments::list(&cwd, &cwd);
         root.project_git.project = root.project_target().ok();
-        root.project_git.last_read = Some(Instant::now());
+        root.project_git.reading = true; // 用意した差分を読み直さない。
         root.project_git.set_files(vec![FileDiff {
             path: "src/a.rs".into(), deleted: false, untracked: false, added: 3, removed: 3,
             summary: Vec::new(),

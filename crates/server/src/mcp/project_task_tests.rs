@@ -113,7 +113,7 @@ impl Fixture {
                     provider: ProviderId("codex".into()),
                     account,
                     state: UsageState::Known {
-                        at_ms: hisyocode_core::storage::now_ms(),
+                        at_ms: hisyocode_core::sys::now_ms(),
                         snapshot: RateLimitSnapshot {
                             plan: None,
                             windows: vec![RateWindow {
@@ -161,7 +161,7 @@ fn mcp_starts_tasks_with_an_available_allowed_account() {
     assert_eq!(fixture.call("status", json!({}))["roles"][0], json!({
         "name":"実装","provider":"codex","model":"role-model","effort":"high"
     }));
-    let reset = hisyocode_core::storage::now_ms() + 60_000;
+    let reset = hisyocode_core::sys::now_ms() + 60_000;
     fixture.save_limits(100.0, 10.0, reset);
     assert_eq!(fixture.call("status", json!({}))["limited"], json!([]));
 
@@ -221,7 +221,7 @@ fn mcp_proposal_chooses_account_when_started() {
         project.confirm_tasks = true;
         project.accounts.insert("codex".into(), vec![String::new(), "work".into()]);
     }).unwrap();
-    let reset = hisyocode_core::storage::now_ms() + 60_000;
+    let reset = hisyocode_core::sys::now_ms() + 60_000;
     fixture.save_limits(10.0, 100.0, reset);
     let result = fixture.call("task_start", json!({"title":"仕事","prompt":"/hold"}));
     assert_eq!(result["state"], "Proposed");

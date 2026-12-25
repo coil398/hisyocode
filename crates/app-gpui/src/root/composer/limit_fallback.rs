@@ -69,7 +69,7 @@ impl RootView {
         if !self.desktop_services || self.limit_fallback_busy {
             return;
         }
-        let now = crate::sidebar::now_ms();
+        let now = hisyocode_core::sys::now_ms();
         let Some(supervisor) = self.live.supervisor_handle() else { return };
         let mut found = None;
         for session in &self.list.sessions {

@@ -1,7 +1,9 @@
+use crate::sys::now_ms;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // 状態ファイルは複数スレッド(送信スレッド・waitスレッド・UI・worker)から触るので
@@ -126,13 +128,6 @@ fn mark(runtime: &str, session_id: &str, cwd: &str, text: &str) {
         .join("\n");
     body.push('\n');
     let _ = fs::write(journal_path(), body);
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn results_path() -> PathBuf {

@@ -258,7 +258,7 @@ impl RootView {
         let dialog = self.terminal_history.as_ref()?;
         let theme = Theme::current();
         let busy = dialog.busy();
-        let now = hisyocode_core::storage::now_ms();
+        let now = hisyocode_core::sys::now_ms();
         let selected = dialog.selected();
         let label = if selected.is_some_and(|item| item.imported_thread_id.is_some()) {
             "この会話を開く"

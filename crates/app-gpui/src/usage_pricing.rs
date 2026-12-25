@@ -1,8 +1,9 @@
 //! ユーザーの価格と LiteLLM の公開料金表。公開料金表は別スレッドで取得する。
 
+use hisyocode_core::sys::now_ms;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use hisyocode_core::providers::model_prefs::ModelPrefs;
 use hisyocode_core::session::Session;
@@ -219,10 +220,6 @@ fn write_cache(path: &PathBuf, bytes: &[u8]) {
     if std::fs::write(&temp, bytes).is_ok() {
         let _ = std::fs::rename(temp, path);
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_millis() as u64).unwrap_or(0)
 }
 
 #[cfg(test)]

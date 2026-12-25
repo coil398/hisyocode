@@ -15,7 +15,7 @@ impl RootView {
             turn.completed_at.filter(|_| has_response)
         })?;
         self.fill.prefs.cache_compact.expired_cache_cutoff(
-            session_list::runtime_name(&session.agent), context.used, last_activity, crate::sidebar::now_ms(),
+            session_list::runtime_name(&session.agent), context.used, last_activity, hisyocode_core::sys::now_ms(),
         )
     }
 

@@ -77,7 +77,7 @@ impl RootView {
             Some(dialog.title.clone()),
             dialog.lifetime,
             dialog.allow_replies,
-            guest_links::now_ms(),
+            hisyocode_core::sys::now_ms(),
         )?;
         let url = format!("{origin}/guest/#g={token}");
         dialog.links.push(link);
@@ -88,7 +88,7 @@ impl RootView {
     fn change_guest_link(&mut self, id: &str, allow: Option<bool>) -> Result<(), &'static str> {
         let home = self.worktree_home();
         let dialog = self.guest.dialog.as_mut().ok_or("未選択")?;
-        let now = guest_links::now_ms();
+        let now = hisyocode_core::sys::now_ms();
         match allow {
             Some(allow) => guest_links::set_allow_replies(&home, id, allow, now)?,
             None => {
@@ -167,7 +167,7 @@ impl RootView {
                 let reply_id = pending.id.clone();
                 let text = format!("{author}\n\n{}", pending.text);
                 let (queue, ()) = writer.update_queue(move |queue| {
-                    queue.enqueue_guest_reply(&reply_id, key, &text, guest_links::now_ms())
+                    queue.enqueue_guest_reply(&reply_id, key, &text, hisyocode_core::sys::now_ms())
                 })?;
                 updated_queue = Some(queue);
                 Ok(())
@@ -291,7 +291,7 @@ impl RootView {
         let origin = self.settings.guest_share_origin();
         let expires = ui::segment_control("guest-lifetime", theme);
         let replies = ui::segment_control("guest-reply-mode", theme);
-        let now = guest_links::now_ms();
+        let now = hisyocode_core::sys::now_ms();
         Some(
             div()
                 .id("guest-dialog")
@@ -615,8 +615,8 @@ mod tests {
             assert_eq!(Some(origin), root.settings.guest_share_origin().as_deref());
             token.to_owned()
         });
-        let (cookie, session, _) = guest_links::open_browser(home.path(), &token, None, guest_links::now_ms).unwrap();
-        let (link, _) = guest_links::browser_view(home.path(), &cookie, &session, guest_links::now_ms).unwrap();
+        let (cookie, session, _) = guest_links::open_browser(home.path(), &token, None, hisyocode_core::sys::now_ms).unwrap();
+        let (link, _) = guest_links::browser_view(home.path(), &cookie, &session, hisyocode_core::sys::now_ms).unwrap();
         assert_eq!(
             link.thread_id,
             view.read_with(cx, |root, _| root.selected_key().unwrap().0)
@@ -624,7 +624,7 @@ mod tests {
         assert!(!link.allow_replies);
         assert_eq!(link.expires_at_ms - link.created_at_ms, 86_400_000);
         click(cx, "guest-revoke");
-        assert!(guest_links::open_browser(home.path(), &token, None, guest_links::now_ms).is_err());
+        assert!(guest_links::open_browser(home.path(), &token, None, hisyocode_core::sys::now_ms).is_err());
         assert!(view.read_with(cx, |root, _| root
             .guest
             .dialog
@@ -689,7 +689,7 @@ mod tests {
             root
         });
         let key = view.read_with(cx, |root, _| root.selected_key().unwrap());
-        let now = guest_links::now_ms();
+        let now = hisyocode_core::sys::now_ms();
         let (_, token) =
             guest_links::issue(home.path(), &key.0, None, Lifetime::Hour, true, now).unwrap();
         let (cookie, session, _) =

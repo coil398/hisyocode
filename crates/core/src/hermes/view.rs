@@ -1,3 +1,4 @@
+use crate::sys::now_ms;
 use super::{string, values};
 use crate::agent::{ApprovalKind, ApprovalRequest};
 use crate::session::{
@@ -6,7 +7,6 @@ use crate::session::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRow {
@@ -1023,13 +1023,6 @@ fn turn(index: u32, status: TurnStatus) -> Turn {
         item_times: Default::default(),
         checkpoint: None,
     }
-}
-
-pub(super) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[cfg(test)]

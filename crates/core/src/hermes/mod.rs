@@ -947,7 +947,7 @@ impl<'a, T> Peer<'a, T> {
         self.activity_seq += 1;
         self.update(Update::Activity {
             id: id.to_owned(),
-            activity: crate::desktop::notify::Activity { at: view::now_ms(), seq: self.activity_seq, kind },
+            activity: crate::desktop::notify::Activity { at: crate::sys::now_ms(), seq: self.activity_seq, kind },
             request_id,
         });
     }
@@ -1077,7 +1077,7 @@ impl<'a, T> Peer<'a, T> {
                     } else if kind == "message.start" {
                         self.activity_seq += 1;
                         self.update(Update::TurnStarted {
-                            id: id.to_owned(), at: view::now_ms(), seq: self.activity_seq,
+                            id: id.to_owned(), at: crate::sys::now_ms(), seq: self.activity_seq,
                         });
                     }
                     if let Some(row) = self.rows.get_mut(id) {

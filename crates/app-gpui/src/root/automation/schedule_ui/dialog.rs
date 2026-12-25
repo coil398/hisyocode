@@ -329,7 +329,7 @@ impl RootView {
         let mut editor = Editor::new(
             job.as_ref(),
             ProviderId(provider),
-            crate::sidebar::now_ms(),
+            hisyocode_core::sys::now_ms(),
             permission,
         );
         if let Some(TaskKind::Ai { provider, model, permission, target_thread: Some(anchor), .. }) =

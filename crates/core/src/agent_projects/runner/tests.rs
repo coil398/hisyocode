@@ -783,7 +783,7 @@ fn three_parallel_jobs_wait_for_a_new_coordinator_and_arrive_once() {
     drop(runner);
     let (key, archived) = fixture.start_coordinator();
     MetaStore::edit_saved(fixture.home.path(), |store| {
-        store.archive(key, crate::storage::now_ms());
+        store.archive(key, crate::sys::now_ms());
         ((), true)
     })
     .unwrap();
@@ -964,7 +964,7 @@ fn exited_coordinator_resumes_the_same_conversation_with_saved_permission() {
         &thread,
         "coordinator",
         PermissionMode::FullAccess,
-        crate::storage::now_ms(),
+        crate::sys::now_ms(),
     )
     .unwrap();
     fixture.supervisor.stop(&thread).unwrap();
@@ -1065,7 +1065,7 @@ fn startup_reports_the_partial_turn_when_the_resumed_threads_send_failed() {
             &ThreadEvent {
                 thread_id: id.clone(),
                 seq: i as u64 + 1,
-                at_ms: crate::storage::now_ms(),
+                at_ms: crate::sys::now_ms(),
                 event,
             },
         )
