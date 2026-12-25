@@ -2324,6 +2324,7 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
         for category in [
             hisyocode_core::storage::Category::Events,
             hisyocode_core::storage::Category::Attachments,
+            hisyocode_core::storage::Category::Images,
             hisyocode_core::storage::Category::Caches,
             hisyocode_core::storage::Category::Logs,
             hisyocode_core::storage::Category::Terminals,

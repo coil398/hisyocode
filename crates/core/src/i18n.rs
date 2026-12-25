@@ -530,6 +530,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "AI が使う MCP" => "MCP for agents",
         "外部アプリ連携 (MCP)" => "External app integrations (MCP)",
         "会話の記録" => "Conversation records",
+        "会話の画像" => "Conversation images",
         "選択中の会話を書き出す" => "Export selected conversation",
         "トークン・費用の合計" => "Token and cost totals",
         "ストレージ" => "Storage",

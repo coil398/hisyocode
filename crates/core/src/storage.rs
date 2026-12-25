@@ -13,6 +13,7 @@ const TEMP_DAYS: u64 = 1;
 pub enum Category {
     Events,
     Attachments,
+    Images,
     Caches,
     Logs,
     Terminals,
@@ -25,6 +26,7 @@ impl Category {
         match self {
             Self::Events => "会話の記録",
             Self::Attachments => "添付",
+            Self::Images => "会話の画像",
             Self::Caches => "キャッシュ",
             Self::Logs => "ログ",
             Self::Terminals => "端末の履歴",
@@ -281,6 +283,8 @@ fn category(path: &Path, base: &Path, archived_events: &BTreeSet<PathBuf>) -> Ca
         Category::Events
     } else if text.starts_with("attachments/") {
         Category::Attachments
+    } else if text.starts_with("event-images/") {
+        Category::Images
     } else if text.starts_with("terminals/")
         || matches!(
             name.as_ref(),
@@ -543,8 +547,9 @@ mod tests {
         write(home.path(), "attachments/a.png", 20, 0, DAY_MS * 200);
         write(home.path(), "debug/a.jsonl", 30, 0, DAY_MS * 200);
         write(home.path(), "terminals/a.json", 40, 0, DAY_MS * 200);
+        write(home.path(), "event-images/a.png", 50, 0, DAY_MS * 200);
         let inventory = StorageLocation::local(home.path()).inventory();
-        assert_eq!(inventory.total.bytes, 100);
+        assert_eq!(inventory.total.bytes, 150);
         assert_eq!(
             inventory
                 .categories
@@ -557,6 +562,7 @@ mod tests {
         assert_eq!(inventory.categories[&Category::Attachments].bytes, 20);
         assert_eq!(inventory.categories[&Category::Logs].bytes, 30);
         assert_eq!(inventory.categories[&Category::Terminals].bytes, 40);
+        assert_eq!(inventory.categories[&Category::Images].bytes, 50);
     }
 
     #[test]
