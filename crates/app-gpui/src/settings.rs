@@ -984,8 +984,10 @@ impl Settings {
 
         const NAME: &str = "hisyocode 内のエージェント";
         let now = std::time::SystemTime::now();
+        // アプリを入れ替えても動き続けるエージェントは、起動時に渡したトークンを使う。
+        let in_use = supervisor.list_current().map_or(true, |threads| threads.iter().any(|thread| !thread.status.is_exited()));
         for grant in auth.grants(now).unwrap_or_default() {
-            if grant.client_name == NAME && !grant.oauth {
+            if !in_use && grant.client_name == NAME && !grant.oauth {
                 let _ = auth.revoke(&grant.id);
             }
         }
@@ -1124,7 +1126,11 @@ fn is_tailscale_ip(ip: &str) -> bool {
 }
 
 #[derive(Default)]
-struct ServeProcess(Mutex<Option<Child>>);
+struct ServeProcess {
+    child: Mutex<Option<Child>>,
+    // Serve が既にこの待ち受けへ転送している。終了時も止めない。
+    existing: AtomicBool,
+}
 
 impl ServeProcess {
     fn start(&self, ip: &str, expected_origin: Option<&str>, port: u16, stop: &AtomicBool) -> Result<String, String> {
@@ -1140,12 +1146,16 @@ impl ServeProcess {
         let config: serde_json::Value = serde_json::from_slice(&status.stdout)
             .ok().filter(|_| status.status.success()).ok_or("Tailscale Serve の状態を確認できません")?;
         let host = tailnet.origin.trim_start_matches("https://");
+        if serve_forwards_to(&config, &format!("{host}:443"), port) {
+            self.existing.store(true, Ordering::SeqCst);
+            return Ok(tailnet.origin);
+        }
         if serve_port_in_use(&config, &format!("{host}:443")) {
             return Err("Tailscale Serve のポート 443 は使用中です".into());
         }
 
         let stdout = {
-            let mut process = self.0.lock().unwrap();
+            let mut process = self.child.lock().unwrap();
             if stop.load(Ordering::SeqCst) {
                 return Err("接続サーバーを停止しました".into());
             }
@@ -1176,8 +1186,8 @@ impl ServeProcess {
     }
 
     fn running(&self) -> bool {
-        let mut process = self.0.lock().unwrap();
-        let Some(child) = process.as_mut() else { return false };
+        let mut process = self.child.lock().unwrap();
+        let Some(child) = process.as_mut() else { return self.existing.load(Ordering::SeqCst) };
         match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
@@ -1193,11 +1203,22 @@ impl ServeProcess {
     }
 
     fn stop(&self) {
-        if let Some(mut child) = self.0.lock().unwrap().take() {
+        self.existing.store(false, Ordering::SeqCst);
+        if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = child.kill();
             hisyocode_core::dlog::ok_err("phone.serve.stop", &child.wait().map_err(|error| error.to_string()));
         }
     }
+}
+
+/// アプリが強制終了すると Serve だけが残る。次の起動ではその転送をそのまま使う。
+fn serve_forwards_to(config: &serde_json::Value, host_port: &str, port: u16) -> bool {
+    let sessions = || std::iter::once(config)
+        .chain(config["Foreground"].as_object().into_iter().flat_map(|sessions| sessions.values()));
+    sessions().all(|session| session["AllowFunnel"][host_port] != true)
+        && sessions().any(|session| {
+            session["Web"][host_port]["Handlers"]["/"]["Proxy"] == format!("http://127.0.0.1:{port}")
+        })
 }
 
 fn serve_port_in_use(config: &serde_json::Value, host_port: &str) -> bool {
@@ -6046,6 +6067,60 @@ mod tests {
         assert!(disabled.server_transition.is_none());
         assert!(disabled.lan);
         assert_eq!(disabled.connection.address.as_deref(), Some(address.as_str()));
+    }
+
+    #[test]
+    fn running_agents_keep_their_mcp_tokens_when_the_app_restarts() {
+        use hisyocode_core::agent::{location::Location, FakeAdapter, FakeScript, ProviderId, StartParams};
+        use hisyocode_core::session::PermissionMode;
+        let home = tempfile::tempdir().unwrap();
+        let auth = hisyocode_server::mcp_auth::Authorization::persisted(home.path());
+        let ids = || auth.grants(std::time::SystemTime::now()).unwrap().into_iter().map(|grant| grant.id).collect::<Vec<_>>();
+        let idle = Supervisor::new(vec![]);
+        Settings::offer_own_mcp(&auth, &idle, 1).unwrap();
+        let first = ids();
+        assert_eq!(first.len(), 2);
+
+        let running = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("own-mcp")))]);
+        running.start(&ProviderId("fake".into()), StartParams {
+            project: None, cwd: home.path().into(), additional_folders: Vec::new(), model: None,
+            permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, effort: None, location: Location::Native, side_session: false,
+            account_profile: None, service_tier: None,
+        }).unwrap();
+        Settings::offer_own_mcp(&auth, &running, 1).unwrap();
+        let kept = ids();
+        assert_eq!(kept.len(), 4);
+        assert!(first.iter().all(|id| kept.contains(id)));
+
+        Settings::offer_own_mcp(&auth, &idle, 1).unwrap();
+        let last = ids();
+        assert_eq!(last.len(), 2, "tokens go away once nothing runs with them");
+        assert!(last.iter().all(|id| !kept.contains(id)));
+    }
+
+    #[test]
+    fn https_reuses_a_serve_left_by_the_previous_app() {
+        let host = "pc.example.ts.net:443";
+        let web = |proxy: &str| serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}}, "Web": {(host): {"Handlers": {"/": {"Proxy": proxy}}}},
+        });
+        let left = |proxy: &str| serde_json::json!({"Foreground": {"session": web(proxy)}});
+        assert!(serve_forwards_to(&left("http://127.0.0.1:17475"), host, 17475));
+        assert!(serve_forwards_to(&web("http://127.0.0.1:17475"), host, 17475));
+        assert!(!serve_forwards_to(&left("http://127.0.0.1:3000"), host, 17475));
+        assert!(!serve_forwards_to(&left("http://127.0.0.1:17475"), "other.example.ts.net:443", 17475));
+        assert!(!serve_forwards_to(&serde_json::json!({}), host, 17475));
+        let mut public = left("http://127.0.0.1:17475");
+        public["AllowFunnel"] = serde_json::json!({(host): true});
+        assert!(!serve_forwards_to(&public, host, 17475), "a public address is never offered to phones");
+
+        let serve = ServeProcess::default();
+        assert!(!serve.running());
+        serve.existing.store(true, Ordering::SeqCst);
+        assert!(serve.running());
+        serve.stop();
+        assert!(!serve.running());
     }
 
     #[test]
