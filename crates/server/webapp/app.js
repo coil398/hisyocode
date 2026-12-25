@@ -208,6 +208,40 @@ function observeMotion(node, observe) {
   }
 }
 
+// Copy a fresh rendering into the nodes on screen. Replacing them restarts their animations.
+// Listeners stay with the old nodes, so both sides must act on the same thing.
+function syncNode(node, fresh) {
+  for (const { name, value } of fresh.attributes) {
+    if (name !== "open" && node.getAttribute(name) !== value) node.setAttribute(name, value);
+  }
+  for (const { name } of [...node.attributes]) {
+    if (name !== "open" && name !== "data-in-view" && !fresh.hasAttribute(name)) node.removeAttribute(name);
+  }
+  let child = node.firstChild;
+  for (const next of [...fresh.childNodes]) {
+    const current = child;
+    if (!current) {
+      node.append(next);
+      continue;
+    }
+    child = current.nextSibling;
+    if (current.nodeName !== next.nodeName || current.dataset?.work !== next.dataset?.work) current.replaceWith(next);
+    else if (next.nodeType === Node.ELEMENT_NODE) syncNode(current, next);
+    else if (current.data !== next.data) current.data = next.data;
+  }
+  while (child) {
+    const next = child.nextSibling;
+    child.remove();
+    child = next;
+  }
+  if (node.matches(motionTargets)) visibleMotion.observe(node);
+  else if (node.hasAttribute("data-in-view")) {
+    visibleMotion.unobserve(node);
+    node.removeAttribute("data-in-view");
+    state.visibleTimes.delete(node);
+  }
+}
+
 document.addEventListener("pointerdown", () => delete document.documentElement.dataset.keyboardNav, true);
 document.addEventListener("keydown", () => { document.documentElement.dataset.keyboardNav = ""; }, true);
 document.addEventListener("visibilitychange", () => {
@@ -635,15 +669,21 @@ function drawSidebar(sections, query) {
     if (node?.dataset.content !== signature) {
       const previousRows = new Map(Array.from(node?.querySelectorAll(".thread") || [],
         item => [item.dataset.thread, item]));
-      const replacement = sidebarSection(section, hasChildren, previousRows);
+      const keys = [...previousRows.keys()];
+      const sameRows = node && keys.length === section.threads.length &&
+        section.threads.every((thread, index) => thread.key === keys[index]);
+      const replacement = sidebarSection(section, hasChildren, previousRows, !sameRows);
       replacement.dataset.content = signature;
-      if (node === cursor) {
-        node.replaceWith(replacement);
-        cursor = replacement;
-      } else {
-        node?.remove();
+      if (sameRows) syncNode(node, replacement);
+      else {
+        if (node === cursor) {
+          node.replaceWith(replacement);
+          cursor = replacement;
+        } else {
+          node?.remove();
+        }
+        node = replacement;
       }
-      node = replacement;
     }
     node.hidden = hidden;
     node.querySelector(".project-toggle")?.setAttribute("aria-expanded", String(expanded));
@@ -691,7 +731,7 @@ function reorderPinnedRows(node, section) {
   return true;
 }
 
-function sidebarSection(section, hasChildren, previousRows) {
+function sidebarSection(section, hasChildren, previousRows, reuseStatus) {
   const node = element("section", null, section.group ? "project project-section" : "project");
   node.dataset.section = section.id;
   if (section.group) node.dataset.group = section.group;
@@ -771,7 +811,7 @@ function sidebarSection(section, hasChildren, previousRows) {
       } else if (thread.status === "completed") {
         if (thread.completedAgo) link.append(element("span", thread.completedAgo, "thread-trailing"));
       } else if (threadStatusName(thread)) {
-        const status = previous?.querySelector(".state") || element("span", null, "state");
+        const status = reuseStatus && previous?.querySelector(".state") || element("span", null, "state");
         status.classList.add("thread-trailing");
         setThreadStatus(status, thread.status, threadStatusName(thread));
         status.title = [threadStatusName(thread), thread.statusHint].filter(Boolean).join(" · ");
@@ -1222,6 +1262,24 @@ function focusPromptEnd(prompt) {
 }
 
 const messageSources = new WeakMap();
+const blockSources = new WeakMap();
+
+// A reply grows at its end. Keep the blocks before the first change, with their images and scroll positions.
+function syncReply(reply, fresh) {
+  let block = reply.firstElementChild;
+  for (const next of [...fresh.children]) {
+    const source = blockSources.get(next);
+    if (!block || source === undefined || blockSources.get(block) !== source) break;
+    block = block.nextElementSibling;
+    next.remove();
+  }
+  while (block) {
+    const next = block.nextElementSibling;
+    block.remove();
+    block = next;
+  }
+  reply.append(...fresh.children);
+}
 
 function drawTurns() {
   const turns = [...state.earlier, ...state.detail.turns];
@@ -1261,9 +1319,22 @@ function drawTurns() {
     let workDetails;
     let groupStart = 0;
     let toolImages = [];
+    const placeSame = (source, build) => {
+      if (messageSources.get(cursor) === source) return place(cursor);
+      const node = build();
+      if (!node) return;
+      messageSources.set(node, source);
+      place(node);
+    };
+    const placeImages = images => placeSame(JSON.stringify(["images", images]), () => gallery(images));
     const finishWork = () => {
-      const images = gallery(toolImages);
-      if (images) place(images);
+      if (group) {
+        if (cursor?.dataset.work === group.dataset.work) {
+          syncNode(cursor, group);
+          place(cursor);
+        } else place(group);
+      }
+      if (toolImages.length) placeImages(toolImages);
       toolImages = [];
       group = null;
     };
@@ -1287,16 +1358,21 @@ function drawTurns() {
         const message = user ? element("div", null, "message user") :
           markdownMessage(item.text, icon, path => workspace.openFile(path));
         if (user) message.append(element("p", item.text));
-        else installMarkdownImages(message, item.images);
-        messageSources.set(message, source);
+        else {
+          installMarkdownImages(message, item.images);
+          for (const block of message.children) blockSources.set(block, block.outerHTML);
+        }
         if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
         message.append(messageActions(item.text));
-        place(message);
+        const reply = !user && cursor?.matches(".message.assistant") ? cursor : message;
+        if (reply !== message) syncReply(reply, message);
+        messageSources.set(reply, source);
+        place(reply);
       } else if (item.kind === "images") {
-        const images = gallery(item.images || []);
-        if (images) place(images);
+        placeImages(item.images || []);
       } else if (item.kind === "notice" || item.kind === "error") {
-        place(element("p", item.text, item.kind === "error" ? "message status-error" : "message muted"));
+        placeSame(JSON.stringify([item.kind, item.text]),
+          () => element("p", item.text, item.kind === "error" ? "message status-error" : "message muted"));
       } else {
         if (!group) {
           group = element("details", null, "work");
@@ -1318,7 +1394,6 @@ function drawTurns() {
           clip.append(workDetails);
           group.append(header, clip);
           group.open = opened.has(group.dataset.work);
-          place(group);
         }
         const step = {
           command: ["terminal", "コマンドを実行"], thought: ["ellipsis", "思考"],

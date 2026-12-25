@@ -3512,6 +3512,25 @@ mod tests {
 
     #[test]
     #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_live_updates_webkit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        for id in ["live", "done"] {
+            backend.insert_session(fixture_session(id, id, AgentKind::Codex));
+        }
+        let (server, _) = started_with(backend);
+        let qr = server.relay_claimer().issue_phone_invite().url(&format!("http://{}", server.local_addr()));
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-live.cjs"))
+            .arg(qr)
+            .status()
+            .unwrap();
+        assert!(status.success(), "WebKit live updates failed");
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
     fn phone_tool_labels_webkit() {
         use hisyocode_core::session::{CommandEnd, Turn, TurnItem, TurnStatus};
 
