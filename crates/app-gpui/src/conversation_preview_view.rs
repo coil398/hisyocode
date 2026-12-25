@@ -530,24 +530,30 @@ impl RootView {
         let Some(panel) = self.conversation_preview.as_ref() else {
             return;
         };
-        let item = self.transcript_session().and_then(|session| {
-            session
-                .turns
-                .iter()
-                .find(|turn| turn.index == address.row.0)?
-                .items
-                .get(address.row.1)
-        });
-        let same_source = match item {
-            Some(hisyocode_core::session::TurnItem::OutputPreviews { previews }) => {
-                previews.get(address.index) == Some(&panel.preview)
-            }
-            Some(hisyocode_core::session::TurnItem::AssistantMessage { text }) => {
-                hisyocode_core::conversation_preview::from_text(text).get(address.index)
-                    == Some(&panel.preview)
-            }
-            _ => false,
-        };
+        let same_source = self
+            .transcript_session()
+            .and_then(|session| {
+                let pos = session.turns.iter().position(|turn| turn.index == address.row.0)?;
+                let (turn, first) = (&session.turns[pos], address.row.1);
+                Some(match turn.items.get(first)? {
+                    hisyocode_core::session::TurnItem::OutputPreviews { previews } => {
+                        previews.get(address.index) == Some(&panel.preview)
+                    }
+                    hisyocode_core::session::TurnItem::AssistantMessage { .. } => {
+                        let (_, rows) = self.presented_transcript.as_ref()?;
+                        let last = rows.iter().find_map(|row| match row {
+                            crate::session_list::TranscriptRow::JoinedAssistant { turn, first: start, last }
+                                if (*turn, *start) == (pos, first) => Some(*last),
+                            _ => None,
+                        }).unwrap_or(first);
+                        let text = crate::session_list::joined_assistant_text(turn, first, last);
+                        hisyocode_core::conversation_preview::from_text(&text).get(address.index)
+                            == Some(&panel.preview)
+                    }
+                    _ => false,
+                })
+            })
+            .unwrap_or(false);
         if !same_source {
             return;
         }

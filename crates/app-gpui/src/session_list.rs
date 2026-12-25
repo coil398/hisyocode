@@ -526,7 +526,8 @@ pub(crate) fn render_rows(
             TranscriptRow::Item(turn_index, first) | TranscriptRow::JoinedAssistant { turn: turn_index, first, .. } => {
                 let turn = &session.turns[*turn_index];
                 // The last fragment owns completion metadata. The first identifies the
-                // visual row so streaming continuations don't replace its scroll slot.
+                // visual row so streaming continuations keep its scroll slot, parsed
+                // text, selection, and open preview.
                 let joined;
                 let (index, item) = match row {
                     TranscriptRow::JoinedAssistant { last, .. } => {
@@ -535,7 +536,7 @@ pub(crate) fn render_rows(
                     }
                     _ => (*first, &turn.items[*first]),
                 };
-                let key = (turn.index, index);
+                let key = (turn.index, *first);
                 let (document, attachments) = match item {
                     TurnItem::AssistantMessage { text } => (
                         markdown_cache.borrow_mut().document(key, text, false), None,
@@ -544,7 +545,7 @@ pub(crate) fn render_rows(
                         let mut cache = markdown_cache.borrow_mut();
                         let document = cache.document(key, text, session.agent == AgentKind::Claude);
                         let attachments = cache.attachments(
-                            key, AttachmentContext::of(session, local), adjacent_attachments(turn, index),
+                            key, AttachmentContext::of(session, local), adjacent_attachments(turn, *first),
                             true,
                         );
                         (document, attachments)
@@ -557,7 +558,7 @@ pub(crate) fn render_rows(
                     crate::root::provider_switch_ui::provider_badge(&attribution.provider, attribution.model.as_deref(), theme)
                         .debug_selector(|| "turn-provider-badge".into()),
                 ));
-                append_turn_item(container, turn.index, index, item, attachments.as_deref().unwrap_or_default(),
+                append_turn_item(container, turn.index, index, key, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit.is_some_and(|hit| row.matches(session, hit)), find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), false, tool_view::compaction_running(session.compacting_since, turn, index),
                     auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), lang, approval_review_thread, previews, cx)
@@ -574,7 +575,7 @@ pub(crate) fn render_rows(
                     }).collect());
                 div().debug_selector(|| "pending-user-message".into())
                     .child(append_turn_item(
-                        div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
+                        div(), u32::MAX, *id, key, &prompt.item, &attachments, theme, false, None,
                         expanded, false, session, &markdown, document.as_deref(), true, false, None, lang, None, previews, cx,
                     ))
                     .when(prompt.receipt_unconfirmed, |row| row.child(
@@ -764,6 +765,7 @@ fn append_turn_item<E: ParentElement>(
     body: E,
     turn: u32,
     item_index: usize,
+    row: (u32, usize),
     item: &TurnItem,
     attachments: &[PreparedAttachment],
     theme: crate::theme::Theme,
@@ -807,11 +809,11 @@ fn append_turn_item<E: ParentElement>(
             let source = message.filter(|m| m.source.as_ref() == text)
                 .map_or_else(|| Arc::<str>::from(text.as_str()), |m| m.source.clone());
             let plain = message.map_or_else(|| source.clone(), |m| m.document.plain.clone());
-            let selection = markdown.selection(key, plain, source, cx);
-            let rendered = message.map_or_else(div, |m| markdown.render(&m.document, key, short, &selection, cx));
+            let selection = markdown.selection(row, plain, source, cx);
+            let rendered = message.map_or_else(div, |m| markdown.render(&m.document, row, short, &selection, cx));
             let rendered = rendered.when_some(message.filter(|m| !mine && !m.previews.is_empty()), |body, m| {
                 div().w_full().min_w_0().flex().flex_col().gap(crate::theme::SP_2)
-                    .child(previews.cards(key, &m.previews, lang, theme, cx))
+                    .child(previews.cards(row, &m.previews, lang, theme, cx))
                     .child(body)
             });
             let content = if attachments.is_empty() {

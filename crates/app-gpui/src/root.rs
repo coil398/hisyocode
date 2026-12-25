@@ -11092,7 +11092,7 @@ impl RootView {
                     }
                     session_list::TranscriptRow::JoinedAssistant { turn, first, last } => {
                         let data = &session.turns[*turn];
-                        let key = (data.index, *last);
+                        let key = (data.index, *first);
                         (
                             7u8,
                             hit.is_some_and(|hit| row.matches(session, hit)),
@@ -18085,6 +18085,42 @@ mod tests {
             assert_eq!(top.item_ix, 21);
             assert_eq!(top.offset_in_item, px(25.));
         });
+    }
+
+    #[gpui::test]
+    fn joined_reply_keeps_its_text_when_a_new_fragment_arrives(cx: &mut gpui::TestAppContext) {
+        let paragraph = "空の思考を挟んで続く返答です。**強調**も入れて、短い素の文とは別に扱います。";
+        let mut row = session("joined-flicker", "続く返答", TurnStatus::Running);
+        row.turns[0].items = vec![TurnItem::AssistantMessage { text: paragraph.into() }];
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        let mut height = cx.debug_bounds("assistant-message").unwrap().size.height;
+        for fragment in 0..3 {
+            view.update(cx, |root, cx| {
+                root.list.selected_session_mut().unwrap().turns[0].items.extend([
+                    TurnItem::Reasoning { text: String::new() },
+                    TurnItem::AssistantMessage { text: format!("\n\n{fragment} 番目の続きです。{paragraph}") },
+                ]);
+                cx.notify();
+            });
+            // Draw before the background parse can run.
+            draw(cx);
+            assert!(cx.debug_bounds("transcript-prose-line").is_some(), "fragment {fragment} blanked the reply");
+            assert!(cx.debug_bounds("assistant-message").unwrap().size.height >= height);
+            cx.run_until_parked();
+            draw(cx);
+            let grown = cx.debug_bounds("assistant-message").unwrap().size.height;
+            assert!(grown > height);
+            height = grown;
+        }
     }
 
     #[gpui::test]
