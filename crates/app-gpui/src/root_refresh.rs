@@ -1684,7 +1684,9 @@ impl RootView {
         let usage = request.as_ref().filter(|request| request.page == crate::settings::Page::Data)
             .map(|_| (self.settings_usage_input(), self.models.clone()));
         let qr = request.as_ref().and_then(|request| self.refresh.frame.settings.cached_qr(request));
-        let history_files = request.as_ref().and_then(|request| self.refresh.frame.settings.cached_history_count(request));
+        let measured = request.as_ref().and_then(|request| self.refresh.frame.settings.cached_measurements(request));
+        let prior_links = self.refresh.frame.settings.links.clone();
+        let prior_accounts = self.refresh.frame.accounts.clone();
         let project_revision = self.refresh.project_revision;
         let agent_projects_revision = self.agent_projects_revision;
         let memory_request = self.project_memory_request();
@@ -1737,7 +1739,13 @@ impl RootView {
                     let accounts = if show_accounts {
                         hisyocode_core::settings_catalog::PROVIDERS.into_iter()
                             .filter(|id| hisyocode_core::account_profiles::supported(id))
-                            .map(|id| (id.to_owned(), hisyocode_core::account_profiles::names(&home, id))).collect()
+                            .map(|id| {
+                                let names = hisyocode_core::account_profiles::names(&home, id).unwrap_or_else(|error| {
+                                    hisyocode_core::dlog::err("settings.accounts", &error);
+                                    prior_accounts.get(id).cloned().unwrap_or_default()
+                                });
+                                (id.to_owned(), names)
+                            }).collect()
                     } else { BTreeMap::new() };
                     let default_permission = defaults.permission_mode();
                     let model_prefs = wants_models.then(|| {
@@ -1750,7 +1758,7 @@ impl RootView {
                             let _span = hisyocode_core::dlog::slow("settings.usage");
                             input.load(&models)
                         });
-                        crate::settings::PanelData::load(&home, request, prefs.clone(), summary, qr, history_files)
+                        crate::settings::PanelData::load(&home, request, prefs.clone(), summary, qr, measured, prior_links)
                     });
                     let project_memory = memory_request.map(|(project, revision)| {
                         let memory = hisyocode_core::agent_projects::memory::load(&home, &project);

@@ -94,7 +94,7 @@ const LIMIT_ERROR_DURATION: Duration = Duration::from_secs(15);
 
 type LimitResult = Result<Option<UsageState>, &'static str>;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct AccountNames {
     labels: BTreeMap<String, String>,
     names: Vec<String>,
@@ -369,8 +369,11 @@ impl LocalUsageCache {
         let mut reads = 0;
         let mut prefixes = BTreeMap::new();
         for id in &ids {
+            let Ok(path) = events::log_path(home, id) else {
+                local.skipped += 1;
+                continue;
+            };
             let loaded = (|| -> Result<_, String> {
-                let path = events::log_path(home, id)?;
                 let log = UsageFileStamp::read(&path).map_err(|error| error.to_string())?;
                 let meta = UsageFileStamp::read(&path.with_extension("meta.json")).ok();
                 let stamp = ThreadStamp { log, meta };
@@ -399,17 +402,17 @@ impl LocalUsageCache {
                         stamp: stamp.clone(), parent, parent_stamp: None, prefix, stamped_usage, source,
                     });
                 }
-                Ok((path, stamp))
+                Ok(())
             })();
-            match loaded {
-                Ok((path, stamp)) => {
-                    prefixes.insert(path, (stamp, self.threads[id].prefix.clone()));
+            if let Err(error) = loaded {
+                dlog::err("app.usage.history", &format!("thread={id} {error}"));
+            }
+            // 読めなかった会話は、前に読めた分で集計を続ける。
+            match self.threads.get(id) {
+                Some(cached) => {
+                    prefixes.insert(path, (cached.stamp.clone(), cached.prefix.clone()));
                 }
-                Err(error) => {
-                    dlog::err("app.usage.history", &format!("thread={id} {error}"));
-                    self.threads.remove(id);
-                    local.skipped += 1;
-                }
+                None => local.skipped += 1,
             }
         }
         for id in &ids {
@@ -535,6 +538,7 @@ impl RootView {
             }
         }
         page.merge_history_limits(&remote);
+        let previous_accounts = page.limit_accounts.clone();
         let mut account_locations: Vec<_> = self.live.locations.clone();
         for limit in &page.limits.local {
             if !account_locations.iter().any(|location| same_limit_location(location, &limit.location)) {
@@ -565,18 +569,24 @@ impl RootView {
                             account_locations.push(source.location.clone());
                         }
                     }
-                    let accounts = account_locations.into_iter().filter_map(|location| {
-                        let accounts = account_profiles::AccountHome::for_location(home.as_deref()?, &location).ok()?;
-                        Some((location, accounts))
-                    }).flat_map(|(location, accounts)| {
-                        account_profiles::PROVIDERS.into_iter().filter_map(move |provider| {
-                            let names = AccountNames {
-                                labels: accounts.labels(provider),
-                                names: accounts.names(provider).ok()?,
-                            };
-                            Some((location.clone(), ProviderId(provider.into()), names))
-                        })
-                    }).collect();
+                    let mut accounts = Vec::new();
+                    for location in account_locations.into_iter().filter(|_| home.is_some()) {
+                        let account_home = account_profiles::AccountHome::for_location(home.as_deref().unwrap(), &location);
+                        for provider in account_profiles::PROVIDERS {
+                            let names = account_home.as_ref().map_err(String::clone).and_then(|accounts| Ok(AccountNames {
+                                labels: accounts.labels(provider), names: accounts.names(provider)?,
+                            }));
+                            match names {
+                                Ok(names) => accounts.push((location.clone(), ProviderId(provider.into()), names)),
+                                Err(error) => {
+                                    dlog::err("app.usage.accounts", &error);
+                                    accounts.extend(previous_accounts.iter().find(|(place, id, _)| {
+                                        id.as_str() == provider && same_limit_location(place, &location)
+                                    }).cloned());
+                                }
+                            }
+                        }
+                    }
                     let prefs = home
                         .as_deref()
                         .map(model_prefs::load_from)
@@ -3011,6 +3021,61 @@ mod limit_tests {
         view.update(cx, |root, cx| {
             assert_eq!(root.usage_page.next_refresh, Some(cx.background_executor().now() + Duration::from_secs(10)));
         });
+    }
+
+    #[gpui::test]
+    fn a_failed_account_read_keeps_the_account_names(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let profiles = home.path().join(".hisyocode/codex-profiles");
+        std::fs::create_dir_all(profiles.join("work")).unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::new();
+            root.live.locations = vec![Location::Native];
+            root.usage_page.open = true;
+            root
+        });
+        let read = |cx: &mut gpui::TestAppContext| {
+            view.update(cx, |root, cx| {
+                root.usage_page.next_refresh = None;
+                root.refresh_usage_report(Some(home.path().to_owned()), cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |root, _| root.usage_page.limit_accounts.iter()
+                .find(|(_, provider, _)| provider.as_str() == "codex").map(|(_, _, names)| names.names.clone()))
+        };
+        assert_eq!(read(cx), Some(vec!["work".to_owned()]));
+        std::fs::remove_dir_all(&profiles).unwrap();
+        std::fs::write(&profiles, "").unwrap();
+        assert_eq!(read(cx), Some(vec!["work".to_owned()]));
+        std::fs::remove_file(&profiles).unwrap();
+        assert_eq!(read(cx), Some(Vec::new()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_log_keeps_the_usage_already_read() {
+        use std::os::unix::fs::PermissionsExt;
+        use hisyocode_core::agent::{AgentEvent, ThreadEvent, ThreadId};
+        let home = tempfile::tempdir().unwrap();
+        event_replay::save_meta(home.path(), &ThreadMeta {
+            thread_id: "one".into(), agent: "codex".into(), title: Some("one".into()), side_session: false,
+            account_profile: None, cwd: None, location: None, native_session_id: None, model: None, parent: None,
+        }).unwrap();
+        event_replay::append(home.path(), &ThreadEvent {
+            thread_id: ThreadId("one".into()), seq: 1, at_ms: 100,
+            event: AgentEvent::Usage { usage: TokenUsage { input: 10, ..TokenUsage::default() } },
+        }).unwrap();
+        let mut cache = LocalUsageCache::default();
+        let (before, _) = cache.load(Some(home.path()));
+        assert_eq!(before.threads.len(), 1);
+        let path = events::log_path(home.path(), "one").unwrap();
+        let mut log = std::fs::read(&path).unwrap();
+        log.push(b'\n');
+        std::fs::write(&path, log).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (after, reads) = cache.load(Some(home.path()));
+        assert_eq!(reads, 1);
+        assert!(after == before);
     }
 
     #[test]

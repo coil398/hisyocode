@@ -475,10 +475,8 @@ pub fn remember_claude(home: &Path, location: &Location, name: Option<&str>) -> 
     })
 }
 
-pub fn names(home: &Path, provider: &str) -> Vec<String> {
-    AccountHome::native(home)
-        .names(provider)
-        .unwrap_or_default()
+pub fn names(home: &Path, provider: &str) -> Result<Vec<String>, String> {
+    AccountHome::native(home).names(provider)
 }
 
 /// 新規スレッドで使うアカウントを設定から選ぶ。
@@ -690,7 +688,7 @@ mod tests {
             assert!(home.create("codex", name).is_err());
             assert!(home.delete("codex", name).is_err());
         }
-        assert_eq!(names(dir.path(), "codex"), ["first", "work-2"]);
+        assert_eq!(names(dir.path(), "codex").unwrap(), ["first", "work-2"]);
         home.delete("codex", "work-2").unwrap();
         assert!(!work.host.exists());
         assert_eq!(home.names("codex").unwrap(), ["first"]);

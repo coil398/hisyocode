@@ -1050,7 +1050,8 @@ impl RootView {
     pub(crate) fn refresh_provider_status(&mut self, cx: &mut Context<Self>) {
         if self.settings.provider_status_loading > 0 || self.settings.provider_updates.values().any(provider_updates::UpdateRow::pending) { return; }
         self.settings.provider_checked = Some(std::time::Instant::now());
-        self.settings.provider_status.clear();
+        let locations = self.provider_locations();
+        self.settings.provider_status.retain(|(_, place, _)| locations.contains(place));
         self.settings.provider_logout_errors.clear();
         model_catalog::request_refresh(true);
         for remote in self.remotes.iter_mut().filter(|remote| remote.connected()) {
@@ -1063,16 +1064,25 @@ impl RootView {
         self.extend_provider_status_inner(false, cx);
     }
 
+    fn provider_locations(&self) -> Vec<Location> {
+        if self.live.locations.is_empty() { vec![Location::Native] } else { self.live.locations.clone() }
+    }
+
+    /// `fresh` は、すでに状態が分かっている行も調べ直す。
     fn extend_provider_status_inner(&mut self, fresh: bool, cx: &mut Context<Self>) {
-        use hisyocode_core::{agent::location::Location, provider_status};
-        let locations = if self.live.locations.is_empty() { vec![Location::Native] } else { self.live.locations.clone() };
-        for location in locations {
+        use hisyocode_core::provider_status;
+        for location in self.provider_locations() {
             for (name, kind) in provider_status::providers() {
-                if self.settings.provider_status.iter().any(|(existing, place, _)| *existing == name && *place == location) {
+                let known = self.settings.provider_status.iter()
+                    .any(|(existing, place, _)| *existing == name && *place == location);
+                if known && !fresh {
                     continue;
                 }
                 self.settings.provider_status_loading += 1;
-                self.settings.provider_status.push((name, location.clone(), None));
+                if !known {
+                    self.settings.provider_status.push((name, location.clone(), None));
+                }
+                self.settings.provider_checking.insert(provider_updates::terminal_key(name, &location));
                 let seq = self.settings.next_provider_status_seq();
                 self.settings.request_accounts(name, &location);
                 let location = location.clone();
@@ -1085,6 +1095,7 @@ impl RootView {
                     let place = status.location.clone();
                     let installed = status.version.clone();
                     let _ = this.update(cx, |root, cx| {
+                        root.settings.provider_checking.remove(&key);
                         root.apply_provider_status_seq(status, seq);
                         cx.notify();
                     });
@@ -6655,10 +6666,12 @@ impl RootView {
                             let sidebar_fetched = snapshot.is_ok();
                             let initial = !panel.has_history;
                             let connected = panel.connected_route().cloned();
+                            let shown = (panel.sidebar_revision, root.unread.revision);
                             let activity = snapshot.as_ref().map(|snapshot| panel.unread_activity(snapshot)).unwrap_or_default();
                             let notices = snapshot.as_mut().map(RemotePanel::take_turn_notices).unwrap_or_default();
                             let finished = panel.finish_poll(generation, snapshot, now, notify);
                             let update_error = sidebar_error.or_else(|| panel.update_error.take());
+                            let mut changed = update_error.is_some() || !notices.is_empty() || panel.sidebar_revision != shown.0;
                             if update_error.is_some() {
                                 root.last_error = update_error;
                             }
@@ -6666,12 +6679,10 @@ impl RootView {
                                 let disconnected = connected.is_some() && panel.connected_route() != connected.as_ref()
                                     && panel.remote.routes().iter().any(|route| Some(route) != connected.as_ref()
                                         || matches!(route, links::Route::Ssh { .. }));
-                            let shown = (panel.sidebar_revision, root.unread.revision);
                                 if disconnected {
                                     root.cancel_watches_for_remote(&id);
                                 }
                                 changed |= root.apply_resolved_exit_plans();
-                            let mut changed = update_error.is_some() || !notices.is_empty() || panel.sidebar_revision != shown.0;
                                 root.observe_thread_activity(activity, initial, cx);
                                 if sidebar_fetched {
                                     root.sync_remote_sidebar_reads(&id);

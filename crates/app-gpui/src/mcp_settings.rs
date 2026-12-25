@@ -42,6 +42,25 @@ impl McpSettings {
         }
     }
 
+    fn accept_tailnet(&mut self, detected: Result<Option<Tailnet>, String>, allow_https: bool, now: Instant) -> bool {
+        self.tailnet_check.finish(matches!(detected, Ok(Some(_))), now);
+        let detected = match detected {
+            Ok(detected) => detected,
+            Err(error) => {
+                hisyocode_core::dlog::err("mcp.tailnet", &error);
+                return false;
+            }
+        };
+        // 外部接続を受け付ける状態でローカルの Tailscale が確認できたときだけ許可する。
+        // 既存の Serve 設定や MCP の認証は変更しない。
+        self.auth.set_https_origin(detected.as_ref().filter(|_| allow_https).map(|tailnet| tailnet.origin.clone()));
+        if self.tailnet == detected {
+            return false;
+        }
+        self.tailnet = detected;
+        true
+    }
+
     pub(crate) fn select_client(&mut self, id: Option<&str>) {
         self.app = match id {
             Some("hermes") => Client::Hermes,
@@ -67,13 +86,18 @@ pub(crate) struct Tailnet {
     pub(crate) ip: Option<String>,
 }
 
-pub(crate) fn detect_tailnet() -> Option<(std::path::PathBuf, Tailnet)> {
-    let cli = hisyocode_core::bridge::tailscale_bin()?;
-    let output = hisyocode_core::sys::cmd(&cli).args(["status", "--json"]).output().ok()?;
+/// Tailscale が無い、またはつながっていないと分かったときは `Ok(None)`。
+fn read_tailnet() -> Result<Option<(std::path::PathBuf, Tailnet)>, String> {
+    let Some(cli) = hisyocode_core::bridge::tailscale_bin() else { return Ok(None) };
+    let output = hisyocode_core::sys::cmd(&cli).args(["status", "--json"]).output().map_err(|error| error.to_string())?;
     if !output.status.success() {
-        return None;
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
-    Some((cli, parse_tailnet(&output.stdout)?))
+    Ok(parse_tailnet(&output.stdout)?.map(|tailnet| (cli, tailnet)))
+}
+
+pub(crate) fn detect_tailnet() -> Option<(std::path::PathBuf, Tailnet)> {
+    read_tailnet().ok().flatten()
 }
 
 #[derive(Default)]
@@ -117,17 +141,11 @@ fn refresh_tailnet(root: &mut RootView, generation: Option<u64>, cx: &mut Contex
     }
     cx.spawn(async move |this, cx| {
         let detected = cx.background_executor().spawn(async move {
-            detect_tailnet().map(|(_, tailnet)| tailnet)
+            read_tailnet().map(|found| found.map(|(_, tailnet)| tailnet))
         }).await;
         let _ = this.update(cx, |root, cx| {
             let allow_https = root.settings.supports_mcp_https();
-            let mcp = &mut root.settings.mcp;
-            mcp.tailnet_check.finish(detected.is_some(), Instant::now());
-            // 外部接続を受け付ける状態でローカルの Tailscale が確認できたときだけ許可する。
-            // 既存の Serve 設定や MCP の認証は変更しない。
-            mcp.auth.set_https_origin(detected.as_ref().filter(|_| allow_https).map(|tailnet| tailnet.origin.clone()));
-            if mcp.tailnet != detected {
-                mcp.tailnet = detected;
+            if root.settings.mcp.accept_tailnet(detected, allow_https, Instant::now()) {
                 cx.notify();
             }
             if !cfg!(test) {
@@ -138,13 +156,13 @@ fn refresh_tailnet(root: &mut RootView, generation: Option<u64>, cx: &mut Contex
     .detach();
 }
 
-fn parse_tailnet(bytes: &[u8]) -> Option<Tailnet> {
-    let status: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+fn parse_tailnet(bytes: &[u8]) -> Result<Option<Tailnet>, String> {
+    let status: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     if status["BackendState"] != "Running" {
-        return None;
+        return Ok(None);
     }
     let this = &status["Self"];
-    let host = this["DNSName"].as_str()?.trim_end_matches('.');
+    let host = this["DNSName"].as_str().unwrap_or_default().trim_end_matches('.');
     if !host.ends_with(".ts.net")
         || !host.split('.').all(|label| {
             !label.is_empty()
@@ -153,7 +171,7 @@ fn parse_tailnet(bytes: &[u8]) -> Option<Tailnet> {
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
     {
-        return None;
+        return Ok(None);
     }
     let ip = this["TailscaleIPs"]
         .as_array()
@@ -162,12 +180,12 @@ fn parse_tailnet(bytes: &[u8]) -> Option<Tailnet> {
         .filter_map(|ip| ip.as_str())
         .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
         .map(str::to_owned);
-    Some(Tailnet {
+    Ok(Some(Tailnet {
         origin: format!("https://{}", host.to_ascii_lowercase()),
         https_enabled: this["CapMap"].get("https").is_some()
             || this["Capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "https")),
         ip,
-    })
+    }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -723,6 +741,18 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_probe_keeps_the_tailnet_until_it_is_known_to_be_gone() {
+        let now = Instant::now();
+        let mut mcp = McpSettings::new();
+        let tailnet = || Tailnet { origin: "https://host.test.ts.net".into(), https_enabled: true, ip: None };
+        assert!(mcp.accept_tailnet(Ok(Some(tailnet())), false, now));
+        assert!(!mcp.accept_tailnet(Err("失敗".into()), false, now));
+        assert!(mcp.tailnet == Some(tailnet()));
+        assert!(mcp.accept_tailnet(Ok(None), false, now));
+        assert!(mcp.tailnet.is_none());
+    }
+
+    #[test]
     fn opening_settings_refreshes_tailnet_without_waiting_for_the_poll() {
         let now = Instant::now();
         let mut check = TailnetCheck::default();
@@ -738,17 +768,19 @@ mod tests {
     fn non_running_tailnet_does_not_supply_an_https_origin() {
         assert!(parse_tailnet(
             br#"{"BackendState":"Starting","Self":{"DNSName":"host.test.ts.net."}}"#
-        ).is_none());
+        ).unwrap().is_none());
+        assert!(parse_tailnet(b"").is_err());
     }
 
     #[test]
     fn tailscale_status_supplies_a_safe_https_host() {
-        let tail = parse_tailnet(br#"{"BackendState":"Running","Self":{"DNSName":"host.test.ts.net.","TailscaleIPs":["100.64.1.2"]}}"#).unwrap();
+        let tail = parse_tailnet(br#"{"BackendState":"Running","Self":{"DNSName":"host.test.ts.net.","TailscaleIPs":["100.64.1.2"]}}"#).unwrap().unwrap();
         assert_eq!(tail.origin, "https://host.test.ts.net");
         assert_eq!(tail.ip.as_deref(), Some("100.64.1.2"));
         assert!(parse_tailnet(
             br#"{"BackendState":"Running","Self":{"DNSName":"http://bad.test.ts.net"}}"#
         )
+        .unwrap()
         .is_none());
     }
 }

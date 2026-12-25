@@ -1098,7 +1098,7 @@ fn call(
                     "id":provider.id,
                     "capabilities":provider.capabilities,
                     "availability":provider.availability,
-                    "accounts":hisyocode_core::account_profiles::names(home, &id),
+                    "accounts":hisyocode_core::account_profiles::names(home, &id).unwrap_or_default(),
                     "default_account":hisyocode_core::account_profiles::launch_choice(
                         home, &id, &hisyocode_core::agent::location::Location::Native,
                     ),

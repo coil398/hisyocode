@@ -783,7 +783,7 @@ impl Snapshot<'_> {
                                             provider,
                                             &defaults,
                                             self.models,
-                                            &account_profiles::names(self.home, provider),
+                                            &account_profiles::names(self.home, provider).unwrap_or_default(),
                                         )
                                     })
                                     .collect(),

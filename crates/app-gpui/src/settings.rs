@@ -200,6 +200,8 @@ pub struct Settings {
     pub(super) account_delete: Option<crate::root::provider_accounts::AccountId>,
     pub(super) account_logins: BTreeMap<usize, crate::root::provider_accounts::AccountId>,
     pub provider_status_loading: usize,
+    /// 導入とログインの状態を調べている途中の行。
+    pub(crate) provider_checking: BTreeSet<String>,
     pub(crate) provider_updates: BTreeMap<String, crate::root::provider_updates::UpdateRow>,
     pub(crate) provider_logging_out: BTreeMap<String, usize>,
     pub(super) provider_logout_terminals: BTreeMap<usize, (hisyocode_core::provider_login::ProviderLogin, hisyocode_core::agent::location::Location)>,
@@ -292,7 +294,7 @@ impl Settings {
                 hisyocode_core::dlog::err("connection.load", &error.to_string());
             }
         }
-        (load_theme_pref(&theme_file_for(pairing_file)), hisyocode_core::sys::listen_ips(),
+        (load_theme_pref(&theme_file_for(pairing_file)), hisyocode_core::bridge::listen_ips(),
             connection.unwrap_or_default())
     }
 
@@ -359,6 +361,7 @@ impl Settings {
             account_delete: None,
             account_logins: BTreeMap::new(),
             provider_status_loading: 0,
+            provider_checking: BTreeSet::new(),
             provider_updates: BTreeMap::new(),
             provider_logging_out: BTreeMap::new(),
             provider_logout_terminals: BTreeMap::new(),
@@ -478,7 +481,8 @@ impl Settings {
         if self.is_running() || self.server_transition.is_some() {
             return;
         }
-        self.lan_ips = hisyocode_core::sys::listen_ips();
+        let Ok(ips) = hisyocode_core::sys::listen_ips() else { return };
+        self.lan_ips = ips;
         self.selected_lan = select_address(&self.lan_ips, self.connection.address.as_deref());
     }
 
@@ -493,13 +497,20 @@ impl Settings {
     }
 
     fn finish_network_probe(
-        &mut self, ips: Vec<String>, supervisor: Option<Supervisor>,
+        &mut self, ips: Result<Vec<String>, String>, supervisor: Option<Supervisor>,
     ) -> bool {
         self.network_probe_running = false;
         self.network_probe_after = Some(Instant::now() + NETWORK_PROBE_INTERVAL);
         if !self.lan || self.server_transition.is_some() {
             return false;
         }
+        let ips = match ips {
+            Ok(ips) => ips,
+            Err(error) => {
+                hisyocode_core::dlog::err("connection.addresses", &error);
+                return false;
+            }
+        };
         let active_ip = self.addr.as_deref()
             .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
             .map(|addr| addr.ip().to_string());
@@ -658,7 +669,7 @@ impl Settings {
             let _span = hisyocode_core::dlog::slow("server.start");
             let started = (|| {
                 let (ips, selected) = wait_for_listen_ips(
-                    lan, address.as_deref(), address_wait, &worker_stop, hisyocode_core::sys::listen_ips,
+                    lan, address.as_deref(), address_wait, &worker_stop, hisyocode_core::bridge::listen_ips,
                 )?;
                 let host = server_host(lan, &ips, selected).ok_or(LISTEN_ADDRESS_UNAVAILABLE)?;
                 let bind = format!("{host}:{port}");
@@ -1472,13 +1483,19 @@ impl UsageInput {
     }
 }
 
+/// 履歴の数と使用容量。開いたときと、整理した後だけ数える。
+#[derive(Clone, PartialEq)]
+pub(crate) struct Measured {
+    history_files: u32,
+    pub(crate) storage: Vec<(hisyocode_core::storage::Inventory, Arc<hisyocode_core::storage::CleanupPlan>)>,
+}
+
 #[derive(PartialEq)]
 pub(crate) struct PanelData {
     pub request: Option<PanelRequest>,
     preferences: Arc<ModelPrefs>,
     key_groups: BTreeMap<&'static str, Vec<crate::keys::SettingsBinding>>,
-    history_files: Option<u32>,
-    storage: Vec<(hisyocode_core::storage::Inventory, Arc<hisyocode_core::storage::CleanupPlan>)>,
+    pub(crate) measured: Option<Measured>,
     usage_summary: String,
     qr: Option<Arc<qr::Qr>>,
     phone_devices: Result<Vec<Device>, String>,
@@ -1491,14 +1508,14 @@ pub(crate) struct PanelData {
     worktree_include_exists: bool,
     actions_allowed: bool,
     service: hisyocode_core::resident::Status,
-    links: Vec<hisyocode_core::links::Link>,
+    pub(crate) links: Vec<hisyocode_core::links::Link>,
 }
 
 impl Default for PanelData {
     fn default() -> Self {
         Self {
             request: None, preferences: Arc::default(),
-            key_groups: BTreeMap::new(), history_files: None, storage: Vec::new(), usage_summary: String::new(), qr: None,
+            key_groups: BTreeMap::new(), measured: None, usage_summary: String::new(), qr: None,
             phone_devices: Ok(Vec::new()),
             service_supported: false,
             project_cwd: None,
@@ -1517,7 +1534,7 @@ impl Default for PanelData {
 impl PanelData {
     pub(crate) fn load(
         home: &Path, request: PanelRequest, prefs: Arc<ModelPrefs>, usage_summary: String,
-        prior_qr: Option<Arc<qr::Qr>>, history_files: Option<u32>,
+        prior_qr: Option<Arc<qr::Qr>>, measured: Option<Measured>, prior_links: Vec<hisyocode_core::links::Link>,
     ) -> Self {
         use hisyocode_core::{diff_comments, project_actions};
         let _span = hisyocode_core::dlog::slow("settings.page.load");
@@ -1526,30 +1543,29 @@ impl PanelData {
             let _span = hisyocode_core::dlog::slow("settings.share.qr");
             qr::encode(url).ok().map(Arc::new)
         }));
-        let history_files = if request.page == Page::Data {
-            history_files.or_else(|| {
-                let _span = hisyocode_core::dlog::slow("settings.history.count");
-                Some(hisyocode_core::event_replay::usage(home).files)
-            })
-        } else {
-            None
-        };
+        let measured = (request.page == Page::Data).then(|| measured.unwrap_or_else(|| {
+            let _span = hisyocode_core::dlog::slow("settings.storage.measure");
+            let now = hisyocode_core::storage::now_ms();
+            Measured {
+                history_files: hisyocode_core::event_replay::usage(home).files,
+                storage: hisyocode_core::storage::locations(home).into_iter()
+                    .map(|location| (location.inventory(), Arc::new(location.cleanup_plan(now))))
+                    .collect(),
+            }
+        }));
         let mut data = Self {
             preferences: prefs,
             key_groups: crate::keys::display_groups(home),
             service_supported: hisyocode_core::resident::detect().is_some(),
             service: hisyocode_core::resident::status(home),
-            links: hisyocode_core::links::list().unwrap_or_default(),
-            usage_summary, qr, history_files, ..Default::default()
+            links: hisyocode_core::links::list().unwrap_or_else(|error| {
+                hisyocode_core::dlog::err("settings.links", &error);
+                prior_links
+            }),
+            usage_summary, qr, measured, ..Default::default()
         };
         if request.page == Page::Connection {
             data.phone_devices = phone_auth::list(home);
-        }
-        if request.page == Page::Data {
-            let now = hisyocode_core::storage::now_ms();
-            data.storage = hisyocode_core::storage::locations(home).into_iter()
-                .map(|location| (location.inventory(), Arc::new(location.cleanup_plan(now))))
-                .collect();
         }
         if let Some(cwd) = request.repo_config_cwd.as_deref() {
             if hisyocode_core::checkpoint::git_context(cwd).is_some()
@@ -1578,11 +1594,9 @@ impl PanelData {
         self.qr.clone()
     }
 
-    pub(crate) fn cached_history_count(&self, request: &PanelRequest) -> Option<u32> {
-        self.request.as_ref().filter(|old| {
-            old.generation == request.generation && old.data_revision.0 == request.data_revision.0
-        })?;
-        self.history_files
+    pub(crate) fn cached_measurements(&self, request: &PanelRequest) -> Option<Measured> {
+        self.request.as_ref().filter(|old| old.generation == request.generation)?;
+        self.measured.clone()
     }
 }
 
@@ -2296,7 +2310,7 @@ fn storage_size(bytes: u64) -> String {
 fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
     let lang = root.fill.prefs.language;
     let data = root.frame_data();
-    let storage = &data.settings.storage;
+    let storage = data.settings.measured.as_ref().map_or(&[][..], |data| &data.storage);
     let mut lines = div().flex().flex_col().gap_2().mt_2()
         .when(storage.is_empty(), |lines| {
             let loaded = data.settings.request.as_ref().is_some_and(|request| request.page == Page::Data);
@@ -2824,8 +2838,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 let logout_error_key = key.clone();
                 let update = settings.provider_updates.get(&key);
                 let (status_text, show_login, show_logout) = status.as_ref().map_or_else(
-                    || ("確認中…".to_owned(), false, false), provider_status_view,
+                    || (String::new(), false, false), provider_status_view,
                 );
+                let checking_row = status.is_none() || settings.provider_checking.contains(&key);
                 let logging_out = settings.provider_logging_out.get(&key).copied().unwrap_or(0) > 0;
                 let version = status.as_ref().and_then(|status| status.version.as_deref());
                 let latest = update.and_then(|row| row.latest.as_deref())
@@ -2860,6 +2875,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             .child(*name),
                         "",
                         div().flex().flex_wrap().justify_end().items_center().gap_2()
+                            .when(checking_row, |row| row.child(setting_value("確認中…", theme)))
                             .when(!status_text.is_empty(), |row| row.child(
                                 setting_value(status_text, theme).id(SharedString::from(format!("provider-status-{key}")))
                                     .when_some(version, |status, version| status.tooltip(theme::tooltip(version)))
@@ -3511,7 +3527,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 details = details.child(hint(format!("{dropped} 件の古い記録を削除しました"), theme));
             }
             div().flex().items_center().gap_2()
-                .children(data.history_files.map(|count| setting_value(format!("{count} 件"), theme)))
+                .children(data.measured.as_ref().map(|data| setting_value(format!("{} 件", data.history_files), theme)))
                 .child(chip(lang, cx, "storage-prune", "古い記録を消す", theme, "storage.prune"))
                 .into_any_element()
         }
@@ -4588,7 +4604,7 @@ mod tests {
             generation: 1, page: Page::Project, cwd: Some(repo.path().to_owned()),
             action_project: Some(hisyocode_core::terminal::ProjectDirectory::new(repo.path(), hisyocode_core::agent::location::Location::Native).unwrap()),
             repo_config_cwd: Some(repo.path().to_owned()), share_url: None, data_revision: (0, 0, 0),
-        }, Arc::new(ModelPrefs::default()), String::new(), None, None);
+        }, Arc::new(ModelPrefs::default()), String::new(), None, None, Vec::new());
         assert_eq!(data.worktree_includes, [".env"]);
         assert!(data.worktree_include_exists);
         assert_eq!(data.project_actions[0].when.as_deref(), Some("worktree"));
@@ -5043,7 +5059,7 @@ mod tests {
 
     #[gpui::test]
     fn phone_bind_failure_clears_preparing_and_shows_port_error(cx: &mut gpui::TestAppContext) {
-        let ips = hisyocode_core::sys::listen_ips();
+        let ips = hisyocode_core::bridge::listen_ips();
         let host = server_host(true, &ips, select_address(&ips, None)).unwrap();
         let occupied = std::net::TcpListener::bind((host, 0)).unwrap();
         let port = occupied.local_addr().unwrap().port();
@@ -5909,6 +5925,48 @@ mod tests {
         settings.resume_when_address_ready = true;
         settings.set_autostart(false);
         assert!(!settings.resume_when_address_ready);
+    }
+
+    #[test]
+    fn a_failed_address_read_keeps_the_previous_addresses() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut settings = Settings::with_pairing_file(temp.path().join("pairing"));
+        settings.lan = true;
+        assert!(settings.finish_network_probe(Ok(vec!["192.0.2.7".into()]), None));
+        assert!(!settings.finish_network_probe(Err("失敗".into()), None));
+        assert_eq!(settings.lan_ips, ["192.0.2.7"]);
+        assert!(settings.finish_network_probe(Ok(Vec::new()), None));
+        assert!(settings.lan_ips.is_empty());
+    }
+
+    #[gpui::test]
+    fn checking_providers_again_keeps_the_known_status(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::{agent::location::Location, provider_status::{AuthState, ProviderStatus}};
+        // 実在しない場所を調べさせ、手元の CLI を動かさない。
+        let location = Location::Wsl { distro: "hisyocode-test".into() };
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.live.locations = vec![location.clone()];
+            root.settings.provider_status = [location.clone(), Location::Native].into_iter()
+                .map(|location| ("Claude", location.clone(), Some(ProviderStatus {
+                    provider: "Claude".into(), location, installed: Some(true), version: Some("1.2.3".into()),
+                    auth: AuthState::Authenticated, message: String::new(),
+                }))).collect();
+            root
+        });
+        let known = |root: &RootView| root.settings.provider_status.iter()
+            .find(|(name, place, _)| *name == "Claude" && *place == location)
+            .and_then(|(_, _, status)| status.as_ref()).and_then(|status| status.version.clone());
+        view.update(cx, |root, cx| {
+            root.refresh_provider_status(cx);
+            assert_eq!(known(root).as_deref(), Some("1.2.3"));
+            assert!(root.settings.provider_status.iter().all(|(_, place, _)| *place == location), "無くなった場所は消す");
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.settings.provider_status_loading, 0);
+            assert_eq!(known(root).as_deref(), Some("1.2.3"));
+        });
     }
 
     #[test]

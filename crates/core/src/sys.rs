@@ -1328,14 +1328,10 @@ pub fn speak(_text: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn listen_ips() -> Vec<String> {
+pub fn listen_ips() -> Result<Vec<String>, String> {
     let mut out = Vec::new();
-    let raw = cmd("ifconfig")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    for line in raw.lines() {
+    let raw = cmd("ifconfig").output().map_err(|error| error.to_string())?;
+    for line in String::from_utf8_lossy(&raw.stdout).lines() {
         let t = line.trim();
         if !t.starts_with("inet ") {
             continue;
@@ -1348,11 +1344,11 @@ pub fn listen_ips() -> Vec<String> {
             out.push(ip.into());
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(target_os = "linux")]
-pub fn listen_ips() -> Vec<String> {
+pub fn listen_ips() -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     let push = |out: &mut Vec<String>, ip: &str| {
         if !ip.is_empty()
@@ -1369,28 +1365,27 @@ pub fn listen_ips() -> Vec<String> {
         }
     }
     if out.is_empty() {
-        if let Ok(o) = cmd("ip")
+        let o = cmd("ip")
             .args(["-o", "-4", "addr", "show", "scope", "global"])
             .output()
-        {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
-                let mut it = line.split_whitespace();
-                while let Some(tok) = it.next() {
-                    if tok == "inet" {
-                        if let Some(addr) = it.next() {
-                            push(&mut out, addr.split('/').next().unwrap_or(""));
-                        }
-                        break;
+            .map_err(|error| error.to_string())?;
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let mut it = line.split_whitespace();
+            while let Some(tok) = it.next() {
+                if tok == "inet" {
+                    if let Some(addr) = it.next() {
+                        push(&mut out, addr.split('/').next().unwrap_or(""));
                     }
+                    break;
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(windows)]
-pub fn listen_ips() -> Vec<String> {
+pub fn listen_ips() -> Result<Vec<String>, String> {
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
         NetworkManagement::{
@@ -1408,7 +1403,7 @@ pub fn listen_ips() -> Vec<String> {
         // The API writes the adapter and address chains into this aligned buffer.
         let status = unsafe { GetAdaptersAddresses(AF_INET.into(), flags, std::ptr::null(), head, &mut bytes) };
         if status == ERROR_BUFFER_OVERFLOW { continue; }
-        if status != 0 { break; }
+        if status != 0 { return Err(std::io::Error::from_raw_os_error(status as i32).to_string()); }
         let mut ips = Vec::new();
         let mut next = head;
         // These pointers stay valid until buffer is dropped.
@@ -1425,13 +1420,13 @@ pub fn listen_ips() -> Vec<String> {
                 if !ip.is_loopback() && !ip.is_unspecified() && !ips.contains(&ip) { ips.push(ip); }
             }
         }
-        return ips.into_iter().map(|ip| ip.to_string()).collect();
+        return Ok(ips.into_iter().map(|ip| ip.to_string()).collect());
     }
-    Vec::new()
+    Err("ネットワークの一覧を読めませんでした".into())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-pub fn listen_ips() -> Vec<String> { Vec::new() }
+pub fn listen_ips() -> Result<Vec<String>, String> { Ok(Vec::new()) }
 
 /// 持っている間は PC をスリープさせない。手放すか、アプリが終わると戻る。
 pub struct KeepAwake(KeepAwakeInner);

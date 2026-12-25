@@ -509,7 +509,7 @@ impl Snapshot<'_> {
                             DesktopOnly,
                             json!({
                                 "configured": connection["address"].as_str().and_then(|address| address.parse::<std::net::IpAddr>().ok()),
-                                "available": crate::sys::listen_ips(),
+                                "available": crate::bridge::listen_ips(),
                             }),
                             Some(STATUS),
                         ),
