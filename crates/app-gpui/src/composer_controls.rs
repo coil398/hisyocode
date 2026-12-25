@@ -124,7 +124,7 @@ struct ProviderTab {
 }
 
 #[derive(Clone)]
-struct ModelRow {
+pub(super) struct ModelRow {
     provider: ProviderId,
     model: Model,
     favorite: bool,

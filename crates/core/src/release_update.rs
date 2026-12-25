@@ -478,6 +478,7 @@ fn same_signer(current: &Path, new: &Path) -> Result<(), String> {
     result
 }
 
+#[cfg_attr(target_os = "macos", allow(unused_variables))]
 fn extract(platform: Platform, bytes: Vec<u8>, dir: &Path) -> io::Result<()> {
     #[cfg(any(windows, target_os = "linux"))]
     let names = platform.binaries();

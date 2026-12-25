@@ -2815,7 +2815,7 @@ exit 1
         let worktree = tmp.path().join("linked");
         sh(tmp.path(), &["worktree", "add", "-b", "restore-index", &worktree.to_string_lossy()]);
         let path = worktree.join("a.txt");
-        let mut session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        let session = test_session(Some(worktree.clone()), vec![completed(0)]);
         save(session.cwd.as_deref().unwrap(), &session.id, 0).unwrap();
         fs::write(&path, "staged\n").unwrap();
         sh(&worktree, &["add", "a.txt"]);
@@ -3006,7 +3006,7 @@ exit 1
         let repo = repo_on_main("restore-force-added");
         let worktree = repo.path().join("linked");
         sh(repo.path(), &["worktree", "add", "-b", "restore-force-added", &worktree.to_string_lossy()]);
-        let mut session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        let session = test_session(Some(worktree.clone()), vec![completed(0)]);
         fs::write(worktree.join(".gitignore"), "ignored.txt\n").unwrap();
         save(session.cwd.as_deref().unwrap(), &session.id, 0).unwrap();
         let path = worktree.join("ignored.txt");
@@ -3027,7 +3027,7 @@ exit 1
         let repo = repo_on_main("restore-ignored-before");
         let worktree = repo.path().join("linked");
         sh(repo.path(), &["worktree", "add", "-b", "restore-ignored-before", &worktree.to_string_lossy()]);
-        let mut session = test_session(Some(worktree.clone()), vec![completed(0), completed(1)]);
+        let session = test_session(Some(worktree.clone()), vec![completed(0), completed(1)]);
         fs::write(worktree.join(".gitignore"), "# original\n").unwrap();
         save(session.cwd.as_deref().unwrap(), &session.id, 0).unwrap();
         fs::write(worktree.join(".gitignore"), ".env\n").unwrap();
@@ -3048,7 +3048,7 @@ exit 1
         let repo = repo_on_main("restore-ignored-collision");
         let worktree = repo.path().join("linked");
         sh(repo.path(), &["worktree", "add", "-b", "restore-ignored-collision", &worktree.to_string_lossy()]);
-        let mut session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        let session = test_session(Some(worktree.clone()), vec![completed(0)]);
         save(session.cwd.as_deref().unwrap(), &session.id, 0).unwrap();
         sh(&worktree, &["rm", "a.txt"]);
         fs::write(worktree.join(".gitignore"), "a.txt\n").unwrap();
@@ -3093,7 +3093,7 @@ exit 1
         let repo = repo_on_main("restore-ignorecase");
         let worktree = repo.path().join("linked");
         sh(repo.path(), &["worktree", "add", "-b", "restore-ignorecase", &worktree.to_string_lossy()]);
-        let mut session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        let session = test_session(Some(worktree.clone()), vec![completed(0)]);
         fs::write(worktree.join(".env"), "saved\n").unwrap();
         save(session.cwd.as_deref().unwrap(), &session.id, 0).unwrap();
         sh(&worktree, &["config", "core.ignorecase", "true"]);
@@ -3110,7 +3110,7 @@ exit 1
         let tmp = repo_on_main("restore-main");
         let repo = tmp.path();
         dirty_worktree(repo);
-        let mut session = test_session(Some(repo.to_path_buf()), vec![completed(0)]);
+        let session = test_session(Some(repo.to_path_buf()), vec![completed(0)]);
         save(session.cwd.as_deref().unwrap(), &session.id, 0).unwrap();
         assert!(!is_linked_worktree(repo));
         let preview = preview_restore_repos(&session, &own_repo(&session), 0);
@@ -3131,7 +3131,7 @@ exit 1
         assert!(!is_linked_worktree(repo));
         assert!(is_linked_worktree(&wt));
         fs::write(wt.join("a.txt"), "snap").unwrap();
-        let mut session = test_session(Some(wt.clone()), vec![completed(0)]);
+        let session = test_session(Some(wt.clone()), vec![completed(0)]);
         save(session.cwd.as_deref().unwrap(), &session.id, 0).unwrap();
         fs::write(wt.join("a.txt"), "dirty").unwrap();
         fs::write(wt.join("extra.txt"), "new").unwrap();
@@ -3160,7 +3160,7 @@ exit 1
             tmp.path(),
             &["worktree", "add", "-b", "feat", &wt.to_string_lossy()],
         );
-        let mut session = test_session(Some(wt), vec![completed(0)]);
+        let session = test_session(Some(wt), vec![completed(0)]);
         let preview = preview_restore_repos(&session, &own_repo(&session), 0);
         assert_eq!(preview[0].status, RepoRestoreStatus::Unavailable("この発言にはファイルの記録がありません".into()));
     }
@@ -3170,7 +3170,7 @@ exit 1
         let tmp = repo_on_main("preview-worktree");
         let wt = tmp.path().join("linked");
         sh(tmp.path(), &["worktree", "add", "-b", "feat", &wt.to_string_lossy()]);
-        let mut session = test_session(Some(wt.clone()), vec![completed(0)]);
+        let session = test_session(Some(wt.clone()), vec![completed(0)]);
         fs::write(wt.join("a.txt"), "checkpoint\n").unwrap();
         save(session.cwd.as_deref().unwrap(), &session.id, 0).unwrap();
         fs::write(wt.join("a.txt"), "staged\n").unwrap();
@@ -3291,7 +3291,7 @@ exit 1
         let wt = tmp.path().join("linked");
         sh(tmp.path(), &["worktree", "add", "-b", "feat", &wt.to_string_lossy()]);
         sh(&wt, &["config", "core.quotepath", "true"]);
-        let mut session = test_session(Some(wt.clone()), vec![completed(0)]);
+        let session = test_session(Some(wt.clone()), vec![completed(0)]);
         fs::write(wt.join("日本語.txt"), "checkpoint\n").unwrap();
         save(session.cwd.as_deref().unwrap(), &session.id, 0).unwrap();
         fs::write(wt.join("日本語.txt"), "changed\n").unwrap();

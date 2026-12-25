@@ -148,6 +148,7 @@ pub(super) struct DiffReviewBatch {
     ids: BTreeSet<usize>,
 }
 
+#[cfg(test)]
 type ReviewCompletion = fn(&Path, &AgentKind, &hisyocode_core::agent::location::Location, Option<&str>, &str, u64, u64, bool)
     -> Result<String, &'static str>;
 

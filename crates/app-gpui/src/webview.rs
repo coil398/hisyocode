@@ -75,6 +75,7 @@ enum Command {
     Back,
     Forward,
     Remove,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     PreviewScript { script: String, pick: bool },
 }
 
