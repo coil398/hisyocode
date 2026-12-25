@@ -422,6 +422,8 @@ fn cap_event(event: &AgentEvent) -> AgentEvent {
         AgentEvent::Approval { request } => AgentEvent::Approval {
             request: cap_approval(request),
         },
+        // Replay ignores the list, and its descriptions reach 100 KB per launch.
+        AgentEvent::AvailableCommands { .. } => AgentEvent::AvailableCommands { commands: Vec::new() },
         other => other,
     }
 }
@@ -919,6 +921,20 @@ mod tests {
         });
         assert_eq!(load(base, "slow").unwrap().len(), 1);
         assert_eq!(load(base, "other").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn command_lists_leave_an_empty_row_in_the_journal() {
+        let tmp = Tmp::new("commands");
+        let commands = (0..300).map(|index| crate::agent::SlashCommand {
+            name: format!("command-{index}"), description: "説明".repeat(100),
+        }).collect();
+        let mut event = ev("cmds", 1, 1, "");
+        event.event = AgentEvent::AvailableCommands { commands };
+        append(&tmp.0, &event).unwrap();
+        assert!(fs::metadata(log_path(&tmp.0, "cmds").unwrap()).unwrap().len() < 1024);
+        let rows = load(&tmp.0, "cmds").unwrap();
+        assert_eq!((rows[0].seq, &rows[0].event), (1, &AgentEvent::AvailableCommands { commands: Vec::new() }));
     }
 
     #[test]
