@@ -11550,6 +11550,10 @@ impl RootView {
                 }).flex_1().w_full().min_h_0().pb(crate::theme::SP_4)
             );
         } else {
+            if windowed {
+                // Every turn is on screen here.
+                self.request_history_window(0..usize::MAX, cx);
+            }
             self.detail_list_key = None;
             self.detail_row_tops.clear();
             self.detail_list_drawn = None;

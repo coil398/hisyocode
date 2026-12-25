@@ -11,6 +11,7 @@ use hisyocode_core::usage_history::{ThreadBreakdown, ThreadUsage};
 
 static DETAIL_USAGE_TASK: std::sync::LazyLock<gpui::TaskLabel> = std::sync::LazyLock::new(gpui::TaskLabel::new);
 
+/// Include the visible recent turns: the next turn pushes the oldest of them out of the recent tail.
 fn history_viewport_window(
     requested: Range<usize>, previous: &Range<usize>, end: usize, follow_tail: bool,
 ) -> Range<usize> {
@@ -19,13 +20,13 @@ fn history_viewport_window(
     } else {
         requested.start..requested.end.min(end)
     };
-    if !follow_tail || previous.is_empty() || previous.end != end {
+    if !follow_tail || previous.is_empty() || (previous.end != end && !window.is_empty()) {
         return window;
     }
     // At the live edge, hydrating an old turn can push its own top out of view.
     // Evicting it immediately makes the shorter placeholder visible again.
     // Hold the measured tail until the reader scrolls away or a new turn advances it.
-    let start = if window.is_empty() { previous.start } else { window.start.min(previous.start) };
+    let start = if window.is_empty() { previous.start.min(end) } else { window.start.min(previous.start) };
     start..end
 }
 
@@ -40,6 +41,8 @@ fn following_history_tail_does_not_evict_rows_when_they_grow() {
     assert_eq!(history_viewport_window(98..104, &(19..24), end, true), 98..100);
     assert_eq!(history_viewport_window(19..24, &kept, end, false), 19..24);
     assert_eq!(history_viewport_window(99..105, &kept, end + 1, true), 99..101);
+    // A new turn keeps the tail until the visible rows are measured.
+    assert_eq!(history_viewport_window(0..0, &kept, end + 1, true), 92..101);
 }
 
 #[test]
@@ -1055,9 +1058,7 @@ impl RootView {
     }
 
     fn request_history_viewport(&mut self, window: Range<usize>, follow_tail: bool, cx: &mut Context<Self>) {
-        let end = self.list.selected_session().map_or(0, |session| {
-            session.turns.len().saturating_sub(hisyocode_core::event_replay::RECENT_TURNS)
-        });
+        let end = self.list.selected_session().map_or(0, |session| session.turns.len());
         if self.refresh.detail_busy {
             return;
         }
@@ -7141,6 +7142,53 @@ mod owned_watch_tests {
             each_frame(cx, &mut check);
         }
         assert!(shown > 100, "only {shown} rows were checked");
+    }
+
+    #[gpui::test]
+    fn new_turns_do_not_evict_the_turns_on_screen(cx: &mut gpui::TestAppContext) {
+        use session_list::TranscriptRow;
+
+        let mut log = GrowingThread::new("h-growing-thread");
+        for turn in 0..3 {
+            log.start(turn, format!("質問 {turn}"));
+            log.message(turn, "reply", ItemKind::AgentMessage, format!("返答 {turn}"));
+            log.complete(turn);
+        }
+        let root = log.open();
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        select_thread(&view, cx, 1400.);
+        let presented = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            root.presented_transcript.as_ref().map_or_else(Vec::new, |(_, rows)| rows.to_vec())
+        });
+        for _ in 0..4 {
+            each_frame(cx, |_| {});
+        }
+        for turn in 3..12 {
+            // A short thread draws every row; a longer one draws the list's viewport.
+            let shown: BTreeSet<_> = if view.read_with(cx, |root, _| root.detail_list_key.is_some()) {
+                visible_rows(&view, cx).into_iter().map(|(row, _)| row).collect::<Vec<_>>()
+            } else {
+                presented(cx)
+            }.iter().filter(|row| !matches!(row, TranscriptRow::History(_))).map(TranscriptRow::turn_pos).collect();
+            assert!(shown.len() > 1, "turn {turn}: {shown:?}");
+            log.start(turn, format!("質問 {turn}"));
+            wait_for_watcher(&view, cx);
+            each_frame(cx, |cx| {
+                let evicted: Vec<_> = presented(cx).into_iter()
+                    .filter(|row| matches!(row, TranscriptRow::History(pos) if shown.contains(pos))).collect();
+                assert!(evicted.is_empty(), "starting turn {turn} evicted visible turns: {evicted:?}");
+            });
+            log.message(turn, "reply", ItemKind::AgentMessage, format!("返答 {turn}"));
+            log.complete(turn);
+            wait_for_watcher(&view, cx);
+            for _ in 0..4 {
+                each_frame(cx, |_| {});
+            }
+        }
+        // Following the tail releases old turns once they scroll away.
+        view.read_with(cx, |root, _| {
+            assert!(root.refresh.window.end <= 12 && root.refresh.window.len() <= 12, "{:?}", root.refresh.window);
+        });
     }
 
     #[gpui::test]
