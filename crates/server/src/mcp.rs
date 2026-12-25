@@ -2249,7 +2249,8 @@ mod project_task_tests {
         }
 
         fn wait_for(&self, ready: impl Fn(&tasks::Board) -> bool) -> tasks::Board {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            // Each step syncs files to disk, which takes seconds on a busy Windows runner.
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let board = self.board();
                 if ready(&board) {
