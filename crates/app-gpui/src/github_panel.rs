@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::latest::Latest;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -399,7 +400,7 @@ pub(super) struct GithubPanel {
     fallback: Option<ProjectDirectory>,
     generation: usize,
     discovery: Refresh,
-    repository: Option<Result<Repository, String>>,
+    repository: Latest<Repository>,
     cache: HashMap<RepoKey, HashMap<Query, Cached>>,
     avatars: HashMap<String, Avatar>,
     tab: Option<PanelTab>,
@@ -582,7 +583,25 @@ impl GithubPanel {
     }
 
     pub(super) fn repo(&self) -> Option<&Repository> {
-        self.repository.as_ref()?.as_ref().ok()
+        self.repository.data.as_ref()
+    }
+
+    fn accept_repository(&mut self, result: Result<Repository, String>) -> bool {
+        self.discovery.busy = false;
+        let moved = match &result {
+            Ok(repo) => self.repo().map(RepoKey::from) != Some(RepoKey::from(repo)),
+            Err(error) => error == github::UNSUPPORTED_ORIGIN && self.repository.data.take().is_some(),
+        };
+        if moved {
+            self.clear_compose();
+            self.pull_filter = PullFilter::Open;
+            self.detail = None;
+            self.job_log = None;
+            self.shown = None;
+            self.fix_generation += 1;
+            self.fix_busy = false;
+        }
+        self.repository.accept(result) || moved
     }
 
     fn cached(&self, query: &Query) -> Option<&Cached> {
@@ -904,7 +923,7 @@ impl RootView {
             state.fallback = fallback.clone();
             state.generation += 1;
             state.discovery = Refresh::default();
-            state.repository = None;
+            state.repository = Latest::default();
             state.shown = None;
             state.detail = None;
             state.job_log = None;
@@ -962,20 +981,7 @@ impl RootView {
                     if state.generation != generation {
                         return;
                     }
-                    state.discovery.busy = false;
-                    if state.repository != Some(result.clone()) {
-                        if state.repo().map(RepoKey::from)
-                            != result.as_ref().ok().map(RepoKey::from)
-                        {
-                            state.clear_compose();
-                            state.pull_filter = PullFilter::Open;
-                            state.detail = None;
-                            state.job_log = None;
-                            state.shown = None;
-                            state.fix_generation += 1;
-                            state.fix_busy = false;
-                        }
-                        state.repository = Some(result);
+                    if state.accept_repository(result) {
                         cx.notify();
                     }
                 });
@@ -1082,7 +1088,6 @@ impl RootView {
         if !cached.refresh.begin(now, interval, force) {
             return;
         }
-        let previous_error = cached.error.take();
         let target = repo.clone();
         let request = query.clone();
         let avatar_host = if repo.host == GitHost::GitHub {
@@ -1136,22 +1141,26 @@ impl RootView {
                     cached.refresh.busy = false;
                     match result {
                         Ok(data) => {
-                            let changed = previous_error.is_some() || cached.data.as_ref() != Some(&data);
+                            let recovered = cached.error.take().is_some();
+                            let changed = recovered || cached.data.as_ref() != Some(&data);
                             let logins = avatar_logins(&data);
                             cached.data = Some(data);
                             (changed, Some(logins))
                         }
                         Err(error) => {
+                            let changed = cached.error.as_ref() != Some(&error);
                             cached.error = Some(error);
-                            (true, None)
+                            (changed, None)
                         }
                     }
                 };
                 if let (Some(host), Some(logins)) = (avatar_host.as_deref(), avatar_data) {
                     root.github.fetch_avatars(host, logins, cx);
                 }
-                if changed || visible {
+                if changed {
                     cx.notify();
+                } else if visible {
+                    root.notify_right_panel(cx);
                 }
             });
         })
@@ -2178,15 +2187,15 @@ impl RootView {
             if let Some(reason) = self.folder_unavailable() {
                 return ui::empty_message(Some(reason.into()), theme).into_any_element();
             }
-            let status = match &state.repository {
-                Some(Err(error)) if error == github::UNSUPPORTED_ORIGIN => Some(github::UNSUPPORTED_ORIGIN),
-                Some(Err(_)) => Some("リポジトリを確認できません"),
+            let status = match &state.repository.error {
+                Some(error) if error == github::UNSUPPORTED_ORIGIN => Some(github::UNSUPPORTED_ORIGIN),
+                Some(_) => Some("リポジトリを確認できませんでした"),
                 _ if state.discovery.busy => Some("リポジトリを確認中"),
                 _ => None,
             };
             let message = ui::empty_message(status.map(Into::into), theme);
-            return match &state.repository {
-                Some(Err(error)) if error != github::UNSUPPORTED_ORIGIN => message
+            return match &state.repository.error {
+                Some(error) if error != github::UNSUPPORTED_ORIGIN => message
                     .id("github-repository-error")
                     .tooltip(theme::tooltip(error.clone()))
                     .into_any_element(),
@@ -2214,7 +2223,7 @@ impl RootView {
         let log_query = job.map(|job| Query::JobLog(job.id));
         let key = log_query.as_ref().or(detail).unwrap_or(&list);
         let busy = state.cached(key).is_some_and(|cache| cache.refresh.busy)
-            || (state.repository.is_none() && state.discovery.busy);
+            || (state.repository.unread() && state.discovery.busy);
         panel = panel.child(
             div()
                 .flex()
@@ -2388,6 +2397,12 @@ impl RootView {
                     })),
                 ),
         );
+        if let Some(error) = &state.repository.error {
+            panel = panel.child(div().p(theme::SP_3).flex_shrink_0().child(ui::error_banner_shell(theme)
+                .id("github-repository-error").debug_selector(|| "github-repository-error".into())
+                .tooltip(theme::tooltip(error.clone()))
+                .child("リポジトリを確認できませんでした")));
+        }
         if tab == PanelTab::Actions && repo.host != GitHost::GitHub {
             return panel.child(message(github::GITHUB_ACTIONS_ONLY, theme)).into_any_element();
         }
@@ -5148,7 +5163,7 @@ impl RootView {
         self.github.fallback = self.terminal_project().ok().filter(|w| w != &project);
         // Seed cache ages from the same clock used by sync_github.
         self.github.discovery.started = Some(now);
-        self.github.repository = Some(Ok(repo.clone()));
+        self.github.repository.data = Some(repo.clone());
         self.github.tab = Some(PanelTab::Issue);
         self.github.shown = Some(Query::Issues(IssueFilter::Open, String::new()));
         let key = RepoKey::from(&repo);
@@ -5203,7 +5218,7 @@ mod tests {
         };
         root.github.source = Some(project.clone());
         root.github.fallback = root.terminal_project().ok().filter(|workspace| workspace != &project);
-        root.github.repository = Some(Ok(repo.clone()));
+        root.github.repository.data = Some(repo.clone());
         root.github.discovery.busy = true;
         let number = detail.pull.number;
         let cache = root.github.cache.entry(RepoKey::from(&repo)).or_default();
@@ -5221,6 +5236,46 @@ mod tests {
         let mut root = RootView::with_sessions(vec![session]);
         root.list.select(0);
         root
+    }
+
+    #[gpui::test]
+    fn a_failed_read_keeps_the_open_pull_and_its_draft(cx: &mut gpui::TestAppContext) {
+        let cwd = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = pull_panel_test_root(cwd.path());
+            seed_ci_fix_panel(&mut root, ci_fix_detail());
+            root.github.compose = Some(Compose::PullLabels(42));
+            root.github.set_draft("compose", "書きかけ".into());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1350.)));
+        view.update(cx, |root, _| {
+            let repo = root.github.repo().unwrap().clone();
+            assert!(root.github.accept_repository(Err("失敗".into())));
+            assert!(!root.github.accept_repository(Err("失敗".into())));
+            assert_eq!(root.github.repo(), Some(&repo));
+            assert_eq!(root.github.detail, Some(Query::Pull(42)));
+            assert_eq!(root.github.compose, Some(Compose::PullLabels(42)));
+            assert_eq!(root.github.draft("compose"), "書きかけ");
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("github-repository-error").is_some());
+        view.update(cx, |root, cx| {
+            // 読み直しを始めただけでは、前の失敗の表示を消さない。
+            let (repo, query) = (root.github.repo().unwrap().clone(), Query::Pull(42));
+            let cached = root.github.cache.get_mut(&RepoKey::from(&repo)).unwrap().get_mut(&query).unwrap();
+            cached.refresh = Refresh::default();
+            cached.error = Some("失敗".into());
+            root.fetch_github(&repo, query.clone(), cx.background_executor().now(), true, cx);
+            let cached = root.github.cached(&query).unwrap();
+            assert!(cached.refresh.busy);
+            assert_eq!(cached.error.as_deref(), Some("失敗"));
+
+            assert!(root.github.accept_repository(Ok(repo.clone())));
+            assert_eq!(root.github.draft("compose"), "書きかけ");
+            root.github.accept_repository(Ok(Repository { slug: "github.com/example/other".into(), ..repo }));
+            assert!(root.github.detail.is_none() && root.github.compose.is_none());
+        });
     }
 
     #[gpui::test]
@@ -6061,7 +6116,7 @@ mod tests {
             root.github.fallback = root.terminal_project().ok().filter(|w| w != &project);
             // Keep the injected repository and rows available throughout the UI interactions.
             root.github.discovery.busy = true;
-            root.github.repository = Some(Ok(repo.clone()));
+            root.github.repository.data = Some(repo.clone());
             root.github.tab = Some(PanelTab::Issue);
             root.github.shown = Some(Query::Issues(IssueFilter::Open, String::new()));
             let key = RepoKey::from(&repo);
@@ -6224,7 +6279,7 @@ mod tests {
         };
 
         view.update(cx, |root, cx| {
-            if let Some(Ok(repo)) = root.github.repository.as_mut() {
+            if let Some(repo) = root.github.repository.data.as_mut() {
                 repo.branch = Some("no-matching-pull".into());
             }
             root.show_panel_tab(PanelTab::Pull);
@@ -6241,7 +6296,7 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("github-pr-18").is_some());
         view.update(cx, |root, cx| {
-            if let Some(Ok(repo)) = root.github.repository.as_mut() {
+            if let Some(repo) = root.github.repository.data.as_mut() {
                 repo.branch = Some("main".into());
             }
             cx.notify();
