@@ -856,6 +856,31 @@ fn request_image(
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> Option<State> {
+    let state = request_exact(request.clone(), root, window, cx);
+    if request.size == DecodeSize::Full || matches!(state, Some(State::Ready(..) | State::Failed)) {
+        return state;
+    }
+    // Keep painting the size on screen while another size decodes.
+    let cache = cx.global_mut::<Cache>();
+    let frame = cache.frame;
+    let shown = cache.entries.iter_mut().rev().find(|entry| {
+        matches!(entry.state, State::Ready(..))
+            && entry.request.size != DecodeSize::Full
+            && entry.request.source_key == request.source_key
+            && same_source(&entry.request.image.source, &request.image.source)
+    });
+    shown.map_or(state, |entry| {
+        entry.visible_in = frame;
+        Some(entry.state.clone())
+    })
+}
+
+fn request_exact(
+    request: Request,
+    root: WeakEntity<RootView>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> Option<State> {
     let thumbnail = request.size != DecodeSize::Full;
     if thumbnail {
         begin_thumbnail_frame(window, cx);
@@ -1648,6 +1673,38 @@ mod tests {
             let cache = cx.global::<Cache>();
             assert_eq!(cache.bench.evictions, 0);
             assert!(matches!(cached(&request, cx), Some(State::Ready(..))));
+        });
+    }
+
+    #[gpui::test]
+    fn second_image_keeps_the_first_one_painted(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ImageContext { cwd: Some(dir.path().to_owned()), location: Default::default() });
+        let first = write_png(dir.path(), "first.png", 1020, 720);
+        let second = write_png(dir.path(), "second.png", 1020, 720);
+        let root = cx.new(|_| RootView::new());
+        let request = |image: &ConversationImage, index, multiple, window: &Window| Request::new(
+            image.clone(), context.clone(), thumbnail_size(multiple, window.scale_factor()),
+        ).at_output(7, index);
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| { request_image(request(&first, 0, false, window), root.downgrade(), window, cx); });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            // The gallery switches to two columns and a smaller decode size.
+            let resized = request(&first, 0, true, window);
+            assert!(matches!(request_image(resized.clone(), root.downgrade(), window, cx), Some(State::Ready(..))));
+            request_image(request(&second, 1, true, window), root.downgrade(), window, cx);
+            // Both decode slots are now taken; the painted image still stays.
+            assert!(matches!(request_image(resized, root.downgrade(), window, cx), Some(State::Ready(..))));
+            let cache = cx.global::<Cache>();
+            let shown = cache.entries.iter().find(|entry| matches!(entry.state, State::Ready(..))).unwrap();
+            assert_eq!(shown.visible_in, cache.frame, "the painted image can be evicted");
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let resized = request(&first, 0, true, window);
+            assert!(matches!(cached(&resized, cx), Some(State::Ready(..))));
+            assert_eq!(cx.global::<Cache>().bench.decodes, 3);
         });
     }
 
