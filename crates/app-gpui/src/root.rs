@@ -11268,17 +11268,22 @@ impl RootView {
                 .filter(|session| key.as_ref() == Some(&ThreadKey::of(session)))
                 .map(|session| composed.as_deref().unwrap_or(session))
         };
+        let mut confirmed = Vec::new();
         if let Some((session, prompts)) = pending_session
             .and_then(|session| self.pending_prompts.get_mut(key.as_ref()?).map(|prompts| (session, prompts)))
         {
-            let focused_prompt = self.message_jump.as_ref().and_then(|jump| match jump.target {
-                session_list::TranscriptRow::Pending(id) => Some(id),
-                _ => None,
+            pending_prompt::reconcile_prompts(session, prompts, Arc::make_mut(&mut rows), |id, row| {
+                let (session_list::TranscriptRow::Item(turn, item)
+                    | session_list::TranscriptRow::Attachments { turn, range: std::ops::Range { start: item, .. } }) = row
+                else { unreachable!("confirmed prompt row") };
+                self.markdown_cache.get_mut().confirm(id, (session.turns[*turn].index, *item));
+                confirmed.extend(session_list::TranscriptRow::Pending(id).appearance_key().zip(row.appearance_key()));
+                if let Some(jump) = self.message_jump.as_mut().filter(|jump| jump.target == session_list::TranscriptRow::Pending(id)) {
+                    if matches!(row, session_list::TranscriptRow::Item(..)) {
+                        jump.target = row.clone();
+                    }
+                }
             });
-            let echo = pending_prompt::reconcile_prompts(session, prompts, Arc::make_mut(&mut rows), focused_prompt);
-            if let Some(echo) = echo {
-                self.message_jump.as_mut().unwrap().target = echo;
-            }
             if prompts.is_empty() {
                 self.pending_prompts.remove(key.as_ref().unwrap());
             }
@@ -11286,6 +11291,12 @@ impl RootView {
         let message_reveal = self.resolve_message_jump(&rows);
         let now = cx.background_executor().now();
         self.transcript_entrances.retain(|_, started| now.saturating_duration_since(*started) < crate::theme::MOTION_BASE);
+        // A confirmed prompt continues the fade of its pending bubble.
+        for (pending, row) in &confirmed {
+            if let Some(started) = self.transcript_entrances.remove(pending) {
+                self.transcript_entrances.insert(*row, started);
+            }
+        }
         if let Some(key) = key.as_ref() {
             match &self.presented_transcript {
                 Some((previous_key, previous_rows)) if previous_key == key => {
@@ -11297,6 +11308,8 @@ impl RootView {
                             .map(session_list::TranscriptRow::turn_pos).collect();
                         let mut existing: BTreeSet<_> = previous_rows[prefix..].iter()
                             .filter_map(session_list::TranscriptRow::appearance_key).collect();
+                        existing.extend(confirmed.iter().filter(|(pending, _)| existing.contains(pending))
+                            .map(|(_, row)| *row).collect::<Vec<_>>());
                         for item in rows[prefix..].iter().filter_map(session_list::TranscriptRow::appearance_key) {
                             if !existing.contains(&item) && !loaded.contains(&item.0) {
                                 self.transcript_entrances.insert(item, now);
@@ -18128,6 +18141,54 @@ mod tests {
             let grown = cx.debug_bounds("assistant-message").unwrap().size.height;
             assert!(grown > height);
             height = grown;
+        }
+    }
+
+    #[gpui::test]
+    fn confirmed_prompt_keeps_the_pending_bubble(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("sent.png");
+        image::RgbImage::new(20, 10).save(&png).unwrap();
+        let text = "送った発言は、受け取りが確認できても同じ吹き出しのまま表示し続けます。\n二行目もそのまま残ります。";
+        for (agent, images) in [(AgentKind::Codex, vec![]), (AgentKind::Claude, vec![]), (AgentKind::Codex, vec![png])] {
+            let mut row = session("confirmed-flicker", "送信", TurnStatus::Running);
+            row.agent = agent;
+            row.turns[0].items = vec![TurnItem::AssistantMessage { text: "前の返答".into() }];
+            let key = ThreadKey::of(&row);
+            let (view, cx) = cx.add_window_view(|_, _| {
+                let mut root = RootView::with_sessions(vec![row]);
+                root.list.select(0);
+                root
+            });
+            cx.simulate_resize(size(px(960.), px(720.)));
+            let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+            draw(cx);
+            let started = view.update(cx, |root, cx| {
+                root.show_pending_prompt(&key, text, &images, false).unwrap();
+                cx.notify();
+                cx.background_executor().now()
+            });
+            draw(cx);
+            cx.run_until_parked();
+            draw(cx);
+            let height = cx.debug_bounds("user-message-bubble").unwrap().size.height;
+            let thumb = cx.debug_bounds("transcript-attachment-thumb").map(|bounds| bounds.size);
+            assert_eq!(thumb.is_some(), !images.is_empty());
+            cx.executor().advance_clock(crate::theme::MOTION_FAST);
+            view.update(cx, |root, cx| {
+                let items = &mut root.list.selected_session_mut().unwrap().turns[0].items;
+                items.push(TurnItem::UserMessage { text: text.into() });
+                items.extend(images.iter().map(|path| TurnItem::Attachment { path: path.clone() }));
+                cx.notify();
+            });
+            draw(cx);
+            view.read_with(cx, |root, _| {
+                assert!(!root.pending_prompts.contains_key(&key));
+                assert!(root.transcript_entrances.values().all(|&at| at <= started), "the bubble faded in again");
+            });
+            assert!(cx.debug_bounds("transcript-prose-line").is_some(), "the confirmed bubble is empty");
+            assert!(cx.debug_bounds("user-message-bubble").unwrap().size.height >= height);
+            assert_eq!(cx.debug_bounds("transcript-attachment-thumb").map(|bounds| bounds.size), thumb);
         }
     }
 

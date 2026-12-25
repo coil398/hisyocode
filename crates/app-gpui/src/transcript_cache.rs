@@ -258,6 +258,24 @@ impl MarkdownCache {
          self.ready(thread, Key::Attachments(key)).map(|(version, _)| *version))
     }
 
+    /// Move a pending bubble's prepared content to the row that confirmed it.
+    pub(crate) fn confirm(&mut self, pending: usize, row: MessageKey) {
+        for (from, to) in [
+            (Key::Message((u32::MAX, pending)), Key::Message(row)),
+            (Key::Attachments((u32::MAX, pending)), Key::Attachments(row)),
+        ] {
+            self.queued.remove(&from);
+            // The new row requests content that is still being prepared.
+            if let Some(entry) = self.entries.remove(&from).filter(|entry| entry.ready.is_some()) {
+                self.entries.entry(to).or_insert(entry);
+            }
+        }
+        let models = Arc::make_mut(&mut self.models);
+        if let Some(model) = models.remove(&(u32::MAX, pending)) {
+            models.entry(row).or_insert(model);
+        }
+    }
+
     fn request(
         &mut self, key: Key, matches: impl FnOnce(&Input) -> bool, make: impl FnOnce() -> Input,
     ) -> Option<&Prepared> {

@@ -149,7 +149,7 @@ impl RootView {
                         None,
                         None,
                     );
-                    reconcile_prompts(session, prompts, &mut rows, None);
+                    reconcile_prompts(session, prompts, &mut rows, |_, _| {});
                 }
             }
             !prompts.is_empty()
@@ -174,14 +174,14 @@ pub(super) fn merge_recovered_draft(mut recovered: PromptStash, current: PromptS
 
 /// A replay can contain the user item before its attachments. Keep the local
 /// bubble there until all its content arrives or replay confirms the send ID.
+/// Report each confirmed prompt with the row that takes its place.
 pub(super) fn reconcile_prompts(
     session: &Session,
     prompts: &mut Vec<PendingPrompt>,
     rows: &mut Vec<TranscriptRow>,
-    focused_prompt: Option<usize>,
-) -> Option<TranscriptRow> {
+    mut confirmed: impl FnMut(usize, &TranscriptRow),
+) {
     let mut from = (0, 0);
-    let mut focused_echo = None;
     prompts.retain_mut(|prompt| {
         prompt.from = prompt.from.max(from);
         let TurnItem::UserMessage { text } = &prompt.item else { unreachable!("pending prompt item") };
@@ -243,9 +243,7 @@ pub(super) fn reconcile_prompts(
         if let Some((row_index, next, complete)) = user_echo.or(attachment_echo) {
             from = next;
             if complete {
-                if focused_prompt == Some(prompt.id) && matches!(rows[row_index], TranscriptRow::Item(..)) {
-                    focused_echo = Some(rows[row_index].clone());
-                }
+                confirmed(prompt.id, &rows[row_index]);
                 return false;
             }
             rows[row_index] = TranscriptRow::Pending(prompt.id);
@@ -254,7 +252,6 @@ pub(super) fn reconcile_prompts(
         }
         true
     });
-    focused_echo
 }
 
 #[cfg(test)]
@@ -313,7 +310,7 @@ mod tests {
         let project = |session: &Session, root: &mut RootView| {
             let mut rows = crate::session_list::transcript_rows(session, TranscriptDetail::Replies, None, None);
             if let Some(prompts) = root.pending_prompts.get_mut(&key) {
-                reconcile_prompts(session, prompts, &mut rows, None);
+                reconcile_prompts(session, prompts, &mut rows, |_, _| {});
             }
             rows
         };
@@ -434,7 +431,7 @@ mod tests {
         session.turns[0].items.push(TurnItem::AssistantMessage { text: "answer".into() });
         let prompts = root.pending_prompts.get_mut(&key).unwrap();
         let mut rows = crate::session_list::transcript_rows(&session, TranscriptDetail::Replies, None, None);
-        reconcile_prompts(&session, prompts, &mut rows, None);
+        reconcile_prompts(&session, prompts, &mut rows, |_, _| {});
         assert!(prompts.is_empty());
         assert!(!rows.iter().any(|row| matches!(row, TranscriptRow::Pending(_))), "{rows:?}");
         let at = |item| rows.iter().position(|row| *row == TranscriptRow::Item(0, item)).unwrap();
@@ -477,7 +474,9 @@ mod tests {
 
             let mut rows = crate::session_list::transcript_rows(&session, TranscriptDetail::Replies, None, None);
             let echo = TranscriptRow::Item(0, item);
-            assert_eq!(reconcile_prompts(&session, prompts, &mut rows, Some(*id)), Some(echo.clone()));
+            let mut confirmed = Vec::new();
+            reconcile_prompts(&session, prompts, &mut rows, |id, row| confirmed.push((id, row.clone())));
+            assert_eq!(confirmed, [(*id, echo.clone())]);
             assert!(rows.contains(&echo));
             assert_eq!(user_message_attachments(&session.turns[0], item), vec![stored]);
             for (expected, _, _) in &pending[index + 1..] {
@@ -505,7 +504,7 @@ mod tests {
         let project = |session: &Session, prompts: &mut Vec<PendingPrompt>| {
             let mut rows =
                 crate::session_list::transcript_rows(session, TranscriptDetail::Replies, None, None);
-            reconcile_prompts(session, prompts, &mut rows, None);
+            reconcile_prompts(session, prompts, &mut rows, |_, _| {});
             rows
         };
         assert_eq!(
