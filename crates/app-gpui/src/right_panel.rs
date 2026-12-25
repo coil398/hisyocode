@@ -25,6 +25,7 @@ use hisyocode_core::{
 };
 
 use super::link_menu::{with_link_actions, LinkItem};
+use crate::latest::Latest;
 use crate::remote::{RemoteAgent, RemoteThread};
 use super::{
     input_field, toolbar_button, Focus, InputField,
@@ -84,7 +85,7 @@ pub(super) struct RightPanel {
     reveal_initialized: bool,
     port_project: Option<PanelSource<ProjectDirectory>>,
     port_read_at: Option<Instant>,
-    ports: Option<Result<BTreeMap<u16, String>, String>>,
+    ports: Latest<BTreeMap<u16, String>>,
     port_reading: bool,
     expanded: BTreeSet<(ThreadKey, String)>,
     agy: AgySubagents,
@@ -1187,7 +1188,7 @@ impl RootView {
         if self.right_panel.port_project != project {
             self.right_panel.port_project = project.clone();
             self.right_panel.port_read_at = None;
-            self.right_panel.ports = None;
+            self.right_panel.ports = Latest::default();
             self.right_panel.browser_actions.clear();
         }
         let Some(project) = project else { return };
@@ -1218,10 +1219,10 @@ impl RootView {
                 .background_executor()
                 .spawn(async move {
                     let actions = match &queried {
-                        PanelSource::Local(project) => project_actions::config_root(project).ok()
+                        PanelSource::Local(project) => project_actions::config_root(project)
                             .map(|cwd| project_actions::load(&cwd).actions.into_iter()
-                                .map(|action| (cwd.clone(), action)).collect()).unwrap_or_default(),
-                        PanelSource::Remote(_) => Vec::new(),
+                                .map(|action| (cwd.clone(), action)).collect()),
+                        PanelSource::Remote(_) => Ok(Vec::new()),
                     };
                     let ports = match queried {
                         PanelSource::Local(project) => project_ports::listening(&project, &pids).map(|ports| {
@@ -1238,21 +1239,7 @@ impl RootView {
                     (ports, actions)
                 })
                 .await;
-            let _ = view.update(cx, |root, cx| {
-                let state = &mut root.right_panel;
-                state.port_reading = false;
-                if state.port_project.as_ref() == Some(&project) {
-                    if let Err(error) = &ports {
-                        if state.ports.as_ref() != Some(&ports) {
-                            hisyocode_core::dlog::err("project_ports.listen", error);
-                        }
-                    }
-                    state.port_read_at = Some(Instant::now());
-                    state.ports = Some(ports);
-                    state.browser_actions = actions;
-                }
-                cx.notify();
-            });
+            let _ = view.update(cx, |root, cx| root.accept_browser_ports(&project, ports, actions, cx));
         })
         .detach();
     }
@@ -1306,6 +1293,31 @@ impl RootView {
                 let id = action.id.clone();
                 rows = rows.child(div().flex().items_center().gap(theme::SP_1)
                     .child(single_line(action.label.clone()).flex_1().min_w_0())
+    fn accept_browser_ports(
+        &mut self, project: &PanelSource<ProjectDirectory>, ports: Result<BTreeMap<u16, String>, String>,
+        actions: Result<Vec<(PathBuf, project_actions::ProjectAction)>, String>, cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.right_panel;
+        state.port_reading = false;
+        if state.port_project.as_ref() != Some(project) {
+            self.notify_right_panel(cx);
+            return;
+        }
+        state.port_read_at = Some(Instant::now());
+        let error = ports.as_ref().err().cloned();
+        let mut changed = state.ports.accept(ports);
+        if let Some(error) = error.filter(|_| changed) {
+            hisyocode_core::dlog::err("project_ports.listen", &error);
+        }
+        if let Ok(actions) = actions {
+            changed |= state.browser_actions != actions;
+            state.browser_actions = actions;
+        }
+        if changed {
+            self.notify_right_panel(cx);
+        }
+    }
+
                     .child(preview_button(("preview-action", index), self.label(if running { "停止" } else { "起動" }), true, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.last_error = root.toggle_preview_action(id.clone()).err();
@@ -1333,13 +1345,15 @@ impl RootView {
                     .collect::<Vec<_>>(),
             );
         if self.right_panel.port_project.is_some() {
-            match &self.right_panel.ports {
-                None if self.right_panel.port_reading => {
+            let ports = &self.right_panel.ports;
+            if ports.error.is_some() {
+                rows = rows.child(panel_message("ポートを確認できません", theme).debug_selector(|| "ports-error".into()));
+            }
+            match &ports.data {
+                None if ports.unread() && self.right_panel.port_reading => {
                     rows = rows.child(panel_message("開発サーバーを確認中", theme));
                 }
-                None => {}
-                Some(Err(_)) => rows = rows.child(panel_message("ポートを確認できません", theme)),
-                Some(Ok(ports)) if !ports.is_empty() => {
+                Some(ports) if !ports.is_empty() => {
                     rows = rows.child(panel_heading("開発サーバー", theme)).children(
                         ports
                             .iter()
@@ -1362,7 +1376,7 @@ impl RootView {
                             .collect::<Vec<_>>(),
                     )
                 }
-                Some(Ok(_)) => {}
+                _ => {}
             }
         }
         div()

@@ -14,6 +14,7 @@ use hisyocode_core::devices::{self, Device, Input, Platform, ScreenSize};
 
 use super::{input_field, panel_heading, panel_scroll, Focus, InputField, RootView};
 use crate::{
+    latest::Latest,
     theme::{self, single_line, Theme},
     ui::{self, ButtonVariant},
 };
@@ -29,10 +30,11 @@ struct Frame {
 
 #[derive(Default)]
 pub(super) struct DevicePanel {
-    list: Option<Result<Vec<Device>, String>>,
+    list: Latest<Vec<Device>>,
     listing: bool,
     selected: Option<String>,
     frame: Option<Frame>,
+    frame_error: Option<String>,
     framing: bool,
     retired: Vec<Arc<RenderImage>>,
     starting: BTreeSet<String>,
@@ -52,7 +54,7 @@ impl DevicePanel {
 
     fn selected_device(&self) -> Option<&Device> {
         let id = self.selected.as_deref()?;
-        self.list.as_ref()?.as_ref().ok()?.iter().find(|device| device.id == id)
+        self.list.data.as_ref()?.iter().find(|device| device.id == id)
     }
 
     fn select(&mut self, id: Option<String>) {
@@ -62,7 +64,37 @@ impl DevicePanel {
         }
     }
 
+    fn accept_list(&mut self, list: Result<Vec<Device>, String>) -> bool {
+        let changed = self.list.accept(list);
+        if self.selected.is_some() && self.selected_device().is_none() {
+            self.select(None);
+        }
+        changed
+    }
+
+    fn accept_shot(&mut self, shot: Result<Decoded, String>) -> bool {
+        match shot {
+            Ok(shot) => {
+                let recovered = self.frame_error.take().is_some();
+                if self.frame.as_ref().is_some_and(|frame| frame.png == shot.png) {
+                    return recovered;
+                }
+                let old = self.frame.replace(Frame { image: shot.image, png: shot.png, size: shot.size });
+                self.retired.extend(old.map(|frame| frame.image));
+            }
+            Err(error) => {
+                if self.frame_error.as_ref() == Some(&error) {
+                    return false;
+                }
+                hisyocode_core::dlog::err("devices.screenshot", &error);
+                self.frame_error = Some(error);
+            }
+        }
+        true
+    }
+
     fn retire_frame(&mut self) {
+        self.frame_error = None;
         if let Some(frame) = self.frame.take() {
             self.retired.push(frame.image);
         }
@@ -106,20 +138,14 @@ impl RootView {
             cx.spawn(async move |root, cx| {
                 let list = cx.background_executor().spawn(async { devices::list() }).await;
                 let _ = root.update(cx, |root, cx| {
-                    let state = &mut root.right_panel.devices;
-                    if state.list.as_ref() != Some(&list) {
-                        state.list = Some(list);
-                        let missing = state.selected.is_some() && state.selected_device().is_none();
-                        if missing {
-                            state.select(None);
-                        }
-                        cx.notify();
+                    if root.right_panel.devices.accept_list(list) {
+                        root.notify_right_panel(cx);
                     }
                 });
                 cx.background_executor().timer(LIST_INTERVAL).await;
                 let _ = root.update(cx, |root, cx| {
                     root.right_panel.devices.listing = false;
-                    cx.notify();
+                    root.notify_right_panel(cx);
                 });
             })
             .detach();
@@ -151,22 +177,14 @@ impl RootView {
                 if state.selected.as_deref() != Some(device.id.as_str()) {
                     return;
                 }
-                match shot {
-                    Ok(shot) => {
-                        let old = state.frame.replace(Frame { image: shot.image, png: shot.png, size: shot.size });
-                        state.retired.extend(old.map(|frame| frame.image));
-                    }
-                    Err(error) => {
-                        hisyocode_core::dlog::err("devices.screenshot", &error);
-                        state.retire_frame();
-                    }
+                if state.accept_shot(shot) {
+                    root.notify_right_panel(cx);
                 }
-                cx.notify();
             });
             cx.background_executor().timer(FRAME_INTERVAL).await;
             let _ = root.update(cx, |root, cx| {
                 root.right_panel.devices.framing = false;
-                cx.notify();
+                root.notify_right_panel(cx);
             });
         })
         .detach();
@@ -185,7 +203,7 @@ impl RootView {
                     cx.background_executor().timer(Duration::from_secs(2)).await;
                     let done = root
                         .update(cx, |root, _| {
-                            root.right_panel.devices.list.as_ref().and_then(|list| list.as_ref().ok())
+                            root.right_panel.devices.list.data.as_ref()
                                 .is_some_and(|list| list.iter().any(|d| d.id == id && d.booted))
                         })
                         .unwrap_or(true);
@@ -274,13 +292,18 @@ impl RootView {
     pub(super) fn render_devices_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let empty = |message: &str| ui::empty_message(Some(message.to_owned().into()), theme).into_any_element();
         let state = &self.right_panel.devices;
-        let list = match &state.list {
-            None => return empty("読み込み中…"),
-            Some(Err(error)) => return empty(error),
-            Some(Ok(list)) if list.is_empty() => return ui::empty_message(None, theme).into_any_element(),
-            Some(Ok(list)) => list,
+        let list = match (&state.list.data, &state.list.error) {
+            (None, None) => return empty("読み込み中…"),
+            (None, Some(error)) => return empty(error),
+            (Some(list), None) if list.is_empty() => return ui::empty_message(None, theme).into_any_element(),
+            (Some(list), _) => list,
         };
-        let mut body = panel_scroll("device-list").gap(theme::SP_1).child(panel_heading("エミュレーター", theme));
+        let mut body = panel_scroll("device-list").gap(theme::SP_1)
+            .children(state.list.error.as_ref().map(|error| {
+                ui::error_banner_shell(theme).id("device-list-error").tooltip(theme::tooltip(error.clone()))
+                    .child(div().flex_1().min_w_0().child("エミュレーターを確認できませんでした"))
+            }))
+            .child(panel_heading("エミュレーター", theme));
         for (index, device) in list.iter().enumerate() {
             let selected = state.selected.as_deref() == Some(device.id.as_str());
             let starting = state.starting.contains(&device.id);
@@ -376,6 +399,10 @@ impl RootView {
             .gap(theme::SP_2)
             .pt(theme::SP_2)
             .flex_shrink_0()
+            .children(state.frame_error.as_ref().map(|error| {
+                ui::error_banner_shell(theme).id("device-screen-error").tooltip(theme::tooltip(error.clone()))
+                    .child(div().flex_1().min_w_0().child("画面を読み込めませんでした"))
+            }))
             .child(
                 div()
                     .id("device-screen")
@@ -447,5 +474,41 @@ impl RootView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str) -> Device {
+        Device { platform: Platform::Ios, id: id.into(), name: id.into(), serial: None, booted: true }
+    }
+
+    fn shot(level: u8) -> Result<Decoded, String> {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([level, level, level, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        decode(png)
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_selected_device_and_its_screen() {
+        let mut panel = DevicePanel::default();
+        assert!(panel.accept_list(Ok(vec![device("a"), device("b")])));
+        panel.select(Some("a".into()));
+        assert!(panel.accept_shot(shot(1)));
+        assert!(!panel.accept_shot(shot(1)), "同じ画面では描き直さない");
+        assert!(panel.accept_shot(shot(2)));
+
+        assert!(panel.accept_list(Err("失敗".into())));
+        assert!(!panel.accept_list(Err("失敗".into())));
+        assert!(panel.accept_shot(Err("失敗".into())));
+        assert!(!panel.accept_shot(Err("失敗".into())));
+        assert_eq!(panel.selected_device(), Some(&device("a")));
+        assert!(panel.frame.is_some());
+
+        assert!(panel.accept_list(Ok(vec![device("b")])));
+        assert!(panel.selected.is_none() && panel.frame.is_none());
     }
 }

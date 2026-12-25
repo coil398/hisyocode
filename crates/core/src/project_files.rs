@@ -82,7 +82,7 @@ pub fn list(root: &Path, directory: &Path, show_excluded: bool) -> std::io::Resu
     Ok(rows.into_iter().map(|(_, entry)| entry).collect())
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct SearchIndex {
     pub files: Vec<PathBuf>,
     pub directories: Vec<PathBuf>,
@@ -275,7 +275,7 @@ pub enum GitStatus {
     Untracked,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct GitFiles {
     pub statuses: HashMap<PathBuf, GitStatus>,
     pub directory: Option<PathBuf>,
