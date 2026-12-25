@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -62,9 +62,13 @@ pub enum Format {
     Jpeg,
     Gif,
     Webp,
+    Bmp,
+    Ico,
 }
 
 impl Format {
+    const EXTENSIONS: [&str; 6] = ["png", "jpg", "gif", "webp", "bmp", "ico"];
+
     pub fn detect(bytes: &[u8]) -> Option<Self> {
         if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             Some(Self::Png)
@@ -74,6 +78,10 @@ impl Format {
             Some(Self::Gif)
         } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
             Some(Self::Webp)
+        } else if bytes.starts_with(b"BM") {
+            Some(Self::Bmp)
+        } else if bytes.starts_with(&[0, 0, 1, 0]) {
+            Some(Self::Ico)
         } else {
             None
         }
@@ -85,6 +93,19 @@ impl Format {
             Self::Jpeg => "jpg",
             Self::Gif => "gif",
             Self::Webp => "webp",
+            Self::Bmp => "bmp",
+            Self::Ico => "ico",
+        }
+    }
+
+    fn codec(self) -> image::ImageFormat {
+        match self {
+            Self::Png => image::ImageFormat::Png,
+            Self::Jpeg => image::ImageFormat::Jpeg,
+            Self::Gif => image::ImageFormat::Gif,
+            Self::Webp => image::ImageFormat::WebP,
+            Self::Bmp => image::ImageFormat::Bmp,
+            Self::Ico => image::ImageFormat::Ico,
         }
     }
 
@@ -94,6 +115,8 @@ impl Format {
             Self::Jpeg => "image/jpeg",
             Self::Gif => "image/gif",
             Self::Webp => "image/webp",
+            Self::Bmp => "image/bmp",
+            Self::Ico => "image/x-icon",
         }
     }
 }
@@ -154,6 +177,24 @@ impl ConversationImage {
         }
     }
 
+    pub fn is_remote(&self) -> bool {
+        matches!(&self.source, ImageSource::Reference(reference)
+            if matches!(reference.split_once(':'), Some(("http" | "https", _))))
+    }
+
+    /// Read the image header without decoding pixels or downloading anything.
+    pub fn dimensions(&self, context: &ImageContext) -> Option<(u32, u32)> {
+        let file = match &self.source {
+            ImageSource::Base64(_) => return self.load(context)?.dimensions(),
+            ImageSource::Stored(path) => open_file(Path::new(path.as_ref()))?,
+            ImageSource::Reference(reference) if self.is_remote() => {
+                open_file(&cached_url(&url_cache_dir()?, &url_key(&Url::parse(reference).ok()?))?)?
+            }
+            ImageSource::Reference(reference) => open_local(reference, context)?.0,
+        };
+        header_dimensions(file)
+    }
+
     pub fn load(&self, context: &ImageContext) -> Option<LoadedImage> {
         let (bytes, path) = match &self.source {
             ImageSource::Base64(data) => (decode_base64(data)?, None),
@@ -162,22 +203,12 @@ impl ConversationImage {
                 (read_file(&path)?, Some(path))
             }
             ImageSource::Reference(reference) => {
-                if matches!(reference.split_once(':'), Some(("http" | "https", _))) {
+                if self.is_remote() {
                     let (bytes, path) = load_url(Url::parse(reference).ok()?)?;
                     (bytes, Some(path))
                 } else {
-                    let path = local_path(reference, context, cfg!(windows))?;
-                    match read_file(&path) {
-                        Some(bytes) => (bytes, Some(path)),
-                        None if !reference.starts_with("file:") && reference.contains('%') => {
-                            let target = percent_encoding::percent_decode_str(reference)
-                                .decode_utf8()
-                                .ok()?;
-                            let path = local_path(&target, context, cfg!(windows))?;
-                            (read_file(&path)?, Some(path))
-                        }
-                        None => return None,
-                    }
+                    let (file, path) = open_local(reference, context)?;
+                    (read_limited(file)?, Some(path))
                 }
             }
         };
@@ -254,7 +285,24 @@ fn local_path(reference: &str, context: &ImageContext, windows: bool) -> Option<
     }
 }
 
+fn open_local(reference: &str, context: &ImageContext) -> Option<(fs::File, PathBuf)> {
+    let path = local_path(reference, context, cfg!(windows))?;
+    match open_file(&path) {
+        Some(file) => Some((file, path)),
+        None if !reference.starts_with("file:") && reference.contains('%') => {
+            let target = percent_encoding::percent_decode_str(reference).decode_utf8().ok()?;
+            let path = local_path(&target, context, cfg!(windows))?;
+            Some((open_file(&path)?, path))
+        }
+        None => None,
+    }
+}
+
 fn read_file(path: &Path) -> Option<Vec<u8>> {
+    read_limited(open_file(path)?)
+}
+
+fn open_file(path: &Path) -> Option<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -267,10 +315,20 @@ fn read_file(path: &Path) -> Option<Vec<u8>> {
     }
     let file = options.open(path).ok()?;
     let info = file.metadata().ok()?;
-    if !info.is_file() || info.len() > MAX_BYTES as u64 {
-        return None;
-    }
-    read_limited(file)
+    (info.is_file() && info.len() <= MAX_BYTES as u64).then_some(file)
+}
+
+fn header_dimensions(mut file: fs::File) -> Option<(u32, u32)> {
+    let mut magic = Vec::with_capacity(12);
+    (&file).take(12).read_to_end(&mut magic).ok()?;
+    let format = Format::detect(&magic)?;
+    file.rewind().ok()?;
+    displayable(image::ImageReader::with_format(BufReader::new(file), format.codec()))
+}
+
+fn displayable(reader: image::ImageReader<impl BufRead + Seek>) -> Option<(u32, u32)> {
+    let (width, height) = reader.into_dimensions().ok()?;
+    (width > 0 && height > 0 && width <= 8192 && height <= 8192).then_some((width, height))
 }
 
 fn read_limited(reader: impl Read) -> Option<Vec<u8>> {
@@ -355,21 +413,29 @@ fn fetch(mut url: Url) -> Option<Vec<u8>> {
     None
 }
 
-fn load_url(url: Url) -> Option<(Vec<u8>, PathBuf)> {
-    let dir = dirs::cache_dir()?
-        .join("hisyocode")
-        .join("conversation-images");
-    let key = format!("{:x}", Sha256::digest(url.as_str()));
-    for extension in ["png", "jpg", "gif", "webp"] {
-        let path = dir.join(format!("{key}.{extension}"));
-        if fs::metadata(&path)
+fn url_cache_dir() -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("hisyocode").join("conversation-images"))
+}
+
+fn url_key(url: &Url) -> String {
+    format!("{:x}", Sha256::digest(url.as_str()))
+}
+
+fn cached_url(dir: &Path, key: &str) -> Option<PathBuf> {
+    Format::EXTENSIONS.iter().map(|extension| dir.join(format!("{key}.{extension}"))).find(|path| {
+        fs::metadata(path)
             .ok()
             .and_then(|meta| meta.modified().ok())
             .is_some_and(|at| at.elapsed().is_ok_and(|age| age < CACHE_AGE))
-        {
-            if let Some(bytes) = read_file(&path).filter(|bytes| Format::detect(bytes).is_some()) {
-                return Some((bytes, path));
-            }
+    })
+}
+
+fn load_url(url: Url) -> Option<(Vec<u8>, PathBuf)> {
+    let dir = url_cache_dir()?;
+    let key = url_key(&url);
+    if let Some(path) = cached_url(&dir, &key) {
+        if let Some(bytes) = read_file(&path).filter(|bytes| Format::detect(bytes).is_some()) {
+            return Some((bytes, path));
         }
     }
     let bytes = fetch(url)?;
@@ -398,7 +464,7 @@ fn prune_cache(dir: &Path) {
             (meta.is_file()
                 && key.len() == 64
                 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
-                && matches!(extension, "png" | "jpg" | "gif" | "webp"))
+                && Format::EXTENSIONS.contains(&extension))
             .then_some((
                 meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                 meta.len(),
@@ -520,18 +586,11 @@ fn generated_images(item: &Value) -> Vec<ConversationImage> {
 
 impl LoadedImage {
     fn reader(&self) -> image::ImageReader<std::io::Cursor<&[u8]>> {
-        let format = match self.format {
-            Format::Png => image::ImageFormat::Png,
-            Format::Jpeg => image::ImageFormat::Jpeg,
-            Format::Gif => image::ImageFormat::Gif,
-            Format::Webp => image::ImageFormat::WebP,
-        };
-        image::ImageReader::with_format(std::io::Cursor::new(self.bytes.as_slice()), format)
+        image::ImageReader::with_format(std::io::Cursor::new(self.bytes.as_slice()), self.format.codec())
     }
 
     pub fn dimensions(&self) -> Option<(u32, u32)> {
-        let (width, height) = self.reader().into_dimensions().ok()?;
-        (width > 0 && height > 0 && width <= 8192 && height <= 8192).then_some((width, height))
+        displayable(self.reader())
     }
 
     /// Decode a single frame with limits before allocating the display image.
@@ -671,5 +730,24 @@ mod tests {
         assert_eq!(loaded.format, Format::Png);
         assert_eq!(loaded.decode(200, 200).unwrap().width(), 200);
         assert_eq!(loaded.decode(200, 200).unwrap().height(), 100);
+    }
+
+    #[test]
+    fn reads_the_size_of_every_supported_format_from_its_header() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = ImageContext { cwd: Some(directory.path().into()), location: Location::Native };
+        let pixels = image::DynamicImage::ImageRgba8(image::RgbaImage::new(120, 80));
+        for name in ["a.png", "b.jpg", "c.gif", "d.webp", "e.bmp", "f.ico", "with space.png"] {
+            let path = directory.path().join(name);
+            match name {
+                "b.jpg" => pixels.to_rgb8().save(&path).unwrap(),
+                _ => pixels.save(&path).unwrap(),
+            }
+            let image = ConversationImage::reference(&name.replace(' ', "%20"), "");
+            assert_eq!(image.dimensions(&context), Some((120, 80)), "{name}");
+            let decoded = image.load(&context).unwrap().decode(60, 60).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (60, 40), "{name}");
+        }
+        assert_eq!(ConversationImage::reference("missing.png", "").dimensions(&context), None);
     }
 }
