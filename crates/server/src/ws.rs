@@ -1334,11 +1334,11 @@ fn supervisor_rpc<I, B>(shared: &Shared<I, B>, request: RpcRequest, link_id: &st
     let Some(supervisor) = shared.supervisor.as_ref() else {
         return crate::fail(request.id, BACKEND_UNAVAILABLE);
     };
+    let _timer = hisyocode_core::dlog::slow_op("supervisor.call", request.body["op"].as_str().unwrap_or_default());
     let Ok(call) = serde_json::from_value::<SupervisorCall>(request.body) else {
         hisyocode_core::dlog::err("supervisor.call", "invalid request body");
         return crate::fail(request.id, "invalid supervisor call");
     };
-    let _timer = hisyocode_core::dlog::slow("supervisor.call");
     match call.apply(supervisor) {
         Ok(body) => crate::json_ok(request.id, body),
         Err(_) => {

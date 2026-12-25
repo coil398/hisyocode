@@ -147,18 +147,27 @@ fn write_entry<'a>(at: u128, kind: &str, fields: impl IntoIterator<Item = (&'a s
 
 pub struct SlowOperation {
     span: &'static str,
+    op: Option<String>,
     start: Instant,
 }
 
 pub fn slow(span: &'static str) -> SlowOperation {
-    SlowOperation { span, start: Instant::now() }
+    SlowOperation { span, op: None, start: Instant::now() }
+}
+
+/// Like `slow`, for a span that covers several operations.
+pub fn slow_op(span: &'static str, op: &str) -> SlowOperation {
+    SlowOperation { span, op: Some(op.to_owned()), start: Instant::now() }
 }
 
 impl Drop for SlowOperation {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed();
         if elapsed > Duration::from_millis(50) {
-            kv("operation.slow", &[("span", self.span), ("ms", &elapsed.as_millis().to_string())]);
+            let ms = elapsed.as_millis().to_string();
+            let mut fields = vec![("span", self.span), ("ms", ms.as_str())];
+            fields.extend(self.op.as_deref().map(|op| ("op", op)));
+            kv("operation.slow", &fields);
         }
     }
 }

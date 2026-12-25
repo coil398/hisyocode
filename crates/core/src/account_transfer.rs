@@ -82,6 +82,7 @@ pub(crate) fn copy_between(
     native_id: &str,
 ) -> Result<(), String> {
     let mut plan = Vec::new();
+    let compare = crate::dlog::slow("account.switch.compare");
     match provider {
         "claude" => {
             let file = crate::agent::claude::transcript_path(&source.join("projects"), cwd, native_id)
@@ -115,6 +116,8 @@ pub(crate) fn copy_between(
         }
         _ => return Err("このプロバイダーではアカウントを替えられません".into()),
     }
+    drop(compare);
+    let _copy = crate::dlog::slow("account.switch.copy");
     for (from, to) in plan {
         copy_file(&from, &to).map_err(|err| format!("会話の記録を写せません ({err})"))?;
     }

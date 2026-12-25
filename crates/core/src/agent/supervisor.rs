@@ -1200,10 +1200,13 @@ impl Supervisor {
             find(&guard.sessions, thread_id).map(|session| Arc::clone(&session.live))
         };
         if let Some(live) = live {
+            let stop = crate::dlog::slow("account.switch.stop");
             live.stop()?;
+            drop(stop);
             let pump = self.lock().sessions.iter_mut()
                 .find(|session| &session.thread_id == thread_id).and_then(|session| session.pump.take());
             if let Some(pump) = pump {
+                let _drain = crate::dlog::slow("account.switch.drain");
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while !pump.is_finished() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));
