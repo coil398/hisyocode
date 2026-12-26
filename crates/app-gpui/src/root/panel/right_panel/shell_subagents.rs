@@ -88,7 +88,7 @@ impl RootView {
             let (has_calls, children) = cx
                 .background_executor()
                 .spawn(async move {
-                    let calls = calls.unwrap_or_else(|| {
+                    let calls = calls.map(|load| load()).unwrap_or_else(|| {
                         transcript
                             .iter()
                             .flat_map(|session| &session.turns)

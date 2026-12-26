@@ -384,7 +384,9 @@ fn replay_raw(base: &Path, thread_id: &str, events: &[ThreadEvent]) -> (Session,
     let legacy_end = session.turns.iter().position(has_user_message).unwrap_or(session.turns.len());
     let process_started_seq = events.iter().rfind(|event| matches!(event.event, AgentEvent::Started { .. }))
         .map(|event| event.seq);
-    finish_replay(base, thread_id, &mut session, legacy_end, |_| true, &mut Default::default());
+    if let Some(path) = finish_replay(base, thread_id, &mut session, legacy_end, |_| true) {
+        restore_codex_images(&mut session, &path, &mut Default::default());
+    }
     apply_native_title(base, thread_id, &mut session);
     apply_native_effort(base, thread_id, meta.as_ref(), &mut session);
     (session, process_started_seq)
@@ -433,7 +435,7 @@ pub fn finish_summary(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
     session: &mut Session, process_started_seq: Option<u64>,
 ) {
-    finish_replay(base, thread_id, session, 0, |_| false, &mut Default::default());
+    let _ = finish_replay(base, thread_id, session, 0, |_| false);
     finish_live(supervisor, thread_id, session, process_started_seq);
     apply_native_title(base, thread_id, session);
 }
@@ -451,8 +453,7 @@ pub fn finish_live(
 fn finish_replay(
     base: &Path, thread_id: &str, session: &mut Session,
     legacy_end: usize, materialized: impl Fn(usize) -> bool,
-    images: &mut crate::scan::CodexImages,
-) {
+) -> Option<std::path::PathBuf> {
     if session.agent == AgentKind::Claude && session.id.0 != thread_id
         && (session.title.is_none() || (0..legacy_end).any(&materialized))
     {
@@ -491,9 +492,10 @@ fn finish_replay(
             if let Some(model) = crate::agent::codex::native_model(&path) {
                 session.model.model = Some(model);
             }
-            restore_codex_images(session, &path, images);
+            return Some(path);
         }
     }
+    None
 }
 
 fn restore_codex_images(session: &mut Session, path: &Path, index: &mut crate::scan::CodexImages) {
@@ -785,7 +787,7 @@ mod body;
 mod history;
 use body::{Change, Index as BodyIndex, Record};
 pub(crate) use history::file_identity;
-pub use history::{unread_events, ArchivedHooks, History, TurnStub, RECENT_TURNS};
+pub use history::{unread_events, ArchivedHooks, CodexImageScan, History, TurnStub, RECENT_TURNS};
 
 /// スキャン結果に、自前履歴があるスレッドを足す／上書きする。
 pub fn merge_sessions(scanned: Vec<Session>, owned: Vec<Session>) -> Vec<Session> {

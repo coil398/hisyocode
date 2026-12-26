@@ -313,6 +313,130 @@ fn codex_owned_images_follow_view_ids_across_windows_and_late_results() {
 }
 
 #[test]
+fn desktop_codex_owned_images_scan_defers_and_applies_without_rewinding_appends() {
+    use crate::session::conversation_image::{ConversationImage, ImageSource};
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let id = "h-1";
+    let native = "01990000-0000-7000-8000-000000000002";
+    persist(base, &ev(1, AgentEvent::Started { native_session_id: native.into(), model: "model".into() }),
+        Some(&MetaHint { agent: "codex".into(), ..Default::default() })).unwrap();
+    let dir = base.join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let native_path = dir.join(format!("rollout-test-{native}.jsonl"));
+    let mut log = fs::File::create(&native_path).unwrap();
+    let write_view = |log: &mut fs::File, id: &str, data: &str| {
+        writeln!(log, r#"{{"type":"response_item","payload":{{"type":"custom_tool_call","name":"exec","call_id":"call-{id}"}}}}"#).unwrap();
+        writeln!(log, r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"ImageView","id":"{id}","path":"file:///missing/chart.png"}}}}}}"#).unwrap();
+        writeln!(log, r#"{{"type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"call-{id}","output":[{{"type":"input_image","image_url":"data:image/png;base64,{data}"}}]}}}}"#).unwrap();
+    };
+    let mut seq = 1;
+    for event in [
+        AgentEvent::TurnStarted { turn_id: "one".into() },
+        AgentEvent::OutputImages {
+            turn_id: "one".into(), item_id: "view-one".into(), tool: true,
+            images: vec![ConversationImage::reference("/missing/chart.png", "")],
+        },
+        AgentEvent::TurnCompleted { turn_id: "one".into(), outcome: TurnOutcome::Completed },
+    ] {
+        seq += 1;
+        append_item(base, id, seq, event);
+    }
+    write_view(&mut log, "view-one", "YWJj");
+    let mut history = History::new(base, id);
+    history.refresh().unwrap();
+    history.set_window(0..1).unwrap();
+    let (first, _, _, scan) = history.snapshot_desktop(None);
+    let image_source = |session: &Session, turn: usize| session.turns[turn].items.iter()
+        .find_map(|item| if let TurnItem::OutputImages { images, .. } = item { images.first().map(|image| image.source.clone()) } else { None });
+    assert!(scan.is_some());
+    assert_eq!(first.turns.len(), 1);
+    assert_eq!(image_source(&first, 0), None, "unrestored paths are hidden during the native scan");
+    for turn in 1..=crate::event_replay::RECENT_TURNS {
+        let turn_id = format!("plain-{turn}");
+        for event in [
+            AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+            AgentEvent::Item {
+                turn_id: turn_id.clone(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage, text: format!("本文 {turn}"), exit_code: None, outcome: None,
+            },
+            AgentEvent::TurnCompleted { turn_id: turn_id.clone(), outcome: TurnOutcome::Completed },
+        ] {
+            seq += 1;
+            append_item(base, id, seq, event);
+        }
+    }
+    history.refresh().unwrap();
+    history.set_window(crate::event_replay::RECENT_TURNS..crate::event_replay::RECENT_TURNS + 1).unwrap();
+    let (without_images, stubs, _, duplicate_scan) = history.snapshot_desktop(None);
+    assert_eq!(without_images.turns.len(), crate::event_replay::RECENT_TURNS + 1);
+    assert!(stubs.contains_key(&0), "the image turn is outside the visible and recent windows");
+    assert!(duplicate_scan.is_none(), "an active scan survives a window with no images");
+    history.set_window(0..1).unwrap();
+    let (returned, _, _, duplicate_scan) = history.snapshot_desktop(None);
+    assert_eq!(image_source(&returned, 0), None);
+    assert!(duplicate_scan.is_none(), "returning to the image window reuses the pending scan");
+    assert!(scan.unwrap().run());
+    let (latest, _, _, _) = history.snapshot_desktop(None);
+    assert_eq!(latest.turns.len(), crate::event_replay::RECENT_TURNS + 1);
+    assert_eq!(image_source(&latest, 0), Some(ImageSource::Base64("YWJj".into())));
+
+    let mut stale = latest.clone();
+    if let Some(TurnItem::OutputImages { images, .. }) = stale.turns[0].items.iter_mut().find(|item| matches!(item, TurnItem::OutputImages { .. })) {
+        images[0].source = ImageSource::Base64("c3RhbGU=".into());
+    }
+    history.deselect();
+    history.refresh().unwrap();
+    history.set_window(0..1).unwrap();
+    let (reopened, _, _, rescan) = history.snapshot_desktop(Some(&stale));
+    assert_eq!(image_source(&reopened, 0), Some(ImageSource::Base64("c3RhbGU=".into())));
+    assert!(rescan.is_some());
+    let stale_scan = rescan.unwrap();
+    history.deselect();
+    assert!(!stale_scan.run());
+    history.refresh().unwrap();
+    history.set_window(0..1).unwrap();
+    let (retried, _, _, retry_scan) = history.snapshot_desktop(Some(&stale));
+    assert_eq!(image_source(&retried, 0), Some(ImageSource::Base64("c3RhbGU=".into())));
+    assert!(retry_scan.unwrap().run());
+    let (fresh, _, _, _) = history.snapshot_desktop(Some(&stale));
+    assert_eq!(image_source(&fresh, 0), Some(ImageSource::Base64("YWJj".into())));
+
+    let native_contents = fs::read(&native_path).unwrap();
+    drop(log);
+    history.deselect();
+    history.refresh().unwrap();
+    history.set_window(0..1).unwrap();
+    let (_, _, _, failed_scan) = history.snapshot_desktop(None);
+    fs::remove_file(&native_path).unwrap();
+    assert!(failed_scan.unwrap().run(), "scan failure is delivered to its receiver");
+    fs::write(&native_path, &native_contents).unwrap();
+    let (fallback, _, _, no_retry) = history.snapshot_desktop(Some(&latest));
+    assert!(no_retry.is_none());
+    assert_eq!(image_source(&fallback, 0), Some(ImageSource::Base64("YWJj".into())), "a failed re-scan preserves the previously resolved view ID");
+    let (_, _, _, retry) = history.snapshot_desktop(Some(&latest));
+    assert!(retry.unwrap().run());
+    let (restored_again, _, _, _) = history.snapshot_desktop(Some(&latest));
+    assert_eq!(image_source(&restored_again, 0), Some(ImageSource::Base64("YWJj".into())));
+
+    let mut cold = History::new(base, id);
+    cold.refresh().unwrap();
+    cold.set_window(0..1).unwrap();
+    let (_, _, _, cold_scan) = cold.snapshot_desktop(None);
+    fs::remove_file(&native_path).unwrap();
+    assert!(cold_scan.unwrap().run());
+    fs::write(&native_path, native_contents).unwrap();
+    let (unresolved, _, _, no_retry) = cold.snapshot_desktop(None);
+    assert!(no_retry.is_none());
+    assert_eq!(image_source(&unresolved, 0), Some(ImageSource::Reference("/missing/chart.png".into())));
+    let (_, _, _, next_scan) = cold.snapshot_desktop(None);
+    assert!(next_scan.unwrap().run());
+    let (resolved, _, _, _) = cold.snapshot_desktop(None);
+    assert_eq!(image_source(&resolved, 0), Some(ImageSource::Base64("YWJj".into())));
+}
+
+#[test]
 fn old_claude_open_command_is_visible_after_windowed_history_restore() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().to_path_buf();

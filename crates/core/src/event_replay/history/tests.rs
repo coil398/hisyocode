@@ -192,16 +192,62 @@ fn archived_shell_calls_receive_late_output() {
     }).collect::<Vec<_>>();
     append(&path, &records[..3]);
     history.refresh().unwrap();
-    let before = history.shell_calls();
+    let (session, stubs) = history.snapshot(None);
+    let before = History::shell_calls(&session, &stubs);
     assert!(history.stubs.contains_key(&0));
     assert_eq!(before.len(), 1);
     append(&path, &records[3..]);
     history.refresh().unwrap();
-    let after = history.shell_calls();
+    let (session, stubs) = history.snapshot(None);
+    let after = History::shell_calls(&session, &stubs);
     assert_eq!(after.len(), 1);
     assert_ne!(after, before);
     assert_eq!(expanded(&history, &path).turns.iter().flat_map(crate::subagents::external::Call::in_turn)
-        .collect::<Vec<_>>(), after);
+        .collect::<Vec<_>>(), after.as_ref());
+}
+
+#[test]
+fn selected_recent_window_skips_large_prior_turn_and_restores_searchable_body() {
+    let (_home, path, mut history) = fixture();
+    let mut records = Vec::new();
+    for turn in 0..8 {
+        let turn_id = format!("turn-{turn}");
+        records.push(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
+        let count = if turn == 6 { SELECTED_RECENT_ITEM_BUDGET + 20 } else { 1 };
+        for item in 0..count {
+            records.push(AgentEvent::Item {
+                turn_id: turn_id.clone(), item_id: format!("item-{item}"),
+                phase: ItemPhase::Completed, kind: ItemKind::UserMessage,
+                text: if turn == 6 && item == 3 { "rareneedle historical body".into() } else { format!("turn {turn} item {item}") },
+                exit_code: None, outcome: None,
+            });
+        }
+        records.push(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed });
+    }
+    let next_seq = records.len() as u64 + 1;
+    append(&path, &records.into_iter().enumerate().map(|(i, event)| ThreadEvent {
+        thread_id: ThreadId(ID.into()), seq: i as u64 + 1, at_ms: i as u64 + 1, event,
+    }).collect::<Vec<_>>());
+    history.refresh().unwrap();
+    history.set_window(0..0).unwrap();
+    let (session, stubs) = history.snapshot(None);
+    assert_eq!(session.turns[7].items.len(), 1);
+    assert_eq!(stubs[&6].items, SELECTED_RECENT_ITEM_BUDGET + 20);
+
+    history.set_window(6..7).unwrap();
+    assert!(history.snapshot(None).0.turns[6].items.iter().any(|item|
+        matches!(item, TurnItem::UserMessage { text } if text == "rareneedle historical body")));
+    append(&path, &[ThreadEvent {
+        thread_id: ThreadId(ID.into()), seq: next_seq, at_ms: 1000,
+        event: AgentEvent::TurnStarted { turn_id: "turn-8".into() },
+    }]);
+    history.refresh().unwrap();
+    history.set_window(8..9).unwrap();
+    let (_, stubs) = history.snapshot(None);
+    assert!(stubs.contains_key(&6));
+    assert!(!history.search_archived(crate::search::Query::parse("rareneedle")).unwrap().is_empty());
+    assert!(expanded(&history, &path).turns[6].items.iter().any(|item|
+        matches!(item, TurnItem::UserMessage { text } if text == "rareneedle historical body")));
 }
 
 fn expanded(history: &History, path: &Path) -> Session {

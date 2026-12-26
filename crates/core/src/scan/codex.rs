@@ -82,24 +82,44 @@ pub(crate) struct CodexImages {
 }
 
 impl CodexImages {
+    pub(crate) fn matches(&self, path: &Path) -> bool { self.path == path }
+
+    pub(crate) fn scan_cancellable(
+        path: &Path,
+        cancelled: impl FnMut() -> bool,
+    ) -> std::io::Result<Option<Self>> {
+        let _timer = crate::dlog::slow("events.codex_images.scan");
+        let mut index = Self::default();
+        if index.refresh_cancellable(path, cancelled)? { Ok(Some(index)) } else { Ok(None) }
+    }
+
     pub(crate) fn refresh(&mut self, path: &Path) -> std::io::Result<()> {
+        self.refresh_cancellable(path, || false).map(|_| ())
+    }
+
+    fn refresh_cancellable(
+        &mut self,
+        path: &Path,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> std::io::Result<bool> {
         let mut file = fs::File::open(path)?;
         let len = file.metadata()?.len();
         if self.path != path || len < self.offset {
             *self = Self { path: path.to_owned(), ..Self::default() };
         }
         if len == self.offset {
-            return Ok(());
+            return Ok(true);
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let scan = self.scan.get_or_insert_default();
         let mut reader = BufReader::with_capacity(128 * 1024, file);
         let mut line = Vec::new();
         loop {
+            if cancelled() { return Ok(false); }
             line.clear();
             let n = reader.read_until(b'\n', &mut line)?;
             if !line.ends_with(b"\n") {
-                return Ok(());
+                return Ok(true);
             }
             self.offset += n as u64;
             let Ok(text) = std::str::from_utf8(&line) else { continue };

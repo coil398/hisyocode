@@ -12,6 +12,199 @@ fn seed_owned_thread(home: &Path, id: &str) {
     })).unwrap();
 }
 
+fn codex_detail_fixture(home: &Path, rows_after_image: usize) -> (RootView, String) {
+    use hisyocode_core::session::conversation_image::ConversationImage;
+    use base64::Engine as _;
+    use std::io::Write;
+    use hisyocode_core::agent::TurnOutcome;
+
+    let id = "h-owned-codex-images";
+    let native = "01990000-0000-7000-8000-000000000003";
+    event_replay::persist(home, &owned_event(id, 1, AgentEvent::Started {
+        native_session_id: native.into(), model: "model".into(),
+    }), Some(&MetaHint { agent: "codex".into(), ..Default::default() })).unwrap();
+    let old_image = home.join("chart.png");
+    image::RgbImage::from_pixel(7, 5, image::Rgb([0, 0, 255])).save(&old_image).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(19, 11, image::Rgb([255, 0, 0]))
+        .write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let embedded = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    for (seq, event) in [
+        AgentEvent::TurnStarted { turn_id: "turn".into() },
+        AgentEvent::Item {
+            turn_id: "turn".into(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage, text: "本文は先に見えます".into(), exit_code: None, outcome: None,
+        },
+        AgentEvent::OutputImages {
+            turn_id: "turn".into(), item_id: "view-one".into(), tool: true,
+            images: vec![ConversationImage::reference(&old_image.to_string_lossy(), "")],
+        },
+    ].into_iter().enumerate() {
+        event_replay::append(home, &owned_event(id, seq as u64 + 2, event)).unwrap();
+    }
+    for index in 0..rows_after_image {
+        event_replay::append(home, &owned_event(id, index as u64 + 5, AgentEvent::Item {
+            turn_id: "turn".into(), item_id: format!("after-image-{index}"), phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage, text: format!("下に続く本文 {index}"),
+            exit_code: None, outcome: None,
+        })).unwrap();
+    }
+    event_replay::append(home, &owned_event(id, rows_after_image as u64 + 5, AgentEvent::TurnCompleted {
+        turn_id: "turn".into(), outcome: TurnOutcome::Completed,
+    })).unwrap();
+    let native_dir = home.join(".codex/sessions");
+    std::fs::create_dir_all(&native_dir).unwrap();
+    let mut native_log = std::fs::File::create(native_dir.join(format!("rollout-test-{native}.jsonl"))).unwrap();
+    writeln!(native_log, r#"{{"type":"response_item","payload":{{"type":"custom_tool_call","name":"exec","call_id":"call"}}}}"#).unwrap();
+    let file_url = reqwest::Url::from_file_path(&old_image).unwrap().to_string();
+    writeln!(native_log, "{}", serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ImageView","id":"view-one","path":file_url}}})).unwrap();
+    writeln!(native_log, "{}", serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call","output":[{"type":"input_image","image_url":format!("data:image/png;base64,{embedded}")}]}})).unwrap();
+
+    let watcher = OwnedWatcher::start(home.to_owned(), None).unwrap();
+    let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
+    let mut root = RootView::with_sessions(list.sessions);
+    root.desktop_services = true;
+    root.refresh.revision = 1;
+    root.refresh.home = Some(home.to_owned());
+    root.refresh.owned_watcher = Some(watcher);
+    (root, embedded)
+}
+
+#[gpui::test]
+fn owned_codex_detail_shows_text_before_the_background_image_scan(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::session::conversation_image::ImageSource;
+    use session_list::TranscriptRow;
+
+    let home = tempfile::tempdir().unwrap();
+    let (root, expected_image) = codex_detail_fixture(home.path(), 40);
+    let on_disk = std::fs::read(home.path().join("chart.png")).unwrap();
+    use base64::Engine as _;
+    let embedded_bytes = base64::engine::general_purpose::STANDARD.decode(&expected_image).unwrap();
+    assert_ne!(on_disk, embedded_bytes, "the stale local image must differ from the native image");
+    let executor = cx.executor();
+    let (view, cx) = cx.add_window_view(|_, _| root);
+    super::owned_history::select_thread(&view, cx, 440.);
+    view.update(cx, |root, cx| root.refresh_detail(cx));
+    while !view.read_with(cx, |root, _| root.list.selected_detail().is_some()) {
+        assert!(executor.tick(), "Codex detail did not apply before image restoration");
+    }
+    assert!(!view.read_with(cx, |root, _| root.refresh.detail_busy), "initial detail apply stayed busy");
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let (work_row, pending_stamp, top) = view.read_with(cx, |root, _| {
+        assert!(root.detail_list_key.is_some(), "fixture must use the virtualized transcript list");
+        let detail = root.list.selected_detail().unwrap();
+        let text_item = detail.turns[0].items.iter().position(|item|
+            matches!(item, TurnItem::UserMessage { text, .. } if text == "本文は先に見えます")).unwrap();
+        assert!(root.markdown_cache.borrow().row_versions(&ThreadKey::of(detail), (detail.turns[0].index, text_item)).0.is_some(),
+            "the first body row was not prepared for drawing");
+        assert!(detail.turns[0].items.iter().any(|item| matches!(item, TurnItem::OutputImages { tool: true, images, .. } if images.is_empty())));
+        let work_row = root.detail_rows.iter().position(|row| matches!(row,
+            TranscriptRow::WorkImages { slots, .. } if matches!(slots.as_slice(), [crate::transcript::image::ThumbnailSlot::Pending]))).unwrap();
+        let stamp = root.detail_row_stamps[work_row];
+        let top = gpui::ListOffset { item_ix: 20, offset_in_item: px(7.) };
+        (work_row, stamp, top)
+    });
+    view.update(cx, |root, _| root.detail_list.scroll_to(gpui::ListOffset {
+        item_ix: work_row + 1, offset_in_item: px(0.),
+    }));
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let pending_height = view.read_with(cx, |root, _| root.detail_list.bounds_for_item(work_row + 1)
+        .expect("pending work image row was not measured").size.height);
+    view.update(cx, |root, _| root.detail_list.scroll_to(top));
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let scroll_before = view.read_with(cx, |root, _| root.detail_list.logical_scroll_top());
+    assert!(view.read_with(cx, |root, _| root.detail_list.bounds_for_item(work_row + 1).is_none()),
+        "work image row should be outside the viewport before restoration");
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.detail_row_stamps[work_row], pending_stamp);
+    });
+    executor.run_until_parked();
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    view.read_with(cx, |root, _| {
+        let detail = root.list.selected_detail().unwrap();
+        assert!(detail.turns[0].items.iter().any(|item| matches!(item, TurnItem::OutputImages { tool: true, images, .. }
+            if images.len() == 1 && images[0].source == ImageSource::Base64(expected_image.clone().into()))));
+        let ready_row = root.detail_rows.iter().position(|row| matches!(row, TranscriptRow::WorkImages { slots, .. }
+            if matches!(slots.as_slice(), [crate::transcript::image::ThumbnailSlot::Embedded(Some((19, 11)))]))).unwrap();
+        assert_eq!(ready_row, work_row);
+        assert_ne!(root.detail_row_stamps[ready_row], pending_stamp, "restored work image did not change its row stamp");
+        let restored_row = root.detail_rows[ready_row].clone();
+        let mut stale_row = restored_row.clone();
+        if let TranscriptRow::WorkImages { slots, .. } = &mut stale_row {
+            slots[0] = crate::transcript::image::ThumbnailSlot::Reference;
+        }
+        let embedded_stamp = root.detail_row_stamps(&[restored_row], None)[0];
+        let stale_reference_stamp = root.detail_row_stamps(&[stale_row], None)[0];
+        assert_ne!(embedded_stamp, stale_reference_stamp, "offscreen Reference-to-Embedded transition must change its row stamp");
+        let scroll_after = root.detail_list.logical_scroll_top();
+        assert_eq!(scroll_after.item_ix, scroll_before.item_ix, "image restoration moved the reading position");
+        assert_eq!(scroll_after.offset_in_item, scroll_before.offset_in_item, "image restoration shifted the reading position");
+    });
+    view.update(cx, |root, _| root.detail_list.scroll_to(gpui::ListOffset {
+        item_ix: work_row + 1, offset_in_item: px(0.),
+    }));
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let restored_height = view.read_with(cx, |root, _| root.detail_list.bounds_for_item(work_row + 1)
+        .expect("restored work image row was not measured").size.height);
+    assert_ne!(pending_height, restored_height, "restored image did not update its reserved row height");
+}
+
+#[gpui::test]
+fn owned_codex_image_restore_keeps_short_transcript_read_position(cx: &mut gpui::TestAppContext) {
+    use session_list::TranscriptRow;
+
+    let home = tempfile::tempdir().unwrap();
+    let (root, expected_image) = codex_detail_fixture(home.path(), 20);
+    let executor = cx.executor();
+    let (view, cx) = cx.add_window_view(|_, _| root);
+    super::owned_history::select_thread(&view, cx, 440.);
+    view.update(cx, |root, cx| root.refresh_detail(cx));
+    while !view.read_with(cx, |root, _| root.list.selected_detail().is_some()) {
+        assert!(executor.tick(), "Codex detail did not apply before image restoration");
+    }
+    view.read_with(cx, |root, _| {
+        let detail = root.list.selected_detail().unwrap();
+        assert!(detail.turns[0].items.iter().any(|item|
+            matches!(item, TurnItem::UserMessage { text, .. } if text == "本文は先に見えます")));
+        assert!(detail.turns[0].items.iter().any(|item|
+            matches!(item, TurnItem::OutputImages { tool: true, images, .. } if images.is_empty())));
+    });
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let image_top = view.read_with(cx, |root, _| {
+        assert!(root.detail_list_key.is_none(), "short transcript should use the non-virtualized view");
+        assert!(root.detail_scroll.max_offset().height > px(0.), "transcript should extend below the viewport");
+        let rows = &root.presented_transcript.as_ref().unwrap().1;
+        let image_row = rows.iter().position(|row| matches!(row, TranscriptRow::WorkImages { .. })).unwrap();
+        assert!(matches!(&rows[image_row], TranscriptRow::WorkImages { slots, .. }
+            if matches!(slots.as_slice(), [crate::transcript::image::ThumbnailSlot::Pending])));
+        assert!(image_row < 10, "the chosen reading position must be below the image row");
+        assert!(root.detail_row_tops.len() > 10, "the drawn rows did not include the reading position");
+        root.detail_row_tops[10]
+    });
+    view.update(cx, |root, _| root.detail_scroll.set_offset(gpui::point(px(0.), -image_top - px(7.))));
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let (left_following_tail, scroll_offset) = view.read_with(cx, |root, _| {
+        (root.detail_scroll.offset().y + root.detail_scroll.max_offset().height > px(1.), root.detail_scroll.offset().y)
+    });
+    assert!(left_following_tail, "reading position should be away from the transcript tail");
+    assert_eq!(scroll_offset, -image_top - px(7.), "the requested in-row reading position was not reached");
+
+    executor.run_until_parked();
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    view.read_with(cx, |root, _| {
+        assert!(root.detail_list_key.is_some(), "restored short transcript should use the virtual list state");
+        let detail = root.list.selected_detail().unwrap();
+        assert!(detail.turns[0].items.iter().any(|item|
+            matches!(item, TurnItem::OutputImages { tool: true, images, .. }
+                if images.len() == 1 && matches!(&images[0].source,
+                    hisyocode_core::session::conversation_image::ImageSource::Base64(data) if data.as_ref() == expected_image.as_str()))));
+        assert!(!root.refresh.detail_busy, "restored detail is still busy");
+        let top = root.detail_list.logical_scroll_top();
+        assert_eq!(top.item_ix, 11, "row index must account for the list header");
+        assert_eq!(top.offset_in_item, px(7.), "reading position moved while the offscreen image loaded");
+    });
+}
+
 #[gpui::test]
 fn thread_updates_do_not_reload_the_data_settings(cx: &mut gpui::TestAppContext) {
     let view = cx.new(|_| RootView::with_sessions(Vec::new()));

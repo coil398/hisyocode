@@ -8,7 +8,7 @@ pub(crate) enum TranscriptRow {
     Attachments { turn: usize, range: Range<usize> },
     WorkLog { key: WorkLogKey, turn: usize, range: Range<usize>, open: bool },
     WorkMore { key: WorkLogKey, turn: usize, hidden: usize },
-    WorkImages { key: WorkLogKey, turn: usize, range: Range<usize> },
+    WorkImages { key: WorkLogKey, turn: usize, range: Range<usize>, slots: Vec<crate::transcript::image::ThumbnailSlot> },
     WorkItem(usize, usize, WorkLogKey),
     History(usize),
 }
@@ -98,7 +98,7 @@ pub(crate) fn transcript_rows(
 pub(crate) struct TranscriptPlan {
     pub(super) parts: Vec<TranscriptPart>,
     pub(super) work_logs: BTreeMap<WorkLogKey, WorkLogPresentation>,
-    pub(super) work_items: HashMap<(usize, usize), WorkPresentation>,
+    pub(super) work_items: HashMap<(usize, usize), std::sync::OnceLock<WorkPresentation>>,
     pub(super) default_rows: [std::sync::OnceLock<Arc<Vec<TranscriptRow>>>; 3],
     pub(super) active_work_logs: BTreeSet<WorkLogKey>,
 }
@@ -119,7 +119,7 @@ impl TranscriptPlan {
             if let TranscriptPart::Work { key, turn, range, entries } = &part {
                 let turn_data = &session.turns[*turn];
                 work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, range.clone(), entries.iter().map(|&(item, _)| item)));
-                work_items.extend(entries.iter().map(|&(item, _)| ((*turn, item), WorkPresentation::new(turn_data, item, session.cwd.as_deref()))));
+                work_items.extend(entries.iter().map(|&(item, _)| ((*turn, item), std::sync::OnceLock::new())));
                 if turn_data.status.is_active() {
                     active_work_logs.insert(*key);
                 }
@@ -242,8 +242,9 @@ pub(crate) fn windowed_rows(
                     rows.push(TranscriptRow::WorkItem(*turn, item, item_key));
                 }
             }
-            if session.turns[*turn].items[range.clone()].iter().any(is_tool_image) {
-                rows.push(TranscriptRow::WorkImages { key: *key, turn: *turn, range: range.clone() });
+            let slots = work_image_slots(&session.turns[*turn].items[range.clone()]);
+            if !slots.is_empty() {
+                rows.push(TranscriptRow::WorkImages { key: *key, turn: *turn, range: range.clone(), slots });
             }
         }
     };
@@ -253,6 +254,57 @@ pub(crate) fn windowed_rows(
         transcript_parts(session, stubs, |part| append(&part));
     }
     rows
+}
+
+fn work_image_slots(items: &[TurnItem]) -> Vec<crate::transcript::image::ThumbnailSlot> {
+    use crate::transcript::image::ThumbnailSlot;
+    let mut slots = Vec::new();
+    for item in items {
+        if let TurnItem::OutputImages { images, tool: true } = item {
+            if images.is_empty() {
+                slots.push(ThumbnailSlot::Pending);
+            } else {
+                slots.extend(images.iter().map(crate::transcript::image::thumbnail_slot));
+            }
+        }
+    }
+    slots
+}
+
+#[cfg(test)]
+mod image_slot_tests {
+    use super::*;
+    use crate::transcript::image::ThumbnailSlot as Slot;
+    use hisyocode_core::session::conversation_image::ImageSource;
+
+    fn reference(path: &str) -> ConversationImage {
+        ConversationImage { label: path.into(), source: ImageSource::Reference(path.into()) }
+    }
+
+    fn embedded(width: u32, height: u32) -> ConversationImage {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let mut header = *b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\0\0\0\0\0";
+        header[16..20].copy_from_slice(&width.to_be_bytes());
+        header[20..24].copy_from_slice(&height.to_be_bytes());
+        ConversationImage { label: "image.png".into(), source: ImageSource::Base64(STANDARD.encode(header).into()) }
+    }
+
+    #[test]
+    fn image_slots_preserve_mixed_order_and_reference_rehydration() {
+        let ready = reference("/tmp/ready.png");
+        let waiting = [
+            TurnItem::OutputImages { images: Vec::new(), tool: true },
+            TurnItem::OutputImages { images: vec![ready.clone()], tool: true },
+        ];
+        assert_eq!(work_image_slots(&waiting).as_slice(), &[Slot::Pending, Slot::Reference]);
+
+        let restored = [
+            TurnItem::OutputImages { images: vec![embedded(640, 320)], tool: true },
+            TurnItem::OutputImages { images: vec![ready], tool: true },
+        ];
+        assert_eq!(work_image_slots(&restored).as_slice(), &[Slot::Embedded(Some((640, 320))), Slot::Reference]);
+        assert_ne!(work_image_slots(&waiting), work_image_slots(&restored));
+    }
 }
 
 fn transcript_parts(

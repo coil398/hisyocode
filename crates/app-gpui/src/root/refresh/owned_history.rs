@@ -60,7 +60,7 @@ fn history_window_reload_keeps_usage_for_the_current_thread_only() {
 pub(super) struct WindowedHistory {
     pub(super) key: ThreadKey,
     pub(super) stubs: BTreeMap<usize, TurnStub>,
-    pub(super) shell_calls: Arc<[hisyocode_core::subagents::external::Call]>,
+    pub(super) shell_calls: std::sync::OnceLock<Arc<[hisyocode_core::subagents::external::Call]>>,
     pub(super) plan: session_list::TranscriptPlan,
     /// Parsed before the window is shown, so no row is drawn without its text.
     pub(super) rows: crate::transcript::cache::PreparedRows,
@@ -323,9 +323,11 @@ impl RootView {
             && self.history_stubs().is_some_and(|stubs| stubs.values().any(|stub| stub.hook_count > 0))
     }
 
-    pub(in crate::root) fn history_shell_calls(&self, key: &ThreadKey) -> Option<Arc<[hisyocode_core::subagents::external::Call]>> {
-        let history = self.refresh.history.as_ref().filter(|history| &history.key == key)?;
-        Some(history.shell_calls.clone())
+    pub(in crate::root) fn history_shell_calls(&self, key: &ThreadKey) -> Option<impl FnOnce() -> Arc<[hisyocode_core::subagents::external::Call]> + Send + 'static> {
+        let history = self.refresh.history.as_ref().filter(|history| &history.key == key)?.clone();
+        Some(move || history.shell_calls.get_or_init(|| {
+            History::shell_calls(&history.source, &history.stubs)
+        }).clone())
     }
 
     pub(in crate::root) fn owned_transcript_plan(&self, session: &Session) -> Option<&session_list::TranscriptPlan> {
@@ -678,16 +680,17 @@ impl RootView {
                         hisyocode_core::dlog::err("app.owned.hooks", &error);
                         Default::default()
                     });
-                    let (session, stubs, process_started_seq) = history.snapshot_raw();
+                    let prior = shown.as_ref().map(|history| history.source.as_ref());
+                    let (session, stubs, process_started_seq, image_scan) = history.snapshot_desktop(prior);
                     let usage = (need_replay_usage && session.parent.is_none()).then(|| history.thread_usage());
-                    Ok::<_, String>((session, stubs, process_started_seq, history.shell_calls(), archived_hits, usage, hooks))
+                    Ok::<_, String>((session, stubs, process_started_seq, archived_hits, usage, hooks, image_scan))
                 }));
                 if read.is_err() {
                     replay.history = None;
                 }
                 release_replay(&histories, &thread, replay);
                 histories.lock().unwrap().trim(OWNED_HISTORY_CACHE);
-                let (mut session, stubs, process_started_seq, shell_calls, archived_hits, usage, hooks) = match read {
+                let (mut session, stubs, process_started_seq, archived_hits, usage, hooks, image_scan) = match read {
                     Ok(Ok(loaded)) => loaded,
                     Ok(Err(error)) => {
                         hisyocode_core::dlog::err("app.owned.window", &error);
@@ -707,9 +710,9 @@ impl RootView {
                 let session = Arc::new(session);
                 let history = WindowedHistory {
                     key: background_key, stubs, plan, rows, images, source: session, progress, find_query,
-                    shell_calls: shell_calls.into(), archived_hits: archived_hits.into(),
+                    shell_calls: std::sync::OnceLock::new(), archived_hits: archived_hits.into(),
                 };
-                Some((history, usage, hooks))
+                Some((history, usage, hooks, image_scan))
             }).await;
             let _ = this.update(cx, |root, cx| {
                 let _span = ui_diagnostics::span("owned.detail.apply");
@@ -721,12 +724,12 @@ impl RootView {
                     if root.refresh.replay_usage.as_ref().is_some_and(|(loaded, rev, _)| loaded != &key || *rev != revision) {
                         root.refresh.replay_usage = None;
                     }
-                    if let Some((history, usage, hooks)) = loaded {
+                    if let Some((history, usage, hooks, image_scan)) = loaded {
                         root.refresh.detail = Some((key.clone(), revision));
                         root.refresh.detail_failed = None;
                         root.refresh.hooks = need_hooks.then(|| (key.clone(), hooks));
                         if let Some(usage) = usage {
-                            root.refresh.replay_usage = Some((key, revision, Arc::new(usage)));
+                            root.refresh.replay_usage = Some((key.clone(), revision, Arc::new(usage)));
                         }
                         root.refresh.window = window_after;
                         let history = Arc::new(history);
@@ -740,6 +743,20 @@ impl RootView {
                         root.refresh.history = Some(history);
                         root.show_prepared_rows(cx);
                         root.refresh_find();
+                        if let Some(image_scan) = image_scan {
+                            let key = key.clone();
+                            cx.spawn(async move |this, cx| {
+                                let success = cx.background_executor().spawn(async move { image_scan.run() }).await;
+                                if !success { return; }
+                                let _ = this.update(cx, |root, cx| {
+                                    if root.selected_key().as_ref() == Some(&key) {
+                                        root.refresh.detail_source_revision += 1;
+                                        root.refresh.detail = None;
+                                        root.refresh_detail(cx);
+                                    }
+                                });
+                            }).detach();
+                        }
                     } else {
                         root.refresh.detail = None;
                         root.refresh.detail_failed = Some((key.clone(), revision));

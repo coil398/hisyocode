@@ -246,8 +246,9 @@ impl RootView {
                     session_list::TranscriptRow::WorkLog { open, .. } => {
                         (1u8, *open).hash(&mut hasher);
                     }
-                    session_list::TranscriptRow::WorkImages { range, .. } => {
+                    session_list::TranscriptRow::WorkImages { range, slots, .. } => {
                         (6u8, range.start, range.end).hash(&mut hasher);
+                        slots.hash(&mut hasher);
                     }
                     session_list::TranscriptRow::WorkMore { hidden, .. } => {
                         (2u8, *hidden).hash(&mut hasher);
@@ -427,11 +428,30 @@ impl RootView {
                 self.transcript_entrances.insert(*row, started);
             }
         }
+        let mut image_scroll_anchor = None;
         if let Some(key) = key.as_ref() {
             match &self.presented_transcript {
                 Some((previous_key, previous_rows)) if previous_key == key => {
                     if !Arc::ptr_eq(previous_rows, &rows) && previous_rows != &rows {
                         let prefix = previous_rows.iter().zip(rows.iter()).take_while(|(a, b)| a == b).count();
+                        let changed_image = matches!((previous_rows.get(prefix), rows.get(prefix)),
+                            (Some(session_list::TranscriptRow::WorkImages { slots: old_slots, .. }),
+                                Some(session_list::TranscriptRow::WorkImages { slots, .. })) if old_slots != slots)
+                            && previous_rows.get(prefix).zip(rows.get(prefix)).is_some_and(|(old, new)| old.same_slot(new));
+                        let detail_scroll = self.detail_scroll.offset().y;
+                        if changed_image && self.detail_list_key.is_none()
+                            && detail_scroll + self.detail_scroll.max_offset().height > px(1.)
+                        {
+                            let index = self.detail_row_tops.partition_point(|&top| top <= -detail_scroll).saturating_sub(1);
+                            if index > prefix && index < self.detail_row_tops.len()
+                                && previous_rows.get(index).zip(rows.get(index)).is_some_and(|(old, new)| old.same_slot(new))
+                            {
+                                image_scroll_anchor = Some(gpui::ListOffset {
+                                    item_ix: index + 1,
+                                    offset_in_item: -detail_scroll - self.detail_row_tops[index],
+                                });
+                            }
+                        }
                         // Loading a placeholder's turn shows old messages, not new ones.
                         let loaded: BTreeSet<_> = previous_rows[prefix..].iter()
                             .filter(|row| matches!(row, session_list::TranscriptRow::History(_)))
@@ -468,7 +488,8 @@ impl RootView {
         let max: f32 = self.detail_scroll.max_offset().height.into();
         let windowed = self.history_stubs().is_some();
         let virtualized = rows.len() > 32 || (key.is_some() && self.detail_list_key == key)
-            || self.history_stubs().is_some_and(|stubs| !stubs.is_empty());
+            || self.history_stubs().is_some_and(|stubs| !stubs.is_empty())
+            || image_scroll_anchor.is_some();
         let follow_work_log = std::mem::take(&mut self.follow_work_log);
         let stamps = if virtualized {
             self.detail_row_stamps(&rows, hit)
@@ -491,6 +512,9 @@ impl RootView {
                     let previous_count = 32.0;
                     let item_ix = (previous_count * (-offset / max)).floor() as usize;
                     self.detail_list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: px(0.) });
+                }
+                if let Some(anchor) = image_scroll_anchor {
+                    self.detail_list.scroll_to(anchor);
                 }
             } else if rows_changed {
                 let old = &self.detail_rows;

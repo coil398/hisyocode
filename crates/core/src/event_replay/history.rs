@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 pub const RECENT_TURNS: usize = 4;
+const SELECTED_RECENT_ITEM_BUDGET: usize = 512;
 
 /// Hook items of evicted turns, by turn position.
 pub type ArchivedHooks = BTreeMap<usize, Arc<[TurnItem]>>;
@@ -18,7 +19,7 @@ pub struct TurnStub {
     pub usage_limited: bool,
     pub reports: Vec<crate::subagents::Report>,
     pub hook_count: usize,
-    shell_calls: Vec<crate::subagents::external::Call>,
+    shell_calls: Arc<[crate::subagents::external::Call]>,
     user_message: bool,
     attachment: Option<std::path::PathBuf>,
     timed_out: bool,
@@ -80,6 +81,7 @@ pub struct History {
     usage_stamps: Vec<Option<UsageStamp>>,
     body: BodyIndex,
     codex_images: Mutex<crate::scan::CodexImages>,
+    codex_image_scan: Option<(PathBuf, async_channel::Receiver<Option<crate::scan::CodexImages>>)>,
     stubs: BTreeMap<usize, TurnStub>,
     resident: std::collections::BTreeSet<usize>,
     keep: Range<usize>,
@@ -116,6 +118,7 @@ impl History {
             usage_stamps: Vec::new(),
             body: BodyIndex::default(),
             codex_images: Mutex::default(),
+            codex_image_scan: None,
             stubs: BTreeMap::new(),
             resident: Default::default(),
             keep: 0..0,
@@ -200,6 +203,8 @@ impl History {
         let records_read = events.len();
         if rebuild {
             self.replay = ReplayState::new(&self.id, meta.as_ref());
+            self.codex_images = Mutex::default();
+            self.codex_image_scan = None;
             self.title_input = Default::default();
             self.activity = None;
             self.usage_stamps.clear();
@@ -455,6 +460,7 @@ impl History {
     pub fn deselect(&mut self) {
         self.selected = false;
         self.codex_images = Mutex::default();
+        self.codex_image_scan = None;
         self.search = None;
         self.hooks.clear();
         self.keep = 0..0;
@@ -465,12 +471,24 @@ impl History {
     fn recent(&self) -> Range<usize> {
         let turns = &self.replay.session.turns;
         // Keep the streaming tail ready for the next delta even when the thread is in the sidebar.
-        let count = if self.selected {
-            RECENT_TURNS
-        } else {
-            usize::from(turns.last().is_some_and(|turn| turn.status.is_active()))
-        };
-        turns.len().saturating_sub(count)..turns.len()
+        if !self.selected {
+            let count = usize::from(turns.last().is_some_and(|turn| turn.status.is_active()));
+            return turns.len().saturating_sub(count)..turns.len();
+        }
+        let Some(last) = turns.len().checked_sub(1) else { return 0..0 };
+        // Keep the newest turn regardless of size, then retain up to three prior turns within a soft
+        // item budget that covers a normal conversation view without loading huge historical turns.
+        let mut items = self.stubs.get(&last).map_or(turns[last].items.len(), |stub| stub.items);
+        let mut start = last;
+        for pos in (0..last).rev().take(RECENT_TURNS.saturating_sub(1)) {
+            let count = self.stubs.get(&pos).map_or(turns[pos].items.len(), |stub| stub.items);
+            if items.saturating_add(count) > SELECTED_RECENT_ITEM_BUDGET {
+                break;
+            }
+            items += count;
+            start = pos;
+        }
+        start..turns.len()
     }
 
     fn evict(&mut self) {
@@ -530,7 +548,7 @@ impl History {
                     usage_limited,
                     reports,
                     hook_count: turn.items.iter().filter(|item| is_hook(item)).count(),
-                    shell_calls: crate::subagents::external::Call::in_turn(turn).collect(),
+                    shell_calls: crate::subagents::external::Call::in_turn(turn).collect::<Vec<_>>().into(),
                     user_message,
                     attachment,
                     timed_out,
@@ -549,13 +567,16 @@ impl History {
         self.activity
     }
 
-    pub fn shell_calls(&self) -> Vec<crate::subagents::external::Call> {
-        self.replay.session.turns.iter().enumerate().flat_map(|(pos, turn)| {
-            self.stubs.get(&pos).map_or_else(
-                || crate::subagents::external::Call::in_turn(turn).collect(),
-                |stub| stub.shell_calls.clone(),
-            )
-        }).collect()
+    pub fn shell_calls(session: &Session, stubs: &BTreeMap<usize, TurnStub>) -> Arc<[crate::subagents::external::Call]> {
+        let mut calls = Vec::new();
+        for (pos, turn) in session.turns.iter().enumerate() {
+            if let Some(stub) = stubs.get(&pos) {
+                calls.extend_from_slice(&stub.shell_calls);
+            } else {
+                calls.extend(crate::subagents::external::Call::in_turn(turn));
+            }
+        }
+        calls.into()
     }
 
     /// Project the fields needed to list or reconnect a thread.
@@ -690,12 +711,80 @@ impl History {
 
     /// A snapshot whose open turns still need `finish_live`.
     pub fn snapshot_raw(&self) -> (Session, BTreeMap<usize, TurnStub>, Option<u64>) {
+        let (mut session, native_path) = self.snapshot_base();
+        if let Some(path) = native_path {
+            restore_codex_images(&mut session, &path, &mut self.codex_images.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        (session, self.stubs.clone(), self.replay.process_started_seq)
+    }
+
+    /// Desktop snapshot that defers only the cold native Codex image index scan.
+    pub fn snapshot_desktop(&mut self, previous: Option<&Session>) -> (Session, BTreeMap<usize, TurnStub>, Option<u64>, Option<CodexImageScan>) {
+        let (mut session, native_path) = self.snapshot_base();
+        let mut scan_failed = false;
+        if let Some((path, receiver)) = self.codex_image_scan.take() {
+            if native_path.as_ref() == Some(&path) {
+                match receiver.try_recv() {
+                    Ok(Some(index)) if index.matches(&path) => {
+                        *self.codex_images.lock().unwrap_or_else(|e| e.into_inner()) = index;
+                    }
+                    Ok(None) => scan_failed = true,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        self.codex_image_scan = Some((path, receiver));
+                    }
+                    Err(async_channel::TryRecvError::Closed) | Ok(Some(_)) => {}
+                }
+            }
+        }
+        let mut scan = None;
+        if session.turns.iter().any(|turn| !turn.event_ids.image_items.is_empty()) {
+            if let Some(path) = native_path {
+                let mut images = self.codex_images.lock().unwrap_or_else(|e| e.into_inner());
+                if images.matches(&path) {
+                    restore_codex_images(&mut session, &path, &mut images);
+                } else if self.codex_image_scan.is_none() && !scan_failed {
+                    let (sender, receiver) = async_channel::bounded(1);
+                    self.codex_image_scan = Some((path.clone(), receiver));
+                    scan = Some(CodexImageScan { path, sender });
+                }
+            }
+        }
+        Self::hide_unrestored_codex_images(&mut session, previous, self.codex_image_scan.is_some());
+        (session, self.stubs.clone(), self.replay.process_started_seq, scan)
+    }
+
+    fn snapshot_base(&self) -> (Session, Option<PathBuf>) {
         let mut session = self.replay.header();
         session.turns.clone_from(&self.replay.session.turns);
-        finish_replay(&self.base, &self.id, &mut session, self.legacy_prompt_end(), |pos| {
+        let path = finish_replay(&self.base, &self.id, &mut session, self.legacy_prompt_end(), |pos| {
             !self.stubs.contains_key(&pos)
-        }, &mut self.codex_images.lock().unwrap_or_else(|e| e.into_inner()));
-        (session, self.stubs.clone(), self.replay.process_started_seq)
+        });
+        (session, path)
+    }
+
+    fn hide_unrestored_codex_images(session: &mut Session, previous: Option<&Session>, pending: bool) {
+        use crate::session::conversation_image::ImageSource;
+
+        if session.agent != AgentKind::Codex { return; }
+        for (position, turn) in session.turns.iter_mut().enumerate() {
+            let previous_turn = previous.and_then(|previous| previous.turns.get(position))
+                .filter(|previous_turn| previous_turn.index == turn.index);
+            for (&slot, id) in &turn.event_ids.image_items {
+                let Some(TurnItem::OutputImages { images, tool: true }) = turn.items.get_mut(slot) else { continue };
+                if images.len() != 1 || !matches!(&images[0].source, ImageSource::Reference(_)) { continue; }
+                let prior = previous_turn.and_then(|previous_turn| {
+                    let previous_slot = previous_turn.event_ids.image_items.iter()
+                        .find_map(|(&previous_slot, previous_id)| (previous_id == id).then_some(previous_slot))?;
+                    let Some(TurnItem::OutputImages { images, .. }) = previous_turn.items.get(previous_slot) else { return None };
+                    images.first().filter(|image| matches!(&image.source, ImageSource::Base64(_)))
+                });
+                if let Some(prior) = prior {
+                    images[0].source = prior.source.clone();
+                } else if pending {
+                    images.clear();
+                }
+            }
+        }
     }
 
     /// Read a page from the existing index without changing the desktop's retained window.
@@ -797,6 +886,25 @@ impl History {
         turns.iter().enumerate().position(|(pos, turn)| {
             self.stubs.get(&pos).map_or_else(|| has_user_message(turn), |stub| stub.user_message)
         }).unwrap_or(turns.len())
+    }
+}
+
+/// A one-shot cold scan that the desktop runs outside the replay lock.
+pub struct CodexImageScan {
+    path: PathBuf,
+    sender: async_channel::Sender<Option<crate::scan::CodexImages>>,
+}
+
+impl CodexImageScan {
+    pub fn run(self) -> bool {
+        match crate::scan::CodexImages::scan_cancellable(&self.path, || self.sender.is_closed()) {
+            Ok(Some(index)) => self.sender.try_send(Some(index)).is_ok(),
+            Ok(None) => false,
+            Err(error) => {
+                crate::dlog::err("events.codex_images", &format!("image scan failed: {error}"));
+                self.sender.try_send(None).is_ok()
+            }
+        }
     }
 }
 

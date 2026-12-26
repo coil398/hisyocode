@@ -29,6 +29,22 @@ const UNREADABLE_HEIGHT: Pixels = px(32.);
 const LIGHTBOX_VIEWPORT_RATIO: f32 = 0.9;
 const ANIMATION_FULL_BYTES: usize = 96 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ThumbnailSlot {
+    Pending,
+    Reference,
+    Stored,
+    Embedded(Option<(u32, u32)>),
+}
+
+pub(crate) fn thumbnail_slot(image: &ConversationImage) -> ThumbnailSlot {
+    match &image.source {
+        ImageSource::Reference(_) => ThumbnailSlot::Reference,
+        ImageSource::Stored(_) => ThumbnailSlot::Stored,
+        ImageSource::Base64(_) => ThumbnailSlot::Embedded(embedded_png_dimensions(&image.source)),
+    }
+}
+
 fn animate_images(window: &Window, cx: &App) -> bool {
     window.is_window_active() && !theme::reduce_motion(cx)
 }
@@ -553,50 +569,58 @@ impl Gallery {
         ).at_output(self.output, index)
     }
 
-    pub(crate) fn thumbnails(&self, root: WeakEntity<RootView>, theme: Theme, id: &str) -> Div {
-        let columns = match self.images.len() {
+    pub(crate) fn thumbnails(&self, root: WeakEntity<RootView>, theme: Theme, id: &str, slots: Option<&[ThumbnailSlot]>) -> Div {
+        let cells = if let Some(slots) = slots {
+            let mut image = 0;
+            slots.iter().map(|slot| match slot {
+                ThumbnailSlot::Pending => None,
+                _ => { let index = image; image += 1; Some(index) }
+            }).collect::<Vec<_>>()
+        } else {
+            (0..self.images.len()).map(Some).collect()
+        };
+        let columns = match cells.len() {
             0 | 1 => 1,
             2 | 4 => 2,
             _ => 3,
         };
         let gallery = self.clone();
         div().flex().flex_col().gap(theme::SP_2).w_full().children(
-            (0..self.images.len())
-                .collect::<Vec<_>>()
-                .chunks(columns)
-                .map(|row| {
-                    div().flex().gap(theme::SP_2).w_full().min_w_0().children(
-                        row.iter().copied().map(|index| {
-                            let image = self.images[index].clone();
-                            let open = root.clone();
-                            let gallery = gallery.clone();
-                            let label = image.label.clone();
-                            let thumbnail = div()
-                                .id(gpui::SharedString::from(format!("{id}-image-{index}")))
-                                .debug_selector(|| "transcript-image-thumbnail".into())
-                                .flex_1()
-                                .min_w_0()
-                                .rounded(theme::R_CARD)
-                                .tooltip(theme::tooltip(label))
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    let _ = open.update(cx, |root, cx| {
-                                        root.open_image(gallery.clone(), index, window, cx)
-                                    });
-                                })
-                                .child(Thumbnail {
-                                    image,
-                                    output: (self.output, index),
-                                    context: self.context.clone(),
-                                    root: root.clone(),
-                                    theme,
-                                    multiple: columns > 1,
+            cells.chunks(columns).map(|row| {
+                div().flex().gap(theme::SP_2).w_full().min_w_0().children(
+                    row.iter().copied().map(|cell| {
+                        let Some(index) = cell else {
+                            return pending_thumbnail(theme, columns > 1).into_any_element();
+                        };
+                        let image = self.images[index].clone();
+                        let open = root.clone();
+                        let gallery = gallery.clone();
+                        let label = image.label.clone();
+                        let thumbnail = div()
+                            .id(gpui::SharedString::from(format!("{id}-image-{index}")))
+                            .debug_selector(|| "transcript-image-thumbnail".into())
+                            .flex_1().min_w_0().rounded(theme::R_CARD)
+                            .tooltip(theme::tooltip(label))
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                let _ = open.update(cx, |root, cx| {
+                                    root.open_image(gallery.clone(), index, window, cx)
                                 });
-                            ImageTarget(self.full_request(index)).attach(thumbnail, root.clone())
-                        }),
-                    )
-                }),
+                            })
+                            .child(Thumbnail {
+                                image,
+                                output: (self.output, index),
+                                context: self.context.clone(),
+                                root: root.clone(),
+                                theme,
+                                multiple: columns > 1,
+                            });
+                        ImageTarget(self.full_request(index)).attach(thumbnail, root.clone()).into_any_element()
+                    }),
+                )
+            }),
         )
     }
+
 }
 
 struct Thumbnail {
@@ -628,6 +652,11 @@ fn thumbnail_height(original: Option<(u32, u32)>, multiple: bool) -> Pixels {
             (height as f32 * (target_width / width as f32).min(1.)).clamp(68., max_height)
         }),
     )
+}
+
+pub(crate) fn pending_thumbnail(theme: Theme, multiple: bool) -> Div {
+    div().flex_1().min_w_0().h(thumbnail_height(None, multiple)).rounded(theme::R_CARD)
+        .border_1().border_color(rgb(theme.line)).bg(rgb(theme.bg[2]))
 }
 
 // PNG dimensions are in the first 24 bytes. Read only that much of an

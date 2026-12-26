@@ -181,9 +181,13 @@ impl<'a> MarkdownView<'a> {
     }
 
     pub(crate) fn images(&self, images: &[ConversationImage], id: &str) -> Div {
+        self.images_with_slots(images, None, id)
+    }
+
+    pub(crate) fn images_with_slots(&self, images: &[ConversationImage], slots: Option<&[crate::transcript::image::ThumbnailSlot]>, id: &str) -> Div {
         if self.local {
             crate::transcript::image::Gallery::new(images, self.image_context.clone(), self.thread.clone(), id)
-                .thumbnails(self.entity.clone(), self.theme, id)
+                .thumbnails(self.entity.clone(), self.theme, id, slots)
         } else {
             div().flex().flex_col().children(images.iter().map(|image| div()
                 .text_color(rgb(self.theme.fg[1])).child(image.label.clone())))

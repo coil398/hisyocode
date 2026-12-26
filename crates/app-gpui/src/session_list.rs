@@ -26,7 +26,7 @@ mod status;
 mod work_log;
 
 use render::{
-    adjacent_attachments, attachment_paths, disclosure, is_tool_image, is_work, mark_hit,
+    adjacent_attachments, attachment_paths, disclosure, is_work, mark_hit,
     timeline_segments, tool_images, tool_output, work_images_id, wrapped_line, TimelineSegment,
 };
 #[cfg(test)]

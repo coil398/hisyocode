@@ -126,8 +126,9 @@ pub(crate) fn render_rows(
                 };
                 div().child(work_log_header(*key, presentation, mode == TranscriptDetail::Thinking, *open, theme, live_durations, cx))
             }
-            TranscriptRow::WorkImages { key, turn, range } => {
-                markdown.images(&tool_images(&session.turns[*turn], range.clone()), &work_images_id(*key))
+            TranscriptRow::WorkImages { key, turn, range, slots } => {
+                let images = tool_images(&session.turns[*turn], range.clone());
+                markdown.images_with_slots(&images, Some(slots), &work_images_id(*key))
             }
             TranscriptRow::WorkMore { key, hidden, .. } => {
                 let key = *key;
@@ -141,10 +142,11 @@ pub(crate) fn render_rows(
             TranscriptRow::WorkItem(turn_index, index, _) => {
                 let turn = &session.turns[*turn_index];
                 let on_demand;
+                let create_presentation = || WorkPresentation::new(turn, *index, session.cwd.as_deref());
                 let presentation = if let Some(presentation) = plan.and_then(|plan| plan.work_items.get(&(*turn_index, *index))) {
-                    presentation
+                    presentation.get_or_init(create_presentation)
                 } else {
-                    on_demand = WorkPresentation::new(turn, *index, session.cwd.as_deref());
+                    on_demand = create_presentation();
                     &on_demand
                 };
                 let index = *index;

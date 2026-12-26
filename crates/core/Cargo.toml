@@ -8,6 +8,7 @@ license.workspace = true
 name = "hisyocode_core"
 
 [dependencies]
+async-channel = "2"
 alacritty_terminal = "0.26.0"
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
