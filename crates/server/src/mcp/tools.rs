@@ -35,12 +35,12 @@ pub(super) const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thread_list",
-        description: "所有スレッドを新しい順に一覧する。プロジェクトのスレッドから呼ぶと、同じプロジェクトのスレッドだけを返す。ほかも要るときは project に all かプロジェクト名を指定する。workspace を指定するとそのワークスペースのスレッドに絞る。各行の project と project_name は所属するプロジェクト（所属なしは null）。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）を返す。effort が null なら指定なし。",
+        description: "所有スレッドを新しい順に一覧する。プロジェクトのスレッドから呼ぶと、同じプロジェクトのスレッドだけを返す。ほかも要るときは project に all かプロジェクト名を指定する。workspace を指定するとそのワークスペースのスレッドに絞る。各行の project と project_name は所属するプロジェクト（所属なしは null）。アーカイブしたスレッドは include_archived を true にしたときだけ含める。各行に pinned、archived、model、effort、speed（Codex の保存速度、null は指定なし）、account（null は既定のアカウント）、account_name（表示名）を返す。effort が null なら指定なし。",
         scope: Scope::Read,
     },
     Tool {
         name: "thread_read",
-        description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。長いコマンド出力は途中を省き、量が多いと limit より少ないターンで区切る。前は offset より小さい offset、続きは next_offset で読む。pinned、archived、model、effort、account（null は既定のアカウント）、account_name（表示名）も返す。",
+        description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。長いコマンド出力は途中を省き、量が多いと limit より少ないターンで区切る。前は offset より小さい offset、続きは next_offset で読む。pinned、archived、model、effort、speed（Codex の保存速度、null は指定なし）、account（null は既定のアカウント）、account_name（表示名）も返す。",
         scope: Scope::Read,
     },
     Tool {
@@ -131,6 +131,11 @@ pub(super) const TOOLS: &[Tool] = &[
     Tool {
         name: "thread_rename",
         description: "スレッドのタイトルを変える。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "thread_set_speed",
+        description: "Codex の速度だけを次のターンから変更する。normal は通常、priority は高速、ultrafast は超高速。モデルや思考量はそのまま。",
         scope: Scope::Supervised,
     },
     Tool {
@@ -367,6 +372,10 @@ pub(super) fn schema(name: &str) -> Value {
         "thread_rename" => (
             json!({"thread_id":thread, "title":{"type":"string","minLength":1,"maxLength":200}}),
             &["thread_id", "title"][..],
+        ),
+        "thread_set_speed" => (
+            json!({"thread_id":thread, "speed":{"type":"string","enum":["normal","priority","ultrafast"]}}),
+            &["thread_id", "speed"][..],
         ),
         "thread_set_permission" => (
             json!({"thread_id":thread, "permission_mode":{"type":"string","enum":PERMISSION_MODES,"description":"auto_review は Codex 専用"}}),

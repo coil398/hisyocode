@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn wsl_refresh_keeps_selected_codex_while_agy_is_ready() {
+    let mut root = RootView::with_sessions(Vec::new());
+    let place = Location::Wsl { distro: "Ubuntu".into() };
+    root.new_thread.open = true;
+    root.new_thread.location = place.clone();
+    root.new_thread.provider = Some(ProviderId("codex".into()));
+    catalog(&mut root, "agy", place.clone(), vec![model("other", "Other", true)]);
+    catalog(&mut root, "codex", place, vec![model("gpt", "GPT", true)]);
+    for (state, failure) in [(ModelState::Loading, None), (ModelState::Unavailable, Some("location".into()))] {
+        let entry = root.models.entries.last_mut().unwrap();
+        entry.state = state;
+        entry.failure = failure;
+        assert_eq!(root.composer_provider(), Some(ProviderId("codex".into())));
+    }
+}
+
+#[test]
 fn deepseek_supports_live_model_options() {
     assert!(live_model_options("deepseek"));
 }

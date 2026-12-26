@@ -132,8 +132,9 @@ impl RootView {
                 let catalog = self.composer_catalog().get(id.as_str(), &location);
                 let missing = catalog.is_some_and(|entry| entry.failure.as_deref() == Some("not_installed"));
                 let available = remote.is_none_or(RemotePanel::connected) && !missing && (
-                    catalog.is_some_and(|entry| entry.state != model_catalog::ModelState::Loading
-                        && entry.failure.as_deref() != Some("location"))
+                    catalog.is_some_and(|entry| !entry.models.is_empty()
+                        || (entry.state != model_catalog::ModelState::Loading
+                            && entry.failure.as_deref() != Some("location")))
                     || panel.providers.iter().any(|provider| {
                         if provider.id != id { return false; }
                         let Availability::Ready { version } = &provider.availability else { return false; };

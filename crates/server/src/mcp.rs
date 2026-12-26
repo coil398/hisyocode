@@ -522,6 +522,24 @@ fn call(
             Ok(json!({"plans":work_split_values(home, &parent)?}))
         }
         "thread_launch" => launch(supervisor, home, scope, parse(args)?, caller),
+        "thread_set_speed" => {
+            #[derive(Deserialize)]
+            struct SetSpeed {
+                thread_id: String,
+                speed: hisyocode_core::agent::CodexSpeed,
+            }
+            let SetSpeed { thread_id, speed } = parse(args)?;
+            let key = work_split_parent(supervisor, home, thread_id.clone())?;
+            if key != ThreadKey::for_runtime("codex", &thread_id) {
+                return Err("速度を変更できるのは Codex だけです".into());
+            }
+            hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
+                let meta = store.threads.entry(key.clone()).or_default();
+                let changed = meta.service_tier.replace(speed) != Some(speed);
+                ((), changed)
+            }).map_err(str::to_owned)?;
+            Ok(json!({"thread_id":thread_id,"speed":speed}))
+        }
         "thread_set_permission" => {
             let caller_mode = caller_permission(supervisor, home, lookup_caller(supervisor, caller)?)?;
             set_thread_permission(supervisor, home, scope, parse(args)?, caller_mode.as_ref())

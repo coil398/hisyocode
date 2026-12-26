@@ -479,7 +479,8 @@ fn managed_command(spec: &LaunchSpec, remove: &[&str]) -> Command {
 }
 
 fn monitor_ready(rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc) -> Result<ProcessIdentity, AgentError> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // WSL startup can take tens of seconds under load. Leave room in the 60s supervisor call.
+    let deadline = Instant::now() + Duration::from_secs(if proc.shared.wsl { 30 } else { 10 });
     while let Ok(ProcLine::Line(line)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         if let Some(line) = line.strip_prefix(READY_PREFIX) {
             let mut fields = line.split_whitespace();

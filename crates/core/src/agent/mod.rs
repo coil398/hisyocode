@@ -467,6 +467,20 @@ pub enum UsageState {
     },
 }
 
+impl UsageState {
+    /// Codex sessions may report the previous weekly window after an early reset.
+    /// The same deadline can vary by a second between observations.
+    pub fn older_codex_week_than(&self, current: &Self) -> bool {
+        let (Self::Known { snapshot: next, .. }, Self::Known { snapshot: before, .. }) = (self, current) else {
+            return false;
+        };
+        let weekly = |snapshot: &RateLimitSnapshot| snapshot.windows.iter()
+            .find(|window| window.window_minutes == Some(10_080))
+            .and_then(|window| window.resets_at_ms);
+        matches!((weekly(next), weekly(before)), (Some(new), Some(old)) if old.saturating_sub(new) > 1000)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashCommand {
     pub name: String,

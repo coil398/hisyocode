@@ -217,7 +217,7 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
                 let settings = thread_settings(supervisor, home, &meta, saved);
                 rows.push(json!({
                     "thread_id":meta.thread_id,"provider":meta.agent,"title":title,"folder":meta.cwd,
-                    "model":settings.model,"effort":settings.effort,
+                    "model":settings.model,"effort":settings.effort,"speed":saved.and_then(|meta| meta.service_tier),
                     "account":settings.account,"account_name":settings.account_name,
                     "location":meta.location,"workspace":workspace,"state":state,"status":status,
                     "project":project.map(|project| &project.id),"project_name":project.map(|project| &project.name),
@@ -314,6 +314,7 @@ pub(super) fn read(
     }
     Ok(json!({
         "thread_id":id,"title":title,"folder":session.cwd,"model":session.model,
+        "speed":saved.and_then(|meta| meta.service_tier),
         "effort":settings.as_ref().and_then(|settings| settings.effort.as_ref()),
         "account":settings.as_ref().and_then(|settings| settings.account.as_ref()),
         "account_name":settings.as_ref().and_then(|settings| settings.account_name.as_ref()),

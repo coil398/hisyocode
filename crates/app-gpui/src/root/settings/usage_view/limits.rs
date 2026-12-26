@@ -103,6 +103,8 @@ impl UsagePage {
                     && profile.as_deref() == account
             }).map(|(_, _, state)| state)
         }).flatten();
+        let latest = latest.filter(|state| provider != "codex"
+            || !cached.is_some_and(|saved| state.older_codex_week_than(saved)));
         let (snapshot, at_ms) = cached.into_iter().chain(latest).filter_map(|state| match state {
             UsageState::Known { snapshot, at_ms } if !snapshot.windows.is_empty() => Some((snapshot, *at_ms)),
             _ => None,

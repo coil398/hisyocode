@@ -129,6 +129,10 @@ impl RootView {
         if let Some((_, _, current)) = self.settings.provider_status.iter_mut().find(|(name, location, _)| *name == status.provider && *location == status.location) {
             match current {
                 Some(current) if status.installed == Some(false) => *current = status,
+                Some(current) if current.installed == Some(true)
+                    && status.auth == hisyocode_core::providers::provider_status::AuthState::Unknown => {
+                    if status.version.is_some() { current.version = status.version; }
+                }
                 Some(current) if status.installed.is_none() => current.auth = status.auth,
                 Some(current) if status.installed == Some(true) && current.installed == Some(true) => {
                     current.auth = status.auth;

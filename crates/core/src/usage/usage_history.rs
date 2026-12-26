@@ -271,7 +271,8 @@ impl LimitCache {
         let at = limit_time(state);
         let current = limits.iter_mut().find(|limit| limit_matches(limit, location, provider, account));
         match current {
-            Some(limit) if at > limit_time(&limit.state) => {
+            Some(limit) if at > limit_time(&limit.state)
+                && !(provider == "codex" && state.older_codex_week_than(&limit.state)) => {
                 let mut next = state.clone();
                 if provider == "claude" {
                     inherit_claude_details(&limit.state, &mut next);

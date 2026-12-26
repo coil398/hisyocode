@@ -99,7 +99,8 @@ pub(super) fn accept(
         let state = UsageState::Known { snapshot, at_ms };
         match guard.usage.iter_mut().find(|(id, profile, _)| id == provider && *profile == account) {
             Some((_, _, current)) => {
-                if !matches!(current, UsageState::Known { at_ms: previous, .. } if *previous > at_ms) {
+                if !matches!(current, UsageState::Known { at_ms: previous, .. } if *previous > at_ms)
+                    && !(provider.as_str() == "codex" && state.older_codex_week_than(current)) {
                     *current = state;
                 }
             }

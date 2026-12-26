@@ -3,6 +3,28 @@ use crate::agent::ThreadId;
 use serde_json::json;
 
 #[test]
+fn codex_weekly_reset_survives_delayed_observations() {
+    let mut cache = LimitCache::default();
+    let place = Location::Wsl { distro: "Ubuntu".into() };
+    let weekly = |at_ms, used_percent, reset| UsageState::Known {
+        at_ms,
+        snapshot: crate::agent::RateLimitSnapshot {
+            windows: vec![RateWindow { label: "Weekly".into(), used_percent,
+                window_minutes: Some(10_080), resets_at_ms: Some(reset) }],
+            plan: Some("promax".into()),
+        },
+    };
+    let mut observe = |state| cache.merge(None, &place, "codex", None, &state);
+    assert!(observe(weekly(1, 47., 1798843752000)));
+    assert!(observe(weekly(2, 0., 1798928579000)));
+    assert!(!observe(weekly(3, 47., 1798843752000)));
+    assert!(observe(weekly(4, 1., 1798928578000)));
+    assert!(!observe(weekly(2, 0., 1798928579000)));
+    assert_eq!(cache.local[0].state, weekly(4, 1., 1798928578000));
+    assert!(cache.merge(None, &place, "codex", Some("other"), &weekly(5, 47., 1798843752000)));
+}
+
+#[test]
 fn remove_local_drops_only_the_matching_entry() {
     let known = UsageState::Known {
         at_ms: 1,

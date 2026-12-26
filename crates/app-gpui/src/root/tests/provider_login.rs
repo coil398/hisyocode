@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+fn inconclusive_probe_keeps_last_login_until_confirmed_logout() {
+    use hisyocode_core::providers::provider_status::{AuthState, ProviderStatus};
+    let mut root = RootView::with_sessions(Vec::new());
+    let location = Location::Wsl { distro: "Ubuntu".into() };
+    root.settings.provider_status = vec![("Codex", location.clone(), None)];
+    for (seq, installed, auth) in [(1, Some(true), AuthState::Authenticated),
+        (2, None, AuthState::Unknown), (3, Some(true), AuthState::Unknown),
+        (4, Some(true), AuthState::Unauthenticated)] {
+        root.apply_provider_status_seq(ProviderStatus {
+            provider: "Codex".into(), location: location.clone(), installed, version: None, auth, message: String::new(),
+        }, seq);
+        assert_eq!(root.settings.provider_status[0].2.as_ref().unwrap().auth,
+            if seq == 4 { AuthState::Unauthenticated } else { AuthState::Authenticated });
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn provider_login_runs_in_the_owned_terminal() {

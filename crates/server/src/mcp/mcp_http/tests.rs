@@ -229,7 +229,7 @@ fn supervised_bearer_with_caller_suffix_authenticates() {
     let response = client.rpc(&format!("{token}.anykey"), json!({
         "jsonrpc":"2.0", "id":1, "method":"tools/list"
     }));
-    assert_eq!(response.ok(200).json()["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(response.ok(200).json()["result"]["tools"].as_array().unwrap().len(), 29);
 }
 
 #[test]
@@ -338,13 +338,11 @@ fn oauth_http_registration_pkce_desktop_approval_refresh_revocation_and_expiry()
     let access = tokens["access_token"].as_str().unwrap();
     let refresh = tokens["refresh_token"].as_str().unwrap();
     let list = json!({"jsonrpc":"2.0","id":5,"method":"tools/list"});
-    assert_eq!(
-        client.rpc(access, list.clone()).ok(200).json()["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        24
-    );
+    let listed = client.rpc(access, list.clone()).ok(200).json();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 25);
+    let speed = tools.iter().find(|tool| tool["name"] == "hisyocode_thread_set_speed").unwrap();
+    assert_eq!(speed["inputSchema"]["required"], json!(["thread_id", "speed"]));
     let wrong_resource = client.request(
         "POST",
         "/mcp",
@@ -418,7 +416,7 @@ fn protocol_handshakes_and_origin_and_link_credential_boundaries() {
         202
     );
     let listed = client.rpc(&token, list.clone()).ok(200).json();
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 27);
     let authorization = format!("Bearer {token}");
     let mut headers = vec![
         ("Authorization", authorization.as_str()),
@@ -470,7 +468,7 @@ fn protocol_handshakes_and_origin_and_link_credential_boundaries() {
         .ok(200)
         .json();
     assert_eq!(tools["result"]["cacheScope"], "private");
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 27);
     headers[1].1 = "1900-01-01";
     let denied = client
         .request(

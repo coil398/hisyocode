@@ -84,22 +84,24 @@ fn assert_mcp_send_uses_saved_codex_speed(resume: bool) {
     let (first, adapter) = make_supervisor();
     let id = ThreadId(launch_thread(&first, home.path(), None));
     let key = ThreadKey::for_runtime("codex", id.as_str());
-    let save_speed = |speed| {
+    let reset_speed = || {
         MetaStore::edit_saved(home.path(), |store| {
             let meta = store.threads.get_mut(&key).unwrap();
             meta.model_override = Some("codex-selected".into());
             meta.effort = Some("persistent".into());
-            meta.service_tier = speed;
+            meta.service_tier = None;
             ((), true)
         }).unwrap();
     };
-    save_speed(Some(CodexSpeed::Priority));
+    reset_speed();
     let (supervisor, adapter) = if resume {
         first.shutdown();
         make_supervisor()
     } else {
         (first, adapter)
     };
+    call(&supervisor, home.path(), Scope::Supervised, "thread_set_speed",
+        json!({"thread_id":id,"speed":"priority"}), || true, None).unwrap();
     let send = || {
         call(&supervisor, home.path(), Scope::Full, "thread_send",
             json!({"thread_id":id,"prompt":"続き"}), || true, None).unwrap();
@@ -116,10 +118,21 @@ fn assert_mcp_send_uses_saved_codex_speed(resume: bool) {
     assert_eq!(sent.service_tier, Some(CodexSpeed::Priority));
     assert_eq!(sent.model.as_deref(), Some("codex-selected"));
     assert_eq!(sent.effort.as_deref(), Some("persistent"));
-    save_speed(Some(CodexSpeed::Normal));
+    let args = json!({"thread_id":id,"speed":"normal"});
+    assert_eq!(call_linked(&supervisor, home.path(), json!({"scope":"read","tool":"thread_set_speed","arguments":args}),
+        || true, None).unwrap_err(), "権限がありません");
+    let updated = call(&supervisor, home.path(), Scope::Supervised, "thread_set_speed", args, || true, None).unwrap();
+    assert_eq!(updated, json!({"thread_id":id,"speed":"normal"}));
+    let saved = MetaStore::load(home.path()).unwrap();
+    assert_eq!(saved.threads[&key].model_override.as_deref(), Some("codex-selected"));
+    assert_eq!(saved.threads[&key].effort.as_deref(), Some("persistent"));
+    let listed = call(&supervisor, home.path(), Scope::Read, "thread_list", json!({}), || true, None).unwrap();
+    assert_eq!(listed["threads"][0]["speed"], "normal");
+    let read = call(&supervisor, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+    assert_eq!(read["speed"], "normal");
     send();
     assert_eq!(adapter.last_turn_options.lock().unwrap().service_tier, Some(CodexSpeed::Normal));
-    save_speed(None);
+    reset_speed();
     send();
     assert_eq!(*adapter.last_turn_options.lock().unwrap(), TurnOptions::default());
     supervisor.shutdown();
