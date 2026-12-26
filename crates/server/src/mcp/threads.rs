@@ -1,4 +1,5 @@
 use super::*;
+use hisyocode_core::agent::{PromptPart, TurnOptions};
 
 #[derive(Deserialize)]
 pub(super) struct Launch {
@@ -580,7 +581,8 @@ pub(super) fn send_to_thread(
     let info = live_thread(supervisor, thread_id);
     let meta = supervisor.start_meta_current(thread_id).map_err(|error| error.to_string())?;
     let saved = thread_header(supervisor, home, thread_id, info.as_ref()).ok_or(NOT_FOUND)?;
-    let saved_mode = visible_thread_permission(home, &saved, Some(thread_id))?;
+    let mut options = visible_thread_options(home, &saved, Some(thread_id))?;
+    let saved_mode = options.permission_mode.take();
     let (provider, target_mode, live_mode) = if supervisor.status_current(thread_id).map_err(|error| error.to_string())?.is_none_or(|status| status.is_exited()) {
         let provider = event_replay::load_meta(home, thread_id.as_str())
             .map(|meta| ProviderId(meta.agent))
@@ -599,7 +601,7 @@ pub(super) fn send_to_thread(
             thread_id,
             &saved,
             permission.clone(),
-            &Default::default(),
+            &options,
             true,
         )?;
         supervisor
@@ -624,17 +626,16 @@ pub(super) fn send_to_thread(
             ("previous_mode", &format!("{live_mode:?}")),
             ("mode", &format!("{target_mode:?}")),
         ]);
-        supervisor.send(thread_id, &prompt)
     } else if scope == Scope::Supervised && matches!(provider.as_str(), "claude" | "codex")
         && target_mode == PermissionMode::Supervised && caller_mode != Some(&target_mode)
     {
+        options.permission_mode = Some(PermissionMode::Supervised);
+    }
+    if options.service_tier.is_some() || options.permission_mode.is_some() {
         supervisor.send_prompt_with_options(
             thread_id,
-            &[hisyocode_core::agent::PromptPart::Text(prompt)],
-            &hisyocode_core::agent::TurnOptions {
-                permission_mode: Some(PermissionMode::Supervised),
-                ..Default::default()
-            },
+            &[PromptPart::Text(prompt)],
+            &options,
         )
     } else {
         supervisor.send(thread_id, &prompt)
@@ -680,6 +681,12 @@ fn saved_permission(
 pub(super) fn visible_thread_permission(
     home: &Path, session: &Session, owned_thread: Option<&ThreadId>,
 ) -> Result<Option<PermissionMode>, String> {
+    Ok(visible_thread_options(home, session, owned_thread)?.permission_mode)
+}
+
+fn visible_thread_options(
+    home: &Path, session: &Session, owned_thread: Option<&ThreadId>,
+) -> Result<TurnOptions, String> {
     let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
     let native = store.threads.get(&ThreadKey::of(session));
     let owned = owned_thread.and_then(|thread| {
@@ -689,8 +696,17 @@ pub(super) fn visible_thread_permission(
     if hisyocode_core::threads::is_deleted(owned) || hisyocode_core::threads::is_deleted(native) {
         return Err(NOT_FOUND.into());
     }
-    Ok(owned.and_then(|meta| meta.permission_mode.clone())
-        .or_else(|| native.and_then(|meta| meta.permission_mode.clone())))
+    // 保存した速度の対応可否は、同じスレッドで選んだモデルで判定する。
+    let codex = owned.filter(|meta| meta.service_tier.is_some()
+        && session.agent == hisyocode_core::session::AgentKind::Codex);
+    Ok(TurnOptions {
+        permission_mode: owned.and_then(|meta| meta.permission_mode.clone())
+            .or_else(|| native.and_then(|meta| meta.permission_mode.clone())),
+        model: codex.and_then(|meta| meta.model_override.clone()),
+        effort: codex.and_then(|meta| meta.effort.clone()),
+        service_tier: codex.and_then(|meta| meta.service_tier),
+        ..Default::default()
+    })
 }
 
 fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {

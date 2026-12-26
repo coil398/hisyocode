@@ -1,8 +1,11 @@
 use super::*;
+use hisyocode_core::agent::{CodexSpeed, PromptPart, TurnOptions};
+use std::sync::Mutex;
 
 struct PermissionAdapter {
     provider: ProviderId,
     inner: hisyocode_core::agent::FakeAdapter,
+    last_turn_options: Arc<Mutex<TurnOptions>>,
 }
 
 impl PermissionAdapter {
@@ -10,6 +13,7 @@ impl PermissionAdapter {
         Self {
             provider: ProviderId(script.provider_id.clone().unwrap_or_else(|| "fake".into())),
             inner: hisyocode_core::agent::FakeAdapter::new(script),
+            last_turn_options: Arc::default(),
         }
     }
 }
@@ -23,15 +27,23 @@ impl hisyocode_core::agent::Adapter for PermissionAdapter {
         params: hisyocode_core::agent::StartParams,
         events: std::sync::mpsc::Sender<AgentEvent>,
     ) -> Result<Box<dyn hisyocode_core::agent::Live>, hisyocode_core::agent::AgentError> {
-        self.inner.start(params, events).map(|live| Box::new(PermissionLive(live)) as _)
+        self.inner.start(params, events)
+            .map(|live| Box::new(PermissionLive(live, self.last_turn_options.clone())) as _)
     }
 }
 
-struct PermissionLive(Box<dyn hisyocode_core::agent::Live>);
+struct PermissionLive(Box<dyn hisyocode_core::agent::Live>, Arc<Mutex<TurnOptions>>);
 
 impl hisyocode_core::agent::Live for PermissionLive {
     fn native_session_id(&self) -> Option<String> { self.0.native_session_id() }
-    fn send(&self, text: &str) -> Result<(), hisyocode_core::agent::AgentError> { self.0.send(text) }
+    fn send(&self, text: &str) -> Result<(), hisyocode_core::agent::AgentError> {
+        *self.1.lock().unwrap() = TurnOptions::default();
+        self.0.send(text)
+    }
+    fn send_prompt_with_options(&self, parts: &[PromptPart], options: &TurnOptions) -> Result<(), hisyocode_core::agent::AgentError> {
+        *self.1.lock().unwrap() = options.clone();
+        self.0.send_prompt(parts)
+    }
     fn steer(&self, text: &str) -> Result<(), hisyocode_core::agent::AgentError> { self.0.steer(text) }
     fn interrupt(&self) -> Result<(), hisyocode_core::agent::AgentError> { self.0.interrupt() }
     fn respond(&self, id: &str, decision: hisyocode_core::agent::ApprovalDecision) -> Result<(), hisyocode_core::agent::AgentError> {
@@ -56,6 +68,71 @@ fn launch_thread(supervisor: &Supervisor, home: &Path, title: Option<&str>) -> S
     if let Some(title) = title { args["title"] = json!(title); }
     call(supervisor, home, Scope::Full, "thread_launch", args, || true, None).unwrap()["thread_id"]
         .as_str().unwrap().to_owned()
+}
+
+fn assert_mcp_send_uses_saved_codex_speed(resume: bool) {
+    use hisyocode_core::{agent::FakeScript, threads::MetaStore};
+    let home = tempfile::tempdir().unwrap();
+    let make_supervisor = || {
+        let mut script = FakeScript::new("codex-native");
+        script.provider_id = Some("codex".into());
+        let adapter = Arc::new(PermissionAdapter::new(script));
+        let supervisor = Supervisor::new(vec![adapter.clone()]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        (supervisor, adapter)
+    };
+    let (first, adapter) = make_supervisor();
+    let id = ThreadId(launch_thread(&first, home.path(), None));
+    let key = ThreadKey::for_runtime("codex", id.as_str());
+    let save_speed = |speed| {
+        MetaStore::edit_saved(home.path(), |store| {
+            let meta = store.threads.get_mut(&key).unwrap();
+            meta.model_override = Some("codex-selected".into());
+            meta.effort = Some("persistent".into());
+            meta.service_tier = speed;
+            ((), true)
+        }).unwrap();
+    };
+    save_speed(Some(CodexSpeed::Priority));
+    let (supervisor, adapter) = if resume {
+        first.shutdown();
+        make_supervisor()
+    } else {
+        (first, adapter)
+    };
+    let send = || {
+        call(&supervisor, home.path(), Scope::Full, "thread_send",
+            json!({"thread_id":id,"prompt":"続き"}), || true, None).unwrap();
+    };
+    send();
+    if resume {
+        let (_, params, _) = supervisor.start_meta(&id).unwrap();
+        assert_eq!(params.resume_native_id.as_deref(), Some("codex-native"));
+        assert_eq!(params.service_tier, Some(CodexSpeed::Priority));
+        assert_eq!(params.model.as_deref(), Some("codex-selected"));
+        assert_eq!(params.effort.as_deref(), Some("persistent"));
+    }
+    let sent = adapter.last_turn_options.lock().unwrap().clone();
+    assert_eq!(sent.service_tier, Some(CodexSpeed::Priority));
+    assert_eq!(sent.model.as_deref(), Some("codex-selected"));
+    assert_eq!(sent.effort.as_deref(), Some("persistent"));
+    save_speed(Some(CodexSpeed::Normal));
+    send();
+    assert_eq!(adapter.last_turn_options.lock().unwrap().service_tier, Some(CodexSpeed::Normal));
+    save_speed(None);
+    send();
+    assert_eq!(*adapter.last_turn_options.lock().unwrap(), TurnOptions::default());
+    supervisor.shutdown();
+}
+
+#[test]
+fn mcp_send_uses_saved_speed_for_a_live_codex_thread() {
+    assert_mcp_send_uses_saved_codex_speed(false);
+}
+
+#[test]
+fn mcp_send_uses_saved_speed_for_a_stopped_codex_thread() {
+    assert_mcp_send_uses_saved_codex_speed(true);
 }
 
 #[test]
