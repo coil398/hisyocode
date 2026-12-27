@@ -307,12 +307,13 @@ impl RootView {
                     }
                     item_index += 1;
                     let status = self.sidebar_filter.switch_status(key).unwrap_or_else(|| statuses.get(key));
-                    let subtitle = self.sidebar_thread_subtitle(self.active_switch_key(key), self.sidebar_session(self.active_switch_key(key)), status);
-                    let row_height = row_heights[usize::from(!subtitle.is_empty())];
+                    let active_key = self.active_switch_key(key);
+                    let has_subtitle = self.sidebar_thread_has_subtitle(active_key, self.sidebar_session(active_key), status);
+                    let row_height = row_heights[usize::from(has_subtitle)];
                     let spec = SidebarThreadRow {
                         key: key.clone(), depth: *depth, kid_count: *kid_count, open: *open,
                         unread_children: unread.children.get(key).copied().unwrap_or(0),
-                        selected, archived, status, subtitle,
+                        selected, archived, status, subtitle: String::new(),
                     };
                     let indent = crate::theme::SP_3 * (1 + (*depth).min(3)) as f32;
                     let started = previous_rows.as_ref().map_or(now - crate::theme::MOTION_BASE, |rows| {
@@ -328,7 +329,7 @@ impl RootView {
                     } else { portion };
                     list = list.child(Self::visible_sidebar_row(
                         cx, row_height, portion, moving || row_entrance, move |root, cx| {
-                            root.render_sidebar_thread(&spec, theme, row_height, portion, cx)
+                            root.render_sidebar_thread(&spec, has_subtitle, theme, row_height, portion, cx)
                         },
                     ).ml(indent));
 
@@ -427,10 +428,19 @@ impl RootView {
             || status != "working" || self.fill.prefs.show_working || !open)
     }
 
+    pub(in crate::root) fn sidebar_thread_has_subtitle(
+        &self, key: &ThreadKey, session: Option<&Session>, status: RowStatus,
+    ) -> bool {
+        if self.sidebar.store.threads.get(key).is_some_and(|meta| !meta.labels.is_empty()) {
+            return true;
+        }
+        self.sidebar_thread_status_line(key, session, status, false).0
+    }
+
     pub(in crate::root) fn sidebar_thread_subtitle(
         &self, key: &ThreadKey, session: Option<&Session>, status: RowStatus,
     ) -> String {
-        let base = self.sidebar_thread_status_line(key, session, status);
+        let (_, base) = self.sidebar_thread_status_line(key, session, status, true);
         let labels = self.sidebar.store.threads.get(key).map_or_else(String::new, |meta| {
             meta.labels.iter().map(|label| format!("#{label}")).collect::<Vec<_>>().join(" ")
         });
@@ -442,22 +452,27 @@ impl RootView {
     }
 
     fn sidebar_thread_status_line(
-        &self, key: &ThreadKey, session: Option<&Session>, status: RowStatus,
-    ) -> String {
-        if let Some(reason) = status.reason() {
-            return reason;
+        &self, key: &ThreadKey, session: Option<&Session>, status: RowStatus, format: bool,
+    ) -> (bool, String) {
+        if matches!(status, RowStatus::Attention(_)) {
+            return if format {
+                let reason = status.reason().unwrap_or_default();
+                (!reason.is_empty(), reason)
+            } else {
+                (true, String::new())
+            };
         }
-        let Some(session) = session else { return String::new() };
+        let Some(session) = session else { return (false, String::new()) };
         if status == RowStatus::Running {
             if let Some(text) = session.turns.last().and_then(hisyocode_core::session::tool_view::turn_activity_status) {
-                return text.to_owned();
+                return (true, if format { text.to_owned() } else { String::new() });
             }
             if let Some(activity) = session_list::session_activity(session) {
-                return activity.text;
+                return (true, if format { activity.text } else { String::new() });
             }
         }
         let Some(id) = session.model.model.as_deref().filter(|id| !id.trim().is_empty()) else {
-            return String::new();
+            return (false, String::new());
         };
         let provider = session_list::runtime_name(&session.agent);
         let remote = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
@@ -474,15 +489,25 @@ impl RootView {
         } else {
             models.iter().find(|model| model.is_default).is_some_and(|model| !model.matches_id(id))
         };
-        if differs { catalog.display_name(provider, &location, id).to_owned() } else { String::new() }
+        if differs {
+            (true, if format { catalog.display_name(provider, &location, id).to_owned() } else { String::new() })
+        } else {
+            (false, String::new())
+        }
     }
 
-    fn render_sidebar_thread(&self, spec: &SidebarThreadRow, theme: Theme, height: gpui::Pixels, opacity: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_sidebar_thread(&self, spec: &SidebarThreadRow, has_subtitle: bool, theme: Theme, height: gpui::Pixels, opacity: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
         let SidebarThreadRow { key, depth, kid_count, unread_children, open, selected, archived,
-            status, subtitle } = spec;
+            status, .. } = spec;
         let (selected, archived, status) = (*selected, *archived, self.sidebar_filter.switch_status(key).unwrap_or(*status));
         let session = self.sidebar_session(key);
         let active = session.map(|session| self.active_switch_session(session));
+        let subtitle = if has_subtitle {
+            let active_key = self.active_switch_key(key);
+            self.sidebar_thread_subtitle(active_key, self.sidebar_session(active_key), status)
+        } else {
+            String::new()
+        };
         let unread = self.thread_unread(key);
         let pinned = self.remote_sidebar_state(key).map_or_else(
             || self.sidebar.store.threads.get(key).is_some_and(|meta| meta.pin.is_some()), |state| state.pin.is_some(),
@@ -540,9 +565,8 @@ impl RootView {
                     hisyocode_core::session::tool_view::sleeping_text(since, self.sidebar.now_ms),
                 ).text_color(rgb(theme.fg[2])));
                 let elapsed = active.and_then(session_list::active_turn_start).map(|at| {
-                    live_duration::label_with_highlight(
+                    live_duration::label(
                         self.visible_live_durations().filter(|_| opacity == 1.), at, live_duration::Format::Clock,
-                        Some((theme.fg[1], theme.fg[0])),
                     )
                 });
                 let label = sleeping.or(elapsed).unwrap_or_else(|| {

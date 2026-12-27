@@ -40,6 +40,45 @@ pub(super) enum QueueSave {
     },
 }
 
+#[derive(Default)]
+struct PendingUnread {
+    by_home: BTreeMap<
+        PathBuf,
+        BTreeMap<
+            ThreadKey,
+            (
+                Option<hisyocode_core::ui_prefs::ThreadRead>,
+                hisyocode_core::ui_prefs::ThreadRead,
+            ),
+        >,
+    >,
+    scheduled: bool,
+}
+
+fn flush_pending_unread(pending: &Mutex<PendingUnread>, errors: Option<&mpsc::Sender<String>>) {
+    let batch = {
+        let mut state = pending.lock().unwrap_or_else(|error| error.into_inner());
+        state.scheduled = false;
+        std::mem::take(&mut state.by_home)
+    };
+    for (home, entries) in batch {
+        if entries.is_empty() {
+            continue;
+        }
+        let deltas: Vec<_> = entries
+            .into_iter()
+            .map(|(key, (before, local))| (key, before, local))
+            .collect();
+        let _span = hisyocode_core::dlog::slow("unread.save");
+        if let Err(error) = hisyocode_core::ui_prefs::ThreadReads::save_deltas(&home, &deltas) {
+            hisyocode_core::dlog::err("unread.save", &error);
+            if let Some(errors) = errors {
+                let _ = errors.send(error);
+            }
+        }
+    }
+}
+
 pub(super) enum StateSave {
     Preferences {
         prefs: Box<hisyocode_core::ui_prefs::UiPrefs>,
@@ -47,6 +86,7 @@ pub(super) enum StateSave {
         saved: Option<mpsc::Sender<Result<(), String>>>,
     },
     SidebarDimensions(u32, bool),
+    Unread,
     File(&'static str, Box<dyn FnOnce() -> Result<(), String> + Send>),
     Barrier(mpsc::Sender<()>),
 }
@@ -56,6 +96,7 @@ pub(in crate::root) struct StateWriter {
     pub(super) queue_sender: Option<mpsc::Sender<QueueSave>>,
     pub(super) queue_updates: mpsc::Receiver<(u64, QueueStore)>,
     pub(super) queue_generation: std::cell::Cell<u64>,
+    unread_pending: Arc<Mutex<PendingUnread>>,
     pub(super) errors: mpsc::Receiver<String>,
     pub(super) worker: Option<std::thread::JoinHandle<()>>,
     pub(super) queue_worker: Option<std::thread::JoinHandle<()>>,
@@ -142,6 +183,7 @@ impl Drop for StateWriter {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        flush_pending_unread(&self.unread_pending, None);
     }
 }
 
@@ -208,6 +250,8 @@ impl RootView {
                 }
             }
         });
+        let unread_pending = Arc::new(Mutex::new(PendingUnread::default()));
+        let worker_unread = unread_pending.clone();
         let worker = std::thread::spawn(move || {
             while let Ok(save) = snapshots.recv() {
                 match save {
@@ -234,6 +278,9 @@ impl RootView {
                             let _ = errors.send(error);
                         }
                     }
+                    StateSave::Unread => {
+                        flush_pending_unread(&worker_unread, Some(&errors));
+                    }
                     StateSave::File(name, save) => {
                         let _span = hisyocode_core::dlog::slow(name);
                         if let Err(error) = save() {
@@ -241,15 +288,20 @@ impl RootView {
                             let _ = errors.send(error);
                         }
                     }
-                    StateSave::Barrier(ready) => { let _ = ready.send(()); }
+                    StateSave::Barrier(ready) => {
+                        flush_pending_unread(&worker_unread, Some(&errors));
+                        let _ = ready.send(());
+                    }
                 }
             }
+            flush_pending_unread(&worker_unread, Some(&errors));
         });
         self.state_writer = Some(StateWriter {
             sender: Some(sender),
             queue_sender: Some(queue_sender),
             queue_updates,
             queue_generation: Default::default(),
+            unread_pending,
             errors: received_errors,
             worker: Some(worker),
             queue_worker: Some(queue_worker),
@@ -270,13 +322,36 @@ impl RootView {
     }
 
     pub(in crate::root) fn save_unread_preferences(
-        &self, save: impl FnOnce() -> Result<(), String> + Send + 'static,
+        &self,
+        home: &Path,
+        deltas: Vec<hisyocode_core::ui_prefs::ThreadReadDelta>,
     ) -> Result<(), String> {
-        if let Some(writer) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
-            writer.send(StateSave::File("unread.save", Box::new(save)))
-                .map_err(|_| "未読を保存できません".into())
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        if let Some(writer) = self.state_writer.as_ref() {
+            let sender = writer.sender.as_ref().ok_or("未読を保存できません")?;
+            let need_wake = {
+                let mut state = writer.unread_pending.lock().unwrap_or_else(|error| error.into_inner());
+                let entries = state.by_home.entry(home.to_owned()).or_default();
+                for (key, before, local) in deltas {
+                    hisyocode_core::ui_prefs::ThreadReads::coalesce_delta(entries, key, before, local);
+                }
+                if entries.is_empty() || state.scheduled {
+                    false
+                } else {
+                    state.scheduled = true;
+                    true
+                }
+            };
+            if need_wake && sender.send(StateSave::Unread).is_err() {
+                let mut state = writer.unread_pending.lock().unwrap_or_else(|error| error.into_inner());
+                state.scheduled = false;
+                return Err("未読を保存できません".into());
+            }
+            Ok(())
         } else {
-            save()
+            hisyocode_core::ui_prefs::ThreadReads::save_deltas(home, &deltas)
         }
     }
 

@@ -170,6 +170,7 @@ impl RootView {
             detail_list_key: None,
             detail_list_drawn: None,
             window_regions: None,
+            region_notify_mask: None,
             sidebar_inputs: None,
             sidebar_layout_cache: None,
             sidebar_order_saving: false,
@@ -649,7 +650,8 @@ pub(super) fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>
                         root.recheck_finish_archive(cx);
                     }
                     if root.poll_child_prompt_jobs() | root.flush_remote_child_queue()
-                        | root.drive_delegation_watches() | root.drive_pending_remote_stops() | root.drive_work_splits()
+                        | root.drive_delegation_watches() | root.drive_pending_remote_stops()
+                        | root.drive_work_splits_background(cx)
                     {
                         cx.notify();
                     }
@@ -673,11 +675,6 @@ pub(super) fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>
                     cx.notify();
                 }
                 crate::webview::WebViewHost::schedule(&root.plugins.webview, cx.weak_entity(), window, cx);
-                if active && !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view().is_none()
-                    && root.progress_turn().is_some()
-                {
-                    root.notify_composer(cx);
-                }
                 if !cfg!(test) && root.settings.lan {
                     crate::settings::poll_listen_ips(root, cx);
                     if root.settings.is_running() {

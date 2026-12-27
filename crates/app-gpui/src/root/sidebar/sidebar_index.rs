@@ -1011,7 +1011,7 @@ impl RootView {
                     if sidebar_only {
                         root.notify_sidebar_view(cx);
                     } else {
-                        cx.notify();
+                        root.notify_regions(root_regions::REGION_SIDEBAR, cx);
                     }
                 }
             });

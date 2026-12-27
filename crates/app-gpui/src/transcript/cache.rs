@@ -185,7 +185,9 @@ impl MarkdownCache {
             let entry = self.entries.entry(key).or_insert_with(||
                 Entry { requested: input.clone(), ready: None, used: 0, loaded: true });
             entry.loaded = true;
-            entry.requested = input.clone();
+            if !Arc::ptr_eq(&entry.requested, input) && entry.requested != *input {
+                entry.requested = input.clone();
+            }
             if entry.ready.as_ref().is_none_or(|(_, ready)| !ready.same(prepared)) {
                 self.version += 1;
                 entry.ready = Some((self.version, prepared.clone()));

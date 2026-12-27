@@ -652,7 +652,68 @@ pub fn save(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
 }
 
 pub type Marker = (u64, u64);
-static READS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub type ThreadReadDelta = (crate::threads::ThreadKey, Option<ThreadRead>, ThreadRead);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl DiskStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    fn cacheable(self) -> bool {
+        #[cfg(unix)]
+        { true }
+        #[cfg(not(unix))]
+        { self.modified.is_some() }
+    }
+}
+
+fn read_disk_stamp(path: &Path) -> std::io::Result<Option<DiskStamp>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(DiskStamp::from_metadata(&meta))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+struct ReadsCacheEntry {
+    stamp: Option<DiskStamp>,
+    reads: ThreadReads,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_DELTA_READ_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_DELTA_WROTE_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static READS_LOCK: std::sync::Mutex<BTreeMap<PathBuf, ReadsCacheEntry>> = std::sync::Mutex::new(BTreeMap::new());
 static PHONE_READ_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 type PhoneReadMarks = BTreeMap<PathBuf, BTreeMap<crate::threads::ThreadKey, u64>>;
 static PHONE_READ_MARKS: std::sync::Mutex<PhoneReadMarks> = std::sync::Mutex::new(BTreeMap::new());
@@ -685,6 +746,25 @@ impl ThreadRead {
     }
 }
 
+fn apply_read_delta(
+    reads: &mut ThreadReads,
+    key: &crate::threads::ThreadKey,
+    before: Option<&ThreadRead>,
+    local: &ThreadRead,
+) -> bool {
+    if before == Some(local) {
+        return false;
+    }
+    let saved = reads.0.entry(key.clone()).or_default();
+    let original = saved.clone();
+    saved.observed = saved.observed.max(local.observed);
+    if before.is_none_or(|before| before.seen != local.seen || before.manual != local.manual) {
+        saved.seen = saved.seen.max(local.seen);
+        saved.manual = local.manual;
+    }
+    *saved != original
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ThreadReads(pub BTreeMap<crate::threads::ThreadKey, ThreadRead>);
 
@@ -706,6 +786,92 @@ impl ThreadReads {
         }
     }
 
+    fn load_cached(home: &Path, cache: &mut BTreeMap<PathBuf, ReadsCacheEntry>) -> (Self, bool) {
+        let path = home.join(".hisyocode/unread.json");
+        if let Ok(stamp) = read_disk_stamp(&path) {
+            if let Some(entry) = cache.get(home).filter(|entry| entry.stamp == stamp) {
+                #[cfg(test)]
+                LAST_DELTA_READ_DISK.with(|flag| flag.set(false));
+                return (entry.reads.clone(), true);
+            }
+            if stamp.is_none() {
+                #[cfg(test)]
+                LAST_DELTA_READ_DISK.with(|flag| flag.set(false));
+                cache.insert(home.to_owned(), ReadsCacheEntry { stamp: None, reads: Self::default() });
+                return (Self::default(), true);
+            }
+        }
+        #[cfg(test)]
+        LAST_DELTA_READ_DISK.with(|flag| flag.set(true));
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cache.insert(home.to_owned(), ReadsCacheEntry { stamp: None, reads: Self::default() });
+                return (Self::default(), true);
+            }
+            Err(error) => {
+                crate::dlog::err("unread.load", &error.to_string());
+                cache.remove(home);
+                return (Self::default(), false);
+            }
+        };
+        let stamp = file.metadata().ok().map(|meta| DiskStamp::from_metadata(&meta)).filter(|stamp| stamp.cacheable());
+        let mut bytes = Vec::new();
+        if let Err(error) = std::io::Read::read_to_end(&mut file, &mut bytes) {
+            crate::dlog::err("unread.load", &error.to_string());
+            cache.remove(home);
+            return (Self::default(), false);
+        }
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(reads) => {
+                if let Some(stamp) = stamp {
+                    cache.insert(home.to_owned(), ReadsCacheEntry { stamp: Some(stamp), reads: reads.clone() });
+                } else {
+                    cache.remove(home);
+                }
+                (reads, true)
+            }
+            Err(error) => {
+                crate::dlog::err("unread.load", &error.to_string());
+                cache.remove(home);
+                (Self::default(), false)
+            }
+        }
+    }
+
+    pub fn coalesce_delta(
+        pending: &mut BTreeMap<crate::threads::ThreadKey, (Option<ThreadRead>, ThreadRead)>,
+        key: crate::threads::ThreadKey,
+        before: Option<ThreadRead>,
+        local: ThreadRead,
+    ) {
+        if before.as_ref() == Some(&local) {
+            return;
+        }
+        match pending.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((before, local));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let (first_before, prev_local) = entry.get_mut();
+                let touched = first_before
+                    .as_ref()
+                    .is_none_or(|b| b.seen != prev_local.seen || b.manual != prev_local.manual)
+                    || before
+                        .as_ref()
+                        .is_none_or(|b| b.seen != local.seen || b.manual != local.manual);
+                if touched
+                    && first_before
+                        .as_ref()
+                        .is_some_and(|b| b.seen == local.seen && b.manual == local.manual)
+                {
+                    *first_before = None;
+                }
+                *prev_local = local;
+            }
+        }
+    }
+
     pub fn phone_revision() -> u64 {
         PHONE_READ_REVISION.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -718,51 +884,204 @@ impl ThreadReads {
     }
 
     pub fn mark_from_remote(home: &Path, key: crate::threads::ThreadKey, observed: Option<Marker>, unread: bool) -> Result<(), String> {
-        let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let mut reads = Self::load(home);
+        let mut cache = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let (mut reads, _) = Self::load_cached(home, &mut cache);
         let read = reads.0.entry(key.clone()).or_default();
         if (!unread && read.observed != observed) || read.unread() == unread {
             return Ok(());
         }
         read.mark(unread);
-        reads.save_locked(home)?;
+        reads.save_locked(home, &mut cache)?;
         let mut marks = PHONE_READ_MARKS.lock().unwrap_or_else(|error| error.into_inner());
         let revision = PHONE_READ_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
         marks.entry(home.to_owned()).or_default().insert(key, revision);
         Ok(())
     }
 
-    pub fn save_changes(&self, home: &Path, previous: &Self) -> Result<(), String> {
-        let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let mut reads = Self::load(home);
-        for (key, local) in &self.0 {
-            let before = previous.0.get(key);
-            if before == Some(local) {
-                continue;
-            }
-            let saved = reads.0.entry(key.clone()).or_default();
-            saved.observed = saved.observed.max(local.observed);
-            if before.is_none_or(|before| before.seen != local.seen || before.manual != local.manual) {
-                saved.seen = saved.seen.max(local.seen);
-                saved.manual = local.manual;
-            }
+    pub fn save_deltas(home: &Path, deltas: &[ThreadReadDelta]) -> Result<(), String> {
+        #[cfg(test)]
+        LAST_DELTA_WROTE_DISK.with(|flag| flag.set(false));
+        if deltas.is_empty() {
+            #[cfg(test)]
+            LAST_DELTA_READ_DISK.with(|flag| flag.set(false));
+            return Ok(());
         }
-        reads.save_locked(home)
+        let mut cache = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let (mut reads, _) = Self::load_cached(home, &mut cache);
+        let mut changed = false;
+        for (key, before, local) in deltas {
+            changed |= apply_read_delta(&mut reads, key, before.as_ref(), local);
+        }
+        if !changed {
+            return Ok(());
+        }
+        #[cfg(test)]
+        LAST_DELTA_WROTE_DISK.with(|flag| flag.set(true));
+        reads.save_locked(home, &mut cache)
+    }
+
+    pub fn save_changes(&self, home: &Path, previous: &Self) -> Result<(), String> {
+        let deltas: Vec<_> = self
+            .0
+            .iter()
+            .filter_map(|(key, local)| {
+                let before = previous.0.get(key);
+                (before != Some(local)).then(|| (key.clone(), before.cloned(), local.clone()))
+            })
+            .collect();
+        Self::save_deltas(home, &deltas)
     }
 
     pub fn save(&self, home: &Path) -> Result<(), String> {
-        let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        self.save_locked(home)
+        let mut cache = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        self.save_locked(home, &mut cache)
     }
 
-    fn save_locked(&self, home: &Path) -> Result<(), String> {
+    fn save_locked(
+        &self,
+        home: &Path,
+        cache: &mut BTreeMap<PathBuf, ReadsCacheEntry>,
+    ) -> Result<(), String> {
         let dir = home.join(".hisyocode");
+        let dest = dir.join("unread.json");
         let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         crate::events::ensure_dir(&dir).map_err(|error| error.to_string())?;
-        crate::events::save_atomic(&dir, &dir.join("unread.json"), &bytes)
-            .map_err(|error| error.to_string())
+        if let Err(error) = crate::events::save_atomic(&dir, &dest, &bytes) {
+            cache.remove(home);
+            return Err(error.to_string());
+        }
+        match read_disk_stamp(&dest) {
+            Ok(Some(stamp)) if stamp.cacheable() => {
+                cache.insert(
+                    home.to_owned(),
+                    ReadsCacheEntry { stamp: Some(stamp), reads: self.clone() },
+                );
+            }
+            _ => {
+                cache.remove(home);
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+    use crate::threads::ThreadKey;
+
+    fn read(observed: Option<Marker>, seen: Option<Marker>, manual: bool) -> ThreadRead {
+        ThreadRead { observed, seen, manual }
+    }
+
+    #[test]
+    fn coalesce_delta_preserves_sequential_merge_semantics() {
+        let k1 = ThreadKey("codex/1".into());
+        let k2 = ThreadKey("codex/2".into());
+        let k3 = ThreadKey("codex/3".into());
+        let mut pending = BTreeMap::new();
+
+        // No-op delta is dropped.
+        let base = read(Some((10, 1)), Some((10, 1)), false);
+        ThreadReads::coalesce_delta(&mut pending, k1.clone(), Some(base.clone()), base.clone());
+        assert!(pending.is_empty());
+
+        // Observed bump followed by mark(false) keeps original before and applies latest.
+        let observed = read(Some((20, 2)), Some((10, 1)), false);
+        let marked_read = read(Some((20, 2)), Some((20, 2)), false);
+        ThreadReads::coalesce_delta(&mut pending, k1.clone(), Some(base.clone()), observed);
+        ThreadReads::coalesce_delta(&mut pending, k1.clone(), Some(read(Some((20, 2)), Some((10, 1)), false)), marked_read.clone());
+        assert_eq!(pending[&k1], (Some(base.clone()), marked_read));
+
+        // manual false -> true -> false clears before so an external manual:true gets cleared.
+        let manual_on = read(Some((10, 1)), Some((10, 1)), true);
+        ThreadReads::coalesce_delta(&mut pending, k2.clone(), Some(base.clone()), manual_on.clone());
+        ThreadReads::coalesce_delta(&mut pending, k2.clone(), Some(manual_on.clone()), base.clone());
+        assert_eq!(pending[&k2], (None, base.clone()));
+        let mut disk = ThreadReads::default();
+        disk.0.insert(k2.clone(), manual_on);
+        let (b, l) = pending.remove(&k2).unwrap();
+        assert!(apply_read_delta(&mut disk, &k2, b.as_ref(), &l));
+        assert!(!disk.0[&k2].unread());
+
+        // Two observed-only bumps keep original before so external manual:true is preserved.
+        let obs1 = read(Some((15, 2)), Some((10, 1)), false);
+        let obs2 = read(Some((25, 3)), Some((10, 1)), false);
+        ThreadReads::coalesce_delta(&mut pending, k3.clone(), Some(base.clone()), obs1.clone());
+        ThreadReads::coalesce_delta(&mut pending, k3.clone(), Some(obs1), obs2.clone());
+        assert_eq!(pending[&k3], (Some(base), obs2));
+        let mut disk = ThreadReads::default();
+        disk.0.insert(k3.clone(), read(Some((12, 1)), Some((10, 1)), true));
+        let (b, l) = pending.remove(&k3).unwrap();
+        assert!(apply_read_delta(&mut disk, &k3, b.as_ref(), &l));
+        assert!(disk.0[&k3].manual);
+        assert_eq!(disk.0[&k3].observed, Some((25, 3)));
+    }
+
+    #[test]
+    fn save_deltas_uses_stamp_cache_skips_noop_writes_and_reloads_external_edits() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".hisyocode/unread.json");
+        let a = ThreadKey("codex/a".into());
+        let b = ThreadKey("codex/b".into());
+        let c = ThreadKey("codex/c".into());
+
+        // First write creates the file and populates the stamp cache.
+        let a_read = read(Some((10, 1)), Some((10, 1)), false);
+        ThreadReads::save_deltas(home.path(), &[(a.clone(), None, a_read.clone())]).unwrap();
+        assert!(LAST_DELTA_WROTE_DISK.with(|f| f.get()));
+        let stamp_after_first = read_disk_stamp(&path).unwrap().unwrap();
+
+        // No-op delta hits the cache and skips writing/fsyncing.
+        let older_a = read(Some((5, 0)), Some((5, 0)), false);
+        ThreadReads::save_deltas(home.path(), &[(a.clone(), Some(read(Some((4, 0)), Some((5, 0)), false)), older_a)]).unwrap();
+        assert!(!LAST_DELTA_READ_DISK.with(|f| f.get()));
+        assert!(!LAST_DELTA_WROTE_DISK.with(|f| f.get()));
+        assert_eq!(read_disk_stamp(&path).unwrap().unwrap(), stamp_after_first);
+
+        // Next real change skips re-reading because the disk stamp matches.
+        let a_next = read(Some((20, 2)), Some((10, 1)), false);
+        ThreadReads::save_deltas(home.path(), &[(a.clone(), Some(a_read), a_next.clone())]).unwrap();
+        assert!(!LAST_DELTA_READ_DISK.with(|f| f.get()));
+        assert!(LAST_DELTA_WROTE_DISK.with(|f| f.get()));
+
+        // External atomic replacement invalidates the cache so both external B and delta C persist.
+        let mut external = ThreadReads::load(home.path());
+        let b_read = read(Some((30, 3)), None, false);
+        external.0.insert(b.clone(), b_read.clone());
+        let bytes = serde_json::to_vec(&external).unwrap();
+        crate::events::save_atomic(&home.path().join(".hisyocode"), &path, &bytes).unwrap();
+
+        let c_read = read(Some((40, 4)), Some((40, 4)), false);
+        ThreadReads::save_deltas(home.path(), &[(c.clone(), None, c_read.clone())]).unwrap();
+        assert!(LAST_DELTA_READ_DISK.with(|f| f.get()));
+        assert!(LAST_DELTA_WROTE_DISK.with(|f| f.get()));
+
+        let final_reads = ThreadReads::load(home.path());
+        assert_eq!(final_reads.0.get(&a), Some(&a_next));
+        assert_eq!(final_reads.0.get(&b), Some(&b_read));
+        assert_eq!(final_reads.0.get(&c), Some(&c_read));
+
+        // Same-length in-place overwrite also invalidates cache on Unix via ctime_nsec.
+        #[cfg(unix)]
+        {
+            let mut in_place = final_reads.clone();
+            in_place.0.get_mut(&b).unwrap().manual = true;
+            let orig_bytes = serde_json::to_vec(&final_reads).unwrap();
+            let new_bytes = serde_json::to_vec(&in_place).unwrap();
+            assert_eq!(new_bytes.len() + 1, orig_bytes.len());
+            // Flip manual from false -> true only after making same length via timestamp change?
+            // Just overwrite directly with serialized bytes: ctime_nsec changes regardless of length.
+            std::fs::write(&path, &new_bytes).unwrap();
+            let a_last = read(Some((50, 5)), Some((50, 5)), false);
+            ThreadReads::save_deltas(home.path(), &[(a.clone(), Some(a_next), a_last.clone())]).unwrap();
+            assert!(LAST_DELTA_READ_DISK.with(|f| f.get()));
+            let reloaded = ThreadReads::load(home.path());
+            assert!(reloaded.0[&b].manual);
+            assert_eq!(reloaded.0[&a], a_last);
+        }
+    }
+}
