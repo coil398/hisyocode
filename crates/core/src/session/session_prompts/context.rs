@@ -244,7 +244,63 @@ pub(super) fn value_tokens(value: &Value) -> u64 {
     match value {
         Value::Null => 0,
         Value::String(text) => estimate_tokens(text),
-        _ => estimate_tokens(&value.to_string()),
+        _ => {
+            let mut ascii = 0u64;
+            let mut non_ascii = 0u64;
+            count_json_chars(value, &mut ascii, &mut non_ascii);
+            (ascii / 4 + non_ascii * 2 / 3).max(1)
+        }
+    }
+}
+
+fn count_json_str(text: &str, ascii: &mut u64, non_ascii: &mut u64) {
+    *ascii += 2;
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => *ascii += 2,
+            c if (c as u32) < 0x20 => *ascii += 6,
+            c if c.is_ascii() => *ascii += 1,
+            _ => *non_ascii += 1,
+        }
+    }
+}
+
+fn count_json_chars(value: &Value, ascii: &mut u64, non_ascii: &mut u64) {
+    match value {
+        Value::Null | Value::Bool(true) => *ascii += 4,
+        Value::Bool(false) => *ascii += 5,
+        Value::Number(number) => {
+            use std::fmt::Write;
+            struct Counter<'a>(&'a mut u64);
+            impl Write for Counter<'_> {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    *self.0 += s.len() as u64;
+                    Ok(())
+                }
+            }
+            let _ = write!(Counter(ascii), "{number}");
+        }
+        Value::String(text) => count_json_str(text, ascii, non_ascii),
+        Value::Array(items) => {
+            *ascii += 2;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    *ascii += 1;
+                }
+                count_json_chars(item, ascii, non_ascii);
+            }
+        }
+        Value::Object(map) => {
+            *ascii += 2;
+            for (index, (key, item)) in map.iter().enumerate() {
+                if index > 0 {
+                    *ascii += 1;
+                }
+                count_json_str(key, ascii, non_ascii);
+                *ascii += 1;
+                count_json_chars(item, ascii, non_ascii);
+            }
+        }
     }
 }
 

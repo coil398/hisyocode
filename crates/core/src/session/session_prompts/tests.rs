@@ -807,3 +807,124 @@ fn caches_file_content_and_checks_symlink_targets_and_credential_values() {
         assert!(reader.file(&link).is_none());
     }
 }
+
+#[test]
+fn transcript_lru_caches_multiple_threads_and_resumes_after_mtime_touch() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let user = |text: &str| format!("{}\n", serde_json::json!({"type":"user","message":{"content":text}}));
+    let meta = |text: &str| format!("{}\n", serde_json::json!({"type":"user","isMeta":true,"message":{"content":text}}));
+    let temp = tempfile::tempdir().unwrap();
+    let path_a = temp.path().join("a.jsonl");
+    let path_b = temp.path().join("b.jsonl");
+    let raw_a = user("a0") + &meta("note a0") + &user(&"x".repeat(200));
+    let raw_b = user("b0") + &meta("note b0");
+    fs::write(&path_a, &raw_a).unwrap();
+    fs::write(&path_b, &raw_b).unwrap();
+
+    let mut reader = Reader::default();
+    let a0 = reader.recorded(&path_a, Provider::Claude).unwrap();
+    assert_eq!(a0.turns.len(), 1);
+    let offset_a0 = raw_a.len() as u64;
+    let b0 = reader.recorded(&path_b, Provider::Claude).unwrap();
+    assert_eq!(b0.turns.len(), 1);
+    assert_eq!(reader.transcripts.len(), 2);
+
+    // Edit an already-read row in A without changing the 128-byte tail anchor, then append.
+    // Switching A -> B -> A must resume A from offset_a0 instead of re-reading byte 0.
+    let mut edit = fs::OpenOptions::new().write(true).open(&path_a).unwrap();
+    edit.seek(SeekFrom::Start(raw_a.find("note a0").unwrap() as u64)).unwrap();
+    edit.write_all(b"EDITED!").unwrap();
+    let mut append = fs::OpenOptions::new().append(true).open(&path_a).unwrap();
+    append.write_all(meta("same turn").as_bytes()).unwrap();
+    let a1 = reader.recorded(&path_a, Provider::Claude).unwrap();
+    assert_eq!(a1.turns[0].context[0].text(), "note a0");
+    assert_eq!(a1.turns[1].context[0].text(), "same turn");
+    let target_a = fs::canonicalize(&path_a).unwrap();
+    let cached_a = reader.transcripts.iter().find(|entry| entry.path == target_a).unwrap();
+    assert!(cached_a.rows.offset > offset_a0);
+
+    // Touch mtime without changing file size: resumes incrementally and reuses cached prompts.
+    let modified = fs::metadata(&path_a).unwrap().modified().unwrap() + Duration::from_secs(5);
+    fs::OpenOptions::new().write(true).open(&path_a).unwrap().set_modified(modified).unwrap();
+    let a2 = reader.recorded(&path_a, Provider::Claude).unwrap();
+    assert!(Arc::ptr_eq(&a1, &a2));
+
+    // Evicts oldest entry when exceeding TRANSCRIPT_CACHE_LIMIT (8).
+    let mut extra_paths = Vec::new();
+    for i in 0..TRANSCRIPT_CACHE_LIMIT {
+        let p = temp.path().join(format!("extra-{i}.jsonl"));
+        fs::write(&p, user(&format!("extra {i}"))).unwrap();
+        reader.recorded(&p, Provider::Claude).unwrap();
+        extra_paths.push(fs::canonicalize(&p).unwrap());
+    }
+    assert_eq!(reader.transcripts.len(), TRANSCRIPT_CACHE_LIMIT);
+    let target_b = fs::canonicalize(&path_b).unwrap();
+    assert!(!reader.transcripts.iter().any(|entry| entry.path == target_b));
+    assert!(!reader.transcripts.iter().any(|entry| entry.path == target_a));
+    assert!(reader.transcripts.iter().any(|entry| entry.path == extra_paths[TRANSCRIPT_CACHE_LIMIT - 1]));
+}
+
+#[test]
+fn value_tokens_matches_serialized_json_without_allocating() {
+    let cases = [
+        Value::Null,
+        serde_json::json!(""),
+        serde_json::json!("hello world"),
+        serde_json::json!("日本語と\"quote\"\\slash\n\t\x08\x0c\x01"),
+        serde_json::json!(true),
+        serde_json::json!(false),
+        serde_json::json!(0),
+        serde_json::json!(-12345.6789),
+        serde_json::json!([]),
+        serde_json::json!({}),
+        serde_json::json!({
+            "command": "rg -n \"foo\\bar\" src/",
+            "nested": {
+                "items": [1, 2.5, null, true, false, "日本語テスト\n改行\x07"],
+                "empty": [],
+                "obj": {"a": "b"}
+            }
+        }),
+    ];
+    for value in &cases {
+        let expected = match value {
+            Value::Null => 0,
+            Value::String(text) => estimate_tokens(text),
+            _ => estimate_tokens(&value.to_string()),
+        };
+        assert_eq!(value_tokens(value), expected, "mismatch for {value}");
+    }
+}
+
+#[test]
+fn codex_transcript_path_uses_uuidv7_day_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join(".codex");
+    // Timestamp encoded in the top 48 bits of a UUIDv7.
+    let started_at: u64 = 1_760_000_000_000;
+    let raw = ((started_at as u128) << 80) | (7u128 << 76) | (0x8u128 << 60) | 0x1234;
+    let id = uuid::Uuid::from_u128(raw).to_string();
+    let day = config
+        .join("sessions")
+        .join(crate::sys::local_date(started_at).replace('-', "/"));
+    fs::create_dir_all(&day).unwrap();
+    let expected = day.join(format!("rollout-2025-10-09T00-00-00-{id}.jsonl"));
+    fs::write(&expected, "{}\n").unwrap();
+
+    let query = Query {
+        provider: Provider::Codex,
+        location: Location::Native,
+        cwd: None,
+        thread: id.clone(),
+        native_id: Some(id),
+    };
+    let paths = SessionPaths {
+        home: temp.path().to_owned(),
+        cwd: None,
+        config,
+        managed: None,
+    };
+    assert_eq!(transcript_path(temp.path(), &query, &paths), Some(expected));
+}

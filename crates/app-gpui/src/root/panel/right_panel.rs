@@ -138,11 +138,20 @@ impl PanelReveal {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PromptSessionStamp {
+    id: String,
+    turns: usize,
+    updated_at: Option<Timestamp>,
+    last_turn_active: bool,
+}
+
 #[derive(Default)]
 struct PromptPanel {
     source: Option<PanelSource<session_prompts::Query>>,
     reader: Option<session_prompts::Reader>,
     checked_at: Option<Instant>,
+    read_stamp: Option<PromptSessionStamp>,
     reading: bool,
     data: Prompts,
     error: bool,
@@ -786,13 +795,19 @@ impl RootView {
             return;
         }
         let source = self.prompt_source();
-        let interval = if self.panel_tab() == Some(PanelTab::Prompts)
-            || self.thread_info_open || self.context_gauge_hovered
-        {
+        let active_view = self.panel_tab() == Some(PanelTab::Prompts)
+            || self.thread_info_open || self.context_gauge_hovered;
+        let interval = if active_view {
             Duration::from_secs(2)
         } else {
             Duration::from_secs(10)
         };
+        let session_stamp = self.panel_session().map(|session| PromptSessionStamp {
+            id: session.id.0.clone(),
+            turns: session.turns.len(),
+            updated_at: session.updated_at,
+            last_turn_active: session.turns.last().is_some_and(|turn| turn.status.is_active()),
+        });
         let remote = match &source {
             Some(PanelSource::Remote(source)) => self.panel_remote_agent(source),
             _ => None,
@@ -802,11 +817,19 @@ impl RootView {
             if !state.source.as_ref().zip(source.as_ref()).is_some_and(|(old, new)| old.same_thread(new)) {
                 state.data = Prompts::default();
                 state.error = false;
+                state.read_stamp = None;
             }
             state.source = source.clone();
             state.checked_at = None;
         }
         if state.reading || state.checked_at.is_some_and(|at| at.elapsed() < interval) {
+            return;
+        }
+        if !active_view
+            && state.checked_at.is_some()
+            && state.read_stamp.is_some()
+            && state.read_stamp == session_stamp
+        {
             return;
         }
         let Some(source) = source else { return };
@@ -840,6 +863,7 @@ impl RootView {
                 let first_read = state.checked_at.replace(Instant::now()).is_none();
                 let changed = match data {
                     Ok(data) => {
+                        state.read_stamp = session_stamp;
                         let recovered = std::mem::take(&mut state.error);
                         if state.data != data || recovered {
                             state.data = data;

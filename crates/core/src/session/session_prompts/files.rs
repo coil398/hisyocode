@@ -463,7 +463,14 @@ pub(super) fn transcript_path(home: &Path, query: &Query, paths: &SessionPaths) 
             paths.cwd.as_deref().map(source_path).as_deref(),
             id,
         ),
-        Provider::Codex => crate::agent::codex::transcript_path(&paths.config, id, None),
+        Provider::Codex => {
+            // Codex の会話 ID は UUIDv7 で、先頭 48 ビットが作成時刻。
+            let started_at = uuid::Uuid::parse_str(id)
+                .ok()
+                .filter(|id| id.get_version_num() == 7)
+                .map(|id| (id.as_u128() >> 80) as u64);
+            crate::agent::codex::transcript_path(&paths.config, id, started_at)
+        }
         _ => None,
     }
 }

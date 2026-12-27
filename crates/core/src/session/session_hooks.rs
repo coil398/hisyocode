@@ -784,6 +784,59 @@ impl Reader {
     }
 }
 
+#[cfg(any(windows, test))]
+const WSL_LINK_CACHE_LIMIT: usize = 512;
+#[cfg(any(windows, test))]
+const WSL_LINK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(any(windows, test))]
+type SymlinkStamp = (Option<SystemTime>, u64);
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WslLinkCache {
+    entries: HashMap<PathBuf, (SymlinkStamp, std::time::Instant, Option<PathBuf>)>,
+}
+
+#[cfg(any(windows, test))]
+impl WslLinkCache {
+    fn get(
+        &self,
+        path: &Path,
+        stamp: SymlinkStamp,
+        now: std::time::Instant,
+    ) -> Option<Option<PathBuf>> {
+        let (cached_stamp, resolved_at, target) = self.entries.get(path)?;
+        (*cached_stamp == stamp && now.saturating_duration_since(*resolved_at) < WSL_LINK_CACHE_TTL)
+            .then(|| target.clone())
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        stamp: SymlinkStamp,
+        now: std::time::Instant,
+        target: Option<PathBuf>,
+    ) {
+        if self.entries.len() >= WSL_LINK_CACHE_LIMIT && !self.entries.contains_key(&path) {
+            self.entries.retain(|_, (_, resolved_at, _)| {
+                now.saturating_duration_since(*resolved_at) < WSL_LINK_CACHE_TTL
+            });
+            if self.entries.len() >= WSL_LINK_CACHE_LIMIT {
+                if let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, resolved_at, _))| *resolved_at)
+                    .map(|(key, _)| key.clone())
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+        self.entries.insert(path, (stamp, now, target));
+    }
+}
+
 pub(crate) fn wsl_link_target(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -798,6 +851,17 @@ pub(crate) fn wsl_link_target(path: &Path) -> Option<PathBuf> {
             .find_map(|entry| entry.symlink_metadata().ok())?;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
             return None;
+        }
+        let stamp = (meta.modified().ok(), meta.len());
+        let now = std::time::Instant::now();
+        static CACHE: OnceLock<Mutex<WslLinkCache>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(WslLinkCache::default()));
+        if let Some(cached) = cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(path, stamp, now)
+        {
+            return cached;
         }
         let resolved = location::validate_distro(&distro)
             .and_then(|()| {
@@ -817,6 +881,10 @@ pub(crate) fn wsl_link_target(path: &Path) -> Option<PathBuf> {
                 let linux = stdout.strip_suffix('\n').unwrap_or(&stdout);
                 location::wsl_unc(linux, &distro).ok().map(PathBuf::from)
             });
+        cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(path.to_owned(), stamp, std::time::Instant::now(), resolved.clone());
         if let Some(target) = &resolved {
             crate::dlog::kv(
                 "session_discovery.wsl_link",
@@ -837,6 +905,50 @@ pub(crate) fn wsl_link_target(path: &Path) -> Option<PathBuf> {
     {
         let _ = path;
         None
+    }
+}
+
+#[cfg(test)]
+mod wsl_link_cache_tests {
+    use super::*;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    #[test]
+    fn cache_hits_invalidates_on_stamp_or_ttl_and_bounds_entries() {
+        let mut cache = WslLinkCache::default();
+        let path = Path::new("/wsl/link");
+        let target = Some(PathBuf::from("/wsl/target"));
+        let t0 = Instant::now();
+        let s1 = (Some(UNIX_EPOCH + Duration::from_secs(10)), 12);
+        let s2 = (Some(UNIX_EPOCH + Duration::from_secs(11)), 12);
+
+        assert_eq!(cache.get(path, s1, t0), None);
+        cache.insert(path.to_owned(), s1, t0, target.clone());
+        assert_eq!(cache.get(path, s1, t0 + Duration::from_secs(59)), Some(target.clone()));
+
+        // Repointing the symlink changes its stamp and invalidates immediately.
+        assert_eq!(cache.get(path, s2, t0 + Duration::from_secs(1)), None);
+
+        // TTL expiry refreshes even when the symlink stamp itself is unchanged.
+        assert_eq!(cache.get(path, s1, t0 + WSL_LINK_CACHE_TTL), None);
+
+        // Negative lookups (None) are cached as Some(None).
+        let broken = Path::new("/wsl/broken");
+        cache.insert(broken.to_owned(), s1, t0, None);
+        assert_eq!(cache.get(broken, s1, t0 + Duration::from_secs(10)), Some(None));
+
+        // Bounded eviction drops expired or oldest entries at WSL_LINK_CACHE_LIMIT.
+        for i in 0..WSL_LINK_CACHE_LIMIT {
+            cache.insert(
+                PathBuf::from(format!("/wsl/entry-{i}")),
+                s1,
+                t0 + Duration::from_millis(i as u64 + 1),
+                Some(PathBuf::from(format!("/wsl/target-{i}"))),
+            );
+        }
+        assert_eq!(cache.entries.len(), WSL_LINK_CACHE_LIMIT);
+        assert_eq!(cache.get(path, s1, t0 + Duration::from_secs(1)), None);
+        assert_eq!(cache.get(broken, s1, t0 + Duration::from_secs(1)), None);
     }
 }
 

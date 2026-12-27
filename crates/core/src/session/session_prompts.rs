@@ -168,6 +168,9 @@ struct TranscriptRows {
     transcript: Transcript,
 }
 
+const TRANSCRIPT_CACHE_LIMIT: usize = 8;
+const TRANSCRIPT_BUF_CAPACITY: usize = 256 * 1024;
+
 impl TranscriptRows {
     /// Whether `file` still holds the rows already read.
     fn continue_in(&self, file: &mut File, identity: (u64, u64)) -> io::Result<bool> {
@@ -178,6 +181,22 @@ impl TranscriptRows {
         file.seek(SeekFrom::Start(self.offset - bytes.len() as u64))?;
         file.read_exact(&mut bytes)?;
         Ok(bytes == self.anchor)
+    }
+
+    fn snapshot(&self) -> RecordedPrompts {
+        let mut turns = self.transcript.turns.clone();
+        if !self.transcript.context.is_empty() {
+            turns.push(Arc::new(InjectedTurn {
+                number: self.transcript.number.max(1),
+                timestamp: self.transcript.timestamp.clone(),
+                context: self.transcript.context.clone(),
+            }));
+        }
+        RecordedPrompts {
+            instructions: self.transcript.instructions.clone(),
+            turns: turns.into(),
+            context: self.transcript.tally.clone(),
+        }
     }
 
     fn read(&mut self, mut reader: impl BufRead, provider: Provider) -> io::Result<RecordedPrompts> {
@@ -193,6 +212,9 @@ impl TranscriptRows {
             self.anchor.clear();
             self.anchor.extend_from_slice(&line[line.len().saturating_sub(128)..]);
         }
+        if line.is_empty() || !serde_json::from_slice::<Value>(&line).is_ok_and(|value| value.is_object()) {
+            return Ok(self.snapshot());
+        }
         // The last row can still be growing and the last turn can still be open.
         let mut transcript = self.transcript.clone();
         transcript.record(&line, provider);
@@ -203,7 +225,7 @@ impl TranscriptRows {
 #[derive(Default)]
 pub struct Reader {
     files: HashMap<PathBuf, (Stamp, Arc<str>)>,
-    transcript: Option<CachedTranscript>,
+    transcripts: Vec<CachedTranscript>,
 }
 
 impl Reader {
@@ -444,37 +466,53 @@ impl Reader {
     }
 
     fn recorded(&mut self, path: &Path, provider: Provider) -> io::Result<Arc<RecordedPrompts>> {
-        let result =
-            (|| {
-                let (target, stamp) = readable_file(path)?;
-                if let Some(old) = self.transcript.as_ref().filter(|old| {
-                    old.path == target && old.stamp == stamp && old.provider == provider
-                }) {
-                    return Ok(old.prompts.clone());
+        let result = (|| {
+            let (target, stamp) = readable_file(path)?;
+            let existing = self
+                .transcripts
+                .iter()
+                .position(|old| old.path == target && old.provider == provider)
+                .map(|index| self.transcripts.remove(index));
+            if let Some(old) = existing.as_ref().filter(|old| old.stamp == stamp) {
+                let prompts = old.prompts.clone();
+                if let Some(old) = existing {
+                    self.transcripts.push(old);
                 }
-                let mut file = File::open(&target)?;
-                let identity = file_identity(&file, &file.metadata()?)?;
-                let mut rows = match self.transcript.take() {
-                    Some(old) if old.path == target && old.provider == provider && old.stamp.1 < stamp.1
-                        && old.rows.continue_in(&mut file, identity)? => old.rows,
-                    _ => TranscriptRows { identity, ..Default::default() },
-                };
+                return Ok(prompts);
+            }
+            let mut file = File::open(&target)?;
+            let identity = file_identity(&file, &file.metadata()?)?;
+            let (mut rows, reused) = match existing {
+                Some(old) if old.stamp.1 <= stamp.1 && old.rows.continue_in(&mut file, identity)? => {
+                    let reused = (provider != Provider::Devin && old.rows.offset == stamp.1)
+                        .then_some(old.prompts);
+                    (old.rows, reused)
+                }
+                _ => (TranscriptRows { identity, ..Default::default() }, None),
+            };
+            let prompts = if let Some(prompts) = reused {
+                prompts
+            } else {
                 file.seek(SeekFrom::Start(rows.offset))?;
-                let reader = BufReader::new(file);
-                let prompts = Arc::new(if provider == Provider::Devin {
+                let reader = BufReader::with_capacity(TRANSCRIPT_BUF_CAPACITY, file);
+                Arc::new(if provider == Provider::Devin {
                     read_devin_transcript(reader)?
                 } else {
                     rows.read(reader, provider)?
-                });
-                self.transcript = Some(CachedTranscript {
-                    path: target,
-                    stamp,
-                    provider,
-                    rows,
-                    prompts: prompts.clone(),
-                });
-                Ok(prompts)
-            })();
+                })
+            };
+            if self.transcripts.len() >= TRANSCRIPT_CACHE_LIMIT {
+                self.transcripts.remove(0);
+            }
+            self.transcripts.push(CachedTranscript {
+                path: target,
+                stamp,
+                provider,
+                rows,
+                prompts: prompts.clone(),
+            });
+            Ok(prompts)
+        })();
         result.inspect_err(|error| log_file_error("session_prompts.transcript_error", path, error))
     }
 }
