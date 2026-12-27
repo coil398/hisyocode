@@ -18,6 +18,25 @@ pub(super) fn conflicts_with_text_kind(kind: &ItemKind, entry: &TurnItem) -> boo
     )
 }
 
+/// Claude Code sends the notes it writes to the user between tool calls as thinking blocks with
+/// text. Its actual reasoning arrives empty.
+pub(super) fn is_claude_note(item_id: &str) -> bool {
+    item_id.starts_with("msg_") && item_id.ends_with("-thinking")
+}
+
+/// The kind an item is shown as: a note from Claude is a reply.
+pub(super) fn shown_kind<'a>(kind: &'a ItemKind, item_id: &str, text: &str) -> &'a ItemKind {
+    if matches!(kind, ItemKind::Reasoning) && is_claude_note(item_id) && !text.trim().is_empty() {
+        &ItemKind::AgentMessage
+    } else {
+        kind
+    }
+}
+
+pub(super) fn shown_stream(stream: DeltaStream, item_id: &str) -> DeltaStream {
+    if stream == DeltaStream::Reasoning && is_claude_note(item_id) { DeltaStream::Message } else { stream }
+}
+
 pub(super) fn separates_stream(stream: DeltaStream, entry: &TurnItem) -> bool {
     crate::session::tool_view::is_tool(entry)
         || match entry {
@@ -363,6 +382,10 @@ fn update_item(
     outcome: Option<ItemOutcome>,
 ) {
     match item {
+        // The empty reasoning before a note has the same ID. The note takes its place.
+        TurnItem::Reasoning { text: dest } if matches!(kind, ItemKind::AgentMessage) && dest.trim().is_empty() => {
+            *item = new_item(kind, text, phase, next_exit, outcome);
+        }
         TurnItem::UserMessage { text: dest }
         | TurnItem::AssistantMessage { text: dest }
         | TurnItem::Reasoning { text: dest } => {
@@ -448,6 +471,9 @@ pub(super) fn delta_matches_item(item: &TurnItem, stream: DeltaStream) -> bool {
 }
 
 fn append_delta(item: &mut TurnItem, stream: DeltaStream, text: &str) {
+    if stream == DeltaStream::Message && matches!(item, TurnItem::Reasoning { text } if text.trim().is_empty()) {
+        *item = TurnItem::AssistantMessage { text: String::new() };
+    }
     match (item, stream) {
         (TurnItem::UserMessage { text: dest }, DeltaStream::UserMessage)
         | (TurnItem::AssistantMessage { text: dest }, DeltaStream::Message)

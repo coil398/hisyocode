@@ -259,6 +259,25 @@ fn missing_approval_session_releases_slot_and_can_be_retried() {
 }
 
 #[test]
+fn ai_output_is_the_answer_without_the_notes_on_the_way() {
+    use crate::agent::{ItemKind, ItemPhase};
+    let item = |id: &str, kind, text: &str| AgentEvent::Item {
+        turn_id: "turn".into(), item_id: id.into(), phase: ItemPhase::Completed, kind, text: text.into(),
+        exit_code: None, outcome: None,
+    };
+    let events: Vec<_> = [
+        AgentEvent::TurnStarted { turn_id: "turn".into() },
+        item("msg_1-thinking", ItemKind::Reasoning, "設定を確認します。"),
+        item("msg_2", ItemKind::AgentMessage, "問題はありません。"),
+        AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed },
+    ].into_iter().enumerate().map(|(index, event)| ThreadEvent {
+        thread_id: crate::agent::ThreadId("h-1".into()), seq: index as u64 + 1, at_ms: 1, event,
+    }).collect();
+    let AiProgress::Finished { output, error: None } = ai_progress("h-1", &events) else { panic!("expected an answer") };
+    assert_eq!(output, "問題はありません。");
+}
+
+#[test]
 fn worker_defers_restoration_after_transient_log_io_error() {
     let (home, store, rule) = fixture(vec![ai_step()]);
     store.enqueue_rule(&rule.id, event(), None, |_| true).unwrap();

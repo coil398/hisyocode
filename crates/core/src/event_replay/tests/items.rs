@@ -159,6 +159,80 @@ fn reasoning_and_message_deltas_with_same_item_id_replay_as_separate_items() {
     assert_eq!(snapshot.turns[0].items, replayed.turns[0].items);
 }
 
+/// 1つのメッセージに返事が2つ続いても、後の返事が前の返事を消さない。
+#[test]
+fn consecutive_claude_notes_in_one_message_both_stay() {
+    let id = "msg_1-thinking";
+    let item = |text: &str| AgentEvent::Item {
+        turn_id: "t".into(), item_id: id.into(), phase: ItemPhase::Completed, kind: ItemKind::Reasoning,
+        text: text.into(), exit_code: None, outcome: None,
+    };
+    let delta = |text: &str| AgentEvent::Delta {
+        turn_id: "t".into(), item_id: id.into(), stream: DeltaStream::Reasoning, text: text.into(),
+    };
+    let events: Vec<_> = [
+        AgentEvent::TurnStarted { turn_id: "t".into() },
+        item(""), delta("設計案をまとめます。"), item("設計案をまとめます。"),
+        item(""), delta("案は"), delta("維持します。"), item("案は維持します。"),
+    ].into_iter().enumerate().map(|(index, event)| ev(index as u64 + 1, event)).collect();
+    let items = session_from_events("h-1", None, &events).turns[0].items.clone();
+    assert!(matches!(items.as_slice(), [
+        TurnItem::AssistantMessage { text: first }, TurnItem::AssistantMessage { text: second },
+    ] if first == "設計案をまとめます。" && second == "案は維持します。"), "{items:?}");
+
+    let temp = tempfile::tempdir().unwrap();
+    for event in &events {
+        append(temp.path(), event).unwrap();
+    }
+    let mut history = History::new(temp.path(), "h-1");
+    history.refresh().unwrap();
+    history.set_window(0..1).unwrap();
+    assert_eq!(history.snapshot(None).0.turns[0].items, items);
+}
+
+/// Claude が道具の合間にユーザーへ書いた文は、文字の入った思考の枠で届く。本物の思考は空。
+#[test]
+fn claude_notes_between_tools_replay_as_replies() {
+    let id = "msg_1-thinking";
+    let item = |id: &str, kind, text: &str| AgentEvent::Item {
+        turn_id: "t".into(), item_id: id.into(), phase: ItemPhase::Completed, kind, text: text.into(),
+        exit_code: None, outcome: None,
+    };
+    let delta = |text: &str| AgentEvent::Delta {
+        turn_id: "t".into(), item_id: id.into(), stream: DeltaStream::Reasoning, text: text.into(),
+    };
+    let events = [
+        ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+        ev(2, item("hisyocode-send:1", ItemKind::UserMessage, "なんで？")),
+        ev(3, item(id, ItemKind::Reasoning, "")),
+        ev(4, delta("私が確認せず")),
+        ev(5, delta("足しました。\n\n")),
+        ev(6, item(id, ItemKind::Reasoning, "私が確認せず足しました。\n\n")),
+        ev(7, item("toolu_1", ItemKind::Command, "git status")),
+        ev(8, item("msg_2-thinking", ItemKind::Reasoning, "")),
+        ev(9, item("msg_2", ItemKind::AgentMessage, "取り消しました。")),
+    ];
+    let expected = |upto: usize| session_from_events("h-1", None, &events[..upto]).turns[0].items.clone();
+    // 届いている途中から返事として見える。
+    assert!(matches!(expected(4).as_slice(), [TurnItem::UserMessage { .. }, TurnItem::AssistantMessage { text }]
+        if text == "私が確認せず"));
+    let items = expected(9);
+    assert!(matches!(items.as_slice(), [
+        TurnItem::UserMessage { .. }, TurnItem::AssistantMessage { text: note }, TurnItem::Command { .. },
+        TurnItem::Reasoning { text: blank }, TurnItem::AssistantMessage { text: reply },
+    ] if note == "私が確認せず足しました。\n\n" && blank.is_empty() && reply == "取り消しました。"));
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().to_path_buf();
+    for event in &events {
+        append(&base, event).unwrap();
+    }
+    let mut history = History::new(&base, "h-1");
+    history.refresh().unwrap();
+    history.set_window(0..1).unwrap();
+    assert_eq!(history.snapshot(None).0.turns[0].items, items);
+}
+
 #[test]
 fn final_message_item_with_same_id_does_not_overwrite_reasoning() {
     let events = [

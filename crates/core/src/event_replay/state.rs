@@ -483,7 +483,12 @@ impl ReplayState {
                     let turn = &mut turns[pos];
                     if items.get(key).is_some_and(|(item_turn, slot)| {
                         *item_turn == pos
-                            && turn.items.get(*slot).is_some_and(|entry| conflicts_with_text_kind(kind, entry))
+                            && turn.items.get(*slot).is_some_and(|entry| if is_claude_note(item_id) {
+                                // An empty block after a note starts the next note of the same message.
+                                text.trim().is_empty() && matches!(entry, TurnItem::AssistantMessage { .. })
+                            } else {
+                                conflicts_with_text_kind(kind, entry)
+                            })
                     }) {
                         items.remove(key);
                     }
@@ -494,7 +499,7 @@ impl ReplayState {
                         .map(Vec::as_slice);
                     let text = strip_stream_prefix(turn, text, prefix);
                     let slot = item_slot(turn, items, key, pos);
-                    apply_item_content(turn, slot, kind, text, (*phase, *exit_code, *outcome), (index, ev.at_ms));
+                    apply_item_content(turn, slot, shown_kind(kind, item_id, text), text, (*phase, *exit_code, *outcome), (index, ev.at_ms));
                     record_work_item_id(turn, slot, ev.seq, part);
                     if matches!(kind, ItemKind::UserMessage) {
                         if let Some(id) = key.strip_prefix(crate::agent::SEND_ITEM_PREFIX) {
@@ -638,6 +643,7 @@ impl ReplayState {
                     Cow::Borrowed(item_id)
                 };
                 let key = key.as_ref();
+                let stream = &shown_stream(*stream, item_id);
                 if is_claude && replayed_claude_item(items, turns, turn_index, key, turn_id) {
                     return;
                 }
@@ -649,7 +655,7 @@ impl ReplayState {
                 let previous = items.get(key).copied()
                     .filter(|&(owner, slot)| owner == pos && slot < turn.items.len());
                 if let Some(slot) = previous {
-                    if !delta_matches_item(&turn.items[slot.1], *stream)
+                    if !is_claude_note(item_id) && !delta_matches_item(&turn.items[slot.1], *stream)
                         && !(*stream == DeltaStream::CommandOutput && crate::session::tool_view::is_tool(&turn.items[slot.1]))
                     {
                         items.remove(key);

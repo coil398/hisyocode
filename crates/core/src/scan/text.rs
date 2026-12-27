@@ -7,6 +7,8 @@ pub(super) struct Extracted {
     pub(super) images: Vec<String>,
     pub(super) role: Option<&'static str>,
     pub(super) tool_names: Option<Vec<String>>,
+    /// The text includes a note written between tool calls, so the work goes on.
+    pub(super) note: bool,
 }
 
 pub(super) fn walk_blocks(arr: &[Value], out: &mut Extracted) {
@@ -24,6 +26,15 @@ pub(super) fn walk_blocks(arr: &[Value], out: &mut Extracted) {
                     push_text(&mut out.text, n);
                 }
             }
+        }
+        // Claude Code keeps the notes it writes to the user between tool calls as thinking blocks
+        // with text. Its actual reasoning is saved empty.
+        if typ == "thinking" && out.tool_names.is_some() {
+            if let Some(t) = b.get("thinking").and_then(|x| x.as_str()) {
+                push_text(&mut out.text, t);
+                out.note = true;
+            }
+            continue;
         }
         if typ == "thinking"
             || typ == "reasoning"

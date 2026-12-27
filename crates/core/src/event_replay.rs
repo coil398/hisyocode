@@ -28,9 +28,9 @@ mod state;
 
 use items::{
     apply_approval_review, apply_delta_content, apply_item_content, claude_provider_item,
-    conflicts_with_text_kind, delta_matches_item, item_parts, item_slot, map_approval,
+    conflicts_with_text_kind, delta_matches_item, is_claude_note, item_parts, item_slot, map_approval,
     mark_command_rejected, push_event_item, pushed_item, reasoning_item_key, record_work_item_id,
-    replayed_claude_item, separates_stream, strip_stream_prefix, update_hook, update_subagent,
+    replayed_claude_item, separates_stream, shown_kind, shown_stream, strip_stream_prefix, update_hook, update_subagent,
 };
 pub(crate) use items::agent_kind;
 #[cfg(test)]

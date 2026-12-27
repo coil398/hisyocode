@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use hisyocode_core::queue::pending::{PendingOp, PendingQueue};
 use hisyocode_core::session::Session;
+use hisyocode_core::storage::archive_images;
 use hisyocode_core::threads::{
     self, AutoArchivePolicy, AutoPlacementCandidate, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
 };
@@ -256,6 +257,7 @@ impl Sidebar {
         let (auto_reply, auto_results) = mpsc::channel();
         self.disk_check_pending = false;
         let worker = std::thread::spawn(move || {
+            archive_images::start(&base);
             while let Ok(request) = requests.recv() {
                 match request {
                     SidebarRequest::Save(update, ops, now) => {
@@ -268,6 +270,7 @@ impl Sidebar {
                                     Vec::new()
                                 });
                             if !applied.is_empty() {
+                                archive_images::start(&base);
                                 let stamp = DiskStamp::read(&base);
                                 let disk = MetaStore::load(&base).ok();
                                 let _ = results.send(DiskResult { checked: false, stamp, disk });
@@ -289,6 +292,7 @@ impl Sidebar {
                         MetadataUpdate::PinChange { key, change } => writable && MetaStore::update_pin(&base, key, change, now).is_ok(),
                     };
                     if saved {
+                        archive_images::start(&base);
                         let stamp = DiskStamp::read(&base);
                         let disk = MetaStore::load(&base).ok();
                         let _ = results.send(DiskResult { checked: false, stamp, disk });
@@ -301,7 +305,11 @@ impl Sidebar {
                         let disk_stamp = DiskStamp::read(&base);
                         let disk = if disk_stamp.is_some() && disk_stamp != seen {
                             match MetaStore::load(&base) {
-                                Ok(disk) => Some(disk),
+                                Ok(disk) => {
+                                    // The phone, MCP or another window can archive a thread too.
+                                    archive_images::start(&base);
+                                    Some(disk)
+                                }
                                 Err(error) => {
                                     hisyocode_core::dlog::err("sidebar.metadata.check", error);
                                     None

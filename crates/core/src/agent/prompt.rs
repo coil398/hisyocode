@@ -43,6 +43,8 @@ pub(crate) fn encode_image(path: &Path) -> Result<(&'static str, String), AgentE
     if data.is_empty() {
         return Err(AgentError::Rejected { message: "画像を読み込めませんでした".into() });
     }
+    // A compressed conversation image keeps its original name.
+    let mime = crate::session::conversation_image::Format::detect(&data).map_or(mime, |format| format.mime());
     Ok((mime, base64(&data)))
 }
 

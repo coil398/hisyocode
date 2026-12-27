@@ -626,7 +626,9 @@ fn attached_image_opens_the_editor_and_done_swaps_in_the_drawn_copy(cx: &mut gpu
     let dir = std::env::temp_dir().join(format!("hisyocode-annotate-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("shot.png");
-    image::RgbaImage::from_pixel(200, 100, image::Rgba([255, 255, 255, 255])).save(&source).unwrap();
+    // 圧縮した会話の画像は、名前が .png のまま中身が JPEG になる。
+    image::RgbImage::from_pixel(200, 100, image::Rgb([255, 255, 255]))
+        .save_with_format(&source, image::ImageFormat::Jpeg).unwrap();
     let (base, attached) = (dir.clone(), source.clone());
     let (view, cx) = cx.add_window_view(move |_, _| {
         let mut root = RootView::with_sessions(Vec::new());

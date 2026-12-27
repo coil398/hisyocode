@@ -522,7 +522,7 @@ pub(super) fn parse_jsonl_mode(path: &Path, runtime: &str, modified: u128, now: 
         }
         let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         last_role = typ.to_string();
-        waiting = role == Some("assistant") && (text.trim_end().ends_with('?') || text.contains("確認して"));
+        waiting = role == Some("assistant") && !got.note && (text.trim_end().ends_with('?') || text.contains("確認して"));
         if terminal_detail {
             if matches!(role, Some("user" | "assistant")) && !text.is_empty() {
                 push_terminal_message(&mut turns, role.unwrap(), text, last_ts);

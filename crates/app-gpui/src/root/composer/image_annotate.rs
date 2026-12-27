@@ -156,9 +156,14 @@ impl Annotation {
     }
 }
 
+/// A compressed conversation image keeps its original extension, so the bytes decide the format.
+fn image_reader(path: &Path) -> image::ImageResult<image::ImageReader<std::io::BufReader<std::fs::File>>> {
+    Ok(image::ImageReader::open(path)?.with_guessed_format()?)
+}
+
 impl RootView {
     pub(crate) fn open_annotation(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let size = match image::image_dimensions(path) {
+        let size = match image_reader(path).and_then(|reader| reader.into_dimensions()) {
             Ok(size) if size.0 > 0 && size.1 > 0 => size,
             _ => {
                 self.last_error = Some("画像を開けませんでした".into());
@@ -232,7 +237,7 @@ impl RootView {
         let color = Theme::DARK.danger;
         cx.spawn_in(window, async move |root, cx| {
             let saved = cx.background_executor().spawn(async move {
-                let source = image::open(&path).map_err(|err| err.to_string())?.to_rgba8();
+                let source = image_reader(&path).and_then(|reader| reader.decode()).map_err(|err| err.to_string())?.to_rgba8();
                 let mut png = std::io::Cursor::new(Vec::new());
                 rasterize(source, &shapes, color)
                     .write_to(&mut png, image::ImageFormat::Png).map_err(|err| err.to_string())?;

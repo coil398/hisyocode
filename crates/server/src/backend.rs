@@ -327,11 +327,17 @@ impl Backend for CoreBackend {
             hisyocode_core::threads::Undo { key: key.clone(), previous: Some(previous.clone()) },
             None,
         )));
-        MetaStore::save_edits(&hisyocode_core::sys::home_dir(), &edits, false)
+        let home = hisyocode_core::sys::home_dir();
+        MetaStore::save_edits(&home, &edits, false)?;
+        hisyocode_core::storage::archive_images::start(&home);
+        Ok(())
     }
 
     fn edit_threads<T>(&mut self, edit: impl FnOnce(&mut MetaStore) -> (T, bool)) -> Result<T, &'static str> {
-        MetaStore::edit_saved(&hisyocode_core::sys::home_dir(), edit)
+        let home = hisyocode_core::sys::home_dir();
+        let result = MetaStore::edit_saved(&home, edit)?;
+        hisyocode_core::storage::archive_images::start(&home);
+        Ok(result)
     }
 
     fn update_thread_pin(&mut self, key: hisyocode_core::threads::ThreadKey, change: hisyocode_core::threads::ThreadPin) -> Result<(), &'static str> {

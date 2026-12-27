@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn claude_session_maps_usage_parent_and_reasoning() {
+fn claude_session_maps_usage_parent_and_notes() {
     let now = (T0 + 2_000) as u128;
     let agent = parse(
         "claude",
@@ -41,7 +41,7 @@ fn claude_session_maps_usage_parent_and_reasoning() {
     assert_eq!(session.turns.len(), 1);
     assert_eq!(
         roles(&session.turns[0].items),
-        ["user", "assistant", "reasoning"]
+        ["user", "assistant"]
     );
     assert_eq!(session.turns[0].status, TurnStatus::Running);
     assert_eq!(session.turns[0].started_at, Some(T0));

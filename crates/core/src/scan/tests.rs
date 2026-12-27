@@ -417,15 +417,21 @@ fn reasoning_from_item_completed() {
 }
 
 #[test]
-fn reasoning_from_claude_blocks() {
-    let s = agent_from(
-        "claude",
-        r#"{"timestamp":"2026-08-24T00:00:00Z","type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"まず状況を見る"},{"type":"text","text":"エラー出力はありません"}]}}
-"#,
-    );
-    let a = s.turns.iter().find(|t| t.role == "assistant").unwrap();
-    assert!(a.text.contains("エラー出力"));
-    assert!(a.reasoning.contains("状況を見る"));
+fn claude_notes_between_tools_read_as_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path, r#"{"timestamp":"2026-08-24T00:00:00Z","type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":""}]}}
+{"timestamp":"2026-08-24T00:00:00Z","type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"テストを確認してから直します。\n\n"}]}}
+{"timestamp":"2026-08-24T00:00:01Z","type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"取り消しました"}]}}
+"#).unwrap();
+    let s = parse_jsonl(&path, "claude", 1, 1, true).unwrap();
+    let replies: Vec<_> = s.turns.iter().filter(|t| t.role == "assistant").map(|t| t.text.as_str()).collect();
+    assert_eq!(replies, ["テストを確認してから直します。", "取り消しました"]);
+    assert!(s.turns.iter().all(|t| t.reasoning.is_empty()));
+    // 作業は続いているので、承認待ちにはしない。
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.lines().take(2).collect::<Vec<_>>().join("\n")).unwrap();
+    assert_eq!(parse_jsonl(&path, "claude", 1, 1, true).unwrap().status, "running");
 }
 
 #[test]

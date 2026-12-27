@@ -130,7 +130,9 @@ fn store_output_images(base: &Path, event: &mut AgentEvent) -> Result<(), &'stat
         ensure_dir(&dir)?;
         let name = format!("{:x}.{}", Sha256::digest(&bytes), format.extension());
         let path = dir.join(name);
-        if let Ok(file) = OpenOptions::new().write(true).open(&path) {
+        // Compression after an archive replaces the bytes under this name. An open thread gets the original.
+        let same = fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64);
+        if let Some(file) = same.then(|| OpenOptions::new().write(true).open(&path).ok()).flatten() {
             file.set_modified(std::time::SystemTime::now()).map_err(io)?;
         } else {
             save_atomic(&dir, &path, &bytes)?;
