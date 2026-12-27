@@ -8,6 +8,8 @@ use std::time::UNIX_EPOCH;
 #[cfg(test)]
 use std::time::Duration;
 
+pub mod archive_images;
+
 const DAY_MS: u64 = 86_400_000;
 const LOG_DAYS: u64 = 14;
 const TEMP_DAYS: u64 = 1;

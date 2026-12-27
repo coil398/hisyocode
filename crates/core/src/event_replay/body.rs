@@ -123,6 +123,7 @@ fn apply_change(
                 return Err(unexpected_record());
             }
             let AgentEvent::Item {
+                item_id,
                 phase,
                 kind,
                 text,
@@ -140,7 +141,7 @@ fn apply_change(
             apply_item_content(
                 turn,
                 *slot,
-                kind,
+                shown_kind(kind, item_id, text),
                 text,
                 (*phase, *exit_code, *outcome),
                 (order, event.at_ms),
@@ -160,10 +161,10 @@ fn apply_change(
             if *slot > turn.items.len() {
                 return Err(unexpected_record());
             }
-            let AgentEvent::Delta { stream, text, .. } = &event.event else {
+            let AgentEvent::Delta { item_id, stream, text, .. } = &event.event else {
                 return Err(unexpected_record());
             };
-            apply_delta_content(turn, *slot, *stream, text, order, event.at_ms);
+            apply_delta_content(turn, *slot, shown_stream(*stream, item_id), text, order, event.at_ms);
             record_work_item_id(turn, *slot, event.seq, 0);
         }
         Change::Push => push_event_item(turn, event, pushed_item(event).ok_or_else(unexpected_record)?),

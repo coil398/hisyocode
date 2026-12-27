@@ -1,7 +1,7 @@
 //! Event-triggered workflows and durable run state.
 
 use crate::{
-    agent::{AgentEvent, ProviderId, ThreadEvent, TurnOutcome, bound},
+    agent::{AgentEvent, DeltaStream, ItemKind, ProviderId, ThreadEvent, TurnOutcome, bound},
     project::project_actions,
     session::{ApprovalKind, PermissionMode, TurnItem},
     terminal::ProjectDirectory,
@@ -906,7 +906,11 @@ pub fn ai_progress(thread: &str, events: &[ThreadEvent]) -> AiProgress {
         Some((index, error))
     });
     if let Some((index, error)) = outcome {
-        let session = crate::event_replay::session_from_events(thread, None, &events[..=index]);
+        // The output is the answer, without the notes Claude writes on the way as reasoning.
+        let events: Vec<_> = events[..=index].iter().filter(|event| !matches!(&event.event,
+            AgentEvent::Item { kind: ItemKind::Reasoning, .. }
+                | AgentEvent::Delta { stream: DeltaStream::Reasoning, .. })).cloned().collect();
+        let session = crate::event_replay::session_from_events(thread, None, &events);
         let output = session.turns.iter().flat_map(|turn| &turn.items)
             .filter_map(|item| match item {
                 TurnItem::AssistantMessage { text } => Some(text.as_str()),
