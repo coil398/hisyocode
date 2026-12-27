@@ -7,6 +7,17 @@ pub(super) struct Artifacts {
     pub(super) job: Option<gpui::Task<()>>,
     pub(super) rows: Vec<ArtifactRow>,
     pub(super) rows_generation: u64,
+    pub(super) port_failures: u32,
+}
+
+fn port_poll_interval(consecutive_failures: u32) -> Duration {
+    let secs = match consecutive_failures {
+        0 => 5,
+        1 => 15,
+        2 => 30,
+        _ => 60,
+    };
+    Duration::from_secs(secs)
 }
 
 pub(super) struct ArtifactQuery {
@@ -105,15 +116,17 @@ impl RootView {
         if self.right_panel.port_project != project {
             self.right_panel.port_project = project.clone();
             self.right_panel.port_read_at = None;
+            self.right_panel.artifacts.port_failures = 0;
             self.right_panel.ports = Latest::default();
             self.right_panel.browser_actions.clear();
         }
         let Some(project) = project else { return };
+        let interval = port_poll_interval(self.right_panel.artifacts.port_failures);
         if self.right_panel.port_reading
             || self
                 .right_panel
                 .port_read_at
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+                .is_some_and(|at| at.elapsed() < interval)
         {
             return;
         }
@@ -173,6 +186,11 @@ impl RootView {
         }
         state.port_read_at = Some(Instant::now());
         let error = ports.as_ref().err().cloned();
+        if error.is_some() {
+            state.artifacts.port_failures = state.artifacts.port_failures.saturating_add(1);
+        } else {
+            state.artifacts.port_failures = 0;
+        }
         let mut changed = state.ports.accept(ports);
         if let Some(error) = error.filter(|_| changed) {
             hisyocode_core::dlog::err("project_ports.listen", &error);
@@ -238,6 +256,8 @@ impl RootView {
                     .child(preview_button(("preview-action", index), self.label(if running { "停止" } else { "起動" }), true, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.last_error = root.toggle_preview_action(id.clone()).err();
+                            root.right_panel.artifacts.port_failures = 0;
+                            root.right_panel.port_read_at = None;
                             root.sync_browser_ports(cx);
                             cx.notify();
                         }))));
@@ -332,6 +352,7 @@ impl RootView {
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 let url = root.right_panel.address.clone();
                                 root.last_error = root.open_development_preview(&url).err();
+                                root.right_panel.artifacts.port_failures = 0;
                                 cx.notify();
                             })),
                     ))
@@ -489,6 +510,7 @@ fn browser_link(
             preview_button("browser-preview", label, true, theme)
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                     root.last_error = root.open_development_preview(&preview_url).err();
+                    root.right_panel.artifacts.port_failures = 0;
                     cx.notify();
                 })),
         ))
@@ -530,4 +552,18 @@ fn artifact_row(
                 .child(ui::icon(glyph, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
                 .child(single_line(label).flex_1().min_w_0().text_color(rgb(theme.fg[0]))),
         )
+}
+
+#[cfg(test)]
+mod port_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn port_poll_interval_backs_off_on_consecutive_errors() {
+        assert_eq!(port_poll_interval(0), Duration::from_secs(5));
+        assert_eq!(port_poll_interval(1), Duration::from_secs(15));
+        assert_eq!(port_poll_interval(2), Duration::from_secs(30));
+        assert_eq!(port_poll_interval(3), Duration::from_secs(60));
+        assert_eq!(port_poll_interval(u32::MAX), Duration::from_secs(60));
+    }
 }

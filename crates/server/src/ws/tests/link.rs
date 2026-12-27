@@ -91,7 +91,10 @@ pub(super) fn desktop_shutdown_waits_for_start_turn_and_approval() {
         assert_eq!(lock(&server.shared.desktop_work).requests, 1);
         assert_eq!(rpc(crate::SUPERVISOR_CALL, json!({"op":"snapshot","probeProviders":false}))["Ok"]["threads"], json!([]));
         assert_eq!(rpc(crate::DESKTOP_SHUTDOWN_WHEN_IDLE, json!({}))["ok"], true);
-        assert!(!server.stop_desktop_when_idle());
+        assert_eq!(
+            server.check_desktop_shutdown(),
+            DesktopShutdownCheck::Deferred("requests=1 starting=1".into()),
+        );
         proceed.send(()).unwrap();
         start.join().unwrap()
     });
@@ -106,14 +109,56 @@ pub(super) fn desktop_shutdown_waits_for_start_turn_and_approval() {
     };
     rpc("agent.send", json!({"threadId":thread,"text":"run"}));
     until(SessionStatus::Running, false);
-    assert!(!server.stop_desktop_when_idle());
+    assert_eq!(
+        server.check_desktop_shutdown(),
+        DesktopShutdownCheck::Deferred(format!("running=1({}:Running)", thread.0)),
+    );
     rpc("agent.send", json!({"threadId":thread,"text":"ask"}));
     until(SessionStatus::WaitingApproval, true);
-    assert!(!server.stop_desktop_when_idle());
+    assert_eq!(
+        server.check_desktop_shutdown(),
+        DesktopShutdownCheck::Deferred(format!("waiting=1({}:p=1)", thread.0)),
+    );
     supervisor.approve(&thread, "approval", ApprovalDecision::Accept).unwrap();
     until(SessionStatus::Idle, false);
-    assert!(server.stop_desktop_when_idle());
+    assert_eq!(server.check_desktop_shutdown(), DesktopShutdownCheck::Ready);
     assert!(server.stop.load(Ordering::SeqCst));
+}
+
+#[test]
+fn shutdown_owned_supervisor_only_stops_owned_supervisor() {
+    use hisyocode_core::agent::{FakeAdapter, FakeScript, ProviderId, SessionStatus, StartParams, Supervisor};
+
+    let params = || StartParams {
+        project: None,
+        side_session: false,
+        account_profile: None,
+        cwd: std::env::temp_dir(),
+        additional_folders: Vec::new(),
+        model: None,
+        permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+        initial_prompt: None,
+        resume_native_id: None,
+        fork_from_native_id: None,
+        effort: None,
+        service_tier: None,
+        location: Default::default(),
+    };
+
+    let external = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("external")))]);
+    let ext_thread = external.start(&ProviderId("fake".into()), params()).unwrap();
+    let (ext_server, _) = started_with(MemoryBackend::with_supervisor(external.handle()));
+    assert!(!ext_server.shared.owns_supervisor);
+    ext_server.shutdown_owned_supervisor();
+    assert_eq!(external.status(&ext_thread), Some(SessionStatus::Idle));
+
+    let owned = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("owned")))]);
+    let owned_observer = owned.handle();
+    let owned_thread = owned.start(&ProviderId("fake".into()), params()).unwrap();
+    let (owned_server, _) = started_with(MemoryBackend::with_supervisor(owned));
+    assert!(owned_server.shared.owns_supervisor);
+    owned_server.shutdown_owned_supervisor();
+    assert_ne!(owned_observer.status(&owned_thread), Some(SessionStatus::Idle));
 }
 
 #[test]

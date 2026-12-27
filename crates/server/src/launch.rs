@@ -171,6 +171,29 @@ pub fn room_id(hex: &str) -> Result<[u8; 16], &'static str> {
     Ok(raw)
 }
 
+/// Rate limit for repeating unchanged `desktop_background.shutdown_deferred` logs.
+const SHUTDOWN_DEFERRED_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct DeferredLog {
+    last: Option<(String, Instant)>,
+}
+
+impl DeferredLog {
+    fn should_log(&mut self, blockers: &str, now: Instant) -> bool {
+        let log = match &self.last {
+            Some((prev, at)) => {
+                prev != blockers || now.saturating_duration_since(*at) >= SHUTDOWN_DEFERRED_LOG_INTERVAL
+            }
+            None => true,
+        };
+        if log {
+            self.last = Some((blockers.to_owned(), now));
+        }
+        log
+    }
+}
+
 struct DesktopPublication {
     home: PathBuf,
     keep_until_exit: bool,
@@ -272,6 +295,8 @@ where
         None => None,
     };
     let claimer = server.relay_claimer();
+    #[cfg(not(target_os = "macos"))]
+    let generation_removed = AtomicBool::new(false);
     thread::scope(|scope| {
         // Unwind in `on_listen` still has to release the relay thread.
         let _stop_on_exit = StopOnDrop(stop);
@@ -299,11 +324,17 @@ where
         });
         let phone = scope.spawn({
             let server = &server;
+            #[cfg(not(target_os = "macos"))]
+            let generation_removed = &generation_removed;
             move || {
                 while !stop.load(Ordering::Relaxed) {
                     #[cfg(not(target_os = "macos"))]
                     if let Some((home, generation)) = &desktop_generation {
                         if hisyocode_core::remote::resident::desktop_generation(home).as_ref() != Some(generation) {
+                            hisyocode_core::dlog::kv("desktop_background.generation_removed", &[
+                                ("expected", generation.as_str()),
+                            ]);
+                            generation_removed.store(true, Ordering::SeqCst);
                             stop.store(true, Ordering::SeqCst);
                             break;
                         }
@@ -317,21 +348,37 @@ where
                 }
             }
         });
+        let mut deferred_log = DeferredLog::default();
         while !stop.load(Ordering::SeqCst) {
-            if server.stop_desktop_when_idle() {
-                hisyocode_core::dlog::kv("desktop_background.stopping_for_update", &[]);
-                if let Some(publication) = &mut background {
-                    // Discovery validates the process identity. Keep the publication
-                    // visible until the process (including the backend) has exited.
-                    publication.keep_until_exit = true;
+            match server.check_desktop_shutdown() {
+                ws::DesktopShutdownCheck::Ready => {
+                    hisyocode_core::dlog::kv("desktop_background.stopping_for_update", &[]);
+                    if let Some(publication) = &mut background {
+                        // Discovery validates the process identity. Keep the publication
+                        // visible until the process (including the backend) has exited.
+                        publication.keep_until_exit = true;
+                    }
+                    stop.store(true, Ordering::SeqCst);
+                    break;
                 }
-                stop.store(true, Ordering::SeqCst);
-                break;
+                ws::DesktopShutdownCheck::Deferred(blockers) => {
+                    if deferred_log.should_log(&blockers, Instant::now()) {
+                        hisyocode_core::dlog::kv(
+                            "desktop_background.shutdown_deferred",
+                            &[("blockers", &blockers)],
+                        );
+                    }
+                }
+                ws::DesktopShutdownCheck::NotRequested => {}
             }
             thread::sleep(Duration::from_millis(50));
         }
         phone.thread().unpark();
     });
+    #[cfg(not(target_os = "macos"))]
+    if desktop_background && generation_removed.load(Ordering::SeqCst) {
+        server.shutdown_owned_supervisor();
+    }
     server.shutdown();
     Ok(())
 }
@@ -698,3 +745,20 @@ fn publish(tmp: &Path, dest: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod deferred_log_tests {
+    use super::*;
+
+    #[test]
+    fn logs_on_first_change_and_after_interval() {
+        let mut log = DeferredLog::default();
+        let t0 = Instant::now();
+        assert!(log.should_log("requests=1", t0));
+        assert!(!log.should_log("requests=1", t0 + Duration::from_secs(10)));
+        assert!(!log.should_log("requests=1", t0 + Duration::from_secs(59)));
+        assert!(log.should_log("running=1(t1:Running)", t0 + Duration::from_secs(20)));
+        assert!(!log.should_log("running=1(t1:Running)", t0 + Duration::from_secs(79)));
+        assert!(log.should_log("running=1(t1:Running)", t0 + Duration::from_secs(80)));
+    }
+}
