@@ -147,7 +147,7 @@ pub fn start_owned_changes(
     watcher.watch(&watched_root, RecursiveMode::Recursive).map_err(std::io::Error::other)?;
     let worker_pending = pending.clone();
     std::thread::Builder::new().name("hisyocode-watch-owned".into()).spawn(move || {
-        const OWNED_THROTTLE: Duration = Duration::from_millis(100);
+        const OWNED_THROTTLE: Duration = Duration::from_millis(200);
         const OWNED_LEADING_COALESCE: Duration = Duration::from_millis(10);
         let _watcher = watcher;
         if !publish(OwnedChanges { full: true, ..OwnedChanges::default() }) {

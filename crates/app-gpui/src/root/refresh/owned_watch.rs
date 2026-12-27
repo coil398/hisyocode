@@ -75,7 +75,10 @@ impl OwnedHistories {
 
     pub(super) fn trim(&self, limit: usize) -> usize {
         let mut retained: Vec<_> = self.entries.iter()
-            .filter(|(id, _)| self.selected.as_ref() != Some(*id))
+            .filter(|(id, entry)| {
+                self.selected.as_ref() != Some(*id)
+                    && !entry.stamp.execution.is_some_and(|(status, _)| !status.is_exited())
+            })
             .filter_map(|(_, entry)| Some((entry.used, entry.replay.try_lock().ok()?)))
             .filter(|(_, replay)| replay.history.is_some())
             .collect();
@@ -199,17 +202,21 @@ impl PendingOwnedReplay {
         let Self { id, stamp, replay: shared } = self;
         let mut replay = shared.lock().unwrap();
         let read = replay.refresh(home, &id)
-            .map(|history| (history.summary_raw(), history.activity(), history.title_input().clone()));
+            .map(|history| (history.summary_raw(), history.activity(), history.title_input().clone(), history.meta().cloned()));
         let notices = if read.is_ok() { replay.take_notices(notice_since) } else { Vec::new() };
         release_replay(histories, &id, replay);
-        let ((mut summary, process_started_seq), activity, title_input) = match read {
+        let ((mut summary, process_started_seq), activity, title_input, meta) = match read {
             Ok(read) => read,
             Err(error) => {
                 hisyocode_core::dlog::err("app.owned.read", &error);
                 return None;
             }
         };
-        hisyocode_core::event_replay::finish_summary(home, &id, supervisor, &mut summary, process_started_seq);
+        if summary.agent == hisyocode_core::session::AgentKind::Claude {
+            hisyocode_core::event_replay::finish_summary(home, &id, meta.as_ref(), supervisor, &mut summary, process_started_seq);
+        } else {
+            hisyocode_core::event_replay::finish_summary_pending(home, &id, meta.as_ref(), &stamp.pending, &mut summary);
+        }
         let (mut summary, reconnectable) = session_list::finish_owned_thread(home, &id, summary);
         let key = ThreadKey::of(&summary);
         let notices = notices.into_iter().map(|(marker, notice)| (key.clone(), marker, notice)).collect();
@@ -300,7 +307,7 @@ impl OwnedWatcher {
                         PendingOwnedReplay { id, stamp, replay }
                     }).collect()
                 };
-                let results: Vec<_> = if work.len() < 4 {
+                let results: Vec<_> = if work.len() < 2 {
                     work.into_iter().filter_map(load).collect()
                 } else {
                     let worker_count = parallelism.min(work.len());
@@ -399,4 +406,50 @@ impl OwnedWatcher {
 /// A short incremental update runs about once a second. The bench counts every update from the log.
 pub(super) fn owned_load_logged(full: bool, elapsed: Duration) -> bool {
     cfg!(feature = "bench") || full || elapsed >= Duration::from_millis(50)
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use hisyocode_core::agent::SessionStatus;
+
+    fn make_entry(home: &Path, id: &str, status: Option<SessionStatus>, used: Instant) -> OwnedEntry {
+        let history = History::new(home, id);
+        let summary = history.summary_raw().0;
+        let replay = Arc::new(Mutex::new(OwnedReplay {
+            history: Some(history),
+            ..Default::default()
+        }));
+        OwnedEntry {
+            replay,
+            stamp: HistoryStamp {
+                log: None,
+                meta: None,
+                pending: Ok(None),
+                execution: status.map(|status| (status, 1)),
+            },
+            summary,
+            reconnectable: false,
+            activity: None,
+            title_input: Default::default(),
+            used,
+        }
+    }
+
+    #[test]
+    fn trim_pins_non_exited_threads_and_evicts_oldest_exited_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let base = Instant::now();
+        let mut cache = OwnedHistories::default();
+        cache.entries.insert("active".into(), make_entry(home.path(), "active", Some(SessionStatus::Running), base));
+        cache.entries.insert("idle".into(), make_entry(home.path(), "idle", Some(SessionStatus::Idle), base + Duration::from_secs(1)));
+        cache.entries.insert("exited-old".into(), make_entry(home.path(), "exited-old", Some(SessionStatus::Exited { code: Some(0) }), base + Duration::from_secs(2)));
+        cache.entries.insert("exited-new".into(), make_entry(home.path(), "exited-new", None, base + Duration::from_secs(3)));
+
+        assert_eq!(cache.trim(1), 1);
+        assert!(cache.entries["active"].replay.lock().unwrap().history.is_some());
+        assert!(cache.entries["idle"].replay.lock().unwrap().history.is_some());
+        assert!(cache.entries["exited-old"].replay.lock().unwrap().history.is_none());
+        assert!(cache.entries["exited-new"].replay.lock().unwrap().history.is_some());
+    }
 }

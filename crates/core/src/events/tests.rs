@@ -209,9 +209,9 @@ fn stream_updates_defer_sync_to_durability_boundaries() {
     use crate::agent::{DeltaStream, HookStatus, ItemKind, RateLimitSnapshot, RunStatus, TurnOutcome};
     use crate::session::{ContextWindow, HookContext, TokenUsage};
 
-    let item = |phase| AgentEvent::Item {
+    let item = |phase, kind| AgentEvent::Item {
         turn_id: "turn".into(), item_id: "item".into(), phase,
-        kind: ItemKind::AgentMessage, text: "hello".into(), exit_code: None, outcome: None,
+        kind, text: "hello".into(), exit_code: None, outcome: None,
     };
     let hook = |phase, status| AgentEvent::Item {
         turn_id: "turn".into(), item_id: "hook".into(), phase,
@@ -222,14 +222,18 @@ fn stream_updates_defer_sync_to_durability_boundaries() {
         AgentEvent::Delta {
             turn_id: "turn".into(), item_id: "item".into(), stream: DeltaStream::Message, text: "hello".into(),
         },
-        item(ItemPhase::Updated),
+        item(ItemPhase::Updated, ItemKind::AgentMessage),
+        item(ItemPhase::Completed, ItemKind::AgentMessage),
+        item(ItemPhase::Completed, ItemKind::ToolCall),
+        item(ItemPhase::Started, ItemKind::UserMessage),
+        item(ItemPhase::Updated, ItemKind::UserMessage),
         AgentEvent::Status { status: RunStatus::Running },
         AgentEvent::Usage { usage: TokenUsage::default() },
         AgentEvent::ReportedUsage { records: Vec::new() },
         AgentEvent::ContextWindow { context: ContextWindow { used: 1, max: None, auto_compact_threshold: None } },
         AgentEvent::RateLimits { snapshot: RateLimitSnapshot { windows: Vec::new(), plan: None } },
         AgentEvent::AvailableCommands { commands: Vec::new() },
-        item(ItemPhase::Started),
+        item(ItemPhase::Started, ItemKind::AgentMessage),
         hook(ItemPhase::Started, HookStatus::Running),
         hook(ItemPhase::Completed, HookStatus::Succeeded),
         HookContext { event: "SessionStart".into(), text: "context".into() }.into_event("turn", "context".into()),
@@ -247,7 +251,7 @@ fn stream_updates_defer_sync_to_durability_boundaries() {
         AgentEvent::Error { message: "error".into(), fatal: true },
         AgentEvent::Exited { code: Some(0) },
         AgentEvent::OutputImages { turn_id: "turn".into(), item_id: "item".into(), images: Vec::new(), tool: false },
-        item(ItemPhase::Completed),
+        item(ItemPhase::Completed, ItemKind::UserMessage),
     ] {
         assert!(should_sync_event(&event), "{event:?}");
     }
@@ -258,7 +262,7 @@ fn syncing_one_thread_does_not_hold_back_another() {
     let tmp = Tmp::new("sync-unlocked");
     let base = tmp.0.as_path();
     std::thread::scope(|scope| {
-        append_with(base, &ev("slow", 1, 1, "synced"), |file| {
+        append_with(base, &turn_event("slow", 1, crate::agent::TurnOutcome::Completed), |file| {
             let (done, wait) = std::sync::mpsc::channel();
             scope.spawn(move || done.send(append(base, &ev("other", 1, 1, "written"))).unwrap());
             wait.recv_timeout(std::time::Duration::from_secs(5))

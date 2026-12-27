@@ -1,27 +1,64 @@
 use super::*;
 
+const NATIVE_CACHE_LIMIT: usize = 512;
+
+#[derive(Clone)]
+struct NativeModelCache {
+    identity: (u64, u64),
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    checked_len: u64,
+    model: Option<String>,
+}
+
+static TRANSCRIPT_PATH_CACHE: std::sync::LazyLock<Mutex<HashMap<(PathBuf, String), PathBuf>>> =
+    std::sync::LazyLock::new(Mutex::default);
+static NATIVE_MODEL_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, NativeModelCache>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 pub(crate) fn transcript_path(codex: &Path, id: &str, started_at: Option<u64>) -> Option<PathBuf> {
     let id = uuid::Uuid::parse_str(id).ok()?;
-    let suffix = format!("-{id}.jsonl");
-    let sessions = codex.join("sessions");
-    if let Some(at) = started_at {
-        let day = sessions.join(crate::sys::local_date(at).replace('-', "/"));
-        if let Some(path) = std::fs::read_dir(day).ok().into_iter().flatten().filter_map(Result::ok)
-            .find(|entry| entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file())
-            .map(|entry| entry.path())
-        {
+    let key = (codex.to_owned(), id.to_string());
+    let cached = TRANSCRIPT_PATH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    if let Some(path) = cached {
+        if path.is_file() {
             return Some(path);
         }
+        let mut cache = TRANSCRIPT_PATH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.get(&key) == Some(&path) {
+            cache.remove(&key);
+        }
     }
-    [sessions, codex.join("archived_sessions")].into_iter().find_map(|root| {
-        let mut visited = HashMap::new();
-        walkdir::WalkDir::new(root).max_depth(4).follow_links(true).into_iter()
-            .filter_entry(|entry| !entry.file_type().is_dir()
-                || crate::scan::visit_session_dir(entry.path(), entry.depth(), &mut visited))
-            .filter_map(Result::ok)
+    let suffix = format!("-{id}.jsonl");
+    let sessions = codex.join("sessions");
+    let found = if let Some(at) = started_at {
+        let day = sessions.join(crate::sys::local_date(at).replace('-', "/"));
+        std::fs::read_dir(day).ok().into_iter().flatten().filter_map(Result::ok)
             .find(|entry| entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file())
-            .map(walkdir::DirEntry::into_path)
-    })
+            .map(|entry| entry.path())
+    } else {
+        None
+    }.or_else(|| {
+        [sessions, codex.join("archived_sessions")].into_iter().find_map(|root| {
+            let mut visited = HashMap::new();
+            walkdir::WalkDir::new(root).max_depth(4).follow_links(true).into_iter()
+                .filter_entry(|entry| !entry.file_type().is_dir()
+                    || crate::scan::visit_session_dir(entry.path(), entry.depth(), &mut visited))
+                .filter_map(Result::ok)
+                .find(|entry| entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file())
+                .map(walkdir::DirEntry::into_path)
+        })
+    });
+    if let Some(path) = &found {
+        let mut cache = TRANSCRIPT_PATH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= NATIVE_CACHE_LIMIT && !cache.contains_key(&key) {
+            if let Some(old) = cache.keys().next().cloned() {
+                cache.remove(&old);
+            }
+        }
+        cache.insert(key, path.clone());
+    }
+    found
 }
 
 pub(crate) fn native_transcript(
@@ -35,20 +72,60 @@ pub(crate) fn native_transcript(
     transcript_path(&codex, id, started_at)
 }
 
+fn parse_native_model_line(line: &[u8]) -> Option<String> {
+    if !line.windows(b"\"model\"".len()).any(|field| field == b"\"model\"") {
+        return None;
+    }
+    let record = serde_json::from_slice::<Value>(line).ok()?;
+    match record["type"].as_str()? {
+        "turn_context" | "token_usage_record" => {}
+        _ => return None,
+    }
+    let model = record["payload"]["model"].as_str()?.trim();
+    crate::scan::usable_model(model).then(|| model.to_owned())
+}
+
 pub(crate) fn native_model(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    crate::events::find_from_log_end(file, |line| {
-        if !line.windows(b"\"model\"".len()).any(|field| field == b"\"model\"") {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => {
+            NATIVE_MODEL_CACHE.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
             return None;
         }
-        let record = serde_json::from_slice::<Value>(line).ok()?;
-        match record["type"].as_str()? {
-            "turn_context" | "token_usage_record" => {}
-            _ => return None,
+    };
+    let meta = file.metadata().ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let identity = crate::event_replay::file_identity(&file, &meta).ok();
+    let cached = identity.and_then(|_| {
+        NATIVE_MODEL_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned()
+    });
+    let (stop, base_model) = match (identity, cached) {
+        (Some(identity), Some(entry))
+            if entry.identity == identity && len == entry.len && modified == entry.modified =>
+        {
+            return entry.model;
         }
-        let model = record["payload"]["model"].as_str()?.trim();
-        crate::scan::usable_model(model).then(|| model.to_owned())
-    }).ok().flatten()
+        (Some(identity), Some(entry)) if entry.identity == identity && len > entry.len => {
+            (entry.checked_len, entry.model)
+        }
+        _ => (0, None),
+    };
+    let (found, checked_len) =
+        crate::events::find_from_log_end_since(&mut file, len, stop, parse_native_model_line).ok()?;
+    let model = found.or(base_model);
+    if let Some(identity) = identity {
+        let mut cache = NATIVE_MODEL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= NATIVE_CACHE_LIMIT && !cache.contains_key(path) {
+            if let Some(old) = cache.keys().next().cloned() {
+                cache.remove(&old);
+            }
+        }
+        cache.insert(path.to_owned(), NativeModelCache {
+            identity, len, modified, checked_len, model: model.clone(),
+        });
+    }
+    model
 }
 
 pub(crate) const SPEED_FEATURE_ARGS: &[&str] = &[
@@ -528,5 +605,102 @@ pub(super) fn parse_version(stdout: &str) -> Option<String> {
         None
     } else {
         Some(line.to_string())
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn native_model_reuses_cache_on_unchanged_and_non_model_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path).unwrap();
+        let first = br#"{"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#;
+        file.write_all(first).unwrap();
+        file.write_all(b"\n").unwrap();
+        let mtime = file.metadata().unwrap().modified().unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.2-sol"));
+
+        // Overwrite the prior model in-place with the exact same byte length.
+        let tampered = br#"{"type":"turn_context","payload":{"model":"gpt-9.9-bad"}}"#;
+        assert_eq!(first.len(), tampered.len());
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(tampered).unwrap();
+        file.set_modified(mtime).unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.2-sol"));
+
+        // Appending non-model bytes changes len and mtime, yet must scan only the new tail.
+        file.seek(SeekFrom::End(0)).unwrap();
+        writeln!(file, r#"{{"type":"response_item","payload":{{"text":"{}"}}}}"#, "x".repeat(40_000)).unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.2-sol"));
+    }
+
+    #[test]
+    fn native_model_updates_on_appended_switch_and_completed_partial_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("switch.jsonl");
+        let mut file = std::fs::OpenOptions::new().create(true).write(true).open(&path).unwrap();
+        writeln!(file, r#"{{"type":"turn_context","payload":{{"model":"gpt-6.2-sol"}}}}"#).unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.2-sol"));
+
+        // Partial line stays at the prior complete newline boundary until completed.
+        write!(file, r#"{{"type":"turn_context","payload":{{"mod"#).unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.2-sol"));
+
+        writeln!(file, r#"el":"gpt-6.3-astra"}}}}"#).unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.3-astra"));
+
+        writeln!(file, r#"{{"type":"token_usage_record","payload":{{"model":"gpt-6.4-nova"}}}}"#).unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.4-nova"));
+    }
+
+    #[test]
+    fn native_model_resets_on_truncation_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reset.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#, "\n",
+                r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}"#, "\n",
+            ),
+        ).unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.3-astra"));
+
+        // Shrink back to only the first line.
+        std::fs::write(&path, "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}\n").unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.2-sol"));
+
+        // Replace with a new file (new identity) containing a longer log.
+        let replacement = dir.path().join("replacement.jsonl");
+        std::fs::write(
+            &replacement,
+            concat!(
+                r#"{"type":"turn_context","payload":{"model":"gpt-6.5-vega"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"text":"padding-longer-than-before-1234567890"}}"#, "\n",
+            ),
+        ).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(native_model(&path).as_deref(), Some("gpt-6.5-vega"));
+    }
+
+    #[test]
+    fn transcript_path_caches_hits_and_re_resolves_after_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "01990000-0000-7000-8000-000000000099";
+        let sessions = dir.path().join("sessions/2026/12/27");
+        let archived = dir.path().join("archived_sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        let active = sessions.join(format!("rollout-test-{id}.jsonl"));
+        let moved = archived.join(format!("rollout-test-{id}.jsonl"));
+        std::fs::write(&active, "").unwrap();
+        assert_eq!(transcript_path(dir.path(), id, None), Some(active.clone()));
+
+        std::fs::rename(&active, &moved).unwrap();
+        assert_eq!(transcript_path(dir.path(), id, None), Some(moved));
     }
 }
