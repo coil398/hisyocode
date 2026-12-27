@@ -3,7 +3,7 @@
 //! 画像は中身で形式を見分けるので、名前と会話の記録はそのままにして中身だけを差し替える。
 
 use super::{archived_paths, root, walk_files, CleanupResult};
-use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, ImageDecoder, ImageReader};
+use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageReader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor};
@@ -15,12 +15,16 @@ use std::time::Duration;
 use crate::session::conversation_image::Format;
 use crate::threads::{MetaStore, Placement};
 
-const QUALITY: u8 = 60;
-const MAX_EDGE: u32 = 1600;
+const QUALITY: f32 = 30.;
+const MAX_EDGE: u32 = 1280;
 /// Time to undo an archive before its images lose quality.
 const GRACE: Duration = Duration::from_secs(60);
-/// JPEG comment that marks a file as already compressed.
-const MARK: &[u8] = b"\xff\xfe\x00\x0bhisyocode";
+
+/// Lengths of the archived logs whose images are already WebP.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Done {
+    webp: BTreeMap<PathBuf, u64>,
+}
 
 /// Compress in the background. A request during a run starts one more pass.
 pub fn start(home: &Path) {
@@ -86,9 +90,8 @@ pub fn compress(home: &Path, now_ms: u64) -> Result<(CleanupResult, bool), Strin
     if lock.try_lock().is_err() {
         return Ok((result, true));
     }
-    // Lengths of the archived logs whose images are already done.
     let state = base.join("archive-images.json");
-    let done: BTreeMap<PathBuf, u64> = fs::read(&state).ok()
+    let Done { webp: done } = fs::read(&state).ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
     let (keys, waiting) = settled_keys(home, now_ms)?;
     let archived = archived_paths(home, &keys);
@@ -128,7 +131,7 @@ pub fn compress(home: &Path, now_ms: u64) -> Result<(CleanupResult, bool), Strin
             }
         }
     }
-    let body = serde_json::to_vec(&current).map_err(|error| error.to_string())?;
+    let body = serde_json::to_vec(&Done { webp: current }).map_err(|error| error.to_string())?;
     crate::events::save_atomic(&base, &state, &body)?;
     Ok((result, waiting))
 }
@@ -166,26 +169,25 @@ fn compress_file(dir: &Path, name: &str) -> Result<Option<u64>, String> {
 }
 
 fn shrink(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.get(2..).is_some_and(|rest| rest.starts_with(MARK))
-        || !matches!(Format::detect(bytes)?, Format::Png | Format::Jpeg | Format::Webp | Format::Bmp)
-    {
+    let format = Format::detect(bytes)?;
+    if !matches!(format, Format::Png | Format::Jpeg | Format::Webp | Format::Bmp) {
         return None;
     }
     let mut decoder = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    // Encoding a small WebP again only loses quality.
+    if format == Format::Webp && width.max(height) <= MAX_EDGE {
+        return None;
+    }
     let orientation = decoder.orientation().ok()?;
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
-    // JPEG has no transparency.
-    if image.color().has_alpha() && image.to_rgba8().pixels().any(|pixel| pixel[3] < 255) {
-        return None;
-    }
     if image.width().max(image.height()) > MAX_EDGE {
         image = image.resize(MAX_EDGE, MAX_EDGE, FilterType::CatmullRom);
     }
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, QUALITY).encode_image(&image.to_rgb8()).ok()?;
-    let out = [&jpeg[..2], MARK, &jpeg[2..]].concat();
-    (out.len() < bytes.len()).then_some(out)
+    let image = image.to_rgba8();
+    let out = webp::Encoder::from_rgba(&image, image.width(), image.height()).encode_simple(false, QUALITY).ok()?;
+    (out.len() < bytes.len()).then(|| out.to_vec())
 }
 
 #[cfg(test)]
@@ -257,13 +259,15 @@ mod tests {
         let (result, unfinished) = sweep();
         assert!(!unfinished);
         let small = fs::read(&own_path).unwrap();
-        assert_eq!((result.files, result.bytes), (1, (own.len() - small.len()) as u64));
-        assert_eq!(Format::detect(&small), Some(Format::Jpeg));
+        let small_clear = fs::read(&clear_path).unwrap();
+        assert_eq!((result.files, result.bytes),
+            (2, (own.len() - small.len() + clear.len() - small_clear.len()) as u64));
+        assert_eq!(image::load_from_memory(&small_clear).unwrap().to_rgba8().get_pixel(0, 0)[3], 128);
+        assert_eq!(Format::detect(&small), Some(Format::Webp));
         assert_eq!(image::load_from_memory(&small).unwrap().width(), MAX_EDGE);
         assert_eq!(fs::metadata(&own_path).unwrap().modified().unwrap(), old);
-        // Another open thread shows this one, and JPEG cannot hold the other's transparency.
+        // Open threads show these.
         assert_eq!(fs::read(&shared_path).unwrap(), shared);
-        assert_eq!(fs::read(&clear_path).unwrap(), clear);
         assert_eq!(fs::read(&attached_path).unwrap(), attached);
         assert_eq!(fs::read(&open_path).unwrap(), open);
 
@@ -281,6 +285,6 @@ mod tests {
         save(home, "h-3", 1, &own);
         assert_eq!(fs::read(&own_path).unwrap(), own);
         let (mime, _) = crate::agent::prompt::encode_image(&open_path).unwrap();
-        assert_eq!(mime, "image/jpeg");
+        assert_eq!(mime, "image/webp");
     }
 }
