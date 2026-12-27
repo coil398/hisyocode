@@ -8,6 +8,8 @@ pub(in crate::root) struct QueuedLocalSend {
     pub(in crate::root) draft: Option<PromptStash>,
     pub(in crate::root) pending: Option<usize>,
     pub(in crate::root) options: TurnOptions,
+    /// Handed back by a provider that was stopped before taking it in.
+    pub(in crate::root) resend: bool,
 }
 
 pub(in crate::root) struct AcceptedPrompt {
@@ -554,7 +556,7 @@ impl RootView {
         let pending = self.show_pending_prompt(&key, &text, &images, false);
         if self.thread_send_pending(&key) {
             self.queued_local_sends.entry(key).or_default().push_back(QueuedLocalSend {
-                text, images, open_new, diff_prompt, draft, pending, options,
+                text, images, open_new, diff_prompt, draft, pending, options, resend: false,
             });
             return Ok(());
         }
@@ -587,18 +589,20 @@ impl RootView {
         if prompts.is_empty() {
             return;
         }
+        // A limit fallback names the running segment. Bubbles and drafts belong to the shown thread.
+        let key = &self.provider_switch.store.resolve_anchor(key);
         hisyocode_core::dlog::kv("composer.resend", &[("thread", &key.0), ("count", &prompts.len().to_string())]);
         let mut resends = VecDeque::new();
         for prompt in prompts {
-            let shown = prompt.shown_text();
-            let bubble = prompt.send_id.as_ref().and_then(|send_id| {
-                self.pending_prompts.get(key)?.iter().find(|pending| pending.send_id.as_ref() == Some(send_id)).map(|pending| pending.id)
+            let pending = self.bubble_for_resend(key, &prompt);
+            // A command such as "/compact" came from a menu. It is not a draft to give back.
+            let draft = parse_slash(&prompt.text).is_none().then(|| PromptStash {
+                draft: prompt.shown_text(),
+                attachments: prompt.images.iter().filter_map(|path| crate::composer::Attachment::read(path, true).ok()).collect(),
             });
-            let pending = bubble.or_else(|| self.show_pending_prompt(key, &shown, &prompt.images, false));
-            let attachments = prompt.images.iter().filter_map(|path| crate::composer::Attachment::read(path, true).ok()).collect();
             resends.push_back(QueuedLocalSend {
                 text: prompt.text, images: prompt.images, open_new: false, diff_prompt: None,
-                draft: Some(PromptStash { draft: shown, attachments }), pending, options: self.thread_turn_options(key),
+                draft, pending, options: self.thread_turn_options(key), resend: true,
             });
         }
         // They were sent before anything that is still waiting here.
@@ -620,7 +624,8 @@ impl RootView {
             let target = if self.project_git.switching {
                 Err("ブランチを切り替え中".into())
             } else {
-                self.local_send_target_for(key, &queued.text, false)
+                // A command handed back also resumes the thread that the switch stopped.
+                self.local_send_target_for(key, &queued.text, queued.resend)
             };
             let session = self.list.index_of(key)
                 .map(|index| self.active_switch_session(&self.list.sessions[index]));

@@ -81,7 +81,7 @@ impl Fixture {
         }});
         let scope = if name == "status" { Scope::Read } else { Scope::Supervised };
         let auth = crate::mcp::mcp_auth::Authorization::memory();
-        let remote: RemoteCall = Arc::new(|_, _, _, _| panic!("project tool was forwarded"));
+        let remote: RemoteCall = Arc::new(|_, _, _, _, _| panic!("project tool was forwarded"));
         let (status, value) = rpc(
             Some(&self.supervisor), self.home.path(), scope, request.to_string().as_bytes(),
             Some(&remote), crate::mcp::mcp_settings::Context {

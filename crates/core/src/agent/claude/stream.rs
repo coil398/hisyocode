@@ -69,14 +69,19 @@ pub(super) fn handle_command_lifecycle(value: &Value, state: &Arc<Mutex<LiveStat
     st.lifecycle = true;
     if matches!(phase, "started" | "completed" | "cancelled") {
         st.waiting_prompts.remove(uuid);
+        if let Some(turn) = st.turn.as_mut().filter(|turn| turn.uuid == uuid) {
+            turn.taken = true;
+            return;
+        }
     }
-    if phase != "started" || st.turn.as_ref().is_some_and(|turn| turn.uuid == uuid) {
+    if phase != "started" {
         return;
     }
     let Some(position) = st.queued_turns.iter().position(|turn| turn.uuid == uuid) else {
         return;
     };
-    let Some(taken) = st.queued_turns.remove(position) else { return };
+    let Some(mut taken) = st.queued_turns.remove(position) else { return };
+    taken.taken = true;
     match &st.turn {
         Some(current) if st.started => {
             taken.publish_user(&current.id, events);
@@ -171,11 +176,16 @@ pub(super) fn pump(
                         publish_undelivered(st.queued_turns.drain(..), &events, UNDELIVERED_ON_EXIT);
                         st.auth_failed = false;
                     } else if !st.keep_undelivered {
-                        let undelivered = st.take_undelivered();
-                        if let Some(turn) = st.turn.take_if(|_| !undelivered.is_empty()) {
-                            let _ = events.send(AgentEvent::TurnCompleted { turn_id: turn.id, outcome: TurnOutcome::Interrupted });
+                        // Say so inside the turn being stopped: a turn of its own would read as the
+                        // thread's last result.
+                        if !st.started { st.publish_turn(&events); }
+                        let open = st.turn.as_ref().map(|turn| turn.id.clone());
+                        for turn in st.take_undelivered() {
+                            if open.as_ref() != Some(&turn.id) {
+                                turn.publish_user(open.as_ref().unwrap_or(&turn.id), &events);
+                            }
+                            let _ = events.send(AgentEvent::Error { message: UNDELIVERED_ON_STOP.into(), fatal: false });
                         }
-                        publish_undelivered(undelivered, &events, UNDELIVERED_ON_STOP);
                     }
                     (unexpected, fatal_seen, message)
                 };
@@ -680,6 +690,14 @@ pub(super) fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events
         state.publish_turn(events);
     }
     state.stream_messages.clear();
+    let answered = |uuid: &str| value["user_message_uuids"].as_array()
+        .is_some_and(|uuids| uuids.iter().any(|id| id == uuid));
+    if value.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification") && state.lifecycle
+        && state.turn.as_ref().is_some_and(|turn| !turn.taken && !answered(&turn.uuid))
+    {
+        // Claude finished its own reply to a background task. The open prompt runs next.
+        return true;
+    }
     let turn_id = state.turn.take().map(|turn| turn.id)
         .unwrap_or_else(|| value["uuid"].as_str().or(value["session_id"].as_str()).unwrap_or("turn").into());
     if let Some(uuids) = value.get("user_message_uuids").and_then(Value::as_array) {

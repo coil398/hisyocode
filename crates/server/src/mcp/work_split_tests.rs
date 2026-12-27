@@ -38,7 +38,7 @@ fn linked_listing_includes_plans_started_from_this_desktop() {
     let unrelated = Plan::new(ThreadKey("@other:h-parent".into()), "Other plan".into(), Proposal::default());
     work_split::save(home.path(), &local).unwrap();
     work_split::save(home.path(), &unrelated).unwrap();
-    let remote: RemoteCall = Arc::new(|pc, scope, tool, args| {
+    let remote: RemoteCall = Arc::new(|pc, scope, tool, args, _| {
         assert_eq!(pc, "pc");
         assert_eq!(scope, Scope::Read);
         assert_eq!(tool, "work_split_list");

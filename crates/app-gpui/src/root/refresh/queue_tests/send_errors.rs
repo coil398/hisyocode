@@ -704,7 +704,7 @@ fn undelivered_prompts_go_out_again_from_their_bubbles_before_waiting_sends() {
     let waiting = root.show_pending_prompt(&key, MESSAGE, &[], false);
     root.queued_local_sends.entry(key.clone()).or_default().push_back(super::super::super::QueuedLocalSend {
         text: MESSAGE.into(), images: Vec::new(), open_new: false, diff_prompt: None, draft: None,
-        pending: waiting, options: Default::default(),
+        pending: waiting, options: Default::default(), resend: false,
     });
     let sent = |text: &str, send_id: &str| hisyocode_core::agent::SentPrompt {
         text: text.into(), images: Vec::new(), send_id: Some(send_id.into()),
@@ -720,6 +720,27 @@ fn undelivered_prompts_go_out_again_from_their_bubbles_before_waiting_sends() {
         }).take(3).collect();
     assert_eq!(users.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["undelivered", "from another client", MESSAGE]);
     assert_eq!(users[0].1, format!("hisyocode-send:{send_id}"));
+    // 送信元の吹き出しも、同じ送信 ID の記録で確定する。
+    assert_eq!(users[1].1, "hisyocode-send:elsewhere");
+}
+
+#[test]
+fn a_failed_resend_returns_every_prompt_in_order() {
+    let (mut root, key, _events) = queued_root_with(TurnStatus::Completed, true);
+    resume(&root);
+    root.project_git.switching = true;
+    root.composer.set_draft("書きかけ");
+    let sent = |text: &str| hisyocode_core::agent::SentPrompt {
+        text: text.into(), images: Vec::new(), send_id: Some(text.into()),
+    };
+    root.resend_undelivered(&key, vec![sent("一つ目"), sent("二つ目")]);
+    assert_eq!(root.composer.draft, "一つ目\n\n二つ目\n\n書きかけ");
+    assert!(root.queued_local_sends.is_empty() && !root.pending_prompts.contains_key(&key));
+
+    // メニューから頼んだ圧縮は、入力欄に混ぜない。
+    root.composer.set_draft("書きかけ");
+    root.resend_undelivered(&key, vec![sent("/compact")]);
+    assert_eq!(root.composer.draft, "書きかけ");
 }
 
 #[gpui::test]

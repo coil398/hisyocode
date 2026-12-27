@@ -324,7 +324,7 @@ fn launch_without_mode_inherits_the_previous_thread_for_the_same_target_only() {
     // 他の PC へ送る起動には呼び出し元が届かないので、呼び出し元があれば「毎回確認」を付けて送る。
     let forwarded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sent = forwarded.clone();
-    let remote: RemoteCall = Arc::new(move |_, _, _, args| {
+    let remote: RemoteCall = Arc::new(move |_, _, _, args, _| {
         sent.lock().unwrap().push(args["permission_mode"].clone());
         Ok(json!({"thread_id":"h-remote"}))
     });

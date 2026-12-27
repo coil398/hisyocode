@@ -151,6 +151,28 @@ fn threads_send_to_each_other_whatever_their_permissions() {
 }
 
 #[test]
+fn a_thread_sends_to_a_linked_pc_as_a_thread_and_a_connected_app_does_not() {
+    let (home, supervisor) = fixture("claude", Vec::new());
+    let caller = start(&supervisor, home.path(), "claude", "supervised", "hello");
+    let target = start(&supervisor, home.path(), "claude", "full_access", "hello");
+    // 転送された要求を受け取り、つないだ先の代わりに同じ supervisor で受ける。
+    let send = |caller: Option<&str>| {
+        let (forwarded, request) = mpsc::channel();
+        let remote: RemoteCall = Arc::new(move |_, scope, tool, args, from_thread| {
+            forwarded.send(json!({"scope":scope,"tool":tool,"arguments":args,"from_thread":from_thread})).unwrap();
+            Ok(json!({}))
+        });
+        call_external(&supervisor, home.path(), Scope::Supervised, "thread_send",
+            json!({"thread_id":format!("@pc:{target}"),"prompt":"続き"}), Some(&remote), || true, caller, None).unwrap();
+        call_linked(&supervisor, home.path(), request.recv().unwrap(), || true, None)
+    };
+    let key = supervisor.mcp_caller(&ThreadId(caller)).unwrap();
+    send(Some(&key)).unwrap();
+    assert!(send(None).unwrap_err().contains("承認は手動"));
+    supervisor.shutdown();
+}
+
+#[test]
 fn a_folder_can_be_chosen_inside_a_workspace() {
     let (home, supervisor) = fixture("codex", Vec::new());
     let workspace = home.path().join("workspace");

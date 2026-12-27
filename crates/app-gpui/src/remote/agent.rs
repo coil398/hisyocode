@@ -475,7 +475,7 @@ impl RemoteAgent {
         endpoint.ok_or_else(|| "バックグラウンドサーバーに接続できませんでした".into())
     }
 
-    pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
+    pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp::mcp_auth::Scope, tool: &str, args: Value, from_thread: bool) -> Result<Value, String> {
         let remote = hisyocode_core::text::links::remotes()?.into_iter().find(|remote| remote.id == id)
             .ok_or("つないだ PC が見つかりません")?;
         // Choose a reachable route with a read-only probe before sending the tool call.
@@ -484,7 +484,7 @@ impl RemoteAgent {
             match Self::for_route(&route, &remote.token, !remote.routes.is_empty()).and_then(|agent| {
                 agent.host_and_locations().map(|_| agent)
             }) {
-                Ok(agent) => return agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args}), Duration::from_secs(45)),
+                Ok(agent) => return agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args,"from_thread":from_thread}), Duration::from_secs(45)),
                 Err(reason) => error = reason,
             }
         }

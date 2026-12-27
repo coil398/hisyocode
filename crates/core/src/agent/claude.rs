@@ -259,6 +259,9 @@ struct SubmittedTurn {
     prompt: super::SentPrompt,
     /// The `uuid` sent with the prompt. Claude echoes it in `command_lifecycle`.
     uuid: String,
+    /// Claude reported that it took the prompt in. While Claude answers a background task's
+    /// notification on its own, a new prompt is the open turn here but still waits in Claude.
+    taken: bool,
 }
 
 impl SubmittedTurn {
@@ -296,10 +299,11 @@ impl LiveState {
         }
     }
 
-    /// The prompts Claude has not taken in. The first one is still open while Claude starts.
+    /// The prompts Claude has not taken in, the open turn first.
     fn take_undelivered(&mut self) -> Vec<SubmittedTurn> {
-        let starting = if self.started { None } else { self.turn.take() };
-        starting.into_iter().chain(self.queued_turns.drain(..)).collect()
+        let waiting = !self.started || self.lifecycle;
+        let open = self.turn.take_if(|turn| waiting && !turn.taken);
+        open.into_iter().chain(self.queued_turns.drain(..)).collect()
     }
 }
 
@@ -428,6 +432,7 @@ impl ClaudeLive {
             id: format!("claude-{}-{sequence}", crate::sys::now_ms()),
             prompt: super::SentPrompt { text: text.into(), images, send_id },
             uuid,
+            taken: false,
         };
         if state.turn.is_some() {
             state.waiting_prompts.insert(turn.uuid.clone());

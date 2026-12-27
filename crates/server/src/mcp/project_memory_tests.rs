@@ -28,7 +28,7 @@ fn claude_and_codex_share_memory_only_inside_their_project() {
     let (_, reader) = start("codex", true);
     let (_, outsider) = start("codex", false);
     let auth = crate::mcp::mcp_auth::Authorization::memory();
-    let remote: RemoteCall = Arc::new(|_, _, _, _| panic!("project memory was forwarded"));
+    let remote: RemoteCall = Arc::new(|_, _, _, _, _| panic!("project memory was forwarded"));
     let invoke = |name: &str, scope, caller, args: Value| {
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
             "name":format!("hisyocode_project_memory_{name}"),"arguments":args

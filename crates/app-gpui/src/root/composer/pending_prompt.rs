@@ -1,5 +1,5 @@
 use hisyocode_core::ui_prefs::TranscriptDetail;
-use std::path::PathBuf;
+use std::{collections::VecDeque, path::PathBuf};
 
 use hisyocode_core::{
     agent::{bound, parse_slash, ITEM_TEXT_MAX_BYTES},
@@ -76,6 +76,20 @@ impl RootView {
         Some(id)
     }
 
+    /// The bubble already waiting for this send, or a new one that the same send confirms.
+    pub(in crate::root) fn bubble_for_resend(&mut self, key: &ThreadKey, prompt: &hisyocode_core::agent::SentPrompt) -> Option<usize> {
+        let waiting = |prompts: &Vec<PendingPrompt>| prompts.iter()
+            .find(|pending| pending.send_id.is_some() && pending.send_id == prompt.send_id).map(|pending| pending.id);
+        if let Some(id) = self.pending_prompts.get(key).and_then(waiting) {
+            return Some(id);
+        }
+        let id = self.show_pending_prompt(key, &prompt.shown_text(), &prompt.images, false)?;
+        if let Some(pending) = self.pending_prompts.get_mut(key).and_then(|prompts| prompts.last_mut()) {
+            pending.send_id.clone_from(&prompt.send_id);
+        }
+        Some(id)
+    }
+
     pub(in crate::root) fn track_pending_send(&mut self, key: &ThreadKey, id: Option<usize>) -> Option<String> {
         let id = id?;
         let prompt = self.pending_prompts.get_mut(key)?.iter_mut().find(|prompt| prompt.id == id)?;
@@ -112,7 +126,22 @@ impl RootView {
         self.composer.attachments = draft.attachments;
     }
 
-    pub(in crate::root) fn recover_failed_send(&mut self, key: ThreadKey, draft: PromptStash, error: String) {
+    pub(in crate::root) fn recover_failed_send(&mut self, key: ThreadKey, mut draft: PromptStash, error: String) {
+        // The rest of a resend would fail the same way. Return them together, in the order they were sent.
+        let (resends, waiting): (VecDeque<_>, VecDeque<_>) = self.queued_local_sends.remove(&key)
+            .unwrap_or_default().into_iter().partition(|send| send.resend);
+        if !waiting.is_empty() {
+            self.queued_local_sends.insert(key.clone(), waiting);
+        }
+        for send in resends {
+            self.remove_pending_prompt(&key, send.pending);
+            if let Some(next) = send.draft {
+                draft = merge_recovered_draft(draft, next);
+            }
+        }
+        if let Some((earlier, _)) = self.failed_send_drafts.remove(&key) {
+            draft = merge_recovered_draft(earlier, draft);
+        }
         if self.displayed_key().as_ref() == Some(&key) {
             self.failed_send_drafts.insert(key, (draft, error));
             self.restore_failed_send_draft();

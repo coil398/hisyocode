@@ -52,7 +52,8 @@ const PROJECT_COORDINATOR_CALLER: &str = "このスレッドは調整役では�
 const PAGE_BYTES: usize = 200_000;
 /// 省くときに残すコマンド出力の、先頭と末尾それぞれのバイト数。
 const OUTPUT_EDGE: usize = 1_000;
-pub type RemoteCall = Arc<dyn Fn(&str, Scope, &str, Value) -> Result<Value, String> + Send + Sync>;
+/// PC, scope, tool, arguments, and whether a thread rather than a connected app made the call.
+pub type RemoteCall = Arc<dyn Fn(&str, Scope, &str, Value, bool) -> Result<Value, String> + Send + Sync>;
 pub fn supports_version(version: &str) -> bool {
     VERSIONS.contains(&version)
 }
@@ -319,6 +320,9 @@ struct LinkedCall {
     scope: Scope,
     tool: String,
     arguments: Value,
+    /// A thread on the linked PC made the call, not an app connected to it.
+    #[serde(default)]
+    from_thread: bool,
 }
 
 pub(crate) fn call_linked(
@@ -349,7 +353,20 @@ pub(crate) fn call_linked(
     if tool.name == "thread_read" {
         return read(supervisor, home, parse(request.arguments)?, sidebar);
     }
+    if tool.name == "thread_send" {
+        return send_prompt(supervisor, home, request.scope, request.arguments, request.from_thread, None);
+    }
     call(supervisor, home, request.scope, tool.name, request.arguments, active, None)
+}
+
+fn send_prompt(
+    supervisor: &Supervisor, home: &Path, scope: Scope, args: Value, from_thread: bool,
+    caller_mode: Option<&PermissionMode>,
+) -> Result<Value, String> {
+    let SendPrompt { thread_id, prompt, from } = parse(args)?;
+    let thread_id = ThreadId(thread_id);
+    let after = send_to_thread(supervisor, home, scope, &thread_id, &prompt, from.as_deref(), from_thread, caller_mode)?;
+    Ok(json!({"thread_id":thread_id,"after_seq":after}))
 }
 
 /// 画面や記録で見える `codex/h-…` の形も受ける。
@@ -445,7 +462,8 @@ fn call_external(
         let local_parent = (name == "work_split_list").then(|| {
             args["thread_id"].as_str().map(|id| ThreadKey(format!("@{remote_id}:{id}")))
         }).flatten();
-        let mut result = forward(remote_id, scope, name, args)?;
+        let from_thread = name == "thread_send" && lookup_caller(supervisor, caller)?.is_some();
+        let mut result = forward(remote_id, scope, name, args, from_thread)?;
         if let Some((parent, plans)) = local_parent.as_ref().zip(result.get_mut("plans").and_then(Value::as_array_mut)) {
             plans.extend(work_split_values(home, parent)?);
         }
@@ -548,10 +566,7 @@ fn call(
             let caller = lookup_caller(supervisor, caller)?;
             let from_thread = caller.is_some();
             let caller_mode = caller_permission(supervisor, home, caller)?;
-            let SendPrompt { thread_id, prompt, from } = parse(args)?;
-            let thread_id = ThreadId(thread_id);
-            let after = send_to_thread(supervisor, home, scope, &thread_id, &prompt, from.as_deref(), from_thread, caller_mode.as_ref())?;
-            Ok(json!({"thread_id":thread_id,"after_seq":after}))
+            send_prompt(supervisor, home, scope, args, from_thread, caller_mode.as_ref())
         }
         "thread_wait" => wait(supervisor, home, parse(args)?, active),
         "thread_stop" => {

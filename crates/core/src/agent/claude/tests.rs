@@ -292,7 +292,7 @@ fn ignores_subagent_hook_events_when_parent_tool_use_id_is_present() {
 #[test]
 fn repeated_claude_init_does_not_start_the_active_turn_again() {
     let (_, state) = replay(r#"{"type":"system","subtype":"init","session_id":"session"}"#);
-    lock(&state).turn = Some(SubmittedTurn { id: "existing-turn".into(), prompt: super::super::SentPrompt { text: "question".into(), send_id: None, images: Vec::new() }, uuid: "existing-uuid".into() });
+    lock(&state).turn = Some(SubmittedTurn { id: "existing-turn".into(), prompt: super::super::SentPrompt { text: "question".into(), send_id: None, images: Vec::new() }, uuid: "existing-uuid".into(), taken: false });
     let (tx, rx) = mpsc::channel();
     handle_system(&json!({"type":"system","subtype":"init","session_id":"session"}), &state, &tx);
     assert!(rx.try_recv().is_err());
@@ -305,6 +305,7 @@ fn task_notification_on_resume_leaves_the_submitted_turn_open() {
         id: "submitted-turn".into(),
         prompt: super::super::SentPrompt { text: "依頼".into(), send_id: None, images: Vec::new() },
         uuid: "submitted-command".into(),
+        taken: false,
     });
     let lines = r#"{"type":"system","subtype":"task_notification","task_id":"background","status":"stopped","reason":"unfinished_at_resume"}
 {"type":"command_lifecycle","command_uuid":"submitted-command","state":"queued"}

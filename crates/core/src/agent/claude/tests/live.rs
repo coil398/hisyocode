@@ -350,6 +350,31 @@ fn interrupting_keeps_a_waiting_follow_up_and_runs_it_next() {
     let _ = live.stop();
 }
 
+/// 背景の作業の通知へ Claude が自分で答えている間に送った文は、開いたターンになっていても、まだ取り込まれていない。
+#[test]
+fn a_prompt_waiting_behind_a_notification_reply_is_undelivered_until_claude_takes_it() {
+    let (_, state) = replay(r#"{"type":"system","subtype":"init","session_id":"session"}"#);
+    let prompt = super::super::super::SentPrompt { text: "依頼".into(), images: Vec::new(), send_id: Some("send".into()) };
+    let open = |state: &mut LiveState| {
+        state.lifecycle = true;
+        state.turn = Some(SubmittedTurn { id: "turn".into(), prompt: prompt.clone(), uuid: "send".into(), taken: false });
+    };
+    open(&mut lock(&state));
+    let (tx, rx) = mpsc::channel();
+    let feed = |line: &str| replay_line(&serde_json::from_str(line).unwrap(), &state, &tx);
+    feed(r#"{"type":"command_lifecycle","command_uuid":"send","state":"queued"}"#);
+    feed(r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"origin":{"kind":"task-notification"}}"#);
+    assert!(!rx.try_iter().any(|event| matches!(event, AgentEvent::TurnCompleted { .. })));
+    let waiting = lock(&state).take_undelivered();
+    assert_eq!(waiting.into_iter().map(|turn| turn.prompt).collect::<Vec<_>>(), [prompt.clone()]);
+
+    open(&mut lock(&state));
+    feed(r#"{"type":"command_lifecycle","command_uuid":"send","state":"started"}"#);
+    assert!(lock(&state).take_undelivered().is_empty());
+    feed(r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#);
+    assert!(rx.try_iter().any(|event| matches!(event, AgentEvent::TurnCompleted { turn_id, .. } if turn_id == "turn")));
+}
+
 /// 取り込みを待っている追送がある状態の Claude。`follow_up_claude` は 2 通目の後の中断を待ち続ける。
 #[cfg(unix)]
 fn claude_with_a_waiting_follow_up(dir: &std::path::Path) -> (Box<dyn Live>, mpsc::Receiver<AgentEvent>, super::super::super::SentPrompt) {
@@ -381,14 +406,13 @@ fn stopping_records_a_waiting_follow_up_as_undelivered() {
     live.stop().unwrap();
     let events: Vec<_> = rx.iter().take_while(|event| !matches!(event, AgentEvent::Exited { .. })).collect();
     let item_id = format!("hisyocode-send:{}", prompt.send_id.unwrap());
-    let (shown, turn) = events.iter().enumerate().find_map(|(at, event)| match event {
-        AgentEvent::Item { item_id: actual, turn_id, text, .. } if *actual == item_id && text == "follow-up" => Some((at, turn_id)),
-        _ => None,
-    }).expect("the waiting prompt stays in the transcript");
+    let shown = events.iter().position(|event| matches!(event,
+        AgentEvent::Item { item_id: actual, text, .. } if *actual == item_id && text == "follow-up"
+    )).expect("the waiting prompt stays in the transcript");
     assert_eq!(events[shown - 1], AgentEvent::Attachment { path: prompt.images[0].clone() });
-    assert!(matches!(&events[shown + 1], AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Failed { message } }
-        if turn_id == turn && message.contains("届いていません")), "{events:?}");
-    assert!(events[..shown].iter().any(|event| matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })), "{events:?}");
+    assert!(matches!(&events[shown + 1], AgentEvent::Error { message, fatal: false } if message.contains("届いていません")), "{events:?}");
+    // プロジェクトの報告は、追送の失敗を仕事の結果として読まない。
+    assert!(!events.iter().any(|event| matches!(event, AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. })), "{events:?}");
     assert!(live.take_undelivered().is_empty());
 }
 
