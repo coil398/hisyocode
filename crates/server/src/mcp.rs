@@ -545,10 +545,12 @@ fn call(
             set_thread_permission(supervisor, home, scope, parse(args)?, caller_mode.as_ref())
         }
         "thread_send" => {
-            let caller_mode = caller_permission(supervisor, home, lookup_caller(supervisor, caller)?)?;
+            let caller = lookup_caller(supervisor, caller)?;
+            let from_thread = caller.is_some();
+            let caller_mode = caller_permission(supervisor, home, caller)?;
             let SendPrompt { thread_id, prompt, from } = parse(args)?;
             let thread_id = ThreadId(thread_id);
-            let after = send_to_thread(supervisor, home, scope, &thread_id, &prompt, from.as_deref(), caller_mode.as_ref())?;
+            let after = send_to_thread(supervisor, home, scope, &thread_id, &prompt, from.as_deref(), from_thread, caller_mode.as_ref())?;
             Ok(json!({"thread_id":thread_id,"after_seq":after}))
         }
         "thread_wait" => wait(supervisor, home, parse(args)?, active),

@@ -368,18 +368,19 @@ impl Supervisor {
 
     /// Stop the idle process, then copy the conversation. The CLI has finished writing its record
     /// once it exits, so a slow history save does not hold up the switch: the next start joins it.
+    /// With `resend`, returns the prompts the provider had not taken in, for the caller to send again.
     pub fn switch_account(
         &self, base: &Path, thread_id: &ThreadId, conversation: Conversation<'_>,
-        current: Option<&str>, profile: Option<String>,
-    ) -> Result<(), AgentError> {
-        resident_call!(self, SupervisorCall::SwitchAccount { base: base.into(), thread: thread_id.clone(), provider: conversation.provider.into(), location: conversation.location.clone(), cwd: conversation.cwd.into(), native_id: conversation.native_id.into(), current: current.map(str::to_owned), profile });
+        current: Option<&str>, profile: Option<String>, resend: bool,
+    ) -> Result<Option<Vec<SentPrompt>>, AgentError> {
+        resident_call!(self, SupervisorCall::SwitchAccount { resend, base: base.into(), thread: thread_id.clone(), provider: conversation.provider.into(), location: conversation.location.clone(), cwd: conversation.cwd.into(), native_id: conversation.native_id.into(), current: current.map(str::to_owned), profile });
         let live = {
             let guard = self.lock();
-            find(&guard.sessions, thread_id).map(|session| Arc::clone(&session.live))
+            find(&guard.sessions, thread_id).map(|session| (session.provider.clone(), Arc::clone(&session.live)))
         };
-        if let Some(live) = live {
+        if let Some((_, live)) = &live {
             let stop = crate::dlog::slow("account.switch.stop");
-            live.stop()?;
+            if resend { live.stop_keeping_undelivered()?; } else { live.stop()?; }
             drop(stop);
             let pump = self.lock().sessions.iter_mut()
                 .find(|session| &session.thread_id == thread_id).and_then(|session| session.pump.take());
@@ -396,8 +397,28 @@ impl Supervisor {
                 }
             }
         }
+        let undelivered = live.as_ref().filter(|_| resend).map(|(_, live)| live.take_undelivered()).unwrap_or_default();
+        if let Err(error) = self.move_account(base, thread_id, &conversation, current, profile) {
+            if let Some((provider, _)) = &live {
+                for (index, prompt) in undelivered.iter().enumerate() {
+                    let turn = format!("undelivered-{}-{index}", now_ms());
+                    for event in prompt.failed_turn(&turn, "アカウントを切り替えられず、このメッセージは届いていません。もう一度送ってください。") {
+                        deliver(&self.local().inner, thread_id, provider, event);
+                    }
+                }
+            }
+            return Err(error);
+        }
+        // An app from before `resend` reads a plain success.
+        Ok((!undelivered.is_empty()).then_some(undelivered))
+    }
+
+    fn move_account(
+        &self, base: &Path, thread_id: &ThreadId, conversation: &Conversation<'_>,
+        current: Option<&str>, profile: Option<String>,
+    ) -> Result<(), AgentError> {
         account_transfer::copy_conversation(
-            &crate::sys::home_dir(), &conversation, current, profile.as_deref(),
+            &crate::sys::home_dir(), conversation, current, profile.as_deref(),
         ).map_err(|message| AgentError::Io { message })?;
         let mut meta = event_replay::load_meta(base, &thread_id.0)
             .ok_or_else(|| AgentError::Io { message: "会話の履歴を読めません".into() })?;

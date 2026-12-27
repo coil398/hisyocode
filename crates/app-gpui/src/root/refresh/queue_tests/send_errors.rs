@@ -694,6 +694,34 @@ fn just_do_and_schedule_local_send_do_not_block_when_send_is_pending() {
     expect_prompt(&events);
 }
 
+/// アカウントの切り替えで Claude が受け取らなかった文は、元の吹き出しと送信 ID のまま先に送り直す。
+#[test]
+fn undelivered_prompts_go_out_again_from_their_bubbles_before_waiting_sends() {
+    let (mut root, key, events) = queued_root_with(TurnStatus::Completed, true);
+    resume(&root);
+    let bubble = root.show_pending_prompt(&key, "undelivered", &[], false);
+    let send_id = root.track_pending_send(&key, bubble).unwrap();
+    let waiting = root.show_pending_prompt(&key, MESSAGE, &[], false);
+    root.queued_local_sends.entry(key.clone()).or_default().push_back(super::super::super::QueuedLocalSend {
+        text: MESSAGE.into(), images: Vec::new(), open_new: false, diff_prompt: None, draft: None,
+        pending: waiting, options: Default::default(),
+    });
+    let sent = |text: &str, send_id: &str| hisyocode_core::agent::SentPrompt {
+        text: text.into(), images: Vec::new(), send_id: Some(send_id.into()),
+    };
+
+    root.resend_undelivered(&key, vec![sent("undelivered", &send_id), sent("from another client", "elsewhere")]);
+    assert_eq!(root.pending_prompts[&key].len(), 3, "only the prompt without a bubble gets a new one");
+    wait_agent_jobs(&mut root);
+    let users: Vec<_> = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(3)).ok())
+        .filter_map(|event| match event {
+            AgentEvent::Item { kind: ItemKind::UserMessage, text, item_id, .. } => Some((text, item_id)),
+            _ => None,
+        }).take(3).collect();
+    assert_eq!(users.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["undelivered", "from another client", MESSAGE]);
+    assert_eq!(users[0].1, format!("hisyocode-send:{send_id}"));
+}
+
 #[gpui::test]
 fn composer_shows_clickable_stop_button_while_running_even_when_send_pending(cx: &mut gpui::TestAppContext) {
     let mut script = FakeScript::new("running-stop");

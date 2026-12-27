@@ -190,6 +190,9 @@ pub enum SupervisorCall {
         native_id: String,
         current: Option<String>,
         profile: Option<String>,
+        /// The caller sends the returned prompts again. An app from before this field does not.
+        #[serde(default)]
+        resend: bool,
     },
     ThreadForMcpCaller {
         key: String,
@@ -473,6 +476,7 @@ impl SupervisorCall {
                 native_id,
                 current,
                 profile,
+                resend,
             } => reply(supervisor.switch_account(
                 &base,
                 &thread,
@@ -484,6 +488,7 @@ impl SupervisorCall {
                 },
                 current.as_deref(),
                 profile,
+                resend,
             )),
             Self::ThreadForMcpCaller { key } => reply(supervisor.thread_for_mcp_caller(&key)),
             Self::AnswerInput {

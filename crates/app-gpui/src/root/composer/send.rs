@@ -582,6 +582,32 @@ impl RootView {
         Ok(())
     }
 
+    /// Send again the prompts a provider had not taken in before it was stopped. Each keeps its bubble.
+    pub(in crate::root) fn resend_undelivered(&mut self, key: &ThreadKey, prompts: Vec<hisyocode_core::agent::SentPrompt>) {
+        if prompts.is_empty() {
+            return;
+        }
+        hisyocode_core::dlog::kv("composer.resend", &[("thread", &key.0), ("count", &prompts.len().to_string())]);
+        let mut resends = VecDeque::new();
+        for prompt in prompts {
+            let shown = prompt.shown_text();
+            let bubble = prompt.send_id.as_ref().and_then(|send_id| {
+                self.pending_prompts.get(key)?.iter().find(|pending| pending.send_id.as_ref() == Some(send_id)).map(|pending| pending.id)
+            });
+            let pending = bubble.or_else(|| self.show_pending_prompt(key, &shown, &prompt.images, false));
+            let attachments = prompt.images.iter().filter_map(|path| crate::composer::Attachment::read(path, true).ok()).collect();
+            resends.push_back(QueuedLocalSend {
+                text: prompt.text, images: prompt.images, open_new: false, diff_prompt: None,
+                draft: Some(PromptStash { draft: shown, attachments }), pending, options: self.thread_turn_options(key),
+            });
+        }
+        // They were sent before anything that is still waiting here.
+        let waiting = self.queued_local_sends.entry(key.clone()).or_default();
+        resends.append(waiting);
+        *waiting = resends;
+        self.start_next_queued_local_send(key);
+    }
+
     pub(crate) fn start_next_queued_local_send(&mut self, key: &ThreadKey) {
         while !self.sending_threads.contains_key(key) && !self.refresh.queue_sending.contains_key(key) {
             let Some(mut queued) = self.queued_local_sends.get_mut(key).and_then(VecDeque::pop_front) else {

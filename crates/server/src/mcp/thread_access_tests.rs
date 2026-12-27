@@ -136,7 +136,7 @@ fn reading_and_sending_do_not_load_the_whole_log() {
 }
 
 #[test]
-fn a_wider_caller_sends_without_lowering_the_target() {
+fn threads_send_to_each_other_whatever_their_permissions() {
     let (home, supervisor) = fixture("claude", Vec::new());
     let caller = start(&supervisor, home.path(), "claude", "full_access", "hello");
     let auto = ThreadId(start(&supervisor, home.path(), "claude", "auto", "hello"));
@@ -145,8 +145,8 @@ fn a_wider_caller_sends_without_lowering_the_target() {
         json!({"thread_id":target,"prompt":"続き"}), || true, Some(&key(caller)));
     send(&auto.0, &caller).unwrap();
     assert_eq!(supervisor.start_meta(&auto).unwrap().1.permission_mode, PermissionMode::Auto);
-    let error = send(&caller, &auto.0).unwrap_err();
-    assert!(error.contains("確認なし") && error.contains("自動判定"), "{error}");
+    send(&caller, &auto.0).unwrap();
+    assert_eq!(supervisor.start_meta(&ThreadId(caller)).unwrap().1.permission_mode, PermissionMode::FullAccess);
     supervisor.shutdown();
 }
 

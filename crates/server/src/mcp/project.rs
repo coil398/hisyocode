@@ -238,7 +238,7 @@ pub(super) fn call_project_task(
             let Send { id, prompt } = parse(args)?;
             let mode = caller_permission(supervisor, home, lookup_caller(supervisor, caller)?)?;
             let (thread, reopened) = tasks::reopen_for_send(supervisor, home, project_id, &id)?;
-            if let Err(error) = send_to_thread(supervisor, home, scope, &thread, &prompt, None, mode.as_ref()) {
+            if let Err(error) = send_to_thread(supervisor, home, scope, &thread, &prompt, None, true, mode.as_ref()) {
                 hisyocode_core::dlog::kv("mcp.project_task_send_failed", &[
                     ("project", &project_id.to_string()), ("task", &id.to_string()),
                     ("thread", thread.as_str()), ("reopened", &reopened.to_string()),

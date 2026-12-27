@@ -597,6 +597,7 @@ pub(super) fn send_to_thread(
     thread_id: &ThreadId,
     prompt: &str,
     from: Option<&str>,
+    from_thread: bool,
     caller_mode: Option<&PermissionMode>,
 ) -> Result<u64, String> {
     if prompt.trim().is_empty() {
@@ -614,8 +615,11 @@ pub(super) fn send_to_thread(
             .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
             .ok_or("プロバイダーが見つかりません")?;
         let permission = saved_mode.unwrap_or(PermissionMode::Supervised);
-        check_send_permission(scope, &permission, caller_mode)?;
-        if permission == PermissionMode::Supervised { require_approvals(supervisor, &provider)?; }
+        // Threads send to each other freely. The limits are for connected apps.
+        if !from_thread {
+            check_send_permission(scope, &permission)?;
+            if permission == PermissionMode::Supervised { require_approvals(supervisor, &provider)?; }
+        }
         hisyocode_core::dlog::kv("mcp.send_resume", &[
             ("thread", thread_id.as_str()),
             ("scope", scope.as_str()),
@@ -636,9 +640,9 @@ pub(super) fn send_to_thread(
     } else {
         let (provider, params, _) = meta.ok_or(NOT_FOUND)?;
         let target_mode = saved_mode.unwrap_or_else(|| params.permission_mode.clone());
-        check_send_permission(scope, &target_mode, caller_mode)?;
-        if target_mode == PermissionMode::Supervised {
-            require_approvals(supervisor, &provider)?;
+        if !from_thread {
+            check_send_permission(scope, &target_mode)?;
+            if target_mode == PermissionMode::Supervised { require_approvals(supervisor, &provider)?; }
         }
         (provider, target_mode, params.permission_mode)
     };
@@ -739,15 +743,13 @@ fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
     visible_thread_permission(home, session, None).map(|_| ())
 }
 
-pub(super) fn check_send_permission(scope: Scope, target: &PermissionMode, caller_mode: Option<&PermissionMode>) -> Result<(), String> {
-    if permitted(scope, target, caller_mode) {
+/// What a connected app, rather than a thread, may send to.
+pub(super) fn check_send_permission(scope: Scope, target: &PermissionMode) -> Result<(), String> {
+    if permitted(scope, target, None) {
         return Ok(());
     }
-    let target = mode_name(target);
-    Err(match caller_mode {
-        Some(caller) => format!("送り先の承認方法（{target}）が、このスレッド（{}）より広いため送れません", mode_name(caller)),
-        None => format!("「操作（承認は手動）」権限では「{}」のスレッドにしか送れません（送り先は「{target}」）", mode_name(&PermissionMode::Supervised)),
-    })
+    Err(format!("「操作（承認は手動）」権限では「{}」のスレッドにしか送れません（送り先は「{}」）",
+        mode_name(&PermissionMode::Supervised), mode_name(target)))
 }
 
 pub(super) fn wait(

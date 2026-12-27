@@ -439,7 +439,7 @@ fn account_switch_stops_the_idle_process_and_keeps_the_new_account() {
     let id = sup.start(&provider(), params()).unwrap();
     let switch = || sup.switch_account(home.path(), &id, Conversation {
         provider: "fake", location: &Location::Native, cwd: Path::new("."), native_id: "native-account",
-    }, Some("work"), Some("work".into()));
+    }, Some("work"), Some("work".into()), true);
     assert_eq!(switch().unwrap_err().to_string(), "会話の履歴を読めません");
     assert!(sup.status(&id).unwrap().is_exited());
     assert!(sup.start_meta(&id).unwrap().1.account_profile.is_none());
@@ -515,7 +515,7 @@ fn a_slow_history_save_does_not_hold_up_an_account_switch() {
     let started = Instant::now();
     sup.switch_account(home.path(), &id, Conversation {
         provider: "fake", location: &Location::Native, cwd: Path::new("."), native_id: "native-account",
-    }, Some("work"), Some("work".into())).unwrap();
+    }, Some("work"), Some("work".into()), true).unwrap();
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(event_replay::load_meta(home.path(), &id.0).unwrap().account_profile.as_deref(), Some("work"));
     // The next start still joins the save.

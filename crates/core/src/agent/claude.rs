@@ -98,7 +98,7 @@ pub(crate) use launch::{
 };
 pub(super) use launch::{rewind_claude, start_claude};
 use stream::{
-    finish_queued_turns, handle_system, interrupt_request, next_control_id, pump, result_message,
+    handle_system, interrupt_request, next_control_id, publish_undelivered, pump, result_message,
     track_session, write_background_tasks, write_json, Mapped,
 };
 #[cfg(all(test, unix))]
@@ -202,6 +202,8 @@ struct LiveState {
     model_scoped_limits: Vec<RateWindow>,
     unknown: AtomicU64,
     stopped: bool,
+    /// The caller of `stop` resends the prompts Claude had not taken in.
+    keep_undelivered: bool,
     next_control: AtomicU64,
     started: bool,
     fatal_seen: bool,
@@ -254,32 +256,16 @@ enum ControlEffect {
 
 struct SubmittedTurn {
     id: String,
-    text: String,
-    send_id: Option<String>,
-    images: Vec<PathBuf>,
+    prompt: super::SentPrompt,
     /// The `uuid` sent with the prompt. Claude echoes it in `command_lifecycle`.
     uuid: String,
 }
 
 impl SubmittedTurn {
     fn publish_user(&self, turn_id: &str, events: &Sender<AgentEvent>) {
-        // Replay associates images immediately before a user item with that item.
-        for path in &self.images {
-            let _ = events.send(AgentEvent::Attachment { path: path.clone() });
+        for event in self.prompt.user_events(turn_id, &self.id) {
+            let _ = events.send(event);
         }
-        let text = crate::providers::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&self.text));
-        let _ = events.send(AgentEvent::Item {
-            turn_id: turn_id.to_owned(),
-            item_id: self.send_id.as_ref().map_or_else(
-                || format!("{}-user", self.id),
-                |send_id| format!("{}{send_id}", super::SEND_ITEM_PREFIX),
-            ),
-            phase: ItemPhase::Completed,
-            kind: ItemKind::UserMessage,
-            text: bound(super::prompt::side_input(&text), ITEM_TEXT_MAX_BYTES),
-            exit_code: None,
-            outcome: None,
-        });
     }
 }
 
@@ -308,6 +294,12 @@ impl LiveState {
             let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
             turn.publish_user(&turn.id, events);
         }
+    }
+
+    /// The prompts Claude has not taken in. The first one is still open while Claude starts.
+    fn take_undelivered(&mut self) -> Vec<SubmittedTurn> {
+        let starting = if self.started { None } else { self.turn.take() };
+        starting.into_iter().chain(self.queued_turns.drain(..)).collect()
     }
 }
 
@@ -434,9 +426,7 @@ impl ClaudeLive {
         let sequence = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
         let turn = SubmittedTurn {
             id: format!("claude-{}-{sequence}", crate::sys::now_ms()),
-            text: text.into(),
-            send_id,
-            images,
+            prompt: super::SentPrompt { text: text.into(), images, send_id },
             uuid,
         };
         if state.turn.is_some() {
@@ -785,7 +775,7 @@ impl Live for ClaudeLive {
         write_json(&self.proc, &interrupt_request(&id, !keep_queued))?;
         if !keep_queued {
             state.waiting_prompts.clear();
-            finish_queued_turns(&mut state, &self.events, "Claude を中断したため、このメッセージは取り消しました。");
+            publish_undelivered(state.queued_turns.drain(..), &self.events, "Claude を中断したため、このメッセージは取り消しました。");
         }
         state.interrupt_requested = true;
         Ok(())
@@ -876,6 +866,15 @@ impl Live for ClaudeLive {
         }
         self.proc.stop(STOP_GRACE)
     }
+
+    fn stop_keeping_undelivered(&self) -> Result<(), AgentError> {
+        lock(&self.state).keep_undelivered = true;
+        self.stop()
+    }
+
+    fn take_undelivered(&self) -> Vec<super::SentPrompt> {
+        lock(&self.state).take_undelivered().into_iter().map(|turn| turn.prompt).collect()
+    }
 }
 
 impl Drop for ClaudeLive {
@@ -933,6 +932,7 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         model_scoped_limits: Vec::new(),
         unknown: AtomicU64::new(0),
         stopped: false,
+        keep_undelivered: false,
         next_control: AtomicU64::new(1),
         started: false,
         fatal_seen: false,

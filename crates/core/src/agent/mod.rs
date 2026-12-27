@@ -256,6 +256,51 @@ pub struct TurnOptions {
 
 pub(crate) const SEND_ITEM_PREFIX: &str = "hisyocode-send:";
 
+/// A prompt handed to a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentPrompt {
+    /// The text as sent, including any project instructions or handoff around it.
+    pub text: String,
+    pub images: Vec<std::path::PathBuf>,
+    pub send_id: Option<String>,
+}
+
+impl SentPrompt {
+    /// The text the user wrote.
+    pub fn shown_text(&self) -> String {
+        let text = crate::providers::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&self.text));
+        prompt::side_input(&text).to_owned()
+    }
+
+    /// The prompt as the transcript shows it. Replay associates images with the user item that follows them.
+    fn user_events(&self, turn_id: &str, own_turn: &str) -> Vec<AgentEvent> {
+        let mut events: Vec<_> = self.images.iter().map(|path| AgentEvent::Attachment { path: path.clone() }).collect();
+        events.push(AgentEvent::Item {
+            turn_id: turn_id.to_owned(),
+            item_id: self.send_id.as_ref().map_or_else(
+                || format!("{own_turn}-user"), |send_id| format!("{SEND_ITEM_PREFIX}{send_id}"),
+            ),
+            phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage,
+            text: bound(&self.shown_text(), ITEM_TEXT_MAX_BYTES),
+            exit_code: None,
+            outcome: None,
+        });
+        events
+    }
+
+    /// A turn of its own that says the prompt was not delivered.
+    fn failed_turn(&self, turn_id: &str, message: &str) -> Vec<AgentEvent> {
+        let mut events = vec![AgentEvent::TurnStarted { turn_id: turn_id.to_owned() }];
+        events.extend(self.user_events(turn_id, turn_id));
+        events.push(AgentEvent::TurnCompleted {
+            turn_id: turn_id.to_owned(), outcome: TurnOutcome::Failed { message: message.into() },
+        });
+        events
+    }
+}
+
 /// `list` が返す状態。終了は実行状態ではない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -840,6 +885,11 @@ pub trait Live: Send + Sync {
     fn respond(&self, approval_id: &str, decision: ApprovalDecision) -> Result<(), AgentError>;
     /// 正常終了を試し、残っていれば止める。繰り返しても結果は同じ。
     fn stop(&self) -> Result<(), AgentError>;
+    /// Stop, leaving the prompts the provider had not taken in for `take_undelivered`
+    /// instead of recording them as failed.
+    fn stop_keeping_undelivered(&self) -> Result<(), AgentError> { self.stop() }
+    /// The prompts kept by `stop_keeping_undelivered`, once the event pump has finished.
+    fn take_undelivered(&self) -> Vec<SentPrompt> { Vec::new() }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

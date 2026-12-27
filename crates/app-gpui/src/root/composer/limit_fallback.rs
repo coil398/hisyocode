@@ -169,13 +169,15 @@ impl RootView {
                     let conversation = hisyocode_core::providers::account_transfer::Conversation {
                         provider: &provider, location: &params.location, cwd: &params.cwd, native_id: &native_id,
                     };
-                    supervisor.switch_account(&base, &work_thread, conversation, params.account_profile.as_deref(), target).map_err(|error| error.to_string())
+                    supervisor.switch_account(&base, &work_thread, conversation, params.account_profile.as_deref(), target, true).map_err(|error| error.to_string())
                 }, move |root, result| {
                     root.limit_fallback_busy = false;
-                    result?;
+                    let undelivered = result?.unwrap_or_default();
                     root.live.update_thread_account(&thread, name.clone());
                     root.thread_accounts.insert(key.clone(), name);
-                    root.continue_after_fallback(&key, &session, &thread, label)
+                    let continued = root.continue_after_fallback(&key, &session, &thread, label);
+                    root.resend_undelivered(&key, undelivered);
+                    continued
                 })
             }
         }

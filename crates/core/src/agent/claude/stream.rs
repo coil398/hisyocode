@@ -168,8 +168,14 @@ pub(super) fn pump(
                             });
                             st.turn = None;
                         }
-                        finish_queued_turns(&mut st, &events, UNDELIVERED_ON_EXIT);
+                        publish_undelivered(st.queued_turns.drain(..), &events, UNDELIVERED_ON_EXIT);
                         st.auth_failed = false;
+                    } else if !st.keep_undelivered {
+                        let undelivered = st.take_undelivered();
+                        if let Some(turn) = st.turn.take_if(|_| !undelivered.is_empty()) {
+                            let _ = events.send(AgentEvent::TurnCompleted { turn_id: turn.id, outcome: TurnOutcome::Interrupted });
+                        }
+                        publish_undelivered(undelivered, &events, UNDELIVERED_ON_STOP);
                     }
                     (unexpected, fatal_seen, message)
                 };
@@ -631,7 +637,7 @@ pub(super) fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events
             let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Failed { message: failed_message } });
             state.turn = None;
         }
-        finish_queued_turns(&mut state, events, UNDELIVERED_ON_EXIT);
+        publish_undelivered(state.queued_turns.drain(..), events, UNDELIVERED_ON_EXIT);
         state.auth_failed = false;
         if had_open_turn { let _ = events.send(AgentEvent::Status { status: RunStatus::Idle }); }
         return true;
@@ -708,15 +714,15 @@ fn auth_failure_message(state: &LiveState, message: &str) -> String {
 }
 
 const UNDELIVERED_ON_EXIT: &str = "Claude が終了したため、このメッセージは届いていません。もう一度送ってください。";
+const UNDELIVERED_ON_STOP: &str = "Claude を止めたため、このメッセージは届いていません。もう一度送ってください。";
 
-pub(super) fn finish_queued_turns(state: &mut LiveState, events: &Sender<AgentEvent>, message: &str) {
-    for turn in state.queued_turns.drain(..) {
-        let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
-        turn.publish_user(&turn.id, events);
-        let _ = events.send(AgentEvent::TurnCompleted {
-            turn_id: turn.id,
-            outcome: TurnOutcome::Failed { message: message.into() },
-        });
+pub(super) fn publish_undelivered(
+    turns: impl IntoIterator<Item = SubmittedTurn>, events: &Sender<AgentEvent>, message: &str,
+) {
+    for turn in turns {
+        for event in turn.prompt.failed_turn(&turn.id, message) {
+            let _ = events.send(event);
+        }
     }
 }
 

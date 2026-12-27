@@ -212,11 +212,12 @@ fn supervisor_call_matches_local_operations_and_replays_disconnected_events() {
         let transcript = source.host.join(&rollout);
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "fixture transcript\n").unwrap();
-        let _: () = read(call(Call::SwitchAccount {
+        let undelivered: Option<Vec<hisyocode_core::agent::SentPrompt>> = read(call(Call::SwitchAccount {
             base: base.to_owned(), thread: fork.clone(), provider: provider.0.clone(), location: params.location.clone(),
             cwd: params.cwd.clone(), native_id: native.into(),
-            current: Some("work".into()), profile: Some(next.into()),
+            current: Some("work".into()), profile: Some(next.into()), resend: true,
         }));
+        assert_eq!(undelivered, None);
         assert_eq!(owner.start_meta(&fork).unwrap().1.account_profile.as_deref(), Some(next));
         assert_eq!(std::fs::read_to_string(target.host.join(rollout)).unwrap(), "fixture transcript\n");
         let hibernated: Vec<ThreadId> = read(call(Call::HibernateIdle {

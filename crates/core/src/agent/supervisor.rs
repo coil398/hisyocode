@@ -18,7 +18,7 @@ use super::location::{self, HostOs, Location};
 use super::proc::{ChildProc, ProcLine};
 use super::{
     Adapter, AgentError, AgentEvent, ApprovalDecision, Availability, Capabilities, Live, ProviderId,
-    RateLimitSnapshot, RateWindow, SessionStatus, SlashCommand,
+    RateLimitSnapshot, RateWindow, SentPrompt, SessionStatus, SlashCommand,
     StartParams, ThreadEvent, ThreadId, UsageState, EVENT_RING,
 };
 use crate::providers::account_transfer::{self, Conversation};

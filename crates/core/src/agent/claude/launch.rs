@@ -301,6 +301,7 @@ pub(super) fn start_live(
         model_scoped_limits: Vec::new(),
         unknown: AtomicU64::new(0),
         stopped: false,
+        keep_undelivered: false,
         next_control: AtomicU64::new(1),
         started: false,
         fatal_seen: false,

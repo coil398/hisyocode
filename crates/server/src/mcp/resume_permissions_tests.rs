@@ -3,12 +3,9 @@ use super::*;
 #[test]
 fn cold_send_checks_saved_auto_before_starting_a_manual_process() {
     let auto = &PermissionMode::Auto;
-    assert!(check_send_permission(Scope::Supervised, auto, None).is_err());
-    assert!(check_send_permission(Scope::Supervised, auto, Some(&PermissionMode::AutoReview)).is_err());
-    assert!(check_send_permission(Scope::Supervised, auto, Some(auto)).is_ok());
-    assert!(check_send_permission(Scope::Supervised, auto, Some(&PermissionMode::FullAccess)).is_ok());
-    assert!(check_send_permission(Scope::Supervised, &PermissionMode::Supervised, None).is_ok());
-    assert!(check_send_permission(Scope::Full, auto, None).is_ok());
+    assert!(check_send_permission(Scope::Supervised, auto).is_err());
+    assert!(check_send_permission(Scope::Supervised, &PermissionMode::Supervised).is_ok());
+    assert!(check_send_permission(Scope::Full, auto).is_ok());
 }
 
 #[test]
@@ -163,8 +160,8 @@ fn fresh_codex_full_access_is_saved_for_an_authorized_resume() {
     supervisor.resume_owned(&ProviderId("codex".into()), params, target.clone(), seq).unwrap();
     let restricted_caller = supervisor.mcp_caller(&target).unwrap();
     let args = json!({"thread_id": sender, "prompt": "send from the resumed thread"});
-    let error = call(&supervisor, home.path(), Scope::Supervised, "thread_send", args, || true, Some(&restricted_caller)).unwrap_err();
-    assert!(error.contains("承認は手動"), "{error}");
+    call(&supervisor, home.path(), Scope::Supervised, "thread_send", args, || true, Some(&restricted_caller)).unwrap();
+    assert_eq!(supervisor.start_meta(&sender).unwrap().1.permission_mode, PermissionMode::FullAccess);
 }
 
 #[test]

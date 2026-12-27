@@ -350,6 +350,60 @@ fn interrupting_keeps_a_waiting_follow_up_and_runs_it_next() {
     let _ = live.stop();
 }
 
+/// 取り込みを待っている追送がある状態の Claude。`follow_up_claude` は 2 通目の後の中断を待ち続ける。
+#[cfg(unix)]
+fn claude_with_a_waiting_follow_up(dir: &std::path::Path) -> (Box<dyn Live>, mpsc::Receiver<AgentEvent>, super::super::super::SentPrompt) {
+    let log = dir.join("stdin.jsonl");
+    let (tx, rx) = mpsc::channel();
+    let live = start_live_for_test(follow_up_claude(&log, "interrupt"), sample_start("/tmp/example"), tx).unwrap();
+    live.send("first").unwrap();
+    recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::Delta { .. }));
+    let image = dir.join("follow-up.png");
+    fs::write(&image, b"image").unwrap();
+    let prompt = super::super::super::SentPrompt {
+        text: "follow-up".into(), images: vec![image.clone()], send_id: Some(uuid::Uuid::new_v4().to_string()),
+    };
+    live.send_prompt_with_options(
+        &[
+            super::super::super::PromptPart::Text(prompt.text.clone()),
+            super::super::super::PromptPart::LocalImage { path: image },
+        ],
+        &super::super::super::TurnOptions { send_id: prompt.send_id.clone(), ..Default::default() },
+    ).unwrap();
+    (live, rx, prompt)
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_records_a_waiting_follow_up_as_undelivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, rx, prompt) = claude_with_a_waiting_follow_up(dir.path());
+    live.stop().unwrap();
+    let events: Vec<_> = rx.iter().take_while(|event| !matches!(event, AgentEvent::Exited { .. })).collect();
+    let item_id = format!("hisyocode-send:{}", prompt.send_id.unwrap());
+    let (shown, turn) = events.iter().enumerate().find_map(|(at, event)| match event {
+        AgentEvent::Item { item_id: actual, turn_id, text, .. } if *actual == item_id && text == "follow-up" => Some((at, turn_id)),
+        _ => None,
+    }).expect("the waiting prompt stays in the transcript");
+    assert_eq!(events[shown - 1], AgentEvent::Attachment { path: prompt.images[0].clone() });
+    assert!(matches!(&events[shown + 1], AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Failed { message } }
+        if turn_id == turn && message.contains("届いていません")), "{events:?}");
+    assert!(events[..shown].iter().any(|event| matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })), "{events:?}");
+    assert!(live.take_undelivered().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_for_an_account_change_hands_back_a_waiting_follow_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, rx, prompt) = claude_with_a_waiting_follow_up(dir.path());
+    live.stop_keeping_undelivered().unwrap();
+    let events: Vec<_> = rx.iter().take_while(|event| !matches!(event, AgentEvent::Exited { .. })).collect();
+    assert!(user_texts(&events).is_empty(), "{events:?}");
+    assert_eq!(live.take_undelivered(), [prompt]);
+    assert!(live.take_undelivered().is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn interrupting_legacy_claude_records_a_cancelled_follow_up() {

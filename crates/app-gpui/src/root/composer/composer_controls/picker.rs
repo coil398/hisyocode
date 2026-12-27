@@ -80,6 +80,8 @@ pub(super) struct AccountTarget {
 pub(super) struct AccountSwitch {
     pub(super) target: Option<String>,
     pub(super) next: Option<Option<String>>,
+    /// Prompts an earlier change in this run took back. They go out once the last one is done.
+    pub(super) undelivered: Vec<hisyocode_core::agent::SentPrompt>,
 }
 
 /// The saved account of the selected thread, read off the UI thread.
@@ -536,16 +538,16 @@ impl RootView {
             }
             return Ok(());
         }
-        self.start_account_switch(account, name, self.selected_key())
+        self.start_account_switch(account, name, self.selected_key(), Vec::new())
     }
 
     fn start_account_switch(
-        &mut self, account: ThreadAccount, name: Option<String>, key: Option<ThreadKey>,
+        &mut self, account: ThreadAccount, name: Option<String>, key: Option<ThreadKey>, undelivered: Vec<hisyocode_core::agent::SentPrompt>,
     ) -> Result<(), String> {
         let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let client = self.live.client();
         let label = self.account_label(account.provider.as_str(), name.as_deref());
-        self.picker.account_switches.insert(account.thread.clone(), AccountSwitch { target: name.clone(), next: None });
+        self.picker.account_switches.insert(account.thread.clone(), AccountSwitch { target: name.clone(), next: None, undelivered });
         let (work, target) = (account.clone(), name.clone());
         self.serial_command("thread.account", move || {
             let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
@@ -553,18 +555,22 @@ impl RootView {
                 provider: work.provider.as_str(), location: &work.location,
                 cwd: &work.cwd, native_id: &work.native_id,
             };
-            supervisor.switch_account(&base, &work.thread, conversation, work.current.as_deref(), target.clone()).map_err(|error| error.to_string())?;
-            Ok(if work.provider.as_str() == "claude" {
+            let undelivered = supervisor.switch_account(&base, &work.thread, conversation, work.current.as_deref(), target.clone(), true)
+                .map_err(|error| error.to_string())?;
+            let remembered = if work.provider.as_str() == "claude" {
                 hisyocode_core::providers::account_profiles::remember_claude(
                     &hisyocode_core::sys::home_dir(), &work.location, target.as_deref(),
                 )
             } else {
                 Ok(())
-            })
+            };
+            Ok((undelivered.unwrap_or_default(), remembered))
         }, move |root, result| {
-            let next = root.picker.account_switches.remove(&account.thread).and_then(|switch| switch.next);
+            let (next, mut undelivered) = root.picker.account_switches.remove(&account.thread)
+                .map_or((None, Vec::new()), |switch| (switch.next, switch.undelivered));
             let mut account = account;
-            let outcome = result.and_then(|remembered| {
+            let outcome = result.and_then(|(returned, remembered)| {
+                undelivered.extend(returned);
                 account.current = name.clone();
                 root.live.update_thread_account(&account.thread, name.clone());
                 if let Some(key) = &key {
@@ -576,8 +582,10 @@ impl RootView {
                 remembered
             });
             if let Some(next) = next.filter(|next| *next != account.current) {
-                return root.start_account_switch(account, next, key);
+                return root.start_account_switch(account, next, key, undelivered);
             }
+            let key = key.unwrap_or_else(|| ThreadKey::for_runtime(account.provider.as_str(), &account.thread.0));
+            root.resend_undelivered(&key, undelivered);
             outcome?;
             root.fill.note(format!("「{label}」に切り替えました"));
             Ok(())
