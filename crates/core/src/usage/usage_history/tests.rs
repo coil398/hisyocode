@@ -255,3 +255,47 @@ fn usage_history_prices_mixed_claude_speeds_and_marks_missing_tiers() {
     assert_eq!(report.total.cost, Some(6.25));
     assert_eq!(report.total.tier_note(), Some("スレッド区分で概算"));
 }
+
+#[test]
+fn codex_prices_each_response_on_its_own_day_and_skips_repeated_snapshots() {
+    let meta = ThreadMeta {
+        thread_id: "t".into(), agent: "codex".into(), model: Some("a".into()),
+        title: None, parent: None, side_session: false, account_profile: None,
+        cwd: None, location: None, native_session_id: None,
+    };
+    let mut events = Vec::new();
+    let mut push = |at_ms, event| events.push(ThreadEvent {
+        thread_id: ThreadId("t".into()), seq: events.len() as u64 + 1, at_ms, event,
+    });
+    push(0, AgentEvent::TurnStarted { turn_id: "one".into() });
+    let first = TokenUsage { input: 200_000, cached_input: 190_000, ..Default::default() };
+    let second = TokenUsage { input: 300_000, cached_input: 290_000, ..Default::default() };
+    for (at, usage) in [(1, &first), (86_400_001, &first), (86_400_002, &second)] {
+        push(at, AgentEvent::Usage { usage: usage.clone() });
+        push(at, AgentEvent::ReportedUsage { records: vec![crate::session::ReportedUsage {
+            request: None, model: "a".into(), usage: usage.clone(), cost_usd: None, service_tier: None,
+        }] });
+    }
+    push(86_400_003, AgentEvent::Started { native_session_id: "native".into(), model: "b".into() });
+    push(86_400_004, AgentEvent::Usage { usage: second });
+    let (session, history) = from_events("t", Some(&meta), &events, 0);
+    assert_eq!(session.usage.input, 20_000);
+    assert_eq!(session.usage.cached_input, 480_000);
+    assert_eq!(history.tokens(), session.usage);
+    assert_eq!(history.records.iter().map(|r| r.at_ms).collect::<Vec<_>>(), [1, 86_400_002]);
+    assert_eq!(from_events("t", Some(&meta), &events, 3).1.tokens().cached_input, 290_000);
+    let rates: Rates = serde_json::from_value(json!({"a": {
+        "input_cost_per_token": 0.000008, "cache_read_input_token_cost": 0.0000004,
+        "output_cost_per_token": 0.00004, "input_cost_per_token_above_272k_tokens": 0.000016,
+        "cache_read_input_token_cost_above_272k_tokens": 0.0000008
+    }})).unwrap();
+    let mut replay = event_replay::EventReplay::new("t", &meta);
+    replay.append(&events[..3]);
+    assert_eq!(replay.usage().tokens().input, 10_000);
+    replay.append(&events[3..]);
+    assert!(history == replay.usage());
+    for usage in [history, ThreadUsage::from_session(&session)] {
+        let total = usage.breakdown("codex", None, &ModelPrefs::default(), Some(&rates)).total;
+        assert!((total.cost.unwrap() - 0.548).abs() < 1e-10);
+    }
+}

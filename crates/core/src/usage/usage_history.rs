@@ -86,7 +86,16 @@ impl UsageRecord {
 
 impl event_replay::UsageStamp {
     pub(crate) fn records<'a>(&'a self, turn: &'a Turn) -> impl Iterator<Item = UsageRecord> + 'a {
-        UsageRecord::for_turn(turn, self.model.as_deref(), self.at_ms)
+        UsageRecord::for_turn(turn, self.model.as_deref(), self.at_ms).enumerate().map(|(i, mut record)| {
+            if let Some(&(at_ms, _)) = self.requests.get(i) {
+                record.at_ms = at_ms;
+            }
+            record
+        })
+    }
+
+    fn record_index(&self, i: usize) -> usize {
+        self.requests.get(i).map_or(self.event_index, |&(_, index)| index)
     }
 }
 
@@ -136,8 +145,8 @@ impl ThreadUsage {
         session: &Session, stamps: &[Option<event_replay::UsageStamp>], inherited: usize,
     ) -> Self {
         let records = stamped_turns(session, stamps)
-            .filter(|(_, stamp)| stamp.event_index >= inherited)
-            .flat_map(|(turn, stamp)| stamp.records(turn))
+            .flat_map(|(turn, stamp)| stamp.records(turn).enumerate()
+                .filter_map(move |(i, record)| (stamp.record_index(i) >= inherited).then_some(record)))
             .collect();
         Self { records, limits: None }
     }
@@ -484,10 +493,10 @@ impl UsageLog {
         let mut event_indices = Vec::new();
         let mut records = Vec::new();
         for (turn, stamp) in stamped_turns(&session, &stamps) {
-            for record in stamp.records(turn) {
+            for (i, record) in stamp.records(turn).enumerate() {
                 records.push(record);
                 if track_prefix {
-                    event_indices.push(stamp.event_index);
+                    event_indices.push(stamp.record_index(i));
                 }
             }
         }

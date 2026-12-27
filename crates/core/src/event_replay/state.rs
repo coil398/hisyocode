@@ -726,20 +726,51 @@ impl ReplayState {
                     }
                 }
             }
+            // A resume replays the previous snapshot before TurnStarted.
+            AgentEvent::Usage { .. } if *agent == AgentKind::Codex && process_started_seq.is_some() && last_started.is_none() => {}
+            AgentEvent::Usage { usage } if *agent == AgentKind::Codex && last_started.is_some() => {
+                if let Some(turn) = turns.last_mut() {
+                    let usage = usage.clone().codex_uncached();
+                    // Rate limit notifications can repeat the same last request.
+                    if turn.reported_usage.last().is_none_or(|last| last.usage != usage) {
+                        total_usage.add(&usage);
+                        turn.usage.get_or_insert_default().add(&usage);
+                        turn.reported_usage.push(crate::session::ReportedUsage {
+                            request: None, model: model.clone().unwrap_or_default(), usage,
+                            cost_usd: None, service_tier: None,
+                        });
+                        if let Some(stamps) = &mut usage_stamps {
+                            stamps.resize_with(turns.len(), || None);
+                            let stamp = stamps[turns.len() - 1].get_or_insert_with(|| UsageStamp {
+                                at_ms: ev.at_ms, model: model.clone(), event_index: index, requests: Vec::new(),
+                            });
+                            stamp.event_index = index;
+                            stamp.requests.push((ev.at_ms, index));
+                        }
+                    }
+                }
+            }
+            AgentEvent::ReportedUsage { records } if *agent == AgentKind::Codex => {
+                // The paired report identifies the model for this request.
+                if let (Some(last), [record]) = (turns.last_mut().and_then(|turn| turn.reported_usage.last_mut()), records.as_slice()) {
+                    if last_started.is_some() && last.usage == record.usage.clone().codex_uncached() {
+                        last.model.clone_from(&record.model);
+                        last.service_tier.clone_from(&record.service_tier);
+                        if let Some(Some(stamp)) = usage_stamps.as_mut().and_then(|stamps| stamps.last_mut()) {
+                            stamp.event_index = index;
+                        }
+                    }
+                }
+            }
             AgentEvent::Usage { usage: next } => {
-                let usage = TokenUsage {
-                    input: next.input,
-                    cached_input: next.cached_input,
-                    cache_write: next.cache_write,
-                    output: next.output,
-                    reasoning: next.reasoning,
-                };
+                // Legacy Codex logs without turn boundaries carry a single replaceable snapshot.
+                let usage = if *agent == AgentKind::Codex { next.clone().codex_uncached() } else { next.clone() };
                 if let Some(turn) = turns.last_mut() {
                     replace_usage(total_usage, turn.usage.as_ref(), Some(&usage));
                     turn.usage = Some(usage);
                     if let Some(stamps) = &mut usage_stamps {
                         stamps.resize_with(turns.len(), || None);
-                        stamps[turns.len() - 1] = Some(UsageStamp { at_ms: ev.at_ms, model: model.clone(), event_index: index });
+                        stamps[turns.len() - 1] = Some(UsageStamp { at_ms: ev.at_ms, model: model.clone(), event_index: index, requests: Vec::new() });
                     }
                 }
             }
@@ -748,7 +779,7 @@ impl ReplayState {
                 turns[pos].reported_usage = records.clone();
                 if let Some(stamps) = &mut usage_stamps {
                     stamps.resize_with(turns.len(), || None);
-                    stamps[pos] = Some(UsageStamp { at_ms: ev.at_ms, model: model.clone(), event_index: index });
+                    stamps[pos] = Some(UsageStamp { at_ms: ev.at_ms, model: model.clone(), event_index: index, requests: Vec::new() });
                 }
             }
             AgentEvent::ContextWindow { context: next } => {

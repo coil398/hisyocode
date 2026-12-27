@@ -629,6 +629,12 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    // Codex includes cached reads in inputTokens. Pricing expects disjoint counts.
+    pub(crate) fn codex_uncached(mut self) -> Self {
+        self.input = self.input.saturating_sub(self.cached_input);
+        self
+    }
+
     pub(crate) fn keep_max(&mut self, other: &Self) {
         self.input = self.input.max(other.input);
         self.cached_input = self.cached_input.max(other.cached_input);

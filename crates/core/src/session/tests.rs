@@ -268,7 +268,7 @@ fn codex_session_maps_meta_usage_and_turns() {
     assert_eq!(
         session.usage,
         TokenUsage {
-            input: 120,
+            input: 80,
             cached_input: 40,
             cache_write: 0,
             output: 15,
@@ -727,7 +727,7 @@ fn codex_context_window_uses_last_total_tokens() {
     assert_eq!(
         session.usage,
         TokenUsage {
-            input: 100,
+            input: 90,
             cached_input: 10,
             cache_write: 0,
             output: 8,
@@ -778,7 +778,7 @@ fn codex_turn_usage_sums_last_token_usage() {
     assert_eq!(
         session.usage,
         TokenUsage {
-            input: 999,
+            input: 998,
             cached_input: 1,
             cache_write: 0,
             output: 2,
@@ -789,7 +789,7 @@ fn codex_turn_usage_sums_last_token_usage() {
     assert_eq!(
         session.turns[0].usage,
         Some(TokenUsage {
-            input: 15,
+            input: 11,
             cached_input: 4,
             cache_write: 3,
             output: 3,
@@ -799,7 +799,7 @@ fn codex_turn_usage_sums_last_token_usage() {
     assert_eq!(
         session.turns[1].usage,
         Some(TokenUsage {
-            input: 7,
+            input: 6,
             cached_input: 1,
             cache_write: 0,
             output: 1,

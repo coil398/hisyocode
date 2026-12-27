@@ -115,7 +115,7 @@ fn turn_status(status: &str) -> TurnStatus {
 pub(super) fn usage_of(agent: &Agent) -> TokenUsage {
     let stats = &agent.token_stats;
     TokenUsage {
-        input: stats.input,
+        input: if agent.runtime == "codex" { stats.input.saturating_sub(stats.cached) } else { stats.input },
         cached_input: stats.cached,
         cache_write: 0,
         output: stats.output,
@@ -533,7 +533,19 @@ fn native_codex_turns(agent: &Agent) -> Vec<Turn> {
                 .collect();
             timed.extend(agent.codex.extras.iter().filter(|(at, _)| in_span(*at)).cloned());
             timed.sort_by_key(|(at, _)| *at);
-            let usage = sum_usage(&agent.codex.usages, in_span);
+            let mut reported_usage = Vec::new();
+            let mut usage = None::<TokenUsage>;
+            for (_, raw) in agent.codex.usages.iter().filter(|(at, _)| in_span(*at)) {
+                let next = raw.clone().codex_uncached();
+                if reported_usage.last().is_some_and(|last: &ReportedUsage| last.usage == next) {
+                    continue;
+                }
+                usage.get_or_insert_default().add(&next);
+                reported_usage.push(ReportedUsage {
+                    request: None, model: agent.model.clone(), usage: next,
+                    cost_usd: None, service_tier: None,
+                });
+            }
             let items: Vec<TurnItem> = timed.iter().map(|(_, item)| item.clone()).collect();
             let item_times = timed.iter().enumerate().filter(|(_, (at, _))| *at > 0)
                 .map(|(slot, (at, _))| (slot, ItemTime { started_at: *at, updated_at: *at })).collect();
@@ -558,7 +570,7 @@ fn native_codex_turns(agent: &Agent) -> Vec<Turn> {
                 user_message_sends: Default::default(),
                 tool_updates: Default::default(),
                 event_ids: Default::default(),
-                reported_usage: Vec::new(),
+                reported_usage,
                 checkpoint: None,
             }
         })
@@ -580,29 +592,6 @@ fn codex_status(end: &CodexEnd, items: &[TurnItem], permit: bool, running: bool)
         CodexEnd::Open if running => TurnStatus::Running,
         CodexEnd::Open => TurnStatus::Interrupted,
     }
-}
-
-fn sum_usage(events: &[(u64, TokenUsage)], in_span: impl Fn(u64) -> bool) -> Option<TokenUsage> {
-    let mut total = TokenUsage {
-        input: 0,
-        cached_input: 0,
-        cache_write: 0,
-        output: 0,
-        reasoning: 0,
-    };
-    let mut saw = false;
-    for (at, usage) in events {
-        if !in_span(*at) {
-            continue;
-        }
-        saw = true;
-        total.input = total.input.saturating_add(usage.input);
-        total.cached_input = total.cached_input.saturating_add(usage.cached_input);
-        total.cache_write = total.cache_write.saturating_add(usage.cache_write);
-        total.output = total.output.saturating_add(usage.output);
-        total.reasoning = total.reasoning.saturating_add(usage.reasoning);
-    }
-    if saw { Some(total) } else { None }
 }
 
 /// user より前の項目は UserMessage 無しの turn 0。

@@ -712,6 +712,7 @@ pub(crate) struct UsageStamp {
     pub at_ms: Timestamp,
     pub model: Option<String>,
     pub event_index: usize,
+    pub requests: Vec<(Timestamp, usize)>,
 }
 
 struct CachedTurnUsage {

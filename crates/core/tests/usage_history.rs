@@ -190,38 +190,38 @@ fn aggregates_replayed_usage_by_day_provider_model_and_workspace() {
     assert_eq!(day_label(week.days[6].index), "11/29");
     assert_eq!(week.days[0].total.token_count(), 0);
     assert_eq!(week.days[4].providers.len(), 2);
-    assert_eq!(week.days[4].providers["codex"].tokens.input, 100_000);
-    assert_eq!(week.days[6].providers["codex"].tokens.input, 300_000);
-    assert_eq!(week.total.tokens.input, 660_000);
-    assert_eq!(week.total.cached(), 752_000);
-    assert_eq!(week.total.tokens.output, 144_000);
-    assert_eq!(week.total.token_count(), 1_556_000);
+    assert_eq!(week.days[4].providers["codex"].tokens.input, 90_000);
+    assert_eq!(week.days[6].providers["codex"].tokens.input, 80_000);
+    assert_eq!(week.total.tokens.input, 430_000);
+    assert_eq!(week.total.cached(), 792_000);
+    assert_eq!(week.total.tokens.output, 148_000);
+    assert_eq!(week.total.token_count(), 1_370_000);
     assert_eq!(
         week.models[&("codex".into(), "gpt-fixture".into())]
             .tokens
             .input,
-        100_000
+        90_000
     );
     assert_eq!(
         week.models[&("codex".into(), "gpt-fixture-next".into())]
             .tokens
             .input,
-        300_000
+        80_000
     );
-    assert_eq!(week.projects[&northwind].tokens.input, 630_000);
+    assert_eq!(week.projects[&northwind].tokens.input, 400_000);
     assert_eq!(week.projects[&tools].tokens.input, 30_000);
     assert_eq!(week.threads[&keys[1]].1.tokens.output, 48_000);
     assert_cost(week.providers["claude"].cost, 2.313);
-    assert_cost(week.total.cost, 5.511);
+    assert_cost(week.total.cost, 4.659);
     assert!(week.total.estimated && week.total.unpriced);
     assert!(week.providers["opencode"].unpriced);
     assert_eq!(week.providers["opencode"].cost, None);
     assert!(!week.providers["opencode"].estimated);
 
     assert_eq!(month.days.len(), 30);
-    assert_eq!(month.days[18].providers["codex"].tokens.input, 700_000);
-    assert_eq!(month.providers["codex"].tokens.input, 1_100_000);
-    assert_cost(month.total.cost, 7.561);
+    assert_eq!(month.days[18].providers["codex"].tokens.input, 450_000);
+    assert_eq!(month.providers["codex"].tokens.input, 620_000);
+    assert_cost(month.total.cost, 6.209);
 }
 
 #[test]
@@ -346,7 +346,7 @@ fn leaves_inherited_usage_out_of_the_fork_and_replays_a_revert() {
     let key = ThreadKey("fork".into());
     let project = project("workspace:1", "Northwind");
     let report = week_report([source(&key, "codex", &project, &reverted)], NOW, 0, &ModelPrefs::default(), None);
-    assert_eq!(report.total.tokens.input, 100_000);
+    assert_eq!(report.total.tokens.input, 90_000);
     assert!(!report
         .models
         .contains_key(&("codex".into(), "gpt-fixture-next".into())));
@@ -391,13 +391,13 @@ fn aggregates_and_labels_days_at_local_midnight() {
 
     let before = collect(midnight_jst - 1);
     assert_eq!(day_label(before.days[6].index), "11/28");
-    assert_eq!(before.days[6].total.tokens.input, 100_000);
-    assert_eq!(before.total.tokens.input, 800_000);
+    assert_eq!(before.days[6].total.tokens.input, 90_000);
+    assert_eq!(before.total.tokens.input, 540_000);
 
     let after = collect(midnight_jst);
     assert_eq!(day_label(after.days[5].index), "11/28");
     assert_eq!(day_label(after.days[6].index), "11/29");
-    assert_eq!(after.days[5].total.tokens.input, 100_000);
-    assert_eq!(after.days[6].total.tokens.input, 300_000);
-    assert_eq!(after.total.tokens.input, 1_100_000);
+    assert_eq!(after.days[5].total.tokens.input, 90_000);
+    assert_eq!(after.days[6].total.tokens.input, 80_000);
+    assert_eq!(after.total.tokens.input, 620_000);
 }
