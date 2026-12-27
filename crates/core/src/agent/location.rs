@@ -719,7 +719,7 @@ pub fn wsl_login_path(distro: &str) -> Option<String> {
     {
         let paths = WslPaths::for_distro(distro).ok()?;
         collect_wsl_login_path(
-            paths.non_interactive(distro).ok(),
+            paths.non_interactive(distro),
             |failure_ttl| paths.interactive(distro, failure_ttl).ok(),
             |probe_terminal, failure_ttl| {
                 if probe_terminal {
@@ -739,10 +739,15 @@ pub fn wsl_login_path(distro: &str) -> Option<String> {
 
 #[cfg(any(windows, test))]
 fn collect_wsl_login_path(
-    primary: Option<String>,
+    primary: Result<String, LocationError>,
     interactive: impl FnOnce(Option<Duration>) -> Option<String>,
     terminal: impl FnOnce(bool, Option<Duration>) -> Option<String>,
 ) -> Option<String> {
+    let primary = match primary {
+        Ok(path) => Some(path),
+        Err(LocationError::Timeout) => return None,
+        Err(_) => None,
+    };
     let failure_ttl = primary.is_none().then_some(WSL_PATH_RETRY_AFTER);
     let interactive = interactive(failure_ttl);
     let terminal = terminal(interactive.is_none(), failure_ttl);
@@ -774,11 +779,28 @@ struct WslProbe<T>(std::sync::Mutex<Option<(Instant, Result<T, LocationError>)>>
 
 #[cfg(any(windows, test))]
 const WSL_PATH_RETRY_AFTER: Duration = Duration::from_secs(60);
+#[cfg(any(windows, test))]
+const WSL_QUIET_DISTROS_TTL: Duration = Duration::from_secs(60);
+#[cfg(any(windows, test))]
+const WSL_DISTRO_LIST_TTL: Duration = Duration::from_secs(30);
+#[cfg(any(windows, test))]
+const WSL_DISTRO_FAILURE_TTL: Duration = Duration::from_secs(15);
+#[cfg(any(windows, test))]
+const WSL_HOME_TTL: Duration = Duration::from_secs(300);
+#[cfg(any(windows, test))]
+const WSL_HOME_FAILURE_TTL: Duration = Duration::from_secs(30);
+
+#[cfg(any(windows, test))]
+impl<T> WslProbe<T> {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+}
 
 #[cfg(any(windows, test))]
 impl<T> Default for WslProbe<T> {
     fn default() -> Self {
-        Self(std::sync::Mutex::new(None))
+        Self::new()
     }
 }
 
@@ -892,7 +914,11 @@ fn resolve_wsl_program(
     terminal: impl FnOnce() -> Result<String, LocationError>,
     check: impl Fn(&str) -> Result<Option<String>, LocationError>,
 ) -> Result<Option<String>, LocationError> {
-    let primary = non_interactive().ok();
+    let primary = match non_interactive() {
+        Ok(path) => Some(path),
+        Err(LocationError::Timeout) => return Err(LocationError::Timeout),
+        Err(_) => None,
+    };
     if let Some(path) = primary.as_deref() {
         if let Some(found) = check(path)? {
             return Ok(Some(found));
@@ -1087,6 +1113,36 @@ pub(crate) fn program_in_distro(distro: &str, program: &str) -> Result<Option<St
     wsl_program_path(distro, program)
 }
 
+#[cfg(any(windows, test))]
+fn cached_quiet_distros(
+    cache: &WslProbe<Vec<String>>,
+    probe: impl FnOnce() -> Result<Vec<u8>, LocationError>,
+) -> Result<Vec<String>, LocationError> {
+    cache.get(Some(WSL_QUIET_DISTROS_TTL), Some(WSL_DISTRO_FAILURE_TTL), || {
+        let bytes = probe()?;
+        Ok(parse_quiet_distros(&bytes)
+            .into_iter()
+            .filter(|name| is_user_distro(name))
+            .collect())
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn quiet_user_distros() -> Result<Vec<String>, LocationError> {
+    static CACHE: WslProbe<Vec<String>> = WslProbe::new();
+    cached_quiet_distros(&CACHE, || capture_wsl(&quiet_distro_query().args))
+}
+
+#[cfg(any(windows, test))]
+fn cached_distro_list(
+    cache: &WslProbe<Vec<Distro>>,
+    probe: impl FnOnce() -> Result<Vec<u8>, LocationError>,
+) -> Result<Vec<Distro>, LocationError> {
+    cache.get(Some(WSL_DISTRO_LIST_TTL), Some(WSL_DISTRO_FAILURE_TTL), || {
+        Ok(parse_distro_list(&probe()?))
+    })
+}
+
 /// Windows では `wsl.exe -l -q` のあと、各ディストロで `command -v` する。
 /// それ以外のホストは `None`。失敗したディストロは飛ばす。
 pub fn find_program_in_wsl(program: &str) -> Option<WslProgram> {
@@ -1095,11 +1151,9 @@ pub fn find_program_in_wsl(program: &str) -> Option<WslProgram> {
     }
     #[cfg(windows)]
     {
-        let query = quiet_distro_query();
-        let bytes = capture_wsl(&query.args).ok()?;
+        let distros = quiet_user_distros().ok()?;
         std::thread::scope(|scope| {
-            let probes: Vec<_> = parse_quiet_distros(&bytes).into_iter()
-                .filter(|name| is_user_distro(name))
+            let probes: Vec<_> = distros.into_iter()
                 .map(|distro| scope.spawn(move || {
                     let linux_path = wsl_program_path(&distro, program).ok()??;
                     Some(WslProgram { distro, linux_path })
@@ -1121,8 +1175,8 @@ pub fn list_distros(host: HostOs) -> Result<Vec<Distro>, LocationError> {
     }
     #[cfg(windows)]
     {
-        let bytes = capture_wsl(&["-l".to_string(), "-v".to_string()])?;
-        return Ok(parse_distro_list(&bytes));
+        static CACHE: WslProbe<Vec<Distro>> = WslProbe::new();
+        return cached_distro_list(&CACHE, || capture_wsl(&["-l".to_string(), "-v".to_string()]));
     }
     #[cfg(not(windows))]
     {
@@ -1152,22 +1206,38 @@ pub fn wsl_home(distro: &str) -> Result<String, LocationError> {
     validate_distro(distro)?;
     #[cfg(windows)]
     {
-        return WslPaths::for_distro(distro)?.home.get(Some(Duration::from_secs(300)), Some(Duration::ZERO), || {
-            let bytes = capture_wsl(&[
-                "-d".into(), distro.into(), "--exec".into(), "bash".into(), "-lc".into(),
-                r#"printf '\0hisyocode-home\0%s\0' "$HOME""#.into(),
-            ])?;
-            let marker = b"\0hisyocode-home\0";
-            bytes.windows(marker.len()).position(|part| part == marker)
-                .and_then(|at| bytes[at + marker.len()..].split(|byte| *byte == 0).next())
-                .and_then(|home| std::str::from_utf8(home).ok())
-                .filter(|home| home.starts_with('/') && !home.chars().any(char::is_control))
-                .map(str::to_owned)
-                .ok_or_else(|| LocationError::Spawn("HOME is not a linux path".into()))
-        });
+        return wsl_home_with_failure_ttl(distro, Duration::ZERO);
     }
     #[cfg(not(windows))]
     Err(LocationError::Unsupported)
+}
+
+/// Background readers share the `wsl_home` success cache while negative-caching failures.
+pub(crate) fn wsl_home_cached(distro: &str) -> Result<String, LocationError> {
+    validate_distro(distro)?;
+    #[cfg(windows)]
+    {
+        return wsl_home_with_failure_ttl(distro, WSL_HOME_FAILURE_TTL);
+    }
+    #[cfg(not(windows))]
+    Err(LocationError::Unsupported)
+}
+
+#[cfg(windows)]
+fn wsl_home_with_failure_ttl(distro: &str, failure_ttl: Duration) -> Result<String, LocationError> {
+    WslPaths::for_distro(distro)?.home.get(Some(WSL_HOME_TTL), Some(failure_ttl), || {
+        let bytes = capture_wsl(&[
+            "-d".into(), distro.into(), "--exec".into(), "bash".into(), "-lc".into(),
+            r#"printf '\0hisyocode-home\0%s\0' "$HOME""#.into(),
+        ])?;
+        let marker = b"\0hisyocode-home\0";
+        bytes.windows(marker.len()).position(|part| part == marker)
+            .and_then(|at| bytes[at + marker.len()..].split(|byte| *byte == 0).next())
+            .and_then(|home| std::str::from_utf8(home).ok())
+            .filter(|home| home.starts_with('/') && !home.chars().any(char::is_control))
+            .map(str::to_owned)
+            .ok_or_else(|| LocationError::Spawn("HOME is not a linux path".into()))
+    })
 }
 
 #[cfg(windows)]
@@ -1178,56 +1248,126 @@ pub(crate) fn remember_wsl_home(distro: &str, home: String) {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WslOutput {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn wsl_error_message(output: &WslOutput) -> String {
+    let stderr = decode_wsl_text(&output.stderr);
+    let stderr = stderr.trim();
+    let message = if !stderr.is_empty() {
+        stderr.to_owned()
+    } else {
+        // wsl.exe writes service errors such as Wsl/Service/... to UTF-16LE stdout.
+        let stdout = decode_wsl_text(&output.stdout);
+        let stdout = stdout.trim();
+        if !stdout.is_empty() {
+            stdout.to_owned()
+        } else {
+            match output.code {
+                Some(code) => format!("exit {code}"),
+                None => "exit unknown".to_string(),
+            }
+        }
+    };
+    if message.chars().count() > 400 {
+        let end = message.char_indices().nth(400).map(|(idx, _)| idx).unwrap_or(message.len());
+        message[..end].to_string()
+    } else {
+        message
+    }
+}
+
+#[cfg(any(windows, test))]
+fn wsl_stdout_or_error(output: WslOutput) -> Result<Vec<u8>, LocationError> {
+    if output.code == Some(0) {
+        return Ok(output.stdout);
+    }
+    Err(LocationError::Spawn(wsl_error_message(&output)))
+}
+
 #[cfg(windows)]
 pub(crate) fn capture_wsl(args: &[String]) -> Result<Vec<u8>, LocationError> {
     capture_wsl_with_timeout(args, WSL_TIMEOUT)
 }
 
 #[cfg(windows)]
-pub(crate) fn capture_wsl_with_timeout(args: &[String], timeout: std::time::Duration) -> Result<Vec<u8>, LocationError> {
-    use std::process::Stdio;
-    use std::thread;
-    use std::time::{Duration, Instant};
+pub(crate) fn capture_wsl_output(args: &[String]) -> Result<WslOutput, LocationError> {
+    capture_wsl_output_with_timeout(args, WSL_TIMEOUT)
+}
 
-    let mut command = crate::sys::cmd("wsl.exe");
-    command.args(args);
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|err| LocationError::Spawn(err.to_string()))?;
+#[cfg(windows)]
+pub(crate) fn capture_wsl_with_timeout(args: &[String], timeout: Duration) -> Result<Vec<u8>, LocationError> {
+    capture_wsl_output_with_timeout(args, timeout).and_then(wsl_stdout_or_error)
+}
+
+#[cfg(windows)]
+fn capture_wsl_output_with_timeout(args: &[String], timeout: Duration) -> Result<WslOutput, LocationError> {
+    use std::thread;
+
+    let spec = LaunchSpec {
+        program: "wsl.exe".to_string(),
+        args: args.to_vec(),
+        cwd: None,
+        env: Vec::new(),
+    };
+    let mut child = super::windows_job::spawn(&spec, &[])
+        .map_err(|err| LocationError::Spawn(err.to_string()))?;
+    drop(child.stdin.take());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_thread = thread::spawn(move || read_pipe(stdout));
     let err_thread = thread::spawn(move || read_pipe(stderr));
+    if let Err(err) = child.start() {
+        child.kill_tree();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        join_bounded(out_thread, deadline);
+        join_bounded(err_thread, deadline);
+        return Err(LocationError::Spawn(err.to_string()));
+    }
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill_tree();
+                let deadline = Instant::now() + Duration::from_millis(200);
+                join_bounded(out_thread, deadline);
+                join_bounded(err_thread, deadline);
                 return Err(LocationError::Timeout);
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(err) => return Err(LocationError::Spawn(err.to_string())),
+            Err(err) => {
+                child.kill_tree();
+                let deadline = Instant::now() + Duration::from_millis(200);
+                join_bounded(out_thread, deadline);
+                join_bounded(err_thread, deadline);
+                return Err(LocationError::Spawn(err.to_string()));
+            }
         }
     };
     let stdout = out_thread.join().unwrap_or_default();
     let stderr = err_thread.join().unwrap_or_default();
-    if !status.success() {
-        let message = decode_wsl_text(&stderr);
-        let message = message.trim();
-        let message = if message.is_empty() {
-            format!("exit {status}")
-        } else if message.chars().count() > 400 {
-            let end = message.char_indices().nth(400).map(|(idx, _)| idx).unwrap_or(message.len());
-            message[..end].to_string()
-        } else {
-            message.to_string()
-        };
-        return Err(LocationError::Spawn(message));
+    Ok(WslOutput {
+        code: status.code(),
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(windows)]
+fn join_bounded<T>(handle: std::thread::JoinHandle<T>, deadline: Instant) {
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(stdout)
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
 }
 
 #[cfg(not(windows))]

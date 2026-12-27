@@ -211,26 +211,15 @@ pub fn listeners(project: &ProjectDirectory, action_pids: &[u32]) -> Result<BTre
     {
         if let crate::agent::location::Location::Wsl { distro } = &project.location {
             return lsof_ports(&project.cwd, |args| {
-                use crate::agent::location::{capture_wsl, validate_distro};
+                use crate::agent::location::{capture_wsl_output, validate_distro};
                 validate_distro(distro).map_err(|err| err.to_string())?;
                 let argv = ["-d", distro, "--exec", "lsof"]
                     .into_iter()
                     .chain(args.iter().copied())
                     .map(str::to_owned)
                     .collect::<Vec<_>>();
-                // lsof reports no matches with exit 1, also used for an empty listener list.
-                match capture_wsl(&argv) {
-                    Ok(output) => Ok(output),
-                    Err(crate::agent::location::LocationError::Spawn(ref detail))
-                        if matches!(
-                            detail.as_str(),
-                            "exit exit status: 1" | "exit exit code: 1"
-                        ) =>
-                    {
-                        Ok(Vec::new())
-                    }
-                    Err(err) => Err(err.to_string()),
-                }
+                let output = capture_wsl_output(&argv).map_err(|err| err.to_string())?;
+                accept_lsof_wsl_output(output)
             });
         }
         let _span = crate::dlog::slow("project_ports.windows");
@@ -463,6 +452,47 @@ fn local_port(address: &str, socket_type: Option<&str>) -> Option<(u16, IpAddr)>
     port.parse().ok().filter(|port| *port != 0).map(|port| (port, ip))
 }
 
+#[cfg(any(windows, test))]
+fn is_only_lsof_warnings(text: &str) -> bool {
+    let mut in_warning = false;
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("lsof: WARNING:") {
+            in_warning = true;
+        } else if line.trim() == "Output information may be incomplete." {
+            in_warning = false;
+        } else if in_warning && raw.starts_with([' ', '\t']) {
+            // Continuation of the preceding lsof warning.
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(windows, test))]
+fn accept_lsof_wsl_output(output: crate::agent::location::WslOutput) -> Result<Vec<u8>, String> {
+    if output.code == Some(0) {
+        return Ok(output.stdout);
+    }
+    // lsof exits 1 both for no matches and when non-fatal mount warnings occurred.
+    if output.code == Some(1) {
+        let stderr = crate::agent::location::decode_wsl_text(&output.stderr);
+        let check = if stderr.trim().is_empty() {
+            crate::agent::location::decode_wsl_text(&output.stdout)
+        } else {
+            stderr
+        };
+        if is_only_lsof_warnings(&check) {
+            return Ok(output.stdout);
+        }
+    }
+    Err(crate::agent::location::wsl_error_message(&output))
+}
+
 #[cfg(any(target_os = "macos", windows))]
 fn lsof_ports(
     root: &Path,
@@ -598,6 +628,84 @@ mod tests {
                 (3003, Ipv4Addr::LOCALHOST.into()),
                 (4173, Ipv4Addr::LOCALHOST.into()),
             ]),
+        );
+    }
+
+    #[test]
+    fn accept_lsof_wsl_output_allows_only_empty_or_warning_exit_one() {
+        use crate::agent::location::WslOutput;
+        let utf16 = |s: &str| {
+            let mut out = vec![0xFF, 0xFE];
+            for unit in s.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        };
+
+        assert_eq!(
+            accept_lsof_wsl_output(WslOutput {
+                code: Some(0),
+                stdout: b"p1\nn*:5173\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+            Ok(b"p1\nn*:5173\n".to_vec()),
+        );
+        assert_eq!(
+            accept_lsof_wsl_output(WslOutput {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            Ok(Vec::new()),
+        );
+        let warnings = concat!(
+            "lsof: WARNING: can't stat() overlay file system /var/lib/docker/overlay2/a\n",
+            "\tOutput information may be incomplete.\n",
+            "lsof: WARNING: can't stat() nsfs file system /run/docker/netns/default\n",
+            "  detail line\n",
+            "  Output information may be incomplete.\n",
+        )
+        .as_bytes();
+        assert_eq!(
+            accept_lsof_wsl_output(WslOutput {
+                code: Some(1),
+                stdout: b"p12\nn127.0.0.1:3000\n".to_vec(),
+                stderr: warnings.to_vec(),
+            }),
+            Ok(b"p12\nn127.0.0.1:3000\n".to_vec()),
+        );
+        let wsl_err = accept_lsof_wsl_output(WslOutput {
+            code: Some(1),
+            stdout: utf16("Wsl/Service/CreateInstance/MountVhd/HCS/0x80070002\r\n"),
+            stderr: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(wsl_err.contains("Wsl/Service/CreateInstance"), "{wsl_err}");
+        assert!(accept_lsof_wsl_output(WslOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"bash: lsof: command not found\n".to_vec(),
+        })
+        .is_err());
+        assert!(accept_lsof_wsl_output(WslOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"  stray indented error\n".to_vec(),
+        })
+        .is_err());
+        assert!(accept_lsof_wsl_output(WslOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"lsof: WARNING: x\nOutput information may be incomplete.\n  unexpected error\n".to_vec(),
+        })
+        .is_err());
+        assert_eq!(
+            accept_lsof_wsl_output(WslOutput {
+                code: Some(2),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            Err("exit 2".to_owned()),
         );
     }
 

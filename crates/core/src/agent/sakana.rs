@@ -57,12 +57,26 @@ impl Adapter for SakanaAdapter {
         params: StartParams,
         events: Sender<AgentEvent>,
     ) -> Result<Box<dyn Live>, AgentError> {
-        let program = program_at(&params.location)
-            .map_err(|error| AgentError::Io {
-                message: error.to_string(),
-            })?
-            .ok_or_else(|| AgentError::NotFound { what: LABEL.into() })?;
+        let program = start_program(&params.location, program_at(&params.location))?;
         start_session(params, program, events)
+    }
+}
+
+fn start_program(
+    location: &Location,
+    resolved: Result<Option<String>, location::LocationError>,
+) -> Result<String, AgentError> {
+    match (location, resolved) {
+        (_, Ok(Some(program))) => Ok(program),
+        // Never block an explicit WSL launch on a background probe timeout or failure cache.
+        (
+            Location::Wsl { .. },
+            Err(location::LocationError::Timeout | location::LocationError::Spawn(_)),
+        ) => Ok(PROVIDER.into()),
+        (_, Ok(None)) => Err(AgentError::NotFound { what: LABEL.into() }),
+        (_, Err(error)) => Err(AgentError::Io {
+            message: error.to_string(),
+        }),
     }
 }
 
@@ -746,6 +760,37 @@ mod tests {
                 "high",
             ]
         );
+    }
+
+    #[test]
+    fn start_program_falls_back_on_wsl_probe_timeout_or_failure() {
+        let wsl = Location::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        assert_eq!(
+            start_program(&wsl, Ok(Some("/home/me/.local/bin/sakana".into()))).unwrap(),
+            "/home/me/.local/bin/sakana",
+        );
+        assert_eq!(
+            start_program(&wsl, Err(location::LocationError::Timeout)).unwrap(),
+            PROVIDER,
+        );
+        assert_eq!(
+            start_program(&wsl, Err(location::LocationError::Spawn("cached".into()))).unwrap(),
+            PROVIDER,
+        );
+        assert!(matches!(
+            start_program(&wsl, Ok(None)),
+            Err(AgentError::NotFound { .. })
+        ));
+        assert!(matches!(
+            start_program(&wsl, Err(location::LocationError::InvalidDistro)),
+            Err(AgentError::Io { .. })
+        ));
+        assert!(matches!(
+            start_program(&Location::Native, Err(location::LocationError::Timeout)),
+            Err(AgentError::Io { .. })
+        ));
     }
 
     #[cfg(unix)]

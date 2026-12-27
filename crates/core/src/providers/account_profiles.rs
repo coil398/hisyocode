@@ -52,6 +52,17 @@ impl AccountHome {
         }
     }
 
+    /// Background-reader variant that shares the `wsl_home` cache and negative-caches failures.
+    pub fn for_location_cached(home: &Path, location: &Location) -> Result<Self, String> {
+        match location {
+            Location::Native => Ok(Self::native(home)),
+            Location::Wsl { distro } => {
+                let wsl_home = location::wsl_home_cached(distro).map_err(|err| err.to_string())?;
+                Self::wsl(home, location, &wsl_home)
+            }
+        }
+    }
+
     fn native(home: &Path) -> Self {
         Self {
             host: home.join(".hisyocode"),

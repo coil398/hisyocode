@@ -231,6 +231,49 @@ struct Paths {
     codex_home: Option<PathBuf>,
 }
 
+type WslUserPaths = (PathBuf, Option<PathBuf>, Option<PathBuf>);
+type WslUserPathsEntry = std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, WslUserPaths)>>>;
+type WslUserPathsCache = std::sync::Mutex<BTreeMap<String, WslUserPathsEntry>>;
+
+const WSL_PATHS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn cached_wsl_user_paths(
+    distro: &str,
+    probe: impl FnOnce() -> Result<WslUserPaths, AgentError>,
+) -> Result<WslUserPaths, AgentError> {
+    static CACHE: std::sync::OnceLock<WslUserPathsCache> = std::sync::OnceLock::new();
+    cached_wsl_user_paths_in(CACHE.get_or_init(Default::default), distro, probe)
+}
+
+fn cached_wsl_user_paths_in(
+    cache: &WslUserPathsCache,
+    distro: &str,
+    probe: impl FnOnce() -> Result<WslUserPaths, AgentError>,
+) -> Result<WslUserPaths, AgentError> {
+    let entry = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(distro.to_ascii_lowercase())
+        .or_default()
+        .clone();
+    let mut cached = entry.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((at, paths)) = cached.as_ref() {
+        if at.elapsed() < WSL_PATHS_TTL {
+            return Ok(paths.clone());
+        }
+    }
+    match probe() {
+        Ok(paths) => {
+            *cached = Some((std::time::Instant::now(), paths.clone()));
+            Ok(paths)
+        }
+        Err(error) => {
+            *cached = None;
+            Err(error)
+        }
+    }
+}
+
 impl Paths {
     fn resolve(home: &Path, location: &Location, cwd: Option<&Path>) -> Result<Self, AgentError> {
         let env_path = |key| {
@@ -245,7 +288,7 @@ impl Paths {
                 env_path("CODEX_HOME"),
             ),
             Location::Native => (home.to_owned(), None, None),
-            Location::Wsl { distro } => {
+            Location::Wsl { distro } => cached_wsl_user_paths(distro, || {
                 let args = [
                     "-d",
                     distro,
@@ -265,8 +308,8 @@ impl Paths {
                     .next()
                     .and_then(as_unc)
                     .ok_or_else(|| launch_error("WSL のホームが見つかりません"))?;
-                (home, claude, codex)
-            }
+                Ok((home, claude, codex))
+            })?,
         };
         let cwd = cwd
             .map(|path| {
@@ -1228,3 +1271,44 @@ pub(crate) fn restrict_windows_file(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wsl_paths_cache_tests {
+    use super::*;
+
+    #[test]
+    fn caches_wsl_user_paths_success_only_and_expires_after_ttl() {
+        let cache = WslUserPathsCache::default();
+        let expected = (
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\.claude")),
+            None,
+        );
+        // Failures are never negative-cached.
+        assert!(cached_wsl_user_paths_in(&cache, "Ubuntu", || Err(launch_error("timeout"))).is_err());
+        let calls = std::cell::Cell::new(0);
+        let got = cached_wsl_user_paths_in(&cache, "Ubuntu", || {
+            calls.set(calls.get() + 1);
+            Ok(expected.clone())
+        })
+        .unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(
+            cached_wsl_user_paths_in(&cache, "ubuntu", || panic!("cached WSL paths hit")).unwrap(),
+            expected,
+        );
+        assert_eq!(calls.get(), 1);
+
+        // Expired success retries; a failure clears instead of caching the error.
+        let entry = cache.lock().unwrap().get("ubuntu").unwrap().clone();
+        entry.lock().unwrap().as_mut().unwrap().0 -= WSL_PATHS_TTL;
+        assert!(cached_wsl_user_paths_in(&cache, "Ubuntu", || Err(launch_error("transient"))).is_err());
+        let got = cached_wsl_user_paths_in(&cache, "Ubuntu", || {
+            calls.set(calls.get() + 1);
+            Ok(expected.clone())
+        })
+        .unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(calls.get(), 2);
+    }
+}
