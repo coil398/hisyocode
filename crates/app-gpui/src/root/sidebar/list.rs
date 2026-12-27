@@ -313,7 +313,7 @@ impl RootView {
                     let spec = SidebarThreadRow {
                         key: key.clone(), depth: *depth, kid_count: *kid_count, open: *open,
                         unread_children: unread.children.get(key).copied().unwrap_or(0),
-                        selected, archived, status, subtitle: String::new(),
+                        selected, archived, status,
                     };
                     let indent = crate::theme::SP_3 * (1 + (*depth).min(3)) as f32;
                     let started = previous_rows.as_ref().map_or(now - crate::theme::MOTION_BASE, |rows| {
@@ -498,7 +498,7 @@ impl RootView {
 
     fn render_sidebar_thread(&self, spec: &SidebarThreadRow, has_subtitle: bool, theme: Theme, height: gpui::Pixels, opacity: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
         let SidebarThreadRow { key, depth, kid_count, unread_children, open, selected, archived,
-            status, .. } = spec;
+            status } = spec;
         let (selected, archived, status) = (*selected, *archived, self.sidebar_filter.switch_status(key).unwrap_or(*status));
         let session = self.sidebar_session(key);
         let active = session.map(|session| self.active_switch_session(session));
