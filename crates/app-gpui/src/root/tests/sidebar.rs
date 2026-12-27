@@ -787,6 +787,94 @@ fn sidebar_status_fits_its_slot_at_minimum_width(cx: &mut gpui::TestAppContext) 
     assert!(cx.debug_bounds("thread-subtitle-codex/finished").is_none());
 }
 
+#[gpui::test]
+fn sidebar_child_toggle_sits_on_left_and_aligns_subtitle_for_read_and_unread_parents(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut read_parent = session("read-parent", "既読の親", TurnStatus::Completed);
+        read_parent.cwd = Some("/tmp/hs-flow".into());
+        let mut read_child = session("read-child", "既読の子", TurnStatus::Completed);
+        read_child.cwd = read_parent.cwd.clone();
+        read_child.parent = Some(read_parent.id.clone());
+
+        let mut unread_parent = session("unread-parent", "未読の親", TurnStatus::Completed);
+        unread_parent.cwd = read_parent.cwd.clone();
+        let mut unread_child = session("unread-child", "未読の子", TurnStatus::Completed);
+        unread_child.cwd = read_parent.cwd.clone();
+        unread_child.parent = Some(unread_parent.id.clone());
+
+        let mut root = RootView::with_sessions(vec![read_parent, read_child, unread_parent, unread_child]);
+        for key in [ThreadKey("codex/read-parent".into()), ThreadKey("codex/unread-parent".into())] {
+            root.sidebar.store.threads.entry(key).or_default().labels.push("ops".into());
+        }
+        root.mark_thread_unread(&ThreadKey("codex/unread-parent".into()), true);
+        root.mark_thread_unread(&ThreadKey("codex/unread-child".into()), true);
+        root
+    });
+    cx.simulate_resize(size(px(960.), px(720.)));
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+    draw(cx);
+
+    for (id, row_sel, toggle_sel, logo_sel, title_sel, subtitle_sel, count_sel) in [
+        (
+            "codex/read-parent",
+            "thread-codex/read-parent",
+            "children-codex/read-parent",
+            "thread-provider-logo-codex/read-parent",
+            "thread-title-codex/read-parent",
+            "thread-subtitle-codex/read-parent",
+            "children-count-codex/read-parent",
+        ),
+        (
+            "codex/unread-parent",
+            "thread-codex/unread-parent",
+            "children-codex/unread-parent",
+            "thread-provider-logo-codex/unread-parent",
+            "thread-title-codex/unread-parent",
+            "thread-subtitle-codex/unread-parent",
+            "children-count-codex/unread-parent",
+        ),
+    ] {
+        let row = cx.debug_bounds(row_sel).unwrap();
+        let toggle = cx.debug_bounds(toggle_sel).unwrap();
+        let logo = cx.debug_bounds(logo_sel).unwrap();
+        let title = cx.debug_bounds(title_sel).unwrap();
+        let subtitle = cx.debug_bounds(subtitle_sel).unwrap();
+        let count = cx.debug_bounds(count_sel).unwrap();
+        assert!(toggle.left() >= row.left(), "{id}: {toggle:?} {row:?}");
+        assert!(toggle.right() <= logo.left(), "{id}: {toggle:?} {logo:?}");
+        assert_eq!(toggle.center().y, logo.center().y, "{id}: {toggle:?} {logo:?}");
+        assert_eq!(subtitle.left(), title.left(), "{id}: {subtitle:?} {title:?}");
+        assert!(count.left() >= title.right(), "{id}: {count:?} {title:?}");
+    }
+
+    assert!(cx.debug_bounds("thread-unread-codex/read-parent").is_none());
+    assert!(cx.debug_bounds("thread-unread-codex/unread-parent").is_some());
+    assert!(cx.debug_bounds("thread-codex/read-child").is_none());
+
+    let before_selected = view.read_with(cx, |root, _| root.selected_key());
+    let toggle = cx.debug_bounds("children-codex/read-parent").unwrap().center();
+    cx.simulate_mouse_move(toggle, None, gpui::Modifiers::default());
+    cx.simulate_click(toggle, gpui::Modifiers::default());
+    draw(cx);
+    assert_eq!(view.read_with(cx, |root, _| root.selected_key()), before_selected);
+    assert!(cx.debug_bounds("thread-codex/read-child").is_some());
+    assert!(view.read_with(cx, |root, _| {
+        root.visible_sidebar_keys().contains(&ThreadKey("codex/read-child".into()))
+    }));
+
+    let toggle = cx.debug_bounds("children-codex/read-parent").unwrap().center();
+    cx.simulate_mouse_move(toggle, None, gpui::Modifiers::default());
+    cx.simulate_click(toggle, gpui::Modifiers::default());
+    draw(cx);
+    assert_eq!(view.read_with(cx, |root, _| root.selected_key()), before_selected);
+    assert!(cx.debug_bounds("thread-codex/read-child").is_none());
+    assert!(view.read_with(cx, |root, _| {
+        !root.visible_sidebar_keys().contains(&ThreadKey("codex/read-child".into()))
+    }));
+}
+
 #[test]
 fn owned_delegated_children_keep_their_app_parent_after_reload() {
     use hisyocode_core::agent::{AgentEvent, ThreadEvent};

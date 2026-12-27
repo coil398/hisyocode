@@ -561,26 +561,41 @@ impl RootView {
                     .debug_selector(|| format!("thread-completed-{}", key.0))
                     .into_any_element()),
         };
-        let toggle = (*kid_count > 0).then(|| {
+        let children_toggle = (*kid_count > 0).then(|| {
             let toggle_key = key.clone();
             let next = !*open;
             div()
-                    .id(SharedString::from(format!("children-{}", key.0)))
-                    .tooltip(crate::theme::tooltip(if *open { "子スレッドを閉じる" } else { "子スレッドを開く" }))
-                    .flex().items_center().flex_shrink_0().gap_1().px_1()
-                    .h(px(24.)).rounded(crate::theme::R_SM)
-                    .cursor_pointer().text_color(rgb(theme.fg[1]))
-                    .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-                    .child(disclosure_icon(*open, theme))
-                    .when(!*open, |toggle| toggle.children(crate::ui::unread_badge(*unread_children, theme)))
-                    .child(div().px_1().rounded_full().bg(rgb(theme.bg[2]))
-                        .text_size(crate::theme::TEXT_MICRO).child(kid_count.to_string()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.open_children.insert(toggle_key.clone(), next);
-                        cx.notify();
-                    }))
+                .id(SharedString::from(format!("children-{}", key.0)))
+                .debug_selector(|| format!("children-{}", key.0))
+                .tooltip(crate::theme::tooltip(if *open { "子スレッドを閉じる" } else { "子スレッドを開く" }))
+                .flex().items_center().justify_center().flex_shrink_0()
+                .size(crate::theme::SP_4).rounded(crate::theme::R_XS)
+                .cursor_pointer().text_color(rgb(theme.fg[1]))
+                .hover(|style| style.bg(Theme::mix(theme.fg[0], theme.bg[2], 10)).text_color(rgb(theme.fg[0])))
+                .child(disclosure_icon(*open, theme))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_children.insert(toggle_key.clone(), next);
+                    cx.notify();
+                }))
         });
+        let children_count = (*kid_count > 0).then(|| {
+            div()
+                .flex().items_center().flex_shrink_0().gap_1()
+                .when(!*open, |badges| badges.children(crate::ui::unread_badge(*unread_children, theme)))
+                .child(div().px_1().rounded_full().bg(rgb(theme.bg[2]))
+                    .text_size(crate::theme::TEXT_MICRO)
+                    .text_color(rgb(theme.fg[1]))
+                    .debug_selector(|| format!("children-count-{}", key.0))
+                    .child(kid_count.to_string()))
+        });
+        let subtitle_ml = px(14.)
+            + if *kid_count > 0 {
+                crate::theme::SP_4 + crate::theme::SP_1 * 2.
+                    + if unread { crate::theme::SP_1_5 + crate::theme::SP_1 } else { px(0.) }
+            } else {
+                crate::theme::SP_1_5 + crate::theme::SP_1 * 2.
+            };
         let mut row = row.child(
             div()
                 .flex()
@@ -588,9 +603,12 @@ impl RootView {
                 .flex_1()
                 .min_w(px(0.))
                 .child(div().flex().items_center().gap(crate::theme::SP_1).min_w_0()
-                    .child(div().size(crate::theme::SP_1_5).flex_shrink_0()
-                        .when(unread, |slot| slot.child(crate::theme::dot(theme.accent)
-                            .debug_selector(|| format!("thread-unread-{}", key.0)))))
+                    .children(children_toggle)
+                    .when(*kid_count == 0 || unread, |line| {
+                        line.child(div().size(crate::theme::SP_1_5).flex_shrink_0()
+                            .when(unread, |slot| slot.child(crate::theme::dot(theme.accent)
+                                .debug_selector(|| format!("thread-unread-{}", key.0)))))
+                    })
                     .child(div().size(px(14.)).flex_shrink_0()
                         .debug_selector(|| format!("thread-provider-logo-{}", key.0))
                         .children(self.sidebar_filter.switch_provider(key)
@@ -616,11 +634,11 @@ impl RootView {
                         .debug_selector(|| format!("thread-pinned-{}", key.0))
                         .tooltip(crate::theme::tooltip("ピン留め"))
                         .child(crate::ui::favorite_icon(true, px(12.), theme.warn))))
-                    .children(toggle)
+                    .children(children_count)
                     .when_some(trailing, |line, trailing| line.child(div().flex_shrink_0().whitespace_nowrap()
                         .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1])).child(trailing))))
                 .when(!subtitle.is_empty(), |column| column.child(crate::theme::single_line(subtitle.clone())
-                    .ml(px(14.) + crate::theme::SP_1_5 + crate::theme::SP_1 * 2.)
+                    .ml(subtitle_ml)
                     .debug_selector(|| format!("thread-subtitle-{}", key.0))
                     .text_size(crate::theme::TEXT_MICRO)
                     .text_color(rgb(theme.fg[1])))),
