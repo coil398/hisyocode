@@ -109,7 +109,7 @@ pub(in crate::root) struct Unread {
     pub(in crate::root) focused: bool,
     started_at: u64,
     pub(in crate::root) revision: u64,
-    dirty: bool,
+    dirty_keys: BTreeSet<ThreadKey>,
     dock_count: Option<u64>,
     activations: (std::sync::mpsc::Sender<Visible>, std::sync::mpsc::Receiver<Visible>),
 }
@@ -138,7 +138,7 @@ impl Unread {
             focused: false,
             started_at,
             revision: 0,
-            dirty: false,
+            dirty_keys: BTreeSet::new(),
             dock_count: None,
             activations: std::sync::mpsc::channel(),
         }
@@ -184,7 +184,7 @@ impl Unread {
         let before = read.unread();
         let became_unread = observe_read(read, activity, is_new, initial, visible, self.started_at)?;
         let after = read.unread();
-        self.dirty = true;
+        self.dirty_keys.insert(key.clone());
         self.update_index(&key, before, after);
         became_unread
     }
@@ -212,7 +212,7 @@ impl Unread {
         }
         self.threads.0.entry(key.clone()).or_default().mark(unread);
         self.update_index(key, before, unread);
-        self.dirty = true;
+        self.dirty_keys.insert(key.clone());
     }
 
     pub(in crate::root) fn web_count(&self, id: &str) -> u32 {
@@ -531,18 +531,34 @@ impl RootView {
     }
 
     fn save_unread(&mut self) {
-        if !std::mem::take(&mut self.unread.dirty) {
+        if self.unread.dirty_keys.is_empty() {
             return;
         }
-        if let Some(home) = self.term_base.clone() {
-            let reads = self.unread.threads.clone();
-            let previous = self.unread.saved_threads.clone();
-            let saved = reads.clone();
-            if let Err(error) = self.save_unread_preferences(move || reads.save_changes(&home, &previous)) {
-                hisyocode_core::dlog::err("unread.save", &error);
-                self.unread.dirty = true;
-            } else {
-                self.unread.saved_threads = saved;
+        let Some(home) = self.term_base.clone() else {
+            self.unread.dirty_keys.clear();
+            return;
+        };
+        let keys = std::mem::take(&mut self.unread.dirty_keys);
+        let mut deltas = Vec::with_capacity(keys.len());
+        for key in &keys {
+            let Some(local) = self.unread.threads.0.get(key) else { continue };
+            let previous = self.unread.saved_threads.0.get(key);
+            if previous == Some(local) {
+                continue;
+            }
+            deltas.push((key.clone(), previous.cloned(), local.clone()));
+        }
+        if deltas.is_empty() {
+            return;
+        }
+        if let Err(error) = self.save_unread_preferences(&home, deltas) {
+            hisyocode_core::dlog::err("unread.save", &error);
+            self.unread.dirty_keys.extend(keys);
+        } else {
+            for key in keys {
+                if let Some(local) = self.unread.threads.0.get(&key) {
+                    self.unread.saved_threads.0.insert(key, local.clone());
+                }
             }
         }
     }

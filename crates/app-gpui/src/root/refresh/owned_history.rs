@@ -733,14 +733,32 @@ impl RootView {
                         }
                         root.refresh.window = window_after;
                         let history = Arc::new(history);
+                        let old_detail = root.list.selected_detail().cloned();
                         root.list.set_detail(history.source.clone());
                         let recent = &mut root.refresh.recent_details;
-                        recent.retain(|entry| entry.key != history.key);
+                        let mut dropped_histories = Vec::new();
+                        let mut i = 0;
+                        while i < recent.len() {
+                            if recent[i].key == history.key {
+                                dropped_histories.push(recent.remove(i));
+                            } else {
+                                i += 1;
+                            }
+                        }
                         recent.insert(0, history.clone());
-                        recent.truncate(3);
+                        if recent.len() > 3 {
+                            dropped_histories.extend(recent.drain(3..));
+                        }
                         root.markdown_cache.get_mut()
                             .retain_turns(|turn| !history.stubs.contains_key(&(turn as usize)));
-                        root.refresh.history = Some(history);
+                        if let Some(old_history) = root.refresh.history.replace(history) {
+                            dropped_histories.push(old_history);
+                        }
+                        if old_detail.is_some() || !dropped_histories.is_empty() {
+                            cx.background_executor().spawn(async move {
+                                drop((old_detail, dropped_histories));
+                            }).detach();
+                        }
                         root.show_prepared_rows(cx);
                         root.refresh_find();
                         if let Some(image_scan) = image_scan {
@@ -766,7 +784,7 @@ impl RootView {
                 } else {
                     root.refresh_detail(cx);
                 }
-                cx.notify();
+                root.notify_detail_applied(cx);
             });
         }).detach();
     }
@@ -815,10 +833,12 @@ impl RootView {
             self.live.thread_info(&session.id.0).and_then(|thread| thread.native_session_id.clone()),
         ));
         // The displayed detail can still belong to the previous source revision.
-        let session = if detail_loaded {
-            session.clone()
+        let session: Arc<Session> = if detail_loaded {
+            self.list.selected_detail().cloned().unwrap_or_else(|| Arc::new(session.clone()))
         } else {
-            self.list.selected.and_then(|index| self.list.sessions.get(index)).unwrap_or(session).clone()
+            Arc::new(
+                self.list.selected.and_then(|index| self.list.sessions.get(index)).unwrap_or(session).clone()
+            )
         };
         let prices = self.refresh.prices.clone();
         let thresholds = self.refresh.thresholds.clone();
@@ -883,7 +903,7 @@ impl RootView {
                     });
                     if root.refresh.usage_display != display {
                         root.refresh.usage_display = display;
-                        cx.notify();
+                        root.notify_regions(root_regions::REGION_SHELL, cx);
                     }
                     root.refresh.usage_loaded = Some((key, revision));
                     root.refresh.usage_has_rates = has_rates;

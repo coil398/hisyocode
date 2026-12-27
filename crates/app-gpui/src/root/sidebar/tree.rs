@@ -26,7 +26,6 @@ pub(in crate::root) struct SidebarThreadRow {
     pub(in crate::root) selected: bool,
     pub(in crate::root) archived: bool,
     pub(in crate::root) status: RowStatus,
-    pub(in crate::root) subtitle: String,
 }
 
 pub(in crate::root) enum SidebarContext {

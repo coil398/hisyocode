@@ -729,15 +729,15 @@ fn owned_updates_repaint_only_sidebar_until_the_selected_thread_changes(cx: &mut
         }
     };
     ready(cx);
-    view.update(cx, |root, cx| {
-        root.poll_owned_list(cx);
-        let selected = root.list.sessions.iter().position(|session| session.id.0 == "h-selected").unwrap();
-        root.list.select(selected);
-        root.show_panel_tab(PanelTab::Diff);
-        cx.notify();
-    });
     let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, app| window.draw(app).clear());
     let initial_spans = measure_frame(|| {
+        view.update(cx, |root, cx| {
+            root.poll_owned_list(cx);
+            let selected = root.list.sessions.iter().position(|session| session.id.0 == "h-selected").unwrap();
+            root.list.select(selected);
+            root.show_panel_tab(PanelTab::Diff);
+            cx.notify();
+        });
         draw(cx);
         cx.run_until_parked();
         draw(cx);

@@ -52,6 +52,8 @@ pub(in crate::root) struct WorkSplits {
     watching: BTreeSet<Ticket>,
     editor_revision: u64,
     last_poll: Option<Instant>,
+    scanning: bool,
+    revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -378,6 +380,7 @@ impl RootView {
             work_split::save(&self.worktree_home(), &plan)
                 .map_err(|error| save_error(&id, error))?;
             self.work_splits.plans.insert(id.clone(), plan);
+            self.work_splits.revision = self.work_splits.revision.wrapping_add(1);
         }
         self.close_work_split();
         if start {
@@ -394,6 +397,7 @@ impl RootView {
         let (plan, value) = work_split::update(&self.worktree_home(), id, change)
             .map_err(|error| save_error(id, error))?;
         self.work_splits.plans.insert(id.clone(), plan);
+        self.work_splits.revision = self.work_splits.revision.wrapping_add(1);
         Ok(value)
     }
 
@@ -582,29 +586,30 @@ impl RootView {
         }
     }
 
-    pub(in crate::root) fn drive_work_splits(&mut self) -> bool {
-        let now = Instant::now();
-        if self
-            .work_splits
-            .last_poll
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-        {
-            return false;
-        }
-        self.work_splits.last_poll = Some(now);
-        let home = self.worktree_home();
+    fn settled_work_split_ids(&self) -> BTreeSet<UuidString> {
+        self.work_splits
+            .plans
+            .iter()
+            .filter(|(_, plan)| plan.settled())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn apply_loaded_work_splits(&mut self, plans: Vec<Plan>, revision: u64) -> bool {
         let mut changed = false;
-        match work_split::load_new(&home, |_| false) {
-            Ok(plans) => {
-                for plan in plans {
-                    if self.work_splits.plans.get(&plan.id) != Some(&plan) {
-                        self.work_splits.plans.insert(plan.id.clone(), plan);
-                        changed = true;
-                    }
-                }
+        let same_revision = self.work_splits.revision == revision;
+        for plan in plans {
+            let exists = self.work_splits.plans.contains_key(&plan.id);
+            if !exists || (same_revision && self.work_splits.plans.get(&plan.id) != Some(&plan)) {
+                self.work_splits.plans.insert(plan.id.clone(), plan);
+                changed = true;
             }
-            Err(error) => hisyocode_core::dlog::err("work_split.scan", &error),
         }
+        changed
+    }
+
+    fn step_work_splits(&mut self) -> bool {
+        let mut changed = false;
         self.work_splits.local_children.retain(|ticket, _| {
             self.work_splits
                 .plans
@@ -649,6 +654,66 @@ impl RootView {
             changed = true;
         }
         changed
+    }
+
+    pub(in crate::root) fn drive_work_splits_background(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        if self
+            .work_splits
+            .last_poll
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.work_splits.last_poll = Some(now);
+        if !self.work_splits.scanning {
+            self.work_splits.scanning = true;
+            let home = self.worktree_home();
+            let known = self.settled_work_split_ids();
+            let revision = self.work_splits.revision;
+            cx.spawn(async move |this, cx| {
+                let scanned = cx
+                    .background_executor()
+                    .spawn(async move { work_split::load_new(&home, |id| known.contains(id)) })
+                    .await;
+                let _ = this.update(cx, |root, cx| {
+                    root.work_splits.scanning = false;
+                    let mut changed = false;
+                    match scanned {
+                        Ok(plans) => changed |= root.apply_loaded_work_splits(plans, revision),
+                        Err(error) => hisyocode_core::dlog::err("work_split.scan", &error),
+                    }
+                    changed |= root.step_work_splits();
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.step_work_splits()
+    }
+
+    #[cfg(test)]
+    pub(in crate::root) fn drive_work_splits(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .work_splits
+            .last_poll
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.work_splits.last_poll = Some(now);
+        let home = self.worktree_home();
+        let known = self.settled_work_split_ids();
+        let revision = self.work_splits.revision;
+        let mut changed = false;
+        match work_split::load_new(&home, |id| known.contains(id)) {
+            Ok(plans) => changed |= self.apply_loaded_work_splits(plans, revision),
+            Err(error) => hisyocode_core::dlog::err("work_split.scan", &error),
+        }
+        changed | self.step_work_splits()
     }
 
     fn observe_work_split_step(&mut self, ticket: Ticket, key: Option<ThreadKey>) -> bool {

@@ -327,6 +327,7 @@ pub struct RootView {
     turn_spinner: Option<TurnSpinner>,
     live_durations: Option<live_duration::LiveDurations>,
     window_regions: Option<WindowRegions>,
+    region_notify_mask: Option<u8>,
     sidebar_inputs: Option<root_regions::SidebarInputs>,
     sidebar_layout_cache: Option<Rc<SidebarIndex>>,
     sidebar_order_saving: bool,

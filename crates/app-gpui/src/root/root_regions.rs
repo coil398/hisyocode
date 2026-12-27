@@ -126,6 +126,13 @@ pub(super) struct WindowRegions {
     pub(super) terminal: Entity<WindowRegion>,
 }
 
+pub(in crate::root) const REGION_SHELL: u8 = 0;
+pub(in crate::root) const REGION_TRANSCRIPT: u8 = 1 << 0;
+pub(in crate::root) const REGION_SIDEBAR: u8 = 1 << 1;
+pub(in crate::root) const REGION_RIGHT_PANEL: u8 = 1 << 2;
+pub(in crate::root) const REGION_TERMINAL: u8 = 1 << 3;
+const REGION_ALL: u8 = REGION_TRANSCRIPT | REGION_SIDEBAR | REGION_RIGHT_PANEL | REGION_TERMINAL;
+
 pub(super) struct WindowRegion {
     root: WeakEntity<RootView>,
     kind: RegionKind,
@@ -246,20 +253,54 @@ impl RootView {
         // the root layout. The sibling views can replay their cached frames until a
         // root notification or a change to their bounds invalidates them.
         cx.observe_self(move |root, cx| {
+            let mask = root.region_notify_mask.take().unwrap_or(REGION_ALL);
             root.request_sidebar_index_if_changed(cx);
             root.turn_progress_cache.take();
             root.fill_panel_cache.take();
             let right_panel_open = root.rendered_right_panel_tab().is_some();
             let views = root.window_regions.as_ref().unwrap();
-            App::notify(cx, views.transcript.entity_id());
-            App::notify(cx, views.sidebar.entity_id());
-            if right_panel_open || right_panel_was_open {
+            if mask & REGION_TRANSCRIPT != 0 {
+                App::notify(cx, views.transcript.entity_id());
+            }
+            if mask & REGION_SIDEBAR != 0 {
+                App::notify(cx, views.sidebar.entity_id());
+            }
+            if (right_panel_open || right_panel_was_open)
+                && (mask & REGION_RIGHT_PANEL != 0 || right_panel_open != right_panel_was_open)
+            {
                 App::notify(cx, views.right_panel.entity_id());
             }
             right_panel_was_open = right_panel_open;
-            App::notify(cx, views.terminal.entity_id());
+            if mask & REGION_TERMINAL != 0 {
+                App::notify(cx, views.terminal.entity_id());
+            }
         })
         .detach();
+    }
+
+    pub(in crate::root) fn notify_regions(&mut self, mask: u8, cx: &mut Context<Self>) {
+        if self.window_regions.is_some() {
+            self.region_notify_mask = Some(self.region_notify_mask.unwrap_or(0) | mask);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::root) fn notify_detail_applied(&mut self, cx: &mut Context<Self>) {
+        let mut mask = REGION_TRANSCRIPT;
+        if matches!(
+            self.rendered_right_panel_tab(),
+            Some(
+                PanelTab::Artifacts
+                    | PanelTab::Subagents
+                    | PanelTab::Hooks
+                    | PanelTab::Prompts
+                    | PanelTab::Worker
+                    | PanelTab::Mcp
+            )
+        ) {
+            mask |= REGION_RIGHT_PANEL;
+        }
+        self.notify_regions(mask, cx);
     }
 
     fn request_sidebar_index_if_changed(&mut self, cx: &mut Context<Self>) {
