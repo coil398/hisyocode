@@ -69,13 +69,8 @@ pub(super) fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
     }
     // 9P サーバによってはルート列挙が空を返すので wsl.exe -l -q にフォールバック
     if distros.is_empty() {
-        use crate::agent::location::{capture_wsl, is_user_distro, parse_quiet_distros, quiet_distro_query};
-        if let Ok(out) = capture_wsl(&quiet_distro_query().args) {
-            for name in parse_quiet_distros(&out) {
-                if is_user_distro(&name) {
-                    distros.push(name);
-                }
-            }
+        if let Ok(names) = crate::agent::location::quiet_user_distros() {
+            distros.extend(names);
         }
     }
     let mut out = Vec::new();

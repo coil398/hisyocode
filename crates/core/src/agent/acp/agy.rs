@@ -25,7 +25,7 @@ pub(super) fn agy_transcript_path(location: &Location, native_id: &str) -> Optio
     let home = match location {
         Location::Native => crate::sys::home_dir(),
         Location::Wsl { distro } => {
-            let home = location::wsl_home(distro).ok()?;
+            let home = location::wsl_home_cached(distro).ok()?;
             PathBuf::from(location::wsl_unc(&home, distro).ok()?)
         }
     };

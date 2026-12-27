@@ -288,7 +288,7 @@ impl Reader {
         let home = match location {
             Location::Native => home.to_owned(),
             Location::Wsl { distro } => {
-                let home = location::wsl_home(distro).map_err(|error| error.to_string())?;
+                let home = location::wsl_home_cached(distro).map_err(|error| error.to_string())?;
                 PathBuf::from(location::wsl_unc(&home, distro).map_err(|error| error.to_string())?)
             }
         };

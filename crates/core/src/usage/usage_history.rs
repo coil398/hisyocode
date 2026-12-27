@@ -169,9 +169,12 @@ pub fn is_agy(provider: &str) -> bool {
     matches!(provider, "agy" | "antigravity")
 }
 
+const AGY_DISTRO_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Default)]
 pub struct AgyCache {
     readers: BTreeMap<(PathBuf, Option<String>, String), (std::time::Instant, agy::Reader)>,
+    failed_distros: BTreeMap<(PathBuf, String), std::time::Instant>,
 }
 
 impl AgyCache {
@@ -188,22 +191,65 @@ impl AgyCache {
     }
 
     pub fn read(&mut self, home: &Path, location: &Location, native_id: &str) -> Vec<UsageRecord> {
+        self.read_with(
+            home,
+            location,
+            native_id,
+            std::time::Instant::now(),
+            agy::Reader::open_usage,
+            |error| crate::dlog::err("agy.usage.open", &format!("conversation={native_id} {error}")),
+        )
+    }
+
+    fn read_with(
+        &mut self,
+        home: &Path,
+        location: &Location,
+        native_id: &str,
+        now: std::time::Instant,
+        open: impl FnOnce(&Path, &Location, &str) -> Result<agy::Reader, String>,
+        on_error: impl FnOnce(&str),
+    ) -> Vec<UsageRecord> {
         use std::collections::btree_map::Entry;
         let distro = match location {
             Location::Native => None,
             Location::Wsl { distro } => Some(distro.to_ascii_lowercase()),
         };
-        let (used, reader) = match self.readers.entry((home.to_owned(), distro, native_id.to_owned())) {
+        let (used, reader) = match self.readers.entry((home.to_owned(), distro.clone(), native_id.to_owned())) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => match agy::Reader::open_usage(home, location, native_id) {
-                Ok(reader) => entry.insert((std::time::Instant::now(), reader)),
-                Err(error) => {
-                    crate::dlog::err("agy.usage.open", &format!("conversation={native_id} {error}"));
-                    return Vec::new();
+            Entry::Vacant(entry) => {
+                let distro_key = distro.map(|distro| (home.to_owned(), distro));
+                if let Some(ref distro_key) = distro_key {
+                    if let Some(&failed_at) = self.failed_distros.get(distro_key) {
+                        if now.saturating_duration_since(failed_at) < AGY_DISTRO_FAILURE_TTL {
+                            return Vec::new();
+                        }
+                        self.failed_distros.remove(distro_key);
+                    }
                 }
-            },
+                match open(home, location, native_id) {
+                    Ok(reader) => {
+                        if let Some(ref distro_key) = distro_key {
+                            self.failed_distros.remove(distro_key);
+                        }
+                        entry.insert((now, reader))
+                    }
+                    Err(error) => {
+                        if let Some(distro_key) = distro_key {
+                            if agy::is_conversation_id(native_id) {
+                                self.failed_distros.retain(|_, failed_at| {
+                                    now.saturating_duration_since(*failed_at) < AGY_DISTRO_FAILURE_TTL
+                                });
+                                self.failed_distros.insert(distro_key, now);
+                            }
+                        }
+                        on_error(&error);
+                        return Vec::new();
+                    }
+                }
+            }
         };
-        *used = std::time::Instant::now();
+        *used = now;
         let mut records = Vec::new();
         reader.read_usage(|step| records.push(UsageRecord {
             at_ms: step.at_ms,
@@ -815,3 +861,79 @@ pub fn limit_display(window: &RateWindow, now_ms: Timestamp) -> LimitDisplay {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod agy_cache_tests {
+    use super::*;
+
+    #[test]
+    fn agy_cache_deduplicates_failed_wsl_distro_opens_within_ttl() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cache = AgyCache::default();
+        let ubuntu = Location::Wsl { distro: "Ubuntu".into() };
+        let ubuntu_lower = Location::Wsl { distro: "ubuntu".into() };
+        let debian = Location::Wsl { distro: "Debian".into() };
+        let id_a = "00000000-0000-0000-0000-000000000001";
+        let id_b = "00000000-0000-0000-0000-000000000002";
+        let t0 = std::time::Instant::now();
+        let mut opens = 0;
+        let mut errors = 0;
+
+        for (location, id) in [(&ubuntu, id_a), (&ubuntu_lower, id_b)] {
+            assert!(cache.read_with(
+                home.path(),
+                location,
+                id,
+                t0,
+                |_, _, _| {
+                    opens += 1;
+                    Err("wsl.exe timed out".into())
+                },
+                |_| errors += 1,
+            ).is_empty());
+        }
+        assert_eq!((opens, errors), (1, 1));
+
+        // Invalid conversation ID does not poison another distro.
+        assert!(cache.read_with(
+            home.path(),
+            &debian,
+            "not-a-uuid",
+            t0,
+            |_, _, _| {
+                opens += 1;
+                Err("invalid uuid".into())
+            },
+            |_| errors += 1,
+        ).is_empty());
+        assert_eq!((opens, errors), (2, 2));
+        assert!(cache.read_with(
+            home.path(),
+            &debian,
+            id_a,
+            t0,
+            |_, _, _| {
+                opens += 1;
+                Err("debian down".into())
+            },
+            |_| errors += 1,
+        ).is_empty());
+        assert_eq!((opens, errors), (3, 3));
+
+        // After TTL expires, the distro is retried and cleared on success.
+        let t1 = t0 + AGY_DISTRO_FAILURE_TTL;
+        assert!(cache.read_with(
+            home.path(),
+            &ubuntu,
+            id_a,
+            t1,
+            |home, _, id| {
+                opens += 1;
+                agy::Reader::open_usage(home, &Location::Native, id)
+            },
+            |_| errors += 1,
+        ).is_empty());
+        assert_eq!((opens, errors), (4, 3));
+        assert!(!cache.failed_distros.contains_key(&(home.path().to_owned(), "ubuntu".to_owned())));
+    }
+}

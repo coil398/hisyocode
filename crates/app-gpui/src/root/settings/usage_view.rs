@@ -510,19 +510,33 @@ impl RootView {
                         }
                     }
                     let mut accounts = Vec::new();
-                    for location in account_locations.into_iter().filter(|_| home.is_some()) {
-                        let account_home = account_profiles::AccountHome::for_location(home.as_deref().unwrap(), &location);
-                        for provider in account_profiles::PROVIDERS {
-                            let names = account_home.as_ref().map_err(String::clone).and_then(|accounts| Ok(AccountNames {
-                                labels: accounts.labels(provider), names: accounts.names(provider)?,
-                            }));
-                            match names {
-                                Ok(names) => accounts.push((location.clone(), ProviderId(provider.into()), names)),
+                    if let Some(home) = home.as_deref() {
+                        for location in account_locations {
+                            let account_home = match account_profiles::AccountHome::for_location_cached(home, &location) {
+                                Ok(account_home) => account_home,
                                 Err(error) => {
                                     dlog::err("app.usage.accounts", &error);
-                                    accounts.extend(previous_accounts.iter().find(|(place, id, _)| {
-                                        id.as_str() == provider && same_limit_location(place, &location)
-                                    }).cloned());
+                                    for provider in account_profiles::PROVIDERS {
+                                        accounts.extend(previous_accounts.iter().find(|(place, id, _)| {
+                                            id.as_str() == provider && same_limit_location(place, &location)
+                                        }).cloned());
+                                    }
+                                    continue;
+                                }
+                            };
+                            for provider in account_profiles::PROVIDERS {
+                                let names = account_home.names(provider).map(|names| AccountNames {
+                                    labels: account_home.labels(provider),
+                                    names,
+                                });
+                                match names {
+                                    Ok(names) => accounts.push((location.clone(), ProviderId(provider.into()), names)),
+                                    Err(error) => {
+                                        dlog::err("app.usage.accounts", &error);
+                                        accounts.extend(previous_accounts.iter().find(|(place, id, _)| {
+                                            id.as_str() == provider && same_limit_location(place, &location)
+                                        }).cloned());
+                                    }
                                 }
                             }
                         }
