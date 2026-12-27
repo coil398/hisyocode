@@ -692,11 +692,17 @@ pub(super) fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events
     state.stream_messages.clear();
     let answered = |uuid: &str| value["user_message_uuids"].as_array()
         .is_some_and(|uuids| uuids.iter().any(|id| id == uuid));
-    if value.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification") && state.lifecycle
-        && state.turn.as_ref().is_some_and(|turn| !turn.taken && !answered(&turn.uuid))
-    {
-        // Claude finished its own reply to a background task. The open prompt runs next.
-        return true;
+    if value.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification") && state.lifecycle {
+        if let Some(turn) = state.turn.as_mut().filter(|turn| !turn.taken && !answered(&turn.uuid)) {
+            // Claude finished its own reply to a background task. The open prompt runs next, in a
+            // turn that keeps its usage apart from this reply's.
+            let turn_id = std::mem::replace(&mut turn.id, super::next_turn_id());
+            let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome });
+            let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
+            let _ = events.send(AgentEvent::Status { status: RunStatus::Running });
+            state.auth_failed = false;
+            return true;
+        }
     }
     let turn_id = state.turn.take().map(|turn| turn.id)
         .unwrap_or_else(|| value["uuid"].as_str().or(value["session_id"].as_str()).unwrap_or("turn").into());

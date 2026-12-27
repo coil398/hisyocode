@@ -264,6 +264,10 @@ struct SubmittedTurn {
     taken: bool,
 }
 
+fn next_turn_id() -> String {
+    format!("claude-{}-{}", crate::sys::now_ms(), NEXT_TURN.fetch_add(1, Ordering::Relaxed))
+}
+
 impl SubmittedTurn {
     fn publish_user(&self, turn_id: &str, events: &Sender<AgentEvent>) {
         for event in self.prompt.user_events(turn_id, &self.id) {
@@ -302,7 +306,11 @@ impl LiveState {
     /// The prompts Claude has not taken in, the open turn first.
     fn take_undelivered(&mut self) -> Vec<SubmittedTurn> {
         let waiting = !self.started || self.lifecycle;
-        let open = self.turn.take_if(|turn| waiting && !turn.taken);
+        let mut open = self.turn.take_if(|turn| waiting && !turn.taken);
+        if let Some(turn) = open.as_mut().filter(|_| self.started) {
+            // Its message is already in the transcript. Sent again, it is a message of its own.
+            turn.prompt.send_id = None;
+        }
         open.into_iter().chain(self.queued_turns.drain(..)).collect()
     }
 }
@@ -427,9 +435,8 @@ impl ClaudeLive {
         // UserPromptSubmit can arrive before the session init or the first model output.
         write_json(&self.proc, &message)?;
         state.permission_restored = false;
-        let sequence = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
         let turn = SubmittedTurn {
-            id: format!("claude-{}-{sequence}", crate::sys::now_ms()),
+            id: next_turn_id(),
             prompt: super::SentPrompt { text: text.into(), images, send_id },
             uuid,
             taken: false,

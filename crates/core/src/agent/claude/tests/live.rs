@@ -364,9 +364,17 @@ fn a_prompt_waiting_behind_a_notification_reply_is_undelivered_until_claude_take
     let feed = |line: &str| replay_line(&serde_json::from_str(line).unwrap(), &state, &tx);
     feed(r#"{"type":"command_lifecycle","command_uuid":"send","state":"queued"}"#);
     feed(r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"origin":{"kind":"task-notification"}}"#);
-    assert!(!rx.try_iter().any(|event| matches!(event, AgentEvent::TurnCompleted { .. })));
+    // 通知への返事のターンは閉じ、依頼は次のターンで待ち続ける。
+    let next = lock(&state).turn.as_ref().unwrap().id.clone();
+    assert_ne!(next, "turn");
+    assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [
+        AgentEvent::TurnCompleted { turn_id: closed, .. }, AgentEvent::TurnStarted { turn_id: opened },
+        AgentEvent::Status { status: RunStatus::Running },
+    ] if closed == "turn" && *opened == next));
+    // 発言は会話に出ているので、送り直しは別の発言として記録する。
     let waiting = lock(&state).take_undelivered();
-    assert_eq!(waiting.into_iter().map(|turn| turn.prompt).collect::<Vec<_>>(), [prompt.clone()]);
+    assert_eq!(waiting.into_iter().map(|turn| turn.prompt).collect::<Vec<_>>(),
+        [super::super::super::SentPrompt { send_id: None, ..prompt.clone() }]);
 
     open(&mut lock(&state));
     feed(r#"{"type":"command_lifecycle","command_uuid":"send","state":"started"}"#);
