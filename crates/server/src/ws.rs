@@ -70,6 +70,7 @@ struct Shared<I, B> {
     phone_home: Option<PathBuf>,
     phone_images: crate::phone::phone_images::PhoneImages,
     supervisor: Option<hisyocode_core::agent::Supervisor>,
+    owns_supervisor: bool,
     remotes: Option<crate::mcp::RemoteCall>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     mcp_auth: crate::mcp::mcp_auth::Authorization,
@@ -126,6 +127,21 @@ impl<I, B> Shared<I, B> {
         Ok(Some(DesktopRequest(Arc::clone(&self.desktop_work))))
     }
 
+    fn desktop_shutdown_blockers_locked(&self, work: &DesktopWork) -> Option<String> {
+        let mut parts = Vec::new();
+        if work.requests != 0 {
+            parts.push(format!("requests={}", work.requests));
+        }
+        if let Some(sup) = self.supervisor.as_ref() {
+            if let Some(active) = sup.active_work_summary() {
+                parts.push(active);
+            } else if sup.has_active_work() {
+                parts.push("active=unknown".to_owned());
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+
     fn request_desktop_shutdown(&self, id: String, link_id: Option<&str>) -> RpcResponse {
         let Some(link) = &self.desktop_link else {
             return crate::fail(id, "desktop background only");
@@ -133,11 +149,19 @@ impl<I, B> Shared<I, B> {
         if link_id != Some(link.id.as_str()) {
             return crate::fail(id, UNAUTHORIZED);
         }
-        let mut work = lock(&self.desktop_work);
-        if !work.shutdown_requested {
-            hisyocode_core::dlog::kv("desktop_background.shutdown_requested", &[]);
+        let (already_requested, blockers) = {
+            let mut work = lock(&self.desktop_work);
+            let already = work.shutdown_requested;
             work.shutdown_requested = true;
-        }
+            let blockers = self.desktop_shutdown_blockers_locked(&work);
+            (already, blockers)
+        };
+        let already = if already_requested { "true" } else { "false" };
+        let blockers = blockers.as_deref().unwrap_or("none");
+        hisyocode_core::dlog::kv(
+            "desktop_background.shutdown_requested",
+            &[("already_requested", already), ("blockers", blockers)],
+        );
         crate::json_ok(id, serde_json::json!({"ok": true}))
     }
 
@@ -197,24 +221,45 @@ pub struct Server<I, B> {
     phone_invite: PhoneInviteSlot,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DesktopShutdownCheck {
+    NotRequested,
+    Deferred(String),
+    Ready,
+}
+
 impl<I, B> Server<I, B> {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
-    pub(crate) fn stop_desktop_when_idle(&self) -> bool {
+    pub(crate) fn check_desktop_shutdown(&self) -> DesktopShutdownCheck {
         if self.shared.desktop_link.is_none() {
-            return false;
+            return DesktopShutdownCheck::NotRequested;
         }
         let work = lock(&self.shared.desktop_work);
-        if !work.shutdown_requested || work.requests != 0
-            || self.shared.supervisor.as_ref().is_some_and(|sup| sup.has_active_work())
-        {
-            return false;
+        if !work.shutdown_requested {
+            return DesktopShutdownCheck::NotRequested;
+        }
+        if let Some(blockers) = self.shared.desktop_shutdown_blockers_locked(&work) {
+            return DesktopShutdownCheck::Deferred(blockers);
         }
         // Commit the transport shutdown while no accepted request is in flight.
         self.stop.store(true, Ordering::SeqCst);
-        true
+        DesktopShutdownCheck::Ready
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_desktop_when_idle(&self) -> bool {
+        matches!(self.check_desktop_shutdown(), DesktopShutdownCheck::Ready)
+    }
+
+    pub(crate) fn shutdown_owned_supervisor(&self) {
+        if self.shared.owns_supervisor {
+            if let Some(supervisor) = &self.shared.supervisor {
+                supervisor.shutdown();
+            }
+        }
     }
 
     #[cfg(test)]
@@ -306,6 +351,7 @@ where
             phone_home: backend.phone_home(),
             phone_images: crate::phone::phone_images::PhoneImages::default(),
             supervisor: backend.supervisor().map(|supervisor| supervisor.handle()),
+            owns_supervisor: backend.supervisor().is_some_and(hisyocode_core::agent::Supervisor::is_owner),
             remotes: backend.mcp_remotes(),
             clock,
             mcp_auth,

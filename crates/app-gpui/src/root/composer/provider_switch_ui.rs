@@ -80,6 +80,12 @@ pub(in crate::root) fn send_provider_switch(
             ("result", if result.is_ok() { "sent" } else { "failed" }),
         ],
     );
+    if let Err(error) = &result {
+        hisyocode_core::dlog::err(
+            "provider_switch.send",
+            &format!("anchor={} provider={} {error}", anchor.0, provider.as_str()),
+        );
+    }
     result.map_err(|error| format!("切り替え先に送信できませんでした\n{error}"))
 }
 

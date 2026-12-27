@@ -65,6 +65,10 @@ impl Supervisor {
         self.lock().event_journal.get_or_insert_with(rpc::EventJournal::new).window(after)
     }
 
+    pub fn is_owner(&self) -> bool {
+        self.owner
+    }
+
     pub fn has_active_work(&self) -> bool {
         if let Backend::Resident(resident) = self.backend.as_ref() {
             return resident.call(SupervisorCall::HasActiveWork).unwrap_or(true);
@@ -74,6 +78,42 @@ impl Supervisor {
             !session.status.is_exited() && (session.status != SessionStatus::Idle
                 || !session.pending.is_empty() || session.live.has_active_work())
         })
+    }
+
+    pub fn active_work_summary(&self) -> Option<String> {
+        if let Backend::Resident(resident) = self.backend.as_ref() {
+            let state = resident.state();
+            let mut waiting = Vec::new();
+            let mut running = Vec::new();
+            for entry in &state.snapshot.threads {
+                if entry.info.status.is_exited() {
+                    continue;
+                }
+                if entry.info.status == SessionStatus::WaitingApproval || !entry.pending_requests.is_empty() {
+                    waiting.push(format_waiting_entry(&entry.info.thread_id.0, entry.pending_requests.len()));
+                } else if entry.info.status != SessionStatus::Idle {
+                    running.push(format!("{}:{:?}", entry.info.thread_id.0, entry.info.status));
+                }
+            }
+            return join_active_work_parts(0, &waiting, &running, &[]);
+        }
+        let guard = self.lock();
+        let mut waiting = Vec::new();
+        let mut running = Vec::new();
+        let mut live = Vec::new();
+        for session in &guard.sessions {
+            if session.status.is_exited() {
+                continue;
+            }
+            if session.status == SessionStatus::WaitingApproval || !session.pending.is_empty() {
+                waiting.push(format_waiting_entry(&session.thread_id.0, session.pending.len()));
+            } else if session.status != SessionStatus::Idle {
+                running.push(format!("{}:{:?}", session.thread_id.0, session.status));
+            } else if session.live.has_active_work() {
+                live.push(session.thread_id.0.clone());
+            }
+        }
+        join_active_work_parts(guard.starting, &waiting, &running, &live)
     }
 
     pub fn pending_ids(&self, thread_id: &ThreadId) -> Result<Option<BTreeSet<String>>, AgentError> {
@@ -386,5 +426,164 @@ impl Supervisor {
 
     pub(super) fn lock(&self) -> MutexGuard<'_, Inner> {
         self.local().inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+fn format_waiting_entry(thread_id: &str, pending: usize) -> String {
+    if pending != 0 {
+        format!("{thread_id}:p={pending}")
+    } else {
+        thread_id.to_owned()
+    }
+}
+
+fn format_thread_list(label: &str, ids: &[String]) -> String {
+    const MAX_IDS: usize = 5;
+    let shown = ids.iter().take(MAX_IDS).map(String::as_str).collect::<Vec<_>>().join(",");
+    if ids.len() > MAX_IDS {
+        format!("{label}={}({shown},+{})", ids.len(), ids.len() - MAX_IDS)
+    } else {
+        format!("{label}={}({shown})", ids.len())
+    }
+}
+
+fn join_active_work_parts(starting: usize, waiting: &[String], running: &[String], live: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if starting != 0 {
+        parts.push(format!("starting={starting}"));
+    }
+    if !waiting.is_empty() {
+        parts.push(format_thread_list("waiting", waiting));
+    }
+    if !running.is_empty() {
+        parts.push(format_thread_list("running", running));
+    }
+    if !live.is_empty() {
+        parts.push(format_thread_list("live", live));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::agent::fake::{FakeAdapter, FakeScript};
+    use crate::agent::{ApprovalKind, ApprovalRequest};
+
+    struct BusyLive {
+        busy: Arc<std::sync::atomic::AtomicBool>,
+        events: Mutex<Option<mpsc::Sender<AgentEvent>>>,
+    }
+
+    impl Live for BusyLive {
+        fn native_session_id(&self) -> Option<String> { None }
+        fn has_active_work(&self) -> bool {
+            self.busy.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn send(&self, _text: &str) -> Result<(), AgentError> { Ok(()) }
+        fn steer(&self, _text: &str) -> Result<(), AgentError> { Ok(()) }
+        fn interrupt(&self) -> Result<(), AgentError> { Ok(()) }
+        fn respond(&self, _approval_id: &str, _decision: ApprovalDecision) -> Result<(), AgentError> { Ok(()) }
+        fn stop(&self) -> Result<(), AgentError> {
+            self.events.lock().unwrap_or_else(|err| err.into_inner()).take();
+            Ok(())
+        }
+    }
+
+    struct BusyAdapter(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Adapter for BusyAdapter {
+        fn id(&self) -> ProviderId { ProviderId("busy".into()) }
+        fn capabilities(&self) -> Capabilities { Capabilities::none() }
+        fn probe(&self) -> Availability { Availability::Ready { version: "test".into() } }
+        fn start(&self, _params: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+            Ok(Box::new(BusyLive {
+                busy: Arc::clone(&self.0),
+                events: Mutex::new(Some(events)),
+            }))
+        }
+    }
+
+    fn test_params() -> StartParams {
+        StartParams {
+            project: None,
+            side_session: false,
+            account_profile: None,
+            cwd: std::env::temp_dir(),
+            additional_folders: Vec::new(),
+            model: None,
+            permission_mode: PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            service_tier: None,
+            location: Location::Native,
+        }
+    }
+
+    #[test]
+    fn is_owner_distinguishes_owner_and_handle() {
+        let owner = Supervisor::new(Vec::new());
+        let handle = owner.handle();
+        assert!(owner.is_owner());
+        assert!(!handle.is_owner());
+    }
+
+    #[test]
+    fn active_work_summary_reports_starting_waiting_running_and_live() {
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sup = Supervisor::new(vec![
+            Arc::new(FakeAdapter::new(FakeScript::new("native"))),
+            Arc::new(BusyAdapter(Arc::clone(&busy))),
+        ]);
+        assert_eq!(sup.active_work_summary(), None);
+
+        let starting_guard = {
+            sup.lock().starting += 1;
+            Starting(&sup)
+        };
+        assert_eq!(sup.active_work_summary().as_deref(), Some("starting=1"));
+        drop(starting_guard);
+        assert_eq!(sup.active_work_summary(), None);
+
+        let busy_thread = sup.start(&ProviderId("busy".into()), test_params()).unwrap();
+        let wait_thread = sup.start(&ProviderId("fake".into()), test_params()).unwrap();
+        let run_thread = sup.start(&ProviderId("fake".into()), test_params()).unwrap();
+        assert_eq!(sup.active_work_summary(), None);
+
+        busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut guard = sup.lock();
+            for session in &mut guard.sessions {
+                if session.thread_id == wait_thread {
+                    session.status = SessionStatus::WaitingApproval;
+                    session.pending.insert(
+                        "req-1".into(),
+                        ApprovalRequest {
+                            id: "req-1".into(),
+                            turn_id: "t1".into(),
+                            item_id: None,
+                            kind: ApprovalKind::Command {
+                                command: "echo hi".into(),
+                                cwd: ".".into(),
+                            },
+                            detail: None,
+                            reason: None,
+                            diff: None,
+                        },
+                    );
+                } else if session.thread_id == run_thread {
+                    session.status = SessionStatus::Running;
+                }
+            }
+        }
+        let summary = sup.active_work_summary().expect("active summary");
+        assert!(summary.contains(&format!("waiting=1({}:p=1)", wait_thread.0)), "{summary}");
+        assert!(summary.contains(&format!("running=1({}:Running)", run_thread.0)), "{summary}");
+        assert!(summary.contains(&format!("live=1({})", busy_thread.0)), "{summary}");
+
+        let many = (0..7).map(|index| format!("t{index}")).collect::<Vec<_>>();
+        assert_eq!(format_thread_list("running", &many), "running=7(t0,t1,t2,t3,t4,+2)");
     }
 }
