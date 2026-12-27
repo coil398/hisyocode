@@ -8,7 +8,7 @@
 use crate::sys::now_ms;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -47,7 +47,7 @@ use control::{ProjectDelivery, project_result, save_delivery};
 #[cfg(test)]
 use limits::parse_agy_limit;
 pub use limits::probe_limit_at;
-use pump::{deliver, deliver_at, pump};
+use pump::{deliver, deliver_at, pump, sending_key, take_sending_images};
 use start::prepare_replacement_project;
 #[cfg(test)]
 use start::prepare_project;
@@ -170,6 +170,8 @@ struct SessionRec {
     status: SessionStatus,
     last_outcome: Option<super::TurnOutcome>,
     pending: BTreeMap<String, super::ApprovalRequest>,
+    /// Text and images of prompts being sent, until the images are in the log.
+    sending_images: Vec<(String, Vec<PathBuf>)>,
     prompt_title: Option<String>,
     local_title: Option<String>,
     available_commands: Option<Vec<SlashCommand>>,

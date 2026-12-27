@@ -1266,3 +1266,60 @@ fn clear_restarts_same_thread_and_keeps_id() {
     assert!(restarted > before.last().unwrap().seq);
     sup.shutdown();
 }
+
+/// 送信が戻る前に作業が終わっても、画像は送った発言のすぐ後に記録する。
+#[test]
+fn images_stay_with_the_message_when_the_turn_ends_before_the_send_returns() {
+    use super::super::{ItemKind, ItemPhase, PromptPart, TurnOutcome};
+    struct Quick(Arc<Mutex<mpsc::Receiver<()>>>);
+    struct QuickLive(mpsc::Sender<AgentEvent>, Arc<Mutex<mpsc::Receiver<()>>>);
+    impl Adapter for Quick {
+        fn id(&self) -> ProviderId { ProviderId("codex".into()) }
+        fn probe(&self) -> Availability { Silent { id: "codex".into() }.probe() }
+        fn capabilities(&self) -> Capabilities { Silent { id: "codex".into() }.capabilities() }
+        fn start(&self, _: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+            events.send(AgentEvent::TurnStarted { turn_id: "t".into() }).unwrap();
+            Ok(Box::new(QuickLive(events, self.0.clone())))
+        }
+    }
+    impl Live for QuickLive {
+        fn native_session_id(&self) -> Option<String> { None }
+        fn send(&self, _: &str) -> Result<(), AgentError> { Ok(()) }
+        fn send_prompt_with_options(&self, _: &[PromptPart], _: &super::super::TurnOptions) -> Result<(), AgentError> {
+            self.0.send(AgentEvent::Item {
+                turn_id: "t".into(), item_id: "user".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage, text: "この画像".into(), exit_code: None, outcome: None,
+            }).unwrap();
+            self.0.send(AgentEvent::TurnCompleted { turn_id: "t".into(), outcome: TurnOutcome::Completed }).unwrap();
+            self.1.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> Result<(), AgentError> { Ok(()) }
+        fn interrupt(&self) -> Result<(), AgentError> { Ok(()) }
+        fn respond(&self, _: &str, _: ApprovalDecision) -> Result<(), AgentError> { Ok(()) }
+        fn stop(&self) -> Result<(), AgentError> {
+            let _ = self.0.send(AgentEvent::Exited { code: Some(0) });
+            Ok(())
+        }
+    }
+    let (ended, wait) = mpsc::channel();
+    let sup = Supervisor::new(vec![Arc::new(Quick(Arc::new(Mutex::new(wait))))]);
+    sup.subscribe(Arc::new(move |event| {
+        if matches!(event.event, AgentEvent::TurnCompleted { .. }) {
+            let _ = ended.send(());
+        }
+    }));
+    let thread = sup.start(&ProviderId("codex".into()), params()).unwrap();
+    let image = PathBuf::from("/tmp/picture.png");
+    sup.send_prompt(&thread, &[
+        // After a switch of AI the first prompt carries the handoff. The provider's report leaves it out.
+        PromptPart::Text(crate::providers::provider_switch::wrap_handoff_prompt("これまでの経緯", "この画像")),
+        PromptPart::LocalImage { path: image.clone() },
+    ]).unwrap();
+    let events = sup.events_since(&thread, 0).unwrap().events;
+    let session = crate::event_replay::session_from_events(&thread.0, None, &events);
+    assert!(matches!(session.turns[0].items.as_slice(), [
+        crate::session::TurnItem::UserMessage { .. }, crate::session::TurnItem::Attachment { path },
+    ] if *path == image), "{events:?}");
+    assert_eq!(events.iter().filter(|row| matches!(row.event, AgentEvent::Attachment { .. })).count(), 1);
+}

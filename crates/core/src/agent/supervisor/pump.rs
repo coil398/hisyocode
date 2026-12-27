@@ -5,7 +5,15 @@ pub(super) fn pump(inner: Arc<Mutex<Inner>>, thread_id: ThreadId, provider: Prov
         match rx.recv() {
             Ok(event) => {
                 let exited = matches!(event, AgentEvent::Exited { .. });
+                let images = match &event {
+                    AgentEvent::Item { kind: super::super::ItemKind::UserMessage, text, .. } =>
+                        take_sending_images(&inner, &thread_id, text),
+                    _ => Vec::new(),
+                };
                 deliver(&inner, &thread_id, &provider, event);
+                for path in images {
+                    deliver(&inner, &thread_id, &provider, AgentEvent::Attachment { path });
+                }
                 if exited {
                     break;
                 }
@@ -29,6 +37,20 @@ pub(super) fn pump(inner: Arc<Mutex<Inner>>, thread_id: ThreadId, provider: Prov
             }
         }
     }
+}
+
+/// What a sent prompt and the message the provider reports for it have in common.
+pub(super) fn sending_key(text: &str) -> String {
+    super::super::bound(&super::super::shown_prompt_text(text), super::super::ITEM_TEXT_MAX_BYTES).trim().to_owned()
+}
+
+/// The images of the prompt with this text that are not in the log yet.
+pub(super) fn take_sending_images(inner: &Mutex<Inner>, thread_id: &ThreadId, text: &str) -> Vec<PathBuf> {
+    let key = sending_key(text);
+    let mut guard = lock_of(inner);
+    let Some(session) = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id) else { return Vec::new() };
+    session.sending_images.iter().position(|(sent, _)| *sent == key)
+        .map(|index| session.sending_images.remove(index).1).unwrap_or_default()
 }
 
 pub(super) fn deliver(inner: &Mutex<Inner>, thread_id: &ThreadId, provider: &ProviderId, event: AgentEvent) {

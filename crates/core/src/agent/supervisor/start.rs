@@ -372,6 +372,7 @@ impl Supervisor {
                 pending: BTreeMap::new(),
                 prompt_title,
                 local_title: None,
+                sending_images: Vec::new(),
                 available_commands: None,
                 started_at_ms: now_ms(),
                 resumed_after,

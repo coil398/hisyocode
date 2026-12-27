@@ -36,12 +36,19 @@ impl Supervisor {
             super::super::PromptPart::Text(text) => Some((index, text)),
             _ => None,
         }).and_then(|(index, text)| self.project_delivery(thread_id, &provider, text).map(|delivery| (index, delivery)));
-        if let Some((index, Some(prompt))) = delivery.as_ref().map(|(index, delivery)| (*index, delivery.prompt.as_ref())) {
-            let mut wrapped = parts.to_vec();
-            wrapped[index] = super::super::PromptPart::Text(prompt.clone());
-            live.send_prompt_with_options(&wrapped, options)?;
+        let send = || {
+            if let Some((index, Some(prompt))) = delivery.as_ref().map(|(index, delivery)| (*index, delivery.prompt.as_ref())) {
+                let mut wrapped = parts.to_vec();
+                wrapped[index] = super::super::PromptPart::Text(prompt.clone());
+                live.send_prompt_with_options(&wrapped, options)
+            } else {
+                live.send_prompt_with_options(parts, options)
+            }
+        };
+        if live.publishes_prompt_attachments() {
+            send()?;
         } else {
-            live.send_prompt_with_options(parts, options)?;
+            self.send_recording_images(thread_id, &provider, parts, send)?;
         }
         if let Some((_, delivery)) = delivery {
             delivery.commit();
@@ -52,12 +59,34 @@ impl Supervisor {
         }) {
             self.record_prompt_title(thread_id, text);
         }
-        if !live.publishes_prompt_attachments() {
-            for part in parts {
-                if let super::super::PromptPart::LocalImage { path } = part {
-                    deliver(&self.local().inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
-                }
-            }
+        Ok(())
+    }
+
+    /// Record the images next to the message. When the provider reports the message before the send
+    /// returns, the pump records them, so the end of the turn cannot come between the two.
+    fn send_recording_images(&self, thread_id: &ThreadId, provider: &ProviderId, parts: &[super::super::PromptPart],
+        send: impl FnOnce() -> Result<(), AgentError>,
+    ) -> Result<(), AgentError> {
+        let images: Vec<_> = parts.iter().filter_map(|part| match part {
+            super::super::PromptPart::LocalImage { path } => Some(path.clone()),
+            _ => None,
+        }).collect();
+        if images.is_empty() {
+            return send();
+        }
+        let text = parts.iter().find_map(|part| match part {
+            super::super::PromptPart::Text(text) => Some(text.as_str()),
+            _ => None,
+        }).unwrap_or_default();
+        let inner = &self.local().inner;
+        if let Some(session) = lock_of(inner).sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
+            session.sending_images.push((sending_key(text), images));
+        }
+        let result = send();
+        let left = take_sending_images(inner, thread_id, text);
+        result?;
+        for path in left {
+            deliver(inner, thread_id, provider, AgentEvent::Attachment { path });
         }
         Ok(())
     }
@@ -623,13 +652,7 @@ impl Supervisor {
         if !self.caps(&provider)?.steer {
             return Err(AgentError::Unsupported { op: "steer".into() });
         }
-        live.steer_prompt(parts)?;
-        for part in parts {
-            if let super::super::PromptPart::LocalImage { path } = part {
-                deliver(&self.local().inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
-            }
-        }
-        Ok(())
+        self.send_recording_images(thread_id, &provider, parts, || live.steer_prompt(parts))
     }
 
     pub fn interrupt(&self, thread_id: &ThreadId) -> Result<(), AgentError> {

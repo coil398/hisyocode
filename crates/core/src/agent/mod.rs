@@ -266,11 +266,16 @@ pub struct SentPrompt {
     pub send_id: Option<String>,
 }
 
+/// The text the user wrote, without the instructions the app adds around it.
+fn shown_prompt_text(text: &str) -> String {
+    let text = crate::providers::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(text));
+    prompt::side_input(&text).to_owned()
+}
+
 impl SentPrompt {
     /// The text the user wrote.
     pub fn shown_text(&self) -> String {
-        let text = crate::providers::provider_switch::strip_handoff_prompt(crate::agent_projects::strip_prompt(&self.text));
-        prompt::side_input(&text).to_owned()
+        shown_prompt_text(&self.text)
     }
 
     /// The prompt as the transcript shows it. Replay associates images with the user item that follows them.
