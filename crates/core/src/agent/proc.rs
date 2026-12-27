@@ -1,6 +1,6 @@
 //! 子プロセスと、改行区切りの stdout。
 //!
-//! ロック順は `life`、`stdin`、`child`、`stderr`。
+//! ロック順は `life`、`stdin`、`child`、`stderr`、`pre_ready_raw`。
 //! チャネル待ちとパイプへの書き込みは、そのロックを外してから行う。
 //! `stdin` を持ったまま `child` を取らない。`child` を持ったまま `stdin` を取らない。
 //!
@@ -41,6 +41,8 @@ const READER_JOIN_BOUND: Duration = Duration::from_secs(2);
 
 /// `stderr_tail` が保持する生バイト数。
 pub const STDERR_TAIL_BYTES: usize = 16 * 1024;
+/// 準備完了前に WSL の stdout 生バイトを保持する上限。
+const PRE_READY_RAW_BYTES: usize = 4 * 1024;
 
 const KILL_REAP_BOUND: Duration = Duration::from_secs(5);
 
@@ -80,6 +82,7 @@ struct ProcShared {
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<ChildSlot>,
     stderr: Mutex<Vec<u8>>,
+    pre_ready_raw: Mutex<Option<Vec<u8>>>,
     life: Mutex<Life>,
     life_cv: Condvar,
 }
@@ -191,6 +194,7 @@ impl ChildProc {
                 child: Some(child), code: None, leases: Vec::new(),
             }),
             stderr: Mutex::new(Vec::new()),
+            pre_ready_raw: Mutex::new(wsl.then(Vec::new)),
             life: Mutex::new(Life::Running),
             life_cv: Condvar::new(),
         });
@@ -287,6 +291,11 @@ impl ChildProc {
     pub(super) fn finished_stderr_tail(&self) -> String {
         join_reader(&self.stderr_thread, Instant::now() + READER_JOIN_BOUND);
         self.stderr_tail()
+    }
+
+    fn pre_ready_stdout(&self) -> String {
+        let raw = lock(&self.shared.pre_ready_raw);
+        raw.as_deref().map(decode_pre_ready_wsl).unwrap_or_default()
     }
 
     /// 1 行を書いて flush する。`\n` を含む文字列は書かず `Protocol` を返す。
@@ -478,34 +487,130 @@ fn managed_command(spec: &LaunchSpec, remove: &[&str]) -> Command {
     command
 }
 
+enum ReadyFailure {
+    Timeout,
+    Closed { code: Option<i32> },
+    Disconnected,
+    Oversize { bytes: u64 },
+    Malformed { line: String },
+}
+
 fn monitor_ready(rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc) -> Result<ProcessIdentity, AgentError> {
     // WSL startup can take tens of seconds under load. Leave room in the 60s supervisor call.
-    let deadline = Instant::now() + Duration::from_secs(if proc.shared.wsl { 30 } else { 10 });
-    while let Ok(ProcLine::Line(line)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        if let Some(line) = line.strip_prefix(READY_PREFIX) {
-            let mut fields = line.split_whitespace();
-            if let Some(pid) = fields.next().and_then(|pid| pid.parse::<u32>().ok()).filter(|pid| *pid > 1) {
-                #[cfg(target_os = "macos")]
-                let started = super::session_lease::native_start(pid).map_err(io_agent)?;
-                #[cfg(not(target_os = "macos"))]
-                let started = fields.next().map(str::to_owned);
-                if let Some(started) = started {
-                    return Ok(ProcessIdentity { pid, started });
+    let timeout = Duration::from_secs(if proc.shared.wsl { 30 } else { 10 });
+    monitor_ready_with(rx, proc, timeout)
+}
+
+fn monitor_ready_with(
+    rx: &std::sync::mpsc::Receiver<ProcLine>,
+    proc: &ChildProc,
+    timeout: Duration,
+) -> Result<ProcessIdentity, AgentError> {
+    let deadline = Instant::now() + timeout;
+    let mut non_wsl_stdout = String::new();
+    let failure = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(ProcLine::Line(line)) => {
+                if let Some(rest) = line.strip_prefix(READY_PREFIX) {
+                    let mut fields = rest.split_whitespace();
+                    if let Some(pid) = fields.next().and_then(|pid| pid.parse::<u32>().ok()).filter(|pid| *pid > 1) {
+                        #[cfg(target_os = "macos")]
+                        let started = super::session_lease::native_start(pid).map_err(io_agent)?;
+                        #[cfg(not(target_os = "macos"))]
+                        let started = fields.next().map(str::to_owned);
+                        if let Some(started) = started {
+                            *lock(&proc.shared.pre_ready_raw) = None;
+                            return Ok(ProcessIdentity { pid, started });
+                        }
+                    }
+                    break ReadyFailure::Malformed { line };
+                }
+                if !proc.shared.wsl && non_wsl_stdout.len() < PRE_READY_RAW_BYTES && !line.trim().is_empty() {
+                    if !non_wsl_stdout.is_empty() {
+                        non_wsl_stdout.push('\n');
+                    }
+                    let remaining = PRE_READY_RAW_BYTES.saturating_sub(non_wsl_stdout.len());
+                    let mut end = remaining.min(line.len());
+                    while end > 0 && !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    non_wsl_stdout.push_str(&line[..end]);
                 }
             }
-            break;
+            Ok(ProcLine::Oversize { bytes }) => break ReadyFailure::Oversize { bytes },
+            Ok(ProcLine::Closed { code }) => break ReadyFailure::Closed { code },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break ReadyFailure::Timeout,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break ReadyFailure::Disconnected,
+        }
+    };
+    // Kill an alive child before joining stderr so we do not stall for READER_JOIN_BOUND.
+    if matches!(failure, ReadyFailure::Timeout | ReadyFailure::Oversize { .. } | ReadyFailure::Malformed { .. }) {
+        let _ = proc.stop(Duration::ZERO);
+    }
+    let stderr = proc.finished_stderr_tail();
+    let stdout = if proc.shared.wsl {
+        proc.pre_ready_stdout()
+    } else {
+        non_wsl_stdout
+    };
+    Err(AgentError::Io {
+        message: format_ready_error(failure, proc.shared.wsl, timeout, &stderr, &stdout),
+    })
+}
+
+fn format_ready_error(
+    failure: ReadyFailure,
+    wsl: bool,
+    timeout: Duration,
+    stderr: &str,
+    stdout: &str,
+) -> String {
+    let stderr = stderr.trim();
+    let stdout = stdout.trim();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    let secs = timeout.as_secs();
+    match failure {
+        ReadyFailure::Timeout => {
+            let base = if wsl {
+                format!("wsl.exe timed out ({secs}s)")
+            } else {
+                format!("エージェントの監視がタイムアウトしました（{secs}秒）")
+            };
+            if detail.is_empty() { base } else { format!("{base}: {detail}") }
+        }
+        ReadyFailure::Closed { code } => {
+            if !detail.is_empty() {
+                detail.to_owned()
+            } else if let Some(code) = code {
+                format!("エージェントの監視を開始できません（終了コード: {code}）")
+            } else {
+                "エージェントの監視を開始できません".into()
+            }
+        }
+        ReadyFailure::Disconnected => {
+            if !detail.is_empty() {
+                detail.to_owned()
+            } else {
+                "エージェントの監視を開始できません".into()
+            }
+        }
+        ReadyFailure::Oversize { bytes } => {
+            let base = format!("エージェントの監視応答が大きすぎます（{bytes}バイト）");
+            if detail.is_empty() { base } else { format!("{base}: {detail}") }
+        }
+        ReadyFailure::Malformed { line } => {
+            let base = "エージェントの監視応答が不正です";
+            let detail = if !detail.is_empty() { detail } else { line.trim() };
+            if detail.is_empty() { base.into() } else { format!("{base}: {detail}") }
         }
     }
-    let detail = proc.stderr_tail();
-    Err(AgentError::Io {
-        message: if detail.is_empty() { "エージェントの監視を開始できません".into() } else { detail },
-    })
 }
 
 fn stdout_loop(shared: Arc<ProcShared>, stdout: ChildStdout, tx: std::sync::mpsc::Sender<ProcLine>) {
     let mut reader = BufReader::new(stdout);
+    let pre_ready_raw = shared.wsl.then_some(&shared.pre_ready_raw);
     loop {
-        match read_item(&mut reader, MAX_LINE_BYTES) {
+        match read_item_with_raw(&mut reader, MAX_LINE_BYTES, pre_ready_raw) {
             Ok(ReadItem::Line(text)) => {
                 if shared.provider_pid.load(Ordering::Relaxed) == 0 {
                     if let Some(pid) = text.strip_prefix(PROVIDER_PID_PREFIX)
@@ -550,7 +655,11 @@ fn stderr_loop(shared: Arc<ProcShared>, mut stderr: ChildStderr) {
     }
 }
 
-fn read_item<R: BufRead>(reader: &mut R, max: usize) -> io::Result<ReadItem> {
+fn read_item_with_raw<R: BufRead>(
+    reader: &mut R,
+    max: usize,
+    pre_ready_raw: Option<&Mutex<Option<Vec<u8>>>>,
+) -> io::Result<ReadItem> {
     let mut acc: Vec<u8> = Vec::new();
     let mut oversize = false;
     let mut total: u64 = 0;
@@ -565,8 +674,15 @@ fn read_item<R: BufRead>(reader: &mut R, max: usize) -> io::Result<ReadItem> {
             if buf.is_empty() {
                 (Step::Eof, 0)
             } else if let Some(nl) = buf.iter().position(|byte| *byte == b'\n') {
-                (Step::Newline(buf[..nl].to_vec()), nl + 1)
+                let consumed = nl + 1;
+                if let Some(slot) = pre_ready_raw {
+                    record_pre_ready_raw(slot, &buf[..consumed]);
+                }
+                (Step::Newline(buf[..nl].to_vec()), consumed)
             } else {
+                if let Some(slot) = pre_ready_raw {
+                    record_pre_ready_raw(slot, buf);
+                }
                 let data = buf.to_vec();
                 let n = data.len();
                 (Step::More(data), n)
@@ -611,6 +727,25 @@ fn read_item<R: BufRead>(reader: &mut R, max: usize) -> io::Result<ReadItem> {
             }
         }
     }
+}
+
+fn record_pre_ready_raw(slot: &Mutex<Option<Vec<u8>>>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut guard = lock(slot);
+    let Some(buf) = guard.as_mut() else {
+        return;
+    };
+    let remaining = PRE_READY_RAW_BYTES.saturating_sub(buf.len());
+    if remaining > 0 {
+        let take = remaining.min(bytes.len());
+        buf.extend_from_slice(&bytes[..take]);
+    }
+}
+
+fn decode_pre_ready_wsl(bytes: &[u8]) -> String {
+    location::decode_wsl_text(bytes)
 }
 
 fn decode_line(bytes: &[u8]) -> String {

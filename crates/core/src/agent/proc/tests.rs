@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 fn item(reader: &mut impl BufRead, max: usize) -> ReadItem {
-    read_item(reader, max).unwrap()
+    read_item_with_raw(reader, max, None).unwrap()
 }
 
 #[cfg(unix)]
@@ -48,7 +48,8 @@ fn reaped_wsl_claude_clears_the_lease_only_after_success() {
         let shared = ProcShared {
             pid: child.id(), provider_pid: AtomicU32::new(0), wsl: true, stdin: Mutex::new(None),
             child: Mutex::new(ChildSlot { child: Some(child), code: None, leases: vec![lease] }),
-            stderr: Mutex::new(Vec::new()), life: Mutex::new(Life::Running), life_cv: Condvar::new(),
+            stderr: Mutex::new(Vec::new()), pre_ready_raw: Mutex::new(None),
+            life: Mutex::new(Life::Running), life_cv: Condvar::new(),
         };
         assert_eq!(shared.wait_reaped(Duration::from_secs(3)), Some(Some(code)));
         assert_eq!(record.exists(), code != 0);
@@ -407,4 +408,172 @@ fn drop_kills_the_child_and_grandchild() {
     drop(rx);
     drop(proc);
     assert!(poll_until(Duration::from_secs(5), || !pid_alive(sh_pid) && !pid_alive(sleep_pid)));
+}
+
+fn encode_utf16le(text: &str, with_bom: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if with_bom {
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+    }
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn pre_ready_raw_decodes_multiline_wsl_utf16le_without_shift() {
+    let text = "Wsl/Service/StartInstance/HCS_E_SERVICE_NOT_AVAILABLE\r\nWSL を起動できませんでした\r\n";
+    for with_bom in [false, true] {
+        let raw = encode_utf16le(text, with_bom);
+        let slot = Mutex::new(Some(Vec::new()));
+        // Use an odd buffer size to force splits across UTF-16LE code units and CRLF bytes.
+        let mut reader = BufReader::with_capacity(5, Cursor::new(raw));
+        loop {
+            match read_item_with_raw(&mut reader, 1024, Some(&slot)).unwrap() {
+                ReadItem::Eof => break,
+                ReadItem::Line(_) | ReadItem::Oversize { .. } => {}
+            }
+        }
+        let captured = lock(&slot).clone().unwrap();
+        assert_eq!(decode_pre_ready_wsl(&captured), text);
+
+        // Clearing the slot after ready disables further capture.
+        *lock(&slot) = None;
+        record_pre_ready_raw(&slot, b"ignored");
+        assert!(lock(&slot).is_none());
+    }
+
+    // Verify bounded capture stops at PRE_READY_RAW_BYTES.
+    let slot = Mutex::new(Some(Vec::new()));
+    let big = vec![b'A'; PRE_READY_RAW_BYTES + 128];
+    let mut reader = Cursor::new(big);
+    assert!(matches!(read_item_with_raw(&mut reader, MAX_LINE_BYTES, Some(&slot)).unwrap(), ReadItem::Line(_)));
+    assert_eq!(lock(&slot).as_ref().unwrap().len(), PRE_READY_RAW_BYTES);
+}
+
+#[cfg(unix)]
+fn spawn_raw_proc(script: &str, wsl: bool) -> (ChildProc, std::sync::mpsc::Receiver<ProcLine>) {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let shared = Arc::new(ProcShared {
+        pid,
+        provider_pid: AtomicU32::new(0),
+        wsl,
+        stdin: Mutex::new(Some(stdin)),
+        child: Mutex::new(ChildSlot { child: Some(child), code: None, leases: Vec::new() }),
+        stderr: Mutex::new(Vec::new()),
+        pre_ready_raw: Mutex::new(wsl.then(Vec::new)),
+        life: Mutex::new(Life::Running),
+        life_cv: Condvar::new(),
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let proc = ChildProc {
+        shared,
+        identity: ProcessIdentity { pid, started: String::new() },
+        session_owner: None,
+        lines: Mutex::new(None),
+        stdout_thread: Mutex::new(None),
+        stderr_thread: Mutex::new(None),
+    };
+    let shared = Arc::clone(&proc.shared);
+    *lock(&proc.stdout_thread) = Some(thread::spawn(move || stdout_loop(shared, stdout, tx)));
+    let shared = Arc::clone(&proc.shared);
+    *lock(&proc.stderr_thread) = Some(thread::spawn(move || stderr_loop(shared, stderr)));
+    (proc, rx)
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_ready_timeout_stops_alive_child_without_stall() {
+    let (wsl_proc, wsl_rx) = spawn_raw_proc("exec sleep 30", true);
+    let started = Instant::now();
+    let err = monitor_ready_with(&wsl_rx, &wsl_proc, Duration::from_millis(150)).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(1500), "stalled on alive child: {elapsed:?}");
+    assert!(!wsl_proc.is_alive());
+    assert_eq!(err.to_string(), "wsl.exe timed out (0s)");
+
+    let (native_proc, native_rx) = spawn_raw_proc("exec sleep 30", false);
+    let started = Instant::now();
+    let err = monitor_ready_with(&native_rx, &native_proc, Duration::from_millis(150)).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(1500), "stalled on alive child: {elapsed:?}");
+    assert!(!native_proc.is_alive());
+    assert_eq!(err.to_string(), "エージェントの監視がタイムアウトしました（0秒）");
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_ready_early_exit_waits_for_stderr_tail() {
+    let (proc, rx) = spawn_raw_proc("exec 1>&-; sleep 0.08; printf 'boom stderr\\n' >&2; exit 7", false);
+    let err = monitor_ready_with(&rx, &proc, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(err.to_string(), "boom stderr");
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_ready_early_exit_without_output_reports_exit_code() {
+    let (proc, rx) = spawn_raw_proc("exit 42", false);
+    let err = monitor_ready_with(&rx, &proc, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(err.to_string(), "エージェントの監視を開始できません（終了コード: 42）");
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_ready_early_exit_decodes_wsl_utf16le_stdout_when_stderr_is_empty() {
+    let expected = "Wsl/Service/StartInstance/HCS_E_SERVICE_NOT_AVAILABLE\r\n詳細エラー";
+    let dir = tempfile::tempdir().unwrap();
+    let payload_path = dir.path().join("wsl-err.bin");
+    std::fs::write(&payload_path, encode_utf16le(&format!("{expected}\r\n"), false)).unwrap();
+    let script = format!("cat '{}'; exit 1", payload_path.display());
+    let (proc, rx) = spawn_raw_proc(&script, true);
+    let err = monitor_ready_with(&rx, &proc, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(err.to_string(), expected);
+
+    // Non-WSL early exit also preserves pre-ready stdout when stderr is empty.
+    let (native_proc, native_rx) = spawn_raw_proc("printf 'plain stdout error\\n'; exit 1", false);
+    let err = monitor_ready_with(&native_rx, &native_proc, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(err.to_string(), "plain stdout error");
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_ready_malformed_and_oversize_stop_child_and_report_reason() {
+    let (malformed_proc, malformed_rx) = spawn_raw_proc("printf '__hisyocode_agent__ broken\\n'; exec sleep 30", false);
+    let started = Instant::now();
+    let err = monitor_ready_with(&malformed_rx, &malformed_proc, Duration::from_secs(5)).unwrap_err();
+    assert!(started.elapsed() < Duration::from_millis(1500));
+    assert!(!malformed_proc.is_alive());
+    assert_eq!(err.to_string(), "エージェントの監視応答が不正です: __hisyocode_agent__ broken");
+
+    let (oversize_proc, _real_rx) = spawn_raw_proc("exec sleep 30", false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(ProcLine::Oversize { bytes: 999 }).unwrap();
+    let started = Instant::now();
+    let err = monitor_ready_with(&rx, &oversize_proc, Duration::from_secs(5)).unwrap_err();
+    assert!(started.elapsed() < Duration::from_millis(1500));
+    assert!(!oversize_proc.is_alive());
+    assert_eq!(err.to_string(), "エージェントの監視応答が大きすぎます（999バイト）");
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_ready_clears_pre_ready_raw_on_success() {
+    let pid = std::process::id();
+    let script = format!("printf 'noise\\n__hisyocode_agent__ {pid} 1:2\\n'; exec sleep 30");
+    let (proc, rx) = spawn_raw_proc(&script, true);
+    let identity = monitor_ready_with(&rx, &proc, Duration::from_secs(5)).unwrap();
+    assert_eq!(identity.pid, pid);
+    assert!(lock(&proc.shared.pre_ready_raw).is_none());
+    let _ = proc.stop(Duration::ZERO);
 }

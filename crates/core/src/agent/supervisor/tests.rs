@@ -856,6 +856,8 @@ fn launch_errors_keep_raw_details_and_location() {
     params.cwd = "/tmp/hs-flow".into();
     let cases = [
         (Location::Native, "ディレクトリ名が無効です。(os error 267)", "フォルダが見つかりません: /tmp/hs-flow（この PC）"),
+        (Location::Wsl { distro: "Ubuntu".into() }, "wsl.exe timed out (30s)", "WSL が応答しません（WSL2 Ubuntu）"),
+        (Location::Wsl { distro: "Ubuntu".into() }, "wsl.exe timed out", "WSL が応答しません（WSL2 Ubuntu）"),
         (Location::Wsl { distro: "Ubuntu".into() }, "Wsl/Service/StartInstance/HCS_E_SERVICE_NOT_AVAILABLE", "WSL が起動していません（WSL2 Ubuntu）"),
         (Location::Wsl { distro: "Ubuntu".into() }, "bash: line 1: exec: codex: not found", "プロバイダーが入っていません: codex（WSL2 Ubuntu）"),
     ];

@@ -728,8 +728,10 @@ impl AgentError {
         let missing = raw.contains("os error 2)") || raw.contains("os error 3)")
             || raw.contains("no such file or directory");
         let cwd = params.cwd.display();
-        let message = if wsl && (raw.contains("wsl/service/") || raw.contains("wsl/launchinstance/")
-            || raw.contains("wsl_e_") || raw.contains("hcs_e_") || raw.contains("wsl.exe timed out")
+        let message = if wsl && raw.contains("wsl.exe timed out") {
+            format!("WSL が応答しません（{place}）")
+        } else if wsl && (raw.contains("wsl/service/") || raw.contains("wsl/launchinstance/")
+            || raw.contains("wsl_e_") || raw.contains("hcs_e_")
             || raw.contains("wsl location needs a windows host") || raw.contains("os error 2)"))
         {
             format!("WSL が起動していません（{place}）")
