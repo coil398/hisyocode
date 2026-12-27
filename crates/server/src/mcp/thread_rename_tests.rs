@@ -53,13 +53,20 @@ impl hisyocode_core::agent::Live for PermissionLive {
     fn set_permission_mode(&self, _mode: &PermissionMode) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
 }
 
-fn fixture() -> (tempfile::TempDir, Supervisor) {
+fn codex_supervisor(home: &Path) -> (Supervisor, Arc<PermissionAdapter>) {
     use hisyocode_core::agent::FakeScript;
-    let home = tempfile::tempdir().unwrap();
-    let mut script = FakeScript::new("native");
+    let mut script = FakeScript::new("codex-native");
     script.provider_id = Some("codex".into());
-    let supervisor = Supervisor::new(vec![Arc::new(PermissionAdapter::new(script))]);
-    event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+    script.model = "reported".into();
+    let adapter = Arc::new(PermissionAdapter::new(script));
+    let supervisor = Supervisor::new(vec![adapter.clone()]);
+    event_replay::persist_supervised(home.to_owned(), &supervisor);
+    (supervisor, adapter)
+}
+
+fn fixture() -> (tempfile::TempDir, Supervisor) {
+    let home = tempfile::tempdir().unwrap();
+    let (supervisor, _) = codex_supervisor(home.path());
     (home, supervisor)
 }
 
@@ -70,18 +77,93 @@ fn launch_thread(supervisor: &Supervisor, home: &Path, title: Option<&str>) -> S
         .as_str().unwrap().to_owned()
 }
 
-fn assert_mcp_send_uses_saved_codex_speed(resume: bool) {
-    use hisyocode_core::{agent::FakeScript, threads::MetaStore};
-    let home = tempfile::tempdir().unwrap();
-    let make_supervisor = || {
-        let mut script = FakeScript::new("codex-native");
-        script.provider_id = Some("codex".into());
-        let adapter = Arc::new(PermissionAdapter::new(script));
-        let supervisor = Supervisor::new(vec![adapter.clone()]);
-        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
-        (supervisor, adapter)
+#[test]
+fn codex_launch_uses_the_callers_model_and_keeps_explicit_choices() {
+    use hisyocode_core::threads::MetaStore;
+    let (home, supervisor) = fixture();
+    let home = home.path();
+    let parent = ThreadId(launch_thread(&supervisor, home, None));
+    let (_, params, _) = supervisor.start_meta(&parent).unwrap();
+    assert_eq!((params.model, params.effort), (None, None));
+    let caller = supervisor.mcp_caller(&parent).unwrap();
+    let launch = |mut request: Value| {
+        request["folder"] = json!(home);
+        request["provider"] = json!("codex");
+        request["prompt"] = json!("work");
+        let result = call_external(&supervisor, home, Scope::Supervised, "thread_launch", request,
+            None, || true, Some(&caller), None).unwrap();
+        let id = ThreadId(result["thread_id"].as_str().unwrap().into());
+        let (_, params, _) = supervisor.start_meta(&id).unwrap();
+        assert_eq!(params.permission_mode, PermissionMode::Supervised);
+        (params.model, params.effort)
     };
-    let (first, adapter) = make_supervisor();
+    // 親にモデルの上書きがなくても、実際に起動したモデルを使う。
+    assert_eq!(launch(json!({"effort":"persistent"})), (Some("reported".into()), Some("persistent".into())));
+    MetaStore::edit_saved(home, |store| {
+        let meta = store.threads.get_mut(&ThreadKey::for_runtime("codex", &parent.0)).unwrap();
+        meta.model_override = Some("selected".into());
+        meta.effort = Some("persistent".into());
+        ((), true)
+    }).unwrap();
+    assert_eq!(launch(json!({})), (Some("selected".into()), Some("persistent".into())));
+    assert_eq!(launch(json!({"parent_thread_id":parent,"effort":"high"})), (Some("selected".into()), Some("high".into())));
+    assert_eq!(launch(json!({"model":"other"})), (Some("other".into()), None));
+    assert_eq!(launch(json!({"model":"other","effort":"low"})), (Some("other".into()), Some("low".into())));
+    supervisor.shutdown();
+}
+
+#[test]
+fn codex_launch_selection_is_shown_and_sent_without_a_speed_even_after_restart() {
+    use hisyocode_core::threads::MetaStore;
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let (first, adapter) = codex_supervisor(home);
+    let started = call(&first, home, Scope::Full, "thread_launch", json!({
+        "folder":home,"provider":"codex","model":"selected","effort":"persistent",
+        "permission_mode":"full_access","prompt":"begin"
+    }), || true, None).unwrap();
+    let id = ThreadId(started["thread_id"].as_str().unwrap().to_owned());
+    let key = ThreadKey::for_runtime("codex", &id.0);
+    let saved = MetaStore::load(home).unwrap();
+    assert_eq!(saved.threads[&key].model_override.as_deref(), Some("selected"));
+    assert_eq!(saved.threads[&key].effort.as_deref(), Some("persistent"));
+    assert_eq!(saved.threads[&key].service_tier, None);
+    let check = |supervisor: &Supervisor, adapter: &PermissionAdapter, model: &str, effort: Option<&str>| {
+        let listed = call(supervisor, home, Scope::Read, "thread_list", json!({}), || true, None).unwrap();
+        let read = call(supervisor, home, Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+        assert_eq!(listed["threads"][0]["model"], model);
+        assert_eq!(read["model"]["model"], model);
+        assert_eq!(listed["threads"][0]["effort"], json!(effort));
+        assert_eq!(read["effort"], json!(effort));
+        call(supervisor, home, Scope::Full, "thread_send", json!({"thread_id":id,"prompt":"continue"}), || true, None).unwrap();
+        let sent = adapter.last_turn_options.lock().unwrap();
+        assert_eq!(sent.model.as_deref(), Some(model));
+        assert_eq!(sent.effort.as_deref(), effort);
+        assert_eq!(sent.service_tier, None);
+    };
+    check(&first, &adapter, "selected", Some("persistent"));
+    first.shutdown();
+    let (after, adapter) = codex_supervisor(home);
+    check(&after, &adapter, "selected", Some("persistent"));
+    let (_, params, _) = after.start_meta(&id).unwrap();
+    assert_eq!(params.resume_native_id.as_deref(), Some("codex-native"));
+    assert_eq!(params.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(params.model.as_deref(), Some("selected"));
+    assert_eq!(params.effort.as_deref(), Some("persistent"));
+    MetaStore::edit_saved(home, |store| {
+        let meta = store.threads.get_mut(&key).unwrap();
+        meta.model_override = Some("switched".into());
+        meta.effort = None;
+        ((), true)
+    }).unwrap();
+    check(&after, &adapter, "switched", None);
+    after.shutdown();
+}
+
+fn assert_mcp_send_uses_saved_codex_speed(resume: bool) {
+    use hisyocode_core::threads::MetaStore;
+    let home = tempfile::tempdir().unwrap();
+    let (first, adapter) = codex_supervisor(home.path());
     let id = ThreadId(launch_thread(&first, home.path(), None));
     let key = ThreadKey::for_runtime("codex", id.as_str());
     let reset_speed = || {
@@ -96,7 +178,7 @@ fn assert_mcp_send_uses_saved_codex_speed(resume: bool) {
     reset_speed();
     let (supervisor, adapter) = if resume {
         first.shutdown();
-        make_supervisor()
+        codex_supervisor(home.path())
     } else {
         (first, adapter)
     };
@@ -134,7 +216,9 @@ fn assert_mcp_send_uses_saved_codex_speed(resume: bool) {
     assert_eq!(adapter.last_turn_options.lock().unwrap().service_tier, Some(CodexSpeed::Normal));
     reset_speed();
     send();
-    assert_eq!(*adapter.last_turn_options.lock().unwrap(), TurnOptions::default());
+    assert_eq!(*adapter.last_turn_options.lock().unwrap(), TurnOptions {
+        model: Some("codex-selected".into()), effort: Some("persistent".into()), ..Default::default()
+    });
     supervisor.shutdown();
 }
 

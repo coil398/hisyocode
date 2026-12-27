@@ -30,24 +30,38 @@ pub fn start_thread(
         None => supervisor.reserve_thread_id()?,
     };
     let key = ThreadKey::for_runtime(provider.as_str(), &id.0);
-    let save_launcher = |launcher: Option<ThreadKey>| {
-        if let Err(error) = MetaStore::edit_saved(home, |store| {
-            let undo = store.set_launched_by(key.clone(), launcher, crate::sys::now_ms());
-            ((), store.threads.get(&key) != undo.previous.as_ref())
+    // 開始の知らせで一覧に出る前に、親と Codex の選択を一緒に保存する。
+    let selected = provider.as_str() == "codex" && (params.model.is_some() || params.effort.is_some());
+    let mut rollback = None;
+    if launcher.is_some() || selected {
+        match MetaStore::edit_saved(home, |store| {
+            let before = store.threads.get(&key).cloned();
+            let meta = store.threads.entry(key.clone()).or_default();
+            if meta.launched_by.is_none() {
+                meta.launched_by = launcher;
+            }
+            if selected && meta.model_override.is_none() && meta.effort.is_none() {
+                meta.model_override.clone_from(&params.model);
+                meta.effort.clone_from(&params.effort);
+            }
+            if before.as_ref() == Some(meta) {
+                return (None, false);
+            }
+            meta.changed_at = crate::sys::now_ms();
+            let undo = crate::threads::Undo { key: key.clone(), previous: Some(meta.clone()) };
+            (Some((undo, before)), true)
         }) {
-            dlog::err("thread.launched_by", &format!("thread={} {error}", id.0));
+            Ok(edit) => rollback = edit,
+            Err(error) => dlog::err("thread.launch_settings", &format!("thread={} {error}", id.0)),
         }
-    };
-    let launched = launcher.is_some();
-    if launched {
-        // 開始の知らせで一覧に出る前に、親を保存する。
-        save_launcher(launcher);
     }
     if let Err(error) = supervisor.start_reserved(provider, params, id.clone()) {
         let unknown = matches!(error, AgentError::SupervisorOutcomeUnknown { .. });
         if !unknown || !confirmed_start(supervisor, home, provider, &id) {
-            if launched && !unknown {
-                save_launcher(None);
+            if let Some(edit) = rollback.filter(|_| !unknown) {
+                if let Err(error) = MetaStore::save_edits(home, &[edit], true) {
+                    dlog::err("thread.launch_rollback", &format!("thread={} {error}", id.0));
+                }
             }
             return Err(error);
         }
@@ -377,6 +391,39 @@ mod tests {
             &supervisor, home, &missing, params(home), "依頼".into(), None, Some(reserved.clone()), Some(launcher),
         ).is_err());
         assert!(!MetaStore::load(home).unwrap().threads.contains_key(&ThreadKey::for_runtime("missing", reserved.as_str())));
+    }
+
+    #[test]
+    fn codex_launch_selection_is_visible_at_start_and_removed_on_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("codex".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let provider = ProviderId("codex".into());
+        let mut start = params(home);
+        start.permission_mode = PermissionMode::Supervised;
+        start.model = Some("chosen".into());
+        start.effort = Some("persistent".into());
+        let (send, receive) = std::sync::mpsc::channel();
+        let observed = home.to_owned();
+        supervisor.subscribe(Arc::new(move |event| {
+            if matches!(event.event, AgentEvent::Started { .. }) {
+                let key = ThreadKey::for_runtime("codex", event.thread_id.as_str());
+                send.send(MetaStore::load(&observed).unwrap().threads.get(&key).cloned()).unwrap();
+            }
+        }));
+        start_thread(&supervisor, home, &provider, start.clone(), "first".into(), None, None, None).unwrap();
+        let saved = receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().expect("selection at Started");
+        assert_eq!(saved.model_override, start.model);
+        assert_eq!(saved.effort, start.effort);
+        let reserved = supervisor.reserve_thread_id().unwrap();
+        supervisor.shutdown();
+
+        let missing = Supervisor::new(vec![]);
+        let failed = start_thread(&missing, home, &provider, start, "failed".into(), None, Some(reserved.clone()), None);
+        assert!(matches!(failed, Err(AgentError::Launch { .. })));
+        assert!(!MetaStore::load(home).unwrap().threads.contains_key(&ThreadKey::for_runtime("codex", reserved.as_str())));
     }
 
     #[test]

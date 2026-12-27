@@ -125,6 +125,19 @@ pub(super) struct ThreadSettings {
     pub(super) account_name: Option<String>,
 }
 
+fn model_and_effort(
+    supervisor: &Supervisor, home: &Path, meta: &ThreadMeta, model: Option<String>, effort: Option<String>,
+) -> (Option<String>, Option<String>) {
+    // モデルを選び直したときは、起動時のモデルや思考量を混ぜない。
+    if meta.agent == "codex" && model.is_some() {
+        return (model, effort);
+    }
+    let effort = effort.or_else(|| {
+        supervisor.start_meta(&ThreadId(meta.thread_id.clone())).and_then(|(_, params, _)| params.effort)
+    });
+    (event_replay::current_model(home, meta), effort)
+}
+
 fn thread_settings(
     supervisor: &Supervisor, home: &Path, meta: &ThreadMeta, saved: Option<&hisyocode_core::threads::ThreadMeta>,
 ) -> ThreadSettings {
@@ -135,11 +148,10 @@ fn thread_settings(
             .map(|accounts| accounts.labels(&meta.agent)).unwrap_or_default();
         account_profiles::display_name(&labels, meta.account_profile.as_deref())
     });
+    let (model, effort) = model_and_effort(supervisor, home, meta,
+        saved.and_then(|s| s.model_override.clone()), saved.and_then(|s| s.effort.clone()));
     ThreadSettings {
-        model: event_replay::current_model(home, meta),
-        effort: saved.and_then(|saved| saved.effort.clone()).or_else(|| {
-            supervisor.start_meta(&ThreadId(meta.thread_id.clone())).and_then(|(_, params, _)| params.effort)
-        }),
+        model, effort,
         account: meta.account_profile.clone(),
         account_name,
     }
@@ -452,13 +464,25 @@ pub(super) fn launch(
     caller: Option<&str>,
 ) -> Result<Value, String> {
     let caller = lookup_caller(supervisor, caller)?;
-    let launcher = caller.as_ref().and_then(|(thread, _)| live_thread(supervisor, thread))
-        .map(|info| ThreadKey::of_agent(&info));
+    let parent = caller.as_ref().and_then(|(thread, _)| {
+        live_thread(supervisor, thread).and_then(|info| live_meta(supervisor, &info))
+            .or_else(|| event_replay::load_meta(home, thread.as_str()))
+    });
+    let launcher = parent.as_ref().map(|meta| ThreadKey::for_runtime(&meta.agent, &meta.thread_id));
     let project = launcher.as_ref()
         .and_then(|key| hisyocode_core::agent_projects::launch_for_thread(home, key));
     let has_caller_thread = caller.is_some();
-    let caller_mode = caller_permission(supervisor, home, caller)?;
-    let spec = resolve_launch(supervisor, home, scope, &args, caller_mode.as_ref(), !has_caller_thread)?;
+    let options = caller_options(supervisor, home, caller)?;
+    let mut spec = resolve_launch(supervisor, home, scope, &args, options.permission_mode.as_ref(), !has_caller_thread)?;
+    if let Some(meta) = parent.filter(|meta| meta.agent == "codex" && spec.provider.0 == meta.agent && spec.model.is_none()) {
+        let (model, effort) = model_and_effort(supervisor, home, &meta, options.model, options.effort);
+        spec.model = model;
+        spec.effort = spec.effort.or(effort);
+        hisyocode_core::dlog::kv("mcp.launch_inherit", &[
+            ("caller", &meta.thread_id), ("model", spec.model.as_deref().unwrap_or("default")),
+            ("effort", spec.effort.as_deref().unwrap_or("default")),
+        ]);
+    }
     let prompt = with_sender(args.prompt, args.from.as_deref());
     let id = hisyocode_core::agent::launch::start_thread(
         supervisor,
@@ -632,7 +656,7 @@ pub(super) fn send_to_thread(
     {
         options.permission_mode = Some(PermissionMode::Supervised);
     }
-    if options.service_tier.is_some() || options.permission_mode.is_some() {
+    if options != TurnOptions::default() {
         supervisor.send_prompt_with_options(
             thread_id,
             &[PromptPart::Text(prompt)],
@@ -664,19 +688,22 @@ pub(super) fn lookup_caller(supervisor: &Supervisor, caller: Option<&str>) -> Re
 pub(super) fn caller_permission(
     supervisor: &Supervisor, home: &Path, caller: Option<(ThreadId, PermissionMode)>,
 ) -> Result<Option<PermissionMode>, String> {
-    let Some((id, running_mode)) = caller else { return Ok(None) };
-    let saved = saved_permission(supervisor, home, &id, live_thread(supervisor, &id).as_ref())?;
-    Ok(match saved {
-        Some(PermissionMode::FullAccess) if running_mode != PermissionMode::FullAccess => None,
-        saved => saved.or(Some(running_mode)),
-    })
+    Ok(caller_options(supervisor, home, caller)?.permission_mode)
 }
 
-fn saved_permission(
-    supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>,
-) -> Result<Option<PermissionMode>, String> {
-    let Some(session) = thread_header(supervisor, home, id, info) else { return Ok(None) };
-    visible_thread_permission(home, &session, Some(id))
+fn caller_options(
+    supervisor: &Supervisor, home: &Path, caller: Option<(ThreadId, PermissionMode)>,
+) -> Result<TurnOptions, String> {
+    let Some((id, running_mode)) = caller else { return Ok(TurnOptions::default()) };
+    let mut options = match thread_header(supervisor, home, &id, live_thread(supervisor, &id).as_ref()) {
+        Some(session) => visible_thread_options(home, &session, Some(&id))?,
+        None => TurnOptions::default(),
+    };
+    options.permission_mode = match options.permission_mode {
+        Some(PermissionMode::FullAccess) if running_mode != PermissionMode::FullAccess => None,
+        saved => saved.or(Some(running_mode)),
+    };
+    Ok(options)
 }
 
 pub(super) fn visible_thread_permission(
@@ -697,9 +724,7 @@ fn visible_thread_options(
     if hisyocode_core::threads::is_deleted(owned) || hisyocode_core::threads::is_deleted(native) {
         return Err(NOT_FOUND.into());
     }
-    // 保存した速度の対応可否は、同じスレッドで選んだモデルで判定する。
-    let codex = owned.filter(|meta| meta.service_tier.is_some()
-        && session.agent == hisyocode_core::session::AgentKind::Codex);
+    let codex = owned.filter(|_| session.agent == hisyocode_core::session::AgentKind::Codex);
     Ok(TurnOptions {
         permission_mode: owned.and_then(|meta| meta.permission_mode.clone())
             .or_else(|| native.and_then(|meta| meta.permission_mode.clone())),

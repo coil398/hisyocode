@@ -920,7 +920,9 @@ Serve が設定済みなら、アプリの起動後に Tailscale がつながっ
 
 `hisyocode_thread_launch` に `workspace` と `folder` を一緒に渡すと、そのワークスペースの場所で `folder` を作業フォルダにする。スレッド ID は `codex/h-…` のように AI の名前が付いた形でも使える。
 
-既存の Codex スレッドに `hisyocode_thread_send` で続きを送ると、保存した速度を、モデル一覧で選んだモデル・思考量とともに次の送信に使う。停止中なら、モデルと速度を再開にも使う。読み取りの `model.service_tier` は会話の記録項目で、hisyocode が管理する Codex の履歴では空になる。選んだ速度はデスクトップのモデル一覧で確認できる。
+Codex から同じ PC の Codex を `hisyocode_thread_launch` で始めるとき、`model` を省くと呼び出し元のモデルを使う。`effort` も省くと呼び出し元の思考量を引き継ぐ。`model` だけを指定すると、そのモデルの既定の思考量を使う。対応する思考量は `hisyocode_providers_list` で確認できる。
+
+起動時に指定したモデルと思考量、引き継いだ設定は Codex のスレッドに保存する。一覧と読み取りには次の送信に使う選択が出る。`hisyocode_thread_send` は速度の指定がなくても保存したモデルと思考量で送り、停止中なら同じ設定で再開する。速度も選んであれば一緒に使う。読み取りの `model.service_tier` は会話の記録項目で、hisyocode が管理する Codex の履歴では空になる。選んだ速度はデスクトップのモデル一覧で確認できる。
 
 ### AI と会話しながら設定する
 
