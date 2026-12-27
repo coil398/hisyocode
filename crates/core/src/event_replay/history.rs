@@ -65,12 +65,34 @@ pub(crate) fn file_identity(file: &File, _: &Metadata) -> io::Result<(u64, u64)>
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MetaStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    file: u64,
+}
+
+fn read_meta_stamp(base: &Path, id: &str) -> Option<MetaStamp> {
+    let path = meta_path(base, id).ok()?;
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let file = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(windows)]
+    let file = std::os::windows::fs::MetadataExt::creation_time(&meta);
+    Some(MetaStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        file,
+    })
+}
+
 /// A reducer and cursor for a single append-only log. Turn positions and usage
 /// survive eviction so appends have the same semantics as a cold replay.
 pub struct History {
     base: PathBuf,
     id: String,
     meta: Option<ThreadMeta>,
+    meta_stamp: Option<Option<MetaStamp>>,
     version: Option<LogVersion>,
     offset: u64,
     anchor: Vec<u8>,
@@ -108,6 +130,7 @@ impl History {
             base: base.to_owned(),
             id: id.to_owned(),
             meta: None,
+            meta_stamp: None,
             version: None,
             offset: 0,
             anchor: Vec::new(),
@@ -129,6 +152,10 @@ impl History {
         }
     }
 
+    pub fn meta(&self) -> Option<&ThreadMeta> {
+        self.meta.as_ref()
+    }
+
     pub fn is_loaded(&self) -> bool {
         self.version.is_some()
     }
@@ -142,6 +169,7 @@ impl History {
     pub fn refresh_observing(&mut self, observe: impl FnMut(&ThreadEvent)) -> Result<bool, String> {
         self.refresh_log(observe).map_err(|error| {
             self.version = None;
+            self.meta_stamp = None;
             format!("{}: {error}", self.id)
         })
     }
@@ -151,8 +179,16 @@ impl History {
         let path = log_path(&self.base, &self.id).map_err(io::Error::other)?;
         let mut file = File::open(path)?;
         let version = LogVersion::read(&file)?;
-        let meta = load_meta(&self.base, &self.id);
-        let seed = (self.meta != meta).then(|| ReplayState::new(&self.id, meta.as_ref()));
+        let next_meta_stamp = read_meta_stamp(&self.base, &self.id);
+        let fetched_meta = (self.meta_stamp.as_ref() != Some(&next_meta_stamp))
+            .then(|| next_meta_stamp.and_then(|_| load_meta(&self.base, &self.id)));
+        let meta = match &fetched_meta {
+            Some(meta) => meta.as_ref(),
+            None => self.meta.as_ref(),
+        };
+        let seed = fetched_meta.as_ref()
+            .filter(|next| &self.meta != *next)
+            .map(|next| ReplayState::new(&self.id, next.as_ref()));
         let mut rebuild = seed.as_ref().is_some_and(|seed| {
             (seed.session.agent == AgentKind::Claude)
                 != (self.replay.session.agent == AgentKind::Claude)
@@ -174,6 +210,9 @@ impl History {
                 .as_ref()
                 .is_some_and(|previous| version.len == previous.len)
         {
+            if fetched_meta.is_some() {
+                self.meta_stamp = Some(next_meta_stamp);
+            }
             return Ok(false);
         }
         if !rebuild {
@@ -202,7 +241,7 @@ impl History {
         let changed = rebuild || seed.is_some() || !events.is_empty();
         let records_read = events.len();
         if rebuild {
-            self.replay = ReplayState::new(&self.id, meta.as_ref());
+            self.replay = ReplayState::new(&self.id, meta);
             self.codex_images = Mutex::default();
             self.codex_image_scan = None;
             self.title_input = Default::default();
@@ -283,7 +322,10 @@ impl History {
         }
         self.offset = offset;
         self.version = Some(version);
-        self.meta = meta;
+        if let Some(meta) = fetched_meta {
+            self.meta = meta;
+            self.meta_stamp = Some(next_meta_stamp);
+        }
         self.title_input.observe(&self.replay.session.turns);
         self.evict();
         for (event, _) in &events {
@@ -586,7 +628,7 @@ impl History {
 
     pub fn summary(&self, supervisor: Option<&crate::agent::Supervisor>) -> Session {
         let (mut session, process_started_seq) = self.summary_raw();
-        finish_summary(&self.base, &self.id, supervisor, &mut session, process_started_seq);
+        finish_summary(&self.base, &self.id, self.meta.as_ref(), supervisor, &mut session, process_started_seq);
         session
     }
 
@@ -756,7 +798,7 @@ impl History {
     fn snapshot_base(&self) -> (Session, Option<PathBuf>) {
         let mut session = self.replay.header();
         session.turns.clone_from(&self.replay.session.turns);
-        let path = finish_replay(&self.base, &self.id, &mut session, self.legacy_prompt_end(), |pos| {
+        let path = finish_replay(&self.base, &self.id, self.meta.as_ref(), &mut session, self.legacy_prompt_end(), |pos| {
             !self.stubs.contains_key(&pos)
         });
         (session, path)

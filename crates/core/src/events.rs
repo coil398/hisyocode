@@ -98,17 +98,18 @@ fn append_with(
 
 // A saved boundary also flushes the stream updates already appended to this file.
 fn should_sync_event(event: &AgentEvent) -> bool {
-    !matches!(event,
+    match event {
         AgentEvent::Delta { .. }
-        | AgentEvent::Item { phase: ItemPhase::Started | ItemPhase::Updated, .. }
-        | AgentEvent::Item { kind: ItemKind::Hook { .. } | ItemKind::HookContext { .. }, .. }
         | AgentEvent::AvailableCommands { .. }
         | AgentEvent::Status { .. }
         | AgentEvent::Usage { .. }
         | AgentEvent::ReportedUsage { .. }
         | AgentEvent::ContextWindow { .. }
-        | AgentEvent::RateLimits { .. }
-    )
+        | AgentEvent::RateLimits { .. } => false,
+        AgentEvent::Item { phase: ItemPhase::Completed, kind: ItemKind::UserMessage, .. } => true,
+        AgentEvent::Item { .. } => false,
+        _ => true,
+    }
 }
 
 /// Store decoded bytes alongside the journal so image output does not consume the event window.
@@ -174,31 +175,45 @@ pub(crate) fn load_after(
 }
 
 pub(crate) fn find_from_log_end<T>(
-    mut file: File, mut find: impl FnMut(&[u8]) -> Option<T>,
+    mut file: File, find: impl FnMut(&[u8]) -> Option<T>,
 ) -> std::io::Result<Option<T>> {
-    let mut offset = file.metadata()?.len();
+    let len = file.metadata()?.len();
+    Ok(find_from_log_end_since(&mut file, len, 0, find)?.0)
+}
+
+pub(crate) fn find_from_log_end_since<T>(
+    file: &mut File, len: u64, stop: u64, mut find: impl FnMut(&[u8]) -> Option<T>,
+) -> std::io::Result<(Option<T>, u64)> {
+    let stop = stop.min(len);
+    let mut offset = len;
+    let mut cursor = len;
+    let mut complete_len = None;
     let mut block = [0; 16 * 1024];
     let mut line = Vec::new();
-    while offset > 0 {
-        let size = offset.min(block.len() as u64) as usize;
+    while offset > stop {
+        let size = (offset - stop).min(block.len() as u64) as usize;
         offset -= size as u64;
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut block[..size])?;
         let mut fragments = block[..size].rsplit(|byte| *byte == b'\n').peekable();
         while let Some(fragment) = fragments.next() {
+            cursor -= fragment.len() as u64;
             // A line can span several blocks. Keep its fragments in reverse byte order.
             line.extend(fragment.iter().rev());
-            if offset > 0 && fragments.peek().is_none() {
+            if fragments.peek().is_some() {
+                complete_len.get_or_insert(cursor);
+                cursor -= 1;
+            } else if offset > stop {
                 break;
             }
             line.reverse();
             if let Some(result) = find(&line) {
-                return Ok(Some(result));
+                return Ok((Some(result), complete_len.unwrap_or(stop)));
             }
             line.clear();
         }
     }
-    Ok(None)
+    Ok((None, complete_len.unwrap_or(stop)))
 }
 
 /// 保存済み会話の最後のターン失敗を、イベントログ末尾だけから調べる。

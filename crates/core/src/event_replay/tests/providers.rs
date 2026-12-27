@@ -128,6 +128,46 @@ fn codex_replay_shows_the_latest_native_model_after_a_switch() {
 }
 
 #[test]
+fn history_caches_meta_and_summary_skips_duplicate_load_meta() {
+    let home = tempfile::tempdir().unwrap();
+    let base = home.path();
+    let id = "h-meta-cache";
+    let native = "01990000-0000-7000-8000-000000000077";
+    let started = ThreadEvent {
+        thread_id: ThreadId(id.into()),
+        seq: 1,
+        at_ms: 1001,
+        event: AgentEvent::Started {
+            native_session_id: native.into(), model: "gpt-6.2-sol".into(),
+        },
+    };
+    persist(base, &started, Some(&MetaHint {
+        agent: "codex".into(), location: Some(Location::Native), ..Default::default()
+    })).unwrap();
+
+    let mut history = History::new(base, id);
+    let before = META_READS.get();
+    history.refresh().unwrap();
+    assert_eq!(META_READS.get(), before + 1);
+
+    let after_first = META_READS.get();
+    history.summary(None);
+    assert_eq!(META_READS.get(), after_first);
+
+    append_item(base, id, 2, AgentEvent::TurnStarted { turn_id: "t1".into() });
+    history.refresh().unwrap();
+    assert_eq!(META_READS.get(), after_first);
+
+    let mut meta = load_meta(base, id).unwrap();
+    let after_manual_load = META_READS.get();
+    meta.title = Some("updated".into());
+    save_meta(base, &meta).unwrap();
+    history.refresh().unwrap();
+    assert_eq!(META_READS.get(), after_manual_load + 1);
+    assert_eq!(history.meta().and_then(|m| m.title.as_deref()), Some("updated"));
+}
+
+#[test]
 fn legacy_codex_location_uses_native_session_id() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().to_path_buf();

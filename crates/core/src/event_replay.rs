@@ -384,7 +384,7 @@ fn replay_raw(base: &Path, thread_id: &str, events: &[ThreadEvent]) -> (Session,
     let legacy_end = session.turns.iter().position(has_user_message).unwrap_or(session.turns.len());
     let process_started_seq = events.iter().rfind(|event| matches!(event.event, AgentEvent::Started { .. }))
         .map(|event| event.seq);
-    if let Some(path) = finish_replay(base, thread_id, &mut session, legacy_end, |_| true) {
+    if let Some(path) = finish_replay(base, thread_id, meta.as_ref(), &mut session, legacy_end, |_| true) {
         restore_codex_images(&mut session, &path, &mut Default::default());
     }
     apply_native_title(base, thread_id, &mut session);
@@ -432,11 +432,21 @@ pub fn presented_title(
 }
 
 pub fn finish_summary(
-    base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
+    base: &Path, thread_id: &str, meta: Option<&ThreadMeta>, supervisor: Option<&crate::agent::Supervisor>,
     session: &mut Session, process_started_seq: Option<u64>,
 ) {
-    let _ = finish_replay(base, thread_id, session, 0, |_| false);
+    let _ = finish_replay(base, thread_id, meta, session, 0, |_| false);
     finish_live(supervisor, thread_id, session, process_started_seq);
+    apply_native_title(base, thread_id, session);
+}
+
+pub fn finish_summary_pending(
+    base: &Path, thread_id: &str, meta: Option<&ThreadMeta>,
+    pending: &Result<Option<std::collections::BTreeSet<String>>, crate::agent::AgentError>,
+    session: &mut Session,
+) {
+    let _ = finish_replay(base, thread_id, meta, session, 0, |_| false);
+    finish_status(|| pending.clone().map(|ids| ids.map(|ids| (ids, None))), session, None);
     apply_native_title(base, thread_id, session);
 }
 
@@ -445,13 +455,19 @@ pub fn finish_live(
     supervisor: Option<&crate::agent::Supervisor>, thread_id: &str,
     session: &mut Session, process_started_seq: Option<u64>,
 ) {
+    let is_claude = session.agent == AgentKind::Claude;
     finish_status(|| supervisor.map_or(Ok(None), |supervisor| {
-        supervisor.history_state(&crate::agent::ThreadId(thread_id.into()))
+        let thread = crate::agent::ThreadId(thread_id.into());
+        if is_claude {
+            supervisor.history_state(&thread)
+        } else {
+            supervisor.pending_ids(&thread).map(|pending| pending.map(|pending| (pending, None)))
+        }
     }), session, process_started_seq);
 }
 
 fn finish_replay(
-    base: &Path, thread_id: &str, session: &mut Session,
+    base: &Path, thread_id: &str, meta: Option<&ThreadMeta>, session: &mut Session,
     legacy_end: usize, materialized: impl Fn(usize) -> bool,
 ) -> Option<std::path::PathBuf> {
     if session.agent == AgentKind::Claude && session.id.0 != thread_id
@@ -460,7 +476,7 @@ fn finish_replay(
         if let Some(cwd) = session.cwd.as_ref() {
             if let Ok(native) = crate::agent::claude::native_turns(
                 base, &session.location.clone().unwrap_or_default(), cwd, &session.id.0,
-                load_meta(base, thread_id).and_then(|m| m.account_profile).as_deref(),
+                meta.and_then(|m| m.account_profile.as_deref()),
             ) {
                 if session.title.is_none() {
                     session.title = native.iter().find(|turn| crate::scan::injected_user_turn(&turn.prompt).is_none())
@@ -484,10 +500,10 @@ fn finish_replay(
         restore_legacy_codex_location(session, roots);
     }
     if session.agent == AgentKind::Codex && session.id.0 != thread_id {
-        let profile = load_meta(base, thread_id).and_then(|meta| meta.account_profile);
+        let profile = meta.and_then(|meta| meta.account_profile.as_deref());
         if let Some(path) = crate::agent::codex::native_transcript(
             base, session.location.as_ref().unwrap_or(&Location::Native), &session.id.0,
-            profile.as_deref(), session.started_at,
+            profile, session.started_at,
         ) {
             if let Some(model) = crate::agent::codex::native_model(&path) {
                 session.model.model = Some(model);
