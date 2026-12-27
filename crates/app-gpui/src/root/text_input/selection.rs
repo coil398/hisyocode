@@ -35,6 +35,14 @@ impl Selection {
         Self { anchor: 0, head: text.len().into() }
     }
 
+    pub(super) fn clamped(self, text: &str) -> Self {
+        let byte = text.floor_char_boundary(self.head.byte);
+        Self {
+            anchor: text.floor_char_boundary(self.anchor),
+            head: Caret { byte, upstream: self.head.upstream && byte == self.head.byte },
+        }
+    }
+
     pub(super) fn range(self) -> Range<usize> {
         self.anchor.min(self.head.byte)..self.anchor.max(self.head.byte)
     }
@@ -683,5 +691,7 @@ pub(super) fn byte_offset(text: &str, offset: usize) -> usize {
 }
 
 pub(super) fn utf16_range(text: &str, bytes: Range<usize>) -> Range<usize> {
-    text[..bytes.start].encode_utf16().count()..text[..bytes.end].encode_utf16().count()
+    let start = text.floor_char_boundary(bytes.start);
+    let end = text.floor_char_boundary(bytes.end.max(bytes.start));
+    text[..start].encode_utf16().count()..text[..end].encode_utf16().count()
 }

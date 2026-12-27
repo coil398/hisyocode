@@ -258,7 +258,7 @@ impl RootView {
         if let Some(value) = self.composition_for(Some(field)) {
             return (
                 &value.text,
-                Selection { anchor: value.selection.start, head: value.selection.end.into() },
+                Selection { anchor: value.selection.start, head: value.selection.end.into() }.clamped(&value.text),
                 Some(value.marked.clone()),
             );
         }
@@ -269,7 +269,7 @@ impl RootView {
         } else {
             self.text_input.selection.as_ref()
                 .filter(|state| state.field == field && state.text == text)
-                .map_or_else(|| Selection::at(text.len().into()), |state| state.selection)
+                .map_or_else(|| Selection::at(text.len().into()), |state| state.selection).clamped(text)
         };
         (text, selection, None)
     }
@@ -279,6 +279,8 @@ impl RootView {
             self.picker.selected_all = false;
         }
         let text = self.committed_input(field);
+        // A delayed IME or drag callback can refer to the previous, longer draft.
+        let selection = selection.clamped(text);
         if self.text_input.selection.as_ref().is_some_and(|state| state.field == field && state.text == text) {
             let state = self.text_input.selection.as_mut().unwrap();
             state.selection = selection;

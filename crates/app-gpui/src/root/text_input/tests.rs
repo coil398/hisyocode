@@ -72,6 +72,50 @@ fn ime_diagnostics_include_punctuation_but_redact_text() {
     }
 }
 
+#[test]
+fn utf16_selection_conversion_clamps_stale_byte_offsets() {
+    let text = "日本🙂";
+    assert_eq!(utf16_range(text, 108..108), 4..4);
+    assert_eq!(utf16_range(text, 1..8), 0..2);
+    assert_eq!(utf16_range(text, 3..6), 1..2);
+}
+
+#[gpui::test]
+fn stale_ime_selection_on_shorter_draft_is_clamped_before_edit(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.composer.set_draft("日本🙂");
+        root.focus = Focus::Composer;
+        root
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+    cx.update(|window, cx| {
+        window.draw(cx).clear();
+        view.update(cx, |root, _| {
+            root.set_input_selection(InputField::Composer, Selection {
+                anchor: 108,
+                head: 4.into(),
+            }, None);
+        });
+        let selection = input.selected_text_range(false, window, cx).unwrap();
+        assert_eq!(selection.range, 1..4);
+        assert!(selection.reversed);
+        input.replace_text_in_range(None, "語", window, cx);
+        assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 2..2);
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "日語"));
+
+        // Cached states from before a draft transition must be safe at read time too.
+        view.update(cx, |root, _| {
+            root.text_input.selection.as_mut().unwrap().selection = Selection::at(108.into());
+        });
+        assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 2..2);
+        input.replace_text_in_range(None, "🙂", window, cx);
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "日語🙂"));
+    });
+}
+
 #[gpui::test]
 fn windows_ime_result_leaves_the_first_ordinary_enter_available(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, _| {
