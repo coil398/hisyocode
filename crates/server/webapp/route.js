@@ -160,9 +160,14 @@ async function readConversation(selected, revision) {
   }
   timer = setTimeout(checkConnection, state.online ? 1000 : 0);
   try {
-    return await readChanges(state.detail ? liveRead : rpc, "phone.detail", { ...selected, web: true });
+    // A restored screen has no live reply yet. Let the first read finish over HTTP.
+    return await readChanges(state.marked == null ? rpc : liveRead, "phone.detail", { ...selected, web: true });
   } catch (error) {
     if (error !== unreachable || !current()) throw error;
+    // WebKit cancels outstanding reads during navigation. Only probe again
+    // if this page is still being displayed.
+    clearTimeout(timer);
+    await new Promise(resolve => requestAnimationFrame(resolve));
     await checkConnection();
     return null;
   } finally {

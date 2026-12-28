@@ -349,7 +349,17 @@ fn codex_owned_images_follow_view_ids_across_windows_and_late_results() {
     assert_eq!(sources(history.snapshot_page(None, 6).unwrap().0), [first.clone(), last.clone()]);
     history.set_window(0..1).unwrap();
     assert_eq!(sources(history.snapshot(None).0), [first.clone(), last.clone()]);
-    assert_eq!(sources(replay(base, id).unwrap()), [first, last]);
+    assert_eq!(sources(replay(base, id).unwrap()), [first.clone(), last.clone()]);
+
+    // The phone reads while the desktop is showing a different thread.
+    history.deselect();
+    assert_eq!(sources(history.snapshot_page(None, 1).unwrap().0), [last.clone()]);
+    history.deselect();
+    history.refresh().unwrap();
+    history.set_window(0..1).unwrap();
+    let (page, _, _, scan) = history.snapshot_desktop(None);
+    assert!(scan.is_none(), "the phone page already indexed the native transcript");
+    assert_eq!(sources(page), [first, last]);
 }
 
 #[test]

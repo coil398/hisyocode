@@ -500,9 +500,13 @@ impl History {
     }
 
     pub fn deselect(&mut self) {
-        self.selected = false;
-        self.codex_images = Mutex::default();
-        self.codex_image_scan = None;
+        // Background readers also release the window after every page. Only leaving
+        // a desktop selection should discard the incremental Codex image index.
+        if self.selected {
+            self.codex_images = Mutex::default();
+            self.codex_image_scan = None;
+            self.selected = false;
+        }
         self.search = None;
         self.hooks.clear();
         self.keep = 0..0;
