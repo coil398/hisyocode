@@ -109,6 +109,7 @@ fn remote_cache_compaction_with_truncated_history_still_sends_the_prompt() {
     });
     let replaced = AgentEventsResult::Window(EventWindow { events: Vec::new(), truncated: true });
     let expected = [
+        ("agent.list", json!({}), json!([])),
         ("agent.compactAfterCacheExpiry", json!({"threadId": thread, "idleCutoffMs": 40}), json!({"cursor": 7})),
         ("agent.eventsBatch", json!({"threads": [{"threadId": thread, "sinceSeq": 7}]}), json!({(thread_name): started})),
         ("agent.eventsBatch", json!({"threads": [{"threadId": thread, "sinceSeq": 8}]}), json!({(thread_name): replaced})),

@@ -791,6 +791,73 @@ fn existing_send_waits_for_cache_compaction_and_sends_after_failure() {
 }
 
 #[test]
+fn prompts_reach_claude_in_order_while_cache_compaction_runs() {
+    use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, ItemKind, SessionStatus, StartParams};
+    use hisyocode_core::session::ContextWindow;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let mut script = FakeScript::new("native-cache");
+    script.provider_id = Some("claude".into());
+    script.capabilities = Capabilities { steer: false, mid_turn_prompt: true, ..Capabilities::all() };
+    script.rules.push(FakeRule {
+        text: "/compact".into(), events: vec![AgentEvent::TurnStarted { turn_id: "compact".into() }],
+    });
+    for text in ["1番目", "2番目", "3番目"] {
+        script.rules.push(FakeRule { text: text.into(), events: Vec::new() });
+    }
+    let mut root = RootView::with_sessions(Vec::new());
+    root.live = LivePanel::fake(script);
+    let supervisor = root.live.supervisor_handle().unwrap();
+    let thread = supervisor.start(&ProviderId("claude".into()), StartParams {
+        project: None, side_session: false, account_profile: None,
+        cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+        permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+        initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None,
+        effort: None, location: Location::Native,
+    }).unwrap();
+    let mut history = session(&thread.0, "cache", TurnStatus::Completed);
+    history.agent = AgentKind::Claude;
+    history.context = Some(ContextWindow { used: 250_000, max: None, auto_compact_threshold: None });
+    history.turns[0].items.push(TurnItem::AssistantMessage { text: "前の応答".into() });
+    history.turns[0].completed_at = Some(hisyocode_core::sys::now_ms() - 61 * 60_000);
+    root.list = SessionList::new(vec![history]);
+    root.list.select(0);
+    root.live.refresh();
+    root.desktop_services = true;
+    let key = root.selected_key().unwrap();
+    let (tx, rx) = mpsc::channel();
+    supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+    let expect_prompt = |expected: &str| loop {
+        match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } => { assert_eq!(text, expected); break; }
+            AgentEvent::TurnCompleted { .. } => panic!("compaction ended before {expected}"),
+            _ => {}
+        }
+    };
+
+    root.composer.send_mode = "now".into();
+    for text in ["1番目", "2番目"] {
+        root.composer.set_draft(text);
+        root.dispatch("composer.send").unwrap();
+        refresh::wait_agent_jobs(&mut root);
+        expect_prompt(text);
+        assert!(root.queue.list(&key).is_empty());
+        assert_eq!(supervisor.status(&thread), Some(SessionStatus::Running));
+    }
+
+    root.composer.send_mode = "queue".into();
+    root.composer.set_draft("3番目");
+    root.dispatch("composer.send").unwrap();
+    let item = root.queue.list(&key)[0].clone();
+    assert_eq!(root.queue_send_plan(&item).unwrap().0.label(), "作業中に送る");
+    root.dispatch("queue.sendNow").unwrap();
+    refresh::wait_agent_jobs(&mut root);
+    expect_prompt("3番目");
+    assert!(root.queue.list(&key).is_empty());
+}
+
+#[test]
 fn created_owned_thread_keeps_its_key_when_history_loads() {
     use hisyocode_core::agent::{FakeScript, location::Location};
     let mut root = RootView::with_sessions(vec![session("old", "old", TurnStatus::Completed)]);

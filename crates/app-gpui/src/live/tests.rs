@@ -85,11 +85,12 @@ struct CompactionStarted {
 struct CompactionAdapter {
     compacting: mpsc::Sender<CompactionStarted>,
     calls: mpsc::Sender<String>,
+    capabilities: Capabilities,
 }
 
 impl Adapter for CompactionAdapter {
     fn id(&self) -> ProviderId { ProviderId("claude".into()) }
-    fn capabilities(&self) -> Capabilities { Capabilities::all() }
+    fn capabilities(&self) -> Capabilities { self.capabilities }
     fn probe(&self) -> Availability { Availability::Ready { version: "test".into() } }
     fn start(&self, _: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
         Ok(Box::new(CompactionLive {
@@ -157,6 +158,57 @@ fn cache_compaction_completion_releases_the_prompt_and_saves_baseline() {
     assert_eq!(git(&["show", &format!("{git_ref}:baseline.txt")]), b"before send");
 }
 
+#[test]
+fn cache_compaction_does_not_hold_prompts_the_provider_can_queue() {
+    use hisyocode_core::git::checkpoint;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let repo = project.join("secondary");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        hisyocode_core::sys::cmd("git").args(args).current_dir(&repo).output().unwrap()
+    };
+    assert!(git(&["init"]).status.success());
+    std::fs::write(repo.join("baseline.txt"), "before compaction").unwrap();
+    hisyocode_core::project::project_repos::save(&project, &hisyocode_core::project::project_repos::ProjectRepos {
+        roots: vec!["secondary".into()], exclude: Vec::new(),
+    }).unwrap();
+    let (calls, captured) = mpsc::channel();
+    let (compacting, started) = mpsc::channel();
+    let capabilities = Capabilities { steer: false, ..Capabilities::all() };
+    let mut panel = LivePanel::new(Box::new(LocalAgent::new(vec![
+        Arc::new(CompactionAdapter { compacting, calls, capabilities }),
+    ])));
+    panel.cwd = project.display().to_string();
+    let thread = panel.start().unwrap();
+    let client = panel.client();
+    let (target, home) = (thread.clone(), temp.path().to_path_buf());
+    let worker = thread::spawn(move || {
+        let folders = crate::root::project_terminal::CheckpointFolders::default();
+        LivePanel::send_existing_input(
+            client.as_ref(), &target, "続きの質問", &[], &Default::default(), Some(0), Some((&home, &folders)),
+        )
+    });
+    let CompactionStarted { events, resume } = started.recv_timeout(Duration::from_secs(5)).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(captured.recv_timeout(Duration::from_secs(5)).as_deref(), Ok("続きの質問"));
+    assert_eq!(worker.join().unwrap(), Ok(None));
+
+    // The next turn's baseline is taken when compaction ends, not when the prompt is handed over.
+    let baseline = checkpoint::ref_name(&SessionId(thread.0.clone()), 1);
+    assert!(!git(&["rev-parse", "--verify", &baseline]).status.success());
+    std::fs::write(repo.join("baseline.txt"), "edited during compaction").unwrap();
+    events.send(AgentEvent::TurnCompleted { turn_id: "compact".into(), outcome: TurnOutcome::Completed }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !git(&["rev-parse", "--verify", &baseline]).status.success() {
+        assert!(Instant::now() < deadline, "baseline was not saved");
+        thread::sleep(Duration::from_millis(20));
+    }
+    checkpoint::wait_for_background_saves();
+    assert_eq!(git(&["show", &format!("{baseline}:baseline.txt")]).stdout, b"edited during compaction");
+}
+
 #[cfg(unix)]
 #[test]
 fn send_existing_input_uses_pre_send_turn_while_checkpoint_worker_is_busy() {
@@ -191,7 +243,7 @@ exit 1
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     let (calls, captured) = mpsc::channel();
     let (compacting, _) = mpsc::channel();
-    let adapter = CompactionAdapter { compacting, calls };
+    let adapter = CompactionAdapter { compacting, calls, capabilities: Capabilities::all() };
     let mut panel = LivePanel::new(Box::new(LocalAgent::new(vec![Arc::new(adapter)])));
     panel.cwd = project.display().to_string();
     let thread = panel.start().unwrap();
@@ -261,7 +313,7 @@ fn cache_compaction_wait_ends_when_thread_is_forgotten() {
     let temp = tempfile::tempdir().unwrap();
     let (calls, _captured) = mpsc::channel();
     let (compacting, started) = mpsc::channel();
-    let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls })]);
+    let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls, capabilities: Capabilities::all() })]);
     let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor: Some(supervisor), background: None }));
     panel.cwd = temp.path().display().to_string();
     let thread_id = panel.start().unwrap();
@@ -287,7 +339,7 @@ fn cache_compaction_wait_ends_when_thread_is_forgotten_and_resumed() {
     let temp = tempfile::tempdir().unwrap();
     let (calls, _captured) = mpsc::channel();
     let (compacting, started) = mpsc::channel();
-    let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls })]);
+    let supervisor = Supervisor::new(vec![Arc::new(CompactionAdapter { compacting, calls, capabilities: Capabilities::all() })]);
     let mut panel = LivePanel::new(Box::new(LocalAgent { supervisor: Some(supervisor), background: None }));
     panel.cwd = temp.path().display().to_string();
     let thread_id = panel.start().unwrap();
@@ -328,7 +380,7 @@ fn cache_compaction_history_changed_before_subscription_reports_error_and_sends_
         let temp = tempfile::tempdir().unwrap();
         let (calls, captured) = mpsc::channel();
         let (compacting, started) = mpsc::channel();
-        let adapter = CompactionAdapter { compacting, calls };
+        let adapter = CompactionAdapter { compacting, calls, capabilities: Capabilities::all() };
         let mut panel = LivePanel::new(Box::new(LocalAgent::new(vec![Arc::new(adapter)])));
         panel.cwd = temp.path().display().to_string();
         let thread_id = panel.start().unwrap();
@@ -396,7 +448,7 @@ fn send_after_compaction(
 ) -> (Result<Option<String>, String>, Vec<String>, ThreadId) {
     let (calls, captured) = mpsc::channel();
     let (compacting, started) = mpsc::channel();
-    let adapter = CompactionAdapter { compacting, calls };
+    let adapter = CompactionAdapter { compacting, calls, capabilities: Capabilities::all() };
     let mut panel = LivePanel::new(Box::new(LocalAgent::new(vec![Arc::new(adapter)])));
     panel.cwd = cwd.display().to_string();
     let thread_id = panel.start().unwrap();
