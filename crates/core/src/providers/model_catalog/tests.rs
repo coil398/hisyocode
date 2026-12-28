@@ -388,3 +388,44 @@ fn cache_keeps_each_location_and_the_last_successful_fetch_time() {
         })
     );
 }
+
+#[test]
+fn model_options_are_read_from_and_written_to_the_model_id() {
+    assert_eq!(split_model_options("grok-4.7[context=256k,fast=true]"),
+        ("grok-4.7", vec![("context", "256k"), ("fast", "true")]));
+    assert_eq!(split_model_options("default[]"), ("default", vec![]));
+    assert_eq!(split_model_options("claude-opus-5[1m]"), ("claude-opus-5[1m]", vec![]));
+
+    let choice = |value: &str| ModelChoice { value: value.into(), name: value.into() };
+    let model = Model {
+        id: "grok-4.7".into(),
+        options: vec![
+            ModelOption { id: "context".into(), name: "Context".into(), choices: vec![choice("256k"), choice("500k")], default: Some("256k".into()) },
+            ModelOption { id: "fast".into(), name: "Fast".into(), choices: vec![choice("false"), choice("true")], default: Some("true".into()) },
+        ],
+        ..Model::default()
+    };
+    let saved = "grok-4.7[context=500k,reasoning_effort=high,fast=true]";
+    assert!(model.matches_id(saved) && model.matches_id("grok-4.7"));
+    assert!(!model.matches_id("grok-4.6[fast=true]"));
+    assert_eq!(model.option_value(&model.options[0], Some(saved)), Some("500k"));
+    assert_eq!(model.option_value(&model.options[0], Some("grok-4.6[context=500k]")), Some("256k"));
+    assert_eq!(model.option_value(&model.options[0], Some("grok-4.7[context=9k]")), Some("256k"));
+    assert_eq!(model.id_with_options(Some(saved), Some(("fast", "false"))), "grok-4.7[context=500k,fast=false]");
+    assert_eq!(model.id_with_options(None, None), "grok-4.7[context=256k,fast=true]");
+    let one_million = Model { id: "opus[1m]".into(), ..Model::default() };
+    assert!(!one_million.matches_id("opus"));
+}
+
+#[test]
+fn cached_lists_with_parameterized_ids_are_probed_again() {
+    let home = tempfile::tempdir().unwrap();
+    let entry = |provider: &str, id: &str| ModelList {
+        provider: provider.into(), location: Location::Native, state: ModelState::Ready, failure: None,
+        fetched_at_ms: Some(1_000), models: vec![Model { id: id.into(), ..Model::default() }],
+    };
+    save_cache(home.path(), &[entry("cursor", "grok-4.7[fast=true]"), entry("claude", "opus[1m]")]).unwrap();
+    let loaded = load_cache(home.path()).unwrap();
+    assert!(RefreshMode::Normal.should_probe(&loaded[0], 1_001));
+    assert!(!RefreshMode::Normal.should_probe(&loaded[1], 1_001));
+}

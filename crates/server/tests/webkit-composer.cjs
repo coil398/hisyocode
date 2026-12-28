@@ -29,6 +29,8 @@ const agents = [
     defaults: { model: "gpt-default", effort: "medium" } },
   { id: "claude", images: true, permissions: ["Supervised", "AutoEdits", "Auto"], defaultPermission: "Supervised",
     defaults: { model: "claude-default", effort: "low" }, permissionLabels: { AutoEdits: "編集は自動" } },
+  { id: "cursor", images: true, permissions: ["Supervised", "FullAccess"], defaultPermission: "Supervised",
+    defaults: { model: "grok-4.7[context=256k,reasoning_effort=high,fast=true]" } },
 ];
 const models = { revision: 1, entries: [
   { provider: "codex", location, models: [
@@ -38,6 +40,12 @@ const models = { revision: 1, entries: [
   { provider: "claude", location, models: [
     { id: "claude-default", name: "Claude Default", efforts: ["low", "medium"] },
     { id: "claude-opus", name: "Claude Opus", efforts: ["low", "medium", "high"] },
+  ] },
+  { provider: "cursor", location, models: [
+    { id: "grok-4.7", name: "Grok 4.7", efforts: ["low", "high"], defaultEffort: "high", options: [
+      { id: "context", name: "Context", default: "256k", choices: [{ value: "256k", name: "256K" }, { value: "500k", name: "500K" }] },
+      { id: "fast", name: "Fast", default: "true", choices: [{ value: "false", name: "Off" }, { value: "true", name: "Fast" }] },
+    ] },
   ] },
 ] };
 const settings = { categories: [], projects: [project], computerName: "Studio", version: "0.9.7" };
@@ -271,6 +279,26 @@ async function main() {
     await page.locator("#launch-model-button").click();
     assert.deepEqual(await chosen(), { provider: "claude", model: "", effort: null });
     assert.equal(await page.locator("#permission").inputValue(), "Auto");
+
+    await page.locator('[data-provider="cursor"]').click();
+    assert.deepEqual(await chosen(), { provider: "cursor", model: "grok-4.7", effort: "" });
+    await page.locator('[data-option="context=500k"]').click();
+    await page.locator('[data-option="fast=false"]').click();
+    await page.locator('[data-effort="low"]').click();
+    const optionState = () => page.locator("[data-option][aria-checked=true]").evaluateAll(nodes => nodes.map(node => node.dataset.option));
+    assert.deepEqual(await optionState(), ["context=500k", "fast=false"]);
+    if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
+    await page.locator("#launch-model [data-close]").click();
+    await page.locator("#initial-prompt").fill("Cursor で開始");
+    await page.locator("#model-submit").click();
+    await page.waitForFunction(() => location.hash.includes("new-3"));
+    assert.equal(starts.at(-1).model, "grok-4.7[context=500k,fast=false]");
+    assert.equal(starts.at(-1).effort, "low");
+    await page.locator("#back").click();
+    await page.locator("#new-thread").click();
+    await page.locator("#launch-model-button").click();
+    assert.deepEqual(await chosen(), { provider: "cursor", model: "grok-4.7", effort: "low" });
+    assert.deepEqual(await optionState(), ["context=500k", "fast=false"]);
 
     await page.locator("#launch-model [data-close]").click();
     await page.locator("#model [data-close]").click();

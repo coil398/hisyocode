@@ -1,5 +1,5 @@
 import { $, element, errorMessage, icon, show } from "./dom.js";
-import { providerName, providers, state } from "./session.js";
+import { plainModel, providerName, providers, state } from "./session.js";
 import { queueSend } from "./outbox.js";
 import { turnOptions, updateLaunchDraft } from "./launch.js";
 import { act } from "./route.js";
@@ -14,7 +14,7 @@ export function updateComposer() {
   show("send", detail.canSend && (hasDraft || !detail.canInterrupt));
   show("interrupt", !hasDraft && detail.canInterrupt);
   const provider = detail.thread.provider;
-  const model = turnOptions.get(state.route)?.label || detail.model;
+  const model = turnOptions.get(state.route)?.label || plainModel(detail.model);
   const label = [providerName(provider), model].filter(Boolean).join(" · ");
   const control = $("choose-model");
   if (control.title !== label) {

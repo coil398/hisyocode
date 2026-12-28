@@ -788,7 +788,7 @@ impl RootView {
                     let active = self.active_provider_id();
                     if active.as_ref() != Some(&row.provider) {
                         let effort = row.model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned);
-                        self.last_error = self.open_provider_switch_dialog(row.provider, row.model.id, effort).err();
+                        self.last_error = self.open_provider_switch_dialog(row.provider, row.model.id_with_options(None, None), effort).err();
                         return self.last_error.is_none();
                     }
                     if self.pending_provider_switch().is_some() {
@@ -801,8 +801,9 @@ impl RootView {
                 let same = self.composer_provider().as_ref() == Some(&row.provider)
                     && self.current_model_id().as_deref().map_or(row.model.is_default, |id| model_matches(&row.model, id));
                 let effort = row.model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned);
-                let model_id = row.model.id;
-                let recent = self.scoped_model(&row.provider, &model_id);
+                let current = self.current_model_id().filter(|_| same);
+                let model_id = row.model.id_with_options(current.as_deref(), None);
+                let recent = self.scoped_model(&row.provider, &row.model.id);
                 if self.new_composer() {
                     let provider_changed = self.composer_provider().as_ref() != Some(&row.provider);
                     if provider_changed {
@@ -899,7 +900,7 @@ impl RootView {
 
     fn focus_model_effort(&mut self, rows: &[PickerRow]) {
         let Some((_, row)) = self.picker_effort_model(rows) else { return };
-        if row.model.efforts.is_empty() {
+        if row.model.efforts.is_empty() && row.model.options.is_empty() {
             return;
         }
         let chosen = self.chosen_effort();
@@ -908,6 +909,34 @@ impl RootView {
             .position(|level| Some(level.as_str()) == selected)
             .unwrap_or(0);
         self.picker.focus = PickerFocus::Effort;
+    }
+
+    /// 右列の上からの順番で選ぶ。思考量の下に、モデルの項目が続く。
+    pub(super) fn pick_model_setting(&mut self, row_index: usize, row: &ModelRow, index: usize) {
+        let efforts = row.model.efforts.len();
+        if index < efforts {
+            return self.pick_model_effort(row_index, row, index);
+        }
+        let Some((option, choice)) = row.model.options.iter()
+            .flat_map(|option| option.choices.iter().map(move |choice| (option, choice)))
+            .nth(index - efforts) else { return };
+        let change = Some((option.id.as_str(), choice.value.as_str()));
+        if self.can_switch_provider() && self.active_provider_id().as_ref() != Some(&row.provider) {
+            let effort = row.model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned);
+            self.last_error = self.open_provider_switch_dialog(
+                row.provider.clone(), row.model.id_with_options(None, change), effort,
+            ).err();
+            return;
+        }
+        if !self.new_composer() && !self.live_model_options_supported() {
+            return;
+        }
+        if self.activate_model_row(row_index, PickerRow::Model(row.clone())) {
+            let model = row.model.id_with_options(self.current_model_id().as_deref(), change);
+            self.set_model_options(model);
+            self.picker.focus = PickerFocus::Effort;
+            self.picker.effort_highlight = index;
+        }
     }
 
     pub(super) fn pick_model_effort(&mut self, row_index: usize, row: &ModelRow, effort_index: usize) {
@@ -1096,6 +1125,9 @@ impl RootView {
                 let rows = self.current_model_rows();
                 let target = self.picker_effort_model(&rows);
                 let efforts = target.map_or(&[][..], |(_, row)| row.model.efforts.as_slice());
+                let settings = efforts.len() + target.map_or(0, |(_, row)| {
+                    row.model.options.iter().map(|option| option.choices.len()).sum::<usize>()
+                });
                 match key {
                     "left" | "shift-tab" => self.picker.focus = PickerFocus::Search,
                     "up" => {
@@ -1104,11 +1136,11 @@ impl RootView {
                     }
                     "down" => {
                         self.picker.effort_highlight =
-                            (self.picker.effort_highlight + 1).min(efforts.len().saturating_sub(1))
+                            (self.picker.effort_highlight + 1).min(settings.saturating_sub(1))
                     }
                     "enter" | "space" => {
                         if let Some((index, row)) = target {
-                            self.pick_model_effort(index, row, self.picker.effort_highlight);
+                            self.pick_model_setting(index, row, self.picker.effort_highlight);
                         }
                     }
                     _ => {

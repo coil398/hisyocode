@@ -85,7 +85,17 @@ pub fn load_from(home: &Path) -> ModelPrefs {
     let Ok(raw) = fs::read_to_string(path(home)) else {
         return ModelPrefs::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let mut prefs: ModelPrefs = serde_json::from_str(&raw).unwrap_or_default();
+    // 項目つきの ID で保存したモデルを、一覧の素の ID に合わせる。
+    let plain = |id: &mut String| {
+        let len = crate::providers::model_catalog::split_model_options(id).0.len();
+        id.truncate(len);
+    };
+    prefs.hidden.iter_mut().for_each(plain);
+    prefs.favorites.iter_mut().chain(&mut prefs.recent)
+        .chain(prefs.visibility.iter_mut().map(|(target, _)| target))
+        .for_each(|target| plain(&mut target.model));
+    prefs
 }
 
 pub fn save_to(home: &Path, prefs: &ModelPrefs) -> Result<(), String> {
@@ -274,5 +284,23 @@ mod tests {
         assert!(prefs.is_hidden("hidden-model"));
         assert!(!prefs.is_hidden("kept"));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn saved_ids_with_options_match_the_plain_catalog_id() {
+        let home = temp();
+        let target = |model: &str| FavoriteModel {
+            remote: None, location: Default::default(), provider: crate::agent::ProviderId("cursor".into()), model: model.into(),
+        };
+        let prefs = ModelPrefs {
+            hidden: vec!["composer-2.5[fast=true]".into()],
+            favorites: vec![target("grok-4.7[context=256k,fast=true]"), target("opus[1m]")],
+            ..ModelPrefs::default()
+        };
+        save_to(&home, &prefs).unwrap();
+        let loaded = load_from(&home);
+        assert_eq!(loaded.hidden, ["composer-2.5"]);
+        assert_eq!(loaded.favorites, [target("grok-4.7"), target("opus[1m]")]);
+        let _ = fs::remove_dir_all(home);
     }
 }

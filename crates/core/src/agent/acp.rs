@@ -321,13 +321,17 @@ impl AcpAdapter {
 
     pub(crate) fn discover_models(&self, location: &Location) -> Result<Vec<Model>, &'static str> {
         let (_workspace, rpc, cwd) = self.open_probe(location)?;
-        let caps = initialize(&rpc).map_err(|error| catalog_error(error, "initialize"))?;
+        let cursor = self.profile.id == "cursor";
+        let caps = initialize(&rpc, cursor).map_err(|error| catalog_error(error, "initialize"))?;
         let opened = rpc.request("session/new", session_open_params(&cwd), SESSION_TIMEOUT)
             .map_err(|error| catalog_error(error, "model_list_response"))?;
         let session_id = opened_session_id(&opened, None).map_err(|_| "model_list_response")?;
-        let mut config = SessionConfig::default();
+        let mut config = SessionConfig::new(cursor);
         config.update(&opened);
-        let models = discover_efforts(&rpc, &session_id, config, self.profile.id);
+        // Cursor はモデルを切り替えるたびに利用者の既定モデルを書き換えるので、一覧の応答を先に使う。
+        let listed = cursor.then(|| rpc.request("cursor/list_available_models", json!({}), SESSION_TIMEOUT).ok()).flatten()
+            .and_then(|response| config.listed_models(&response));
+        let models = listed.unwrap_or_else(|| discover_efforts(&rpc, &session_id, config, self.profile.id));
         if can_close(&caps) {
             let _ = rpc.request("session/close", json!({ "sessionId": session_id }), STOP_GRACE);
         }
@@ -338,7 +342,7 @@ impl AcpAdapter {
     /// `initialize` の後に拡張メソッドを一度だけ呼ぶ。セッションは作らない。
     pub(crate) fn probe_ext(&self, location: &Location, method: &str) -> Result<Value, &'static str> {
         let (_workspace, rpc, _cwd) = self.open_probe(location)?;
-        let result = initialize(&rpc)
+        let result = initialize(&rpc, false)
             .map_err(|error| catalog_error(error, "initialize"))
             .and_then(|_| rpc.request(method, json!({}), SESSION_TIMEOUT).map_err(|error| catalog_error(error, "ext_response")));
         let _ = rpc.stop(STOP_GRACE);
@@ -707,7 +711,7 @@ impl AcpConnection {
             turn: None,
             loading: None,
             can_close: false,
-            config: SessionConfig::default(),
+            config: SessionConfig::new(profile.id == "cursor"),
             commands: None,
             builtin_compact: profile.id == "opencode",
             next_usage_baseline: None,
@@ -786,7 +790,7 @@ impl AcpLive {
         // Reconnect to the same conversation without reapplying the launch-time instructions.
         params.project = None;
         params.permission_mode = state.permission_mode.clone();
-        params.model = state.config.current_model().map(str::to_owned);
+        params.model = state.config.current_model_id();
         params.effort = state.config.current_effort().map(str::to_owned);
         // 同じ native session の再開なので、記憶済みの許可と計画モードの状態を新しい接続へ引き継ぐ。
         let session_allowed = std::mem::take(&mut state.session_allowed);

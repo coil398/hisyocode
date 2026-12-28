@@ -68,4 +68,5 @@ dialog.sheet[data-dragging] { translate: 0 var(--drag); }
 .model-choice .row[aria-checked=true] { font-weight: 600; }
 .model-choice .row[aria-checked=true] > .icon { visibility: visible; }
 .efforts { display: flex; flex-wrap: wrap; gap: 0 var(--sp-1-5); padding: 0 var(--sp-3) var(--sp-1); }
+.option-name { align-self: center; min-width: 6em; }
 #share-body > .muted { padding: 0 var(--sp-3) var(--sp-2); }

@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::providers::model_catalog::Model;
+use crate::providers::model_catalog::{join_model_options, split_model_options, Model, ModelChoice, ModelOption};
 use crate::session::PermissionMode;
 
 use super::rpc::{RpcClient, RpcError};
@@ -19,9 +19,15 @@ pub(super) struct SessionConfig {
     options: Vec<Value>,
     legacy_models: Value,
     legacy_modes: Value,
+    /// Cursor。モデルの項目（context・fast・thinking）を別々に選ぶ。
+    parameterized: bool,
 }
 
 impl SessionConfig {
+    pub(super) fn new(parameterized: bool) -> Self {
+        Self { parameterized, ..Self::default() }
+    }
+
     pub(super) fn update(&mut self, response: &Value) {
         if let Some(options) = response.get("configOptions").and_then(Value::as_array) {
             self.options.clone_from(options);
@@ -35,6 +41,10 @@ impl SessionConfig {
     }
 
     pub(super) fn permission_request(&self, session_id: &str, mode: &PermissionMode) -> Option<OptionRequest> {
+        // Cursor の ask は編集もコマンドもできない読み取り専用。確認は agent のまま session/request_permission で受ける。
+        if self.has_mode("agent") && self.has_mode("ask") {
+            return self.mode_request(session_id, &["agent"], &[]);
+        }
         let (primary, fallback): (&[&str], &[&str]) = match mode {
             PermissionMode::AutoReview => return None,
             PermissionMode::Supervised => (&["ask", "default", "supervised", "manual"], &[]),
@@ -50,8 +60,12 @@ impl SessionConfig {
     }
 
     pub(super) fn supports_plan_mode(&self) -> bool {
-        self.mode_option().is_some_and(|option| choices(option).any(|(id, _, _)| id == "plan"))
-            || array(&self.legacy_modes["availableModes"]).any(|mode| mode["id"] == "plan")
+        self.has_mode("plan")
+    }
+
+    fn has_mode(&self, wanted: &str) -> bool {
+        self.mode_option().is_some_and(|option| choices(option).any(|(id, _, _)| id == wanted))
+            || array(&self.legacy_modes["availableModes"]).any(|mode| mode["id"] == wanted)
     }
 
     pub(super) fn is_in_plan_mode(&self) -> bool {
@@ -108,6 +122,7 @@ impl SessionConfig {
                 "thought_level",
                 &[
                     "effort",
+                    "reasoning",
                     "reasoning_effort",
                     "reasoning effort",
                     "thinking",
@@ -118,6 +133,7 @@ impl SessionConfig {
         };
         let mut selects = self.options.iter().filter(|option| {
             option["type"] == "select" && option["id"].as_str().is_some_and(|id| !id.is_empty())
+                && !(self.parameterized && is_toggle(option))
         });
         selects
             .clone()
@@ -141,6 +157,59 @@ impl SessionConfig {
         self.model_select()
             .and_then(|option| option["currentValue"].as_str())
             .or_else(|| self.legacy_models["currentModelId"].as_str())
+    }
+
+    /// 項目の現在値を付けたモデル ID。
+    pub(super) fn current_model_id(&self) -> Option<String> {
+        Some(join_model_options(self.current_model()?, self.model_options().filter_map(|option| {
+            Some((option["id"].as_str()?, option["currentValue"].as_str()?))
+        })))
+    }
+
+    fn model_options(&self) -> impl Iterator<Item = &Value> {
+        self.options.iter().filter(|option| {
+            self.parameterized && option["type"] == "select" && option["id"].is_string()
+                && (option["category"] == "model_config" || option["category"] == "thought_level" && is_toggle(option))
+        })
+    }
+
+    /// 保存した ID を、このセッションが受ける ID と項目に分ける。
+    pub(super) fn resolve_model<'a>(&self, id: &'a str) -> (String, Vec<(&'a str, &'a str)>) {
+        let models = self.models();
+        if !self.parameterized || models.iter().any(|model| model.id == id) {
+            return (id.to_owned(), Vec::new());
+        }
+        let (base, options) = split_model_options(id);
+        models.iter().find(|model| split_model_options(&model.id).0 == base)
+            .map_or_else(|| (id.to_owned(), Vec::new()), |model| (model.id.clone(), options))
+    }
+
+    /// 選択中のモデルに無い項目や値は送らない。
+    pub(super) fn model_option_request(&self, session_id: &str, id: &str, value: &str) -> Option<OptionRequest> {
+        let option = self.options.iter().find(|option| option["id"] == id && option["category"] != "mode")?;
+        (option["currentValue"] != value && choices(option).any(|(choice, _, _)| choice == value)).then(|| OptionRequest {
+            method: "session/set_config_option",
+            params: json!({"sessionId": session_id, "configId": id, "value": value}),
+        })
+    }
+
+    /// `cursor/list_available_models` の応答。モデルを切り替えずに全モデルの項目が分かる。
+    pub(super) fn listed_models(&self, response: &Value) -> Option<Vec<Model>> {
+        let current = self.current_model();
+        let models: Vec<Model> = array(&response["models"]).filter_map(|row| {
+            let id = row["value"].as_str()?;
+            let mut model = Model {
+                id: id.into(),
+                name: row["name"].as_str().unwrap_or(id).into(),
+                is_default: current == Some(id),
+                ..Model::default()
+            };
+            let mut config = Self::new(true);
+            config.update(row);
+            config.fill_effort(&mut model);
+            Some(model)
+        }).collect();
+        (!models.is_empty()).then_some(models)
     }
 
     pub(super) fn current_effort(&self) -> Option<&str> {
@@ -184,6 +253,18 @@ impl SessionConfig {
                 .filter(|value| model.effort_labels.contains_key(*value))
                 .map(str::to_owned);
         }
+        model.options = self.model_options().map(|option| {
+            let id = option["id"].as_str().unwrap_or_default();
+            ModelOption {
+                id: id.into(),
+                name: option["name"].as_str().unwrap_or(id).into(),
+                choices: choices(option).map(|(value, name, _)| ModelChoice {
+                    value: value.into(),
+                    name: name.trim_matches('\u{200b}').into(),
+                }).collect(),
+                default: option["currentValue"].as_str().map(str::to_owned),
+            }
+        }).collect();
     }
 
     pub(super) fn request(
@@ -272,6 +353,10 @@ fn pick_mode_id<'a>(ids: &[&'a str], primary: &[&str], fallback: &[&str]) -> Opt
 
 fn array(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
+}
+
+fn is_toggle(option: &Value) -> bool {
+    choices(option).next().is_some() && choices(option).all(|(value, _, _)| matches!(value, "true" | "false"))
 }
 
 fn choices(option: &Value) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
@@ -410,6 +495,84 @@ mod tests {
         let request = config.plan_mode_request("sess").unwrap();
         assert_eq!(request.method, "session/set_config_option");
         assert_eq!(request.params, json!({"sessionId":"sess","configId":"mode","value":"plan"}));
+    }
+
+    #[test]
+    fn cursor_permissions_never_select_the_read_only_ask_mode() {
+        let modes = ["agent", "plan", "ask"];
+        let all = [PermissionMode::Supervised, PermissionMode::AutoEdits, PermissionMode::Auto, PermissionMode::FullAccess];
+        for current in modes {
+            let mut legacy = SessionConfig::default();
+            legacy.update(&json!({"modes": {"currentModeId": current,
+                "availableModes": modes.map(|id| json!({"id": id}))}}));
+            let mut config = SessionConfig::default();
+            config.update(&json!({"configOptions": [{"id": "mode", "category": "mode", "type": "select",
+                "currentValue": current, "options": modes.map(|id| json!({"value": id, "name": id}))}]}));
+            for mode in &all {
+                let legacy = legacy.permission_request("sess", mode);
+                let config = config.permission_request("sess", mode);
+                if current == "agent" {
+                    assert!(legacy.is_none() && config.is_none());
+                } else {
+                    assert_eq!(legacy.unwrap().params["modeId"], "agent");
+                    assert_eq!(config.unwrap().params["value"], "agent");
+                }
+            }
+        }
+    }
+
+    fn cursor_options() -> Value {
+        json!([
+            {"id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select", "currentValue": "true",
+             "options": [{"value": "false", "name": "Off"}, {"value": "true", "name": "On"}]},
+            {"id": "context", "name": "Context", "category": "model_config", "type": "select", "currentValue": "300k",
+             "options": [{"value": "300k", "name": "300K"}, {"value": "1m", "name": "1M"}]},
+            {"id": "reasoning", "name": "Reasoning", "category": "thought_level", "type": "select", "currentValue": "high",
+             "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+            {"id": "fast", "name": "Fast", "category": "model_config", "type": "select", "currentValue": "false",
+             "options": [{"value": "false", "name": "Off"}, {"value": "true", "name": "Fast\u{200b}\u{200b}"}]}
+        ])
+    }
+
+    #[test]
+    fn cursor_model_list_separates_effort_from_the_other_options() {
+        let mut config = SessionConfig::new(true);
+        config.update(&json!({"models": {"currentModelId": "opus", "availableModels": [{"modelId": "opus"}]}}));
+        let models = config.listed_models(&json!({"models": [
+            {"value": "default", "name": "Auto", "configOptions": []},
+            {"value": "opus", "name": "Opus", "configOptions": cursor_options()},
+        ]})).unwrap();
+        assert!(models[0].efforts.is_empty() && models[0].options.is_empty() && !models[0].is_default);
+        assert!(models[1].is_default);
+        assert_eq!(models[1].efforts, ["low", "high"]);
+        assert_eq!(models[1].default_effort.as_deref(), Some("high"));
+        let ids: Vec<_> = models[1].options.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, ["thinking", "context", "fast"]);
+        assert_eq!(models[1].options[2].choices[1].name, "Fast");
+        assert_eq!(models[1].id_with_options(None, Some(("context", "1m"))), "opus[thinking=true,context=1m,fast=false]");
+        assert!(config.listed_models(&json!({"models": []})).is_none());
+    }
+
+    #[test]
+    fn cursor_model_ids_resolve_across_plain_and_parameterized_catalogs() {
+        let catalog = |id: &str| {
+            let mut config = SessionConfig::new(true);
+            config.update(&json!({"models": {"currentModelId": id, "availableModels": [{"modelId": id}]}}));
+            config
+        };
+        let mut plain = catalog("grok-4.7");
+        assert_eq!(plain.resolve_model("grok-4.7[context=256k,fast=true]"),
+            ("grok-4.7".into(), vec![("context", "256k"), ("fast", "true")]));
+        assert_eq!(catalog("grok-4.7[fast=true]").resolve_model("grok-4.7").0, "grok-4.7[fast=true]");
+        assert_eq!(plain.resolve_model("gone[fast=true]").0, "gone[fast=true]");
+
+        plain.update(&json!({"configOptions": cursor_options()}));
+        assert_eq!(plain.current_model_id().as_deref(), Some("grok-4.7[thinking=true,context=300k,fast=false]"));
+        assert_eq!(plain.model_option_request("s", "fast", "true").unwrap().params,
+            json!({"sessionId": "s", "configId": "fast", "value": "true"}));
+        assert!(plain.model_option_request("s", "fast", "false").is_none());
+        assert!(plain.model_option_request("s", "context", "500k").is_none());
+        assert!(plain.model_option_request("s", "missing", "true").is_none());
     }
 
     #[test]

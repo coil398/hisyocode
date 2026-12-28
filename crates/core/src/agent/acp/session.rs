@@ -1,14 +1,19 @@
 use super::*;
 
-pub(super) fn initialize(rpc: &RpcClient) -> Result<Value, RpcError> {
+pub(super) fn initialize(rpc: &RpcClient, parameterized_models: bool) -> Result<Value, RpcError> {
+    let mut capabilities = json!({
+        "fs": { "readTextFile": false, "writeTextFile": false },
+        "terminal": false
+    });
+    if parameterized_models {
+        // Cursor はこれが無いと、モデルごとに既定の組み合わせを一つだけ返す。
+        capabilities["_meta"] = json!({ "parameterizedModelPicker": true });
+    }
     let init = rpc.request(
         "initialize",
         json!({
             "protocolVersion": ACP_VERSION,
-            "clientCapabilities": {
-                "fs": { "readTextFile": false, "writeTextFile": false },
-                "terminal": false
-            },
+            "clientCapabilities": capabilities,
             "clientInfo": {
                 "name": "hisyocode",
                 "version": env!("CARGO_PKG_VERSION")
@@ -59,7 +64,7 @@ pub(super) fn handshake(
     profile: &AcpProfile,
     events: &Sender<AgentEvent>,
 ) -> Result<bool, AgentError> {
-    let caps = initialize(rpc).map_err(map_rpc)?;
+    let caps = initialize(rpc, profile.id == "cursor").map_err(map_rpc)?;
     lock(state).can_close = can_close(&caps);
     // Grok accepts image blocks in session/prompt even though initialize omits image support.
     let images = profile.id == "grok" || caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
@@ -144,7 +149,7 @@ pub(super) fn handshake(
         return Err(AgentError::NotRunning);
     }
     state.status = ConnectionStatus::Open;
-    let model = state.config.current_model().unwrap_or_default().to_owned();
+    let model = state.config.current_model_id().unwrap_or_default();
     let _ = events.send(AgentEvent::Started { native_session_id: session_id, model });
     if let Some((_, commands)) = &state.commands {
         let _ = events.send(AgentEvent::AvailableCommands { commands: commands.clone() });
@@ -186,13 +191,26 @@ pub(super) fn apply_session_options(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<(), AgentError> {
-    for (selector, value) in [(Selector::Model, model), (Selector::Effort, effort)] {
-        let Some(value) = value else { continue };
-        let request = lock(state).config.request(session_id, selector, value)?;
+    let send = |request: Option<super::super::acp_config::OptionRequest>| -> Result<(), AgentError> {
         if let Some(request) = request {
             let response = request.send(rpc, SESSION_TIMEOUT).map_err(map_rpc)?;
             lock(state).config.apply(&request, &response);
         }
+        Ok(())
+    };
+    if let Some(model) = model {
+        let (model, options) = lock(state).config.resolve_model(model);
+        let request = lock(state).config.request(session_id, Selector::Model, &model)?;
+        send(request)?;
+        // 項目はモデルごとに違うので、モデルを切り替えた後の一覧から選ぶ。
+        for (id, value) in options {
+            let request = lock(state).config.model_option_request(session_id, id, value);
+            send(request)?;
+        }
+    }
+    if let Some(effort) = effort {
+        let request = lock(state).config.request(session_id, Selector::Effort, effort)?;
+        send(request)?;
     }
     Ok(())
 }

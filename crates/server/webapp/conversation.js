@@ -1,5 +1,5 @@
 import { $, element, icon, renderValue, setThreadStatus, show, statusLabel, syncPick } from "./dom.js";
-import { cacheDetail, isActive, providerName, state, target, threadStatusName } from "./session.js";
+import { cacheDetail, isActive, plainModel, providerName, state, target, threadStatusName } from "./session.js";
 import { clock } from "./motion.js";
 import { handleError, isBusy, rpc, unreachable } from "./connection.js";
 import { sidebarThreads } from "./list.js";
@@ -28,7 +28,7 @@ export function applyDetail(detail, fresh = true) {
   }
   state.detail = detail;
   state.target = target(detail.thread);
-  heading(detail.thread.title, [providerName(detail.thread.provider), !detail.canSend && detail.model]
+  heading(detail.thread.title, [providerName(detail.thread.provider), !detail.canSend && plainModel(detail.model)]
     .filter(Boolean).join(" · "));
   const mirror = sidebarThreads()
     .find(row => row.key === detail.thread.key && row.status === detail.thread.status);

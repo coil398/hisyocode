@@ -385,7 +385,7 @@ fn acp_catalog_probes_effort_per_model_without_prompting() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("rpc.jsonl");
     let rpc = RpcClient::spawn(&launch_mock(false, Some(&log)), WireStyle::JsonRpc2).unwrap();
-    initialize(&rpc).unwrap();
+    initialize(&rpc, false).unwrap();
     let opened = rpc.request("session/new", session_open_params(dir.path().to_str().unwrap()), SESSION_TIMEOUT).unwrap();
     let mut config = SessionConfig::default();
     config.update(&opened);
@@ -1105,4 +1105,76 @@ fn mock_acp_extension_steering_injects_prompt_and_handles_prompt_required() {
         assert_eq!(request["params"]["prompt"], json!([{"type":"text","text":"continue with this"}]));
         live.stop().unwrap();
     }
+}
+
+/// Cursor の ACP の形。モデルごとに項目が違い、値は文字列で受ける。
+#[cfg(unix)]
+fn launch_cursor_mock(log: &Path) -> LaunchSpec {
+    let script = r#"
+import json, os, sys
+state = {'mode': 'ask', 'model': 'grok-4.7'}
+specs = {
+    'grok-4.7': [('context','model_config',['256k','500k']), ('reasoning_effort','thought_level',['high','low']), ('fast','model_config',['true','false'])],
+    'composer-2.5': [('fast','model_config',['true','false'])],
+}
+def select(id, category, current, values):
+    return {'id':id,'name':id,'category':category,'type':'select','currentValue':current,'options':[{'value':v,'name':v} for v in values]}
+def options():
+    rows = [select('mode','mode',state['mode'],['agent','plan','ask']), select('model','model',state['model'],list(specs))]
+    return rows + [select(id, category, state.get(id, values[0]), values) for id, category, values in specs[state['model']]]
+for line in sys.stdin:
+    msg = json.loads(line)
+    with open(os.environ['MOCK_LOG'], 'a') as f: f.write(line)
+    method, params = msg.get('method'), msg.get('params') or {}
+    result = {}
+    if method == 'initialize': result = {'protocolVersion':1,'agentCapabilities':{'loadSession':True}}
+    elif method == 'session/new': result = {'sessionId':'sess-cursor','configOptions':options()}
+    elif method == 'session/set_config_option':
+        state[params['configId']] = params['value']
+        result = {'configOptions':options()}
+    elif method == 'session/prompt': result = {'stopReason':'end_turn'}
+    if 'id' in msg: print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"#;
+    LaunchSpec {
+        program: "python3".into(),
+        args: vec!["-u".into(), "-c".into(), script.into()],
+        cwd: None,
+        env: vec![("MOCK_LOG".into(), log.to_string_lossy().into())],
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cursor_sends_model_options_at_start_and_on_the_next_turn_without_ask_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("rpc.jsonl");
+    let cwd = dir.path().to_str().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut params = sample_start(cwd);
+    params.permission_mode = PermissionMode::FullAccess;
+    params.model = Some("grok-4.7[context=500k,reasoning_effort=high,fast=true]".into());
+    params.effort = Some("low".into());
+    let profile = AcpProfile { id: "cursor", ..test_profile(false) };
+    let live = start_live_for_test(launch_cursor_mock(&log), params, cwd.into(), profile, tx).unwrap();
+    assert_eq!(rx.recv().unwrap(), AgentEvent::Started {
+        native_session_id: "sess-cursor".into(), model: "grok-4.7[context=500k,fast=true]".into(),
+    });
+    live.send_prompt_with_options(&[PromptPart::Text("hello".into())], &super::super::super::TurnOptions {
+        model: Some("composer-2.5[fast=false]".into()),
+        permission_mode: Some(PermissionMode::Supervised),
+        ..super::super::super::TurnOptions::default()
+    }).unwrap();
+    recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+    live.stop().unwrap();
+
+    let rows: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(rows[0]["params"]["clientCapabilities"]["_meta"]["parameterizedModelPicker"], true);
+    let sent: Vec<_> = rows.iter().filter(|row| row["method"] == "session/set_config_option")
+        .map(|row| (row["params"]["configId"].as_str().unwrap(), row["params"]["value"].as_str().unwrap()))
+        .collect();
+    assert_eq!(sent, [
+        ("mode", "agent"), ("context", "500k"), ("reasoning_effort", "low"),
+        ("model", "composer-2.5"), ("fast", "false"),
+    ]);
 }

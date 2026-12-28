@@ -1197,6 +1197,7 @@ fn phone_contract_matches_swift_fixtures() {
         default_effort: None,
         service_tiers: Vec::new(),
         effort_labels: BTreeMap::new(),
+        options: Vec::new(),
     };
     let models = json_ok(
         "agent.models".into(),

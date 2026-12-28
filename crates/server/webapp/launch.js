@@ -1,5 +1,5 @@
 import { $, button, element, errorMessage, icon, renderValue, show, syncPick } from "./dom.js";
-import { providerId, providerName, providers, rememberLaunch, savedLaunch, state } from "./session.js";
+import { modelOptions, plainModel, providerId, providerName, providers, rememberLaunch, savedLaunch, state } from "./session.js";
 import { handleError, rpc } from "./connection.js";
 import { focusPromptEnd, photosChanged, promptParts, promptText, setPromptText, updateComposer } from "./composer.js";
 import { followTranscript } from "./conversation.js";
@@ -10,20 +10,36 @@ export const turnOptions = new Map();
 const searchFrom = 12;
 let picker = null;
 
+const sameModel = (row, id) => Boolean(id) && (row.id === id || plainModel(row.id) === plainModel(id));
 const currentModel = () => picker.models.find(row => row.id === picker.model) ||
-  (!picker.project && picker.models.find(row => row.id === state.detail?.model)) ||
+  (!picker.project && picker.models.find(row => sameModel(row, state.detail?.model))) ||
   picker.models.find(row => row.isDefault);
 const effortName = (model, effort) => model?.effortLabels?.[effort] || effort;
 
-function choose({ model = picker.model, effort = "" }) {
+const optionNames = { context: "コンテキスト", thinking: "思考" };
+const choiceNames = { true: "オン", false: "オフ" };
+const optionValue = option => option.choices.some(choice => choice.value === picker.options[option.id])
+  ? picker.options[option.id] : option.default;
+
+// Every setting goes into the id, so the agent runs what the sheet shows.
+function chosenModel() {
+  const row = picker.model && currentModel();
+  if (!row?.options?.length) return picker.model;
+  const pairs = row.options.filter(option => optionValue(option) !== undefined)
+    .map(option => `${option.id}=${optionValue(option)}`);
+  return `${plainModel(row.id)}[${pairs.join(",")}]`;
+}
+
+function choose({ model = picker.model, effort = "", options = model === picker.model ? picker.options : {} }) {
   picker.model = model;
+  picker.options = options;
   picker.effort = currentModel()?.efforts?.includes(effort) ? effort : "";
   picker.edited = true;
   drawModels();
   if (picker.project) return;
   const row = picker.models.find(row => row.id === model);
   turnOptions.set(picker.route, {
-    model: picker.model || undefined, effort: picker.effort || undefined,
+    model: chosenModel() || undefined, effort: picker.effort || undefined,
     label: row ? [row.name || row.id, effortName(row, picker.effort)].filter(Boolean).join(" · ") : "",
   });
   updateComposer();
@@ -43,7 +59,7 @@ function modelChoice(row) {
   const choice = element("div", null, "model-choice");
   const option = radio(row.name || row.id, checked, () => {
     choose({ model: row.id });
-    if (currentModel()?.efforts?.length) $("model-list").querySelector(".efforts")?.scrollIntoView({ block: "nearest" });
+    if (currentModel()?.efforts?.length || currentModel()?.options?.length) $("model-list").querySelector(".efforts")?.scrollIntoView({ block: "nearest" });
     else $("launch-model").close();
   }, "row");
   option.dataset.model = row.id;
@@ -57,12 +73,25 @@ function modelChoice(row) {
     efforts.append(...["", ...model.efforts].map(effort => {
       const option = radio(effort ? effortName(model, effort) : "既定", effort === picker.effort, () => {
         choose({ effort });
-        $("launch-model").close();
+        if (!model.options?.length) $("launch-model").close();
       }, "pill");
       option.dataset.effort = effort;
       return option;
     }));
     choice.append(efforts);
+  }
+  for (const option of model?.options || []) {
+    const name = optionNames[option.id] || option.name;
+    const group = element("div", null, "efforts");
+    group.setAttribute("role", "radiogroup");
+    group.setAttribute("aria-label", name);
+    group.append(element("span", name, "muted option-name"), ...option.choices.map(({ value, name }) => {
+      const pill = radio(choiceNames[value] || name, value === optionValue(option), () =>
+        choose({ model: model.id, effort: picker.effort, options: { ...picker.options, [option.id]: value } }), "pill");
+      pill.dataset.option = `${option.id}=${value}`;
+      return pill;
+    }));
+    choice.append(group);
   }
   return choice;
 }
@@ -73,12 +102,13 @@ function drawModels() {
     .filter(row => !query || [row.name, row.id].some(text => text?.toLowerCase().includes(query)));
   const loading = !picker.catalog && picker.provider !== "sakana";
   show("model-search-bar", picker.models.length >= searchFrom);
-  renderValue("model-list", [rows, picker.model, picker.effort, loading, currentModel()], list => {
+  renderValue("model-list", [rows, picker.model, picker.effort, picker.options, loading, currentModel()], list => {
     const focused = list.contains(document.activeElement) && document.activeElement.dataset;
     list.replaceChildren(...rows.map(modelChoice),
       ...(loading ? [element("p", "読み込み中", "loading muted shimmer")] : []));
     if (focused) [...list.querySelectorAll("button")].find(node =>
-      node.dataset.model === focused.model && node.dataset.effort === focused.effort)?.focus({ preventScroll: true });
+      node.dataset.model === focused.model && node.dataset.effort === focused.effort &&
+      node.dataset.option === focused.option)?.focus({ preventScroll: true });
   });
   renderValue("provider-options", [picker.agents.map(row => row.id), picker.provider], options => {
     options.replaceChildren(...picker.agents.map(({ id }) => {
@@ -161,7 +191,7 @@ function fillModels(model, effort) {
     providerId(row.provider) === providerId(provider) && row.location.type === location.type &&
     row.location.distro === location.distro)?.models || [];
   if (provider === "sakana") model = effort = "";
-  if (model && !picker.models.some(row => row.id === model)) {
+  if (model && !picker.models.some(row => sameModel(row, model))) {
     picker.models = [...picker.models, { id: model, name: model, efforts: effort ? [effort] : [] }];
   }
   if (picker.project) {
@@ -171,14 +201,15 @@ function fillModels(model, effort) {
     model ??= saved?.model ?? recent?.model ?? agent?.defaults?.model;
     effort ??= saved?.effort ?? recent?.effort ?? agent?.defaults?.effort;
   }
-  picker.model = picker.models.some(row => row.id === model) ? model : "";
+  picker.model = picker.models.find(row => sameModel(row, model))?.id || "";
+  picker.options = picker.model ? modelOptions(model) : {};
   picker.effort = currentModel()?.efforts?.includes(effort) ? effort : "";
   drawModels();
 }
 
 function startPicker(fields) {
   picker = {
-    provider: "", model: "", effort: "", edited: false, catalog: null, models: [], agents: [],
+    provider: "", model: "", effort: "", options: {}, edited: false, catalog: null, models: [], agents: [],
     route: state.route, thread: state.detail?.thread, ...fields,
   };
   $("model-search").value = "";
@@ -192,7 +223,7 @@ async function loadModels(current, isOpen, initial) {
     const catalog = await rpc("agent.models", current.catalog ? { after: current.catalog.revision } : {});
     if (!isOpen()) return;
     if (!current.starting && (catalog || !current.catalog)) {
-      const { model, effort } = current.edited ? current : initial;
+      const { model, effort } = current.edited ? { model: chosenModel(), effort: current.effort } : initial;
       current.catalog = catalog || { entries: [], refreshing: true };
       fillModels(model, effort);
     }
@@ -305,7 +336,7 @@ async function startThread(event) {
   const photos = $("initial-photos").files;
   if (!current.spawnQuote && !text.trim() && !photos.length) return;
   const fields = {
-    ...(current.model && { model: current.model }), ...(current.effort && { effort: current.effort }),
+    ...(current.model && { model: chosenModel() }), ...(current.effort && { effort: current.effort }),
     provider: current.provider, cwd: project.cwd, location: project.location,
     repository: project.repository,
     ...(current.projectLaunch && { project: current.projectLaunch.id, coordinator: startsCoordinator(current) }),

@@ -1242,3 +1242,91 @@ fn wsl_fresh_thread_still_requires_a_folder() {
     root.set_fresh_location(None, Location::Wsl { distro: "Ubuntu".into() });
     assert_eq!(root.fresh_start_params().unwrap_err(), "フォルダを選んでください");
 }
+
+fn cursor_model(id: &str, name: &str, options: &[(&str, &[&str])], efforts: &[&str]) -> Model {
+    use hisyocode_core::providers::model_catalog::{ModelChoice, ModelOption};
+    Model {
+        efforts: efforts.iter().map(|level| (*level).into()).collect(),
+        default_effort: efforts.last().map(|level| (*level).into()),
+        options: options.iter().map(|(id, values)| ModelOption {
+            id: (*id).into(), name: (*id).into(),
+            choices: values.iter().map(|value| ModelChoice { value: (*value).into(), name: (*value).into() }).collect(),
+            default: Some(values[0].into()),
+        }).collect(),
+        ..model(id, name, id == "grok-4.7")
+    }
+}
+
+#[gpui::test]
+fn cursor_model_options_are_picked_in_the_right_column(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        let cursor = ProviderId("cursor".into());
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo { id: cursor.clone(), ..root.live.providers[0].clone() });
+        root.open_new_thread().unwrap();
+        root.new_thread.cwd = "/tmp".into();
+        root.new_thread.provider = Some(cursor.clone());
+        catalog(&mut root, "cursor", Location::Native, vec![
+            cursor_model("grok-4.7", "Grok 4.7", &[("context", &["256k", "500k"]), ("fast", &["true", "false"])], &["low", "high"]),
+            cursor_model("composer-2.5", "Composer 2.5", &[("fast", &["true", "false"])], &[]),
+        ]);
+        // 前の版が保存した ID。
+        root.composer.set_model(Some("grok-4.7[context=500k,reasoning_effort=high,fast=true]".into()));
+        root.open_model_picker();
+        root.picker.tab = Some(cursor);
+        root
+    });
+    cx.simulate_resize(gpui::size(px(1024.), px(900.)));
+    view.update(cx, |root, cx| {
+        complete_model_picker_fixture(root, ModelPrefs::default());
+        assert_eq!(root.current_model_label().as_deref(), Some("Grok 4.7"));
+        cx.notify();
+    });
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    // 思考量 2 段の下に、コンテキスト 2 つ、Fast 2 つ。
+    let off = cx.debug_bounds("model-option-5").expect("Fast オフ").center();
+    assert!(cx.debug_bounds("model-option-6").is_none());
+    cx.simulate_click(off, gpui::Modifiers::default());
+    view.update(cx, |root, _| {
+        let (_, params) = root.fresh_start_params().unwrap();
+        assert_eq!(params.model.as_deref(), Some("grok-4.7[context=500k,fast=false]"));
+        assert_eq!(root.fill.prefs.new_thread.as_ref().unwrap().model, params.model);
+
+        // 同じ行を押しても選んだ項目は残り、別のモデルではそのモデルの既定になる。
+        let rows = root.current_model_rows();
+        let find = |id: &str| rows.iter().position(|row| matches!(row, PickerRow::Model(row) if row.model.id == id)).unwrap();
+        let (grok, composer) = (find("grok-4.7"), find("composer-2.5"));
+        root.activate_model_row(grok, rows[grok].clone());
+        assert_eq!(root.composer.model.as_deref(), Some("grok-4.7[context=500k,fast=false]"));
+        root.activate_model_row(composer, rows[composer].clone());
+        assert_eq!(root.composer.model.as_deref(), Some("composer-2.5[fast=true]"));
+
+        for key in ["tab", "down", "enter"] { root.handle_key(key).unwrap(); }
+        let (_, params) = root.fresh_start_params().unwrap();
+        assert_eq!(params.model.as_deref(), Some("composer-2.5[fast=false]"));
+        assert_eq!(params.effort, None);
+    });
+}
+
+#[test]
+fn cursor_options_of_a_live_thread_are_saved_and_used_for_the_next_send() {
+    let mut session = hisyocode_core::event_replay::session_from_events("cur", None, &[]);
+    session.agent = AgentKind::Other("cursor".into());
+    session.model.model = Some("grok-4.7[context=256k,fast=true]".into());
+    let key = ThreadKey::of(&session);
+    let mut root = RootView::with_sessions(vec![session]);
+    root.live = fake_live();
+    root.list.select(0);
+    let grok = cursor_model("grok-4.7", "Grok 4.7", &[("context", &["256k", "500k"]), ("fast", &["true", "false"])], &["low", "high"]);
+    catalog(&mut root, "cursor", Location::Native, vec![grok.clone()]);
+    let row = ModelRow {
+        provider: ProviderId("cursor".into()), model: grok, favorite: false, recent_rank: None, recent_order_rank: None,
+    };
+    root.pick_model_setting(0, &row, 3);
+    root.pick_model_setting(0, &row, 0);
+    let options = root.thread_turn_options(&key);
+    assert_eq!(options.model.as_deref(), Some("grok-4.7[context=500k,fast=true]"));
+    assert_eq!(options.effort.as_deref(), Some("low"));
+    assert_eq!(root.sidebar.store.threads[&key].model_override, options.model);
+}

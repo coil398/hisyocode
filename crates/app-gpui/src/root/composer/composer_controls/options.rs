@@ -683,6 +683,21 @@ impl RootView {
         }
     }
 
+    /// 今のモデルの項目を替える。`model` は項目つきの ID。
+    pub(super) fn set_model_options(&mut self, model: String) {
+        if self.new_composer() {
+            self.composer.set_model(Some(model));
+            self.remember_fresh_choice();
+        } else if let Some(key) = self.displayed_key() {
+            let key = self.active_switch_key(&key).clone();
+            let effort = self.current_effort();
+            self.save_thread_model_effort(key.clone(), Some(model.clone()), effort.clone());
+            let options = self.turn_options.entry(key).or_default();
+            options.model = Some(model);
+            options.effort = effort;
+        }
+    }
+
     pub(crate) fn cycle_picker_effort(&mut self) -> Result<(), String> {
         let levels = self.effort_levels();
         let next = self

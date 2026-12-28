@@ -50,6 +50,12 @@ export function cacheDetail(detail) {
   saveCache();
 }
 
+// Cursor model ids can carry their settings: grok-4.7[context=256k,fast=true].
+const modelSettings = /\[((?:[^\[\],=]+=[^\[\],=]*(?:,|(?=\])))*)\]$/;
+export const plainModel = id => id?.replace(modelSettings, "");
+export const modelOptions = id => Object.fromEntries((modelSettings.exec(id || "")?.[1] || "")
+  .split(",").filter(Boolean).map(pair => pair.split("=")));
+
 const launchKey = "hisyocode-phone-launch";
 
 export function savedLaunch() {

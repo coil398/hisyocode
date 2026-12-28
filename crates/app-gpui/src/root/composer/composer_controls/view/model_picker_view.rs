@@ -39,7 +39,7 @@ impl RootView {
         let rows = shown.unwrap_or_default();
         let empty = rows.is_empty();
         let effort_column = self.picker_effort_model(&rows)
-            .filter(|(_, row)| !row.model.efforts.is_empty() || !row.model.service_tiers.is_empty())
+            .filter(|(_, row)| !row.model.efforts.is_empty() || !row.model.service_tiers.is_empty() || !row.model.options.is_empty())
             .map(|(index, row)| self.render_effort_column(index, row, rows.clone(), theme, cx));
         let searching = !self.picker.query.trim().is_empty();
         let tab = self.picker.tab.clone().or_else(|| self.composer_provider());
@@ -469,9 +469,40 @@ impl RootView {
         let chosen = self.chosen_effort();
         let selected = row.model.effort_or_default(chosen.as_deref());
         let selected_ultracode = self.chosen_ultracode();
-        let levels = &row.model.efforts;
         let can_edit = self.new_composer() || self.live_model_options_supported()
             || (self.can_switch_provider() && self.composer_provider().as_ref() != Some(&row.provider));
+        let levels = &row.model.efforts;
+        let active_model = self.current_model_id().filter(|_| self.composer_provider().as_ref() == Some(&row.provider));
+        let mut setting = levels.len();
+        let mut option_rows = Vec::new();
+        for option in &row.model.options {
+            option_rows.push(subdued(option_label(option), theme).into_any_element());
+            let chosen = row.model.option_value(option, active_model.as_deref());
+            for choice in &option.choices {
+                let index = setting;
+                setting += 1;
+                let current = chosen == Some(choice.value.as_str());
+                let default = option.default.as_ref() == Some(&choice.value);
+                option_rows.push(menu_row(("model-option", index), can_edit, theme)
+                    .debug_selector(move || format!("model-option-{index}"))
+                    .child(div().flex_1().child(choice_label(choice)))
+                    .when(default, |row| row.child(subdued("既定", theme)))
+                    .when(current, |row| row.text_color(rgb(theme.fg[0])).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
+                    .when(self.picker.focus == PickerFocus::Effort && self.picker.effort_highlight == index,
+                        |row| row.bg(rgb(theme.bg[1])))
+                    .when(can_edit, |button| {
+                        let row = row.clone();
+                        let rows = current_rows.clone();
+                        button.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            if root.model_rows_displayed(&rows) {
+                                root.pick_model_setting(row_index, &row, index);
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .into_any_element());
+            }
+        }
         div()
             .id("model-picker-effort")
             .w(px(146.))
@@ -518,6 +549,7 @@ impl RootView {
                         ))
                     })
             }))
+            .children(option_rows)
             .when(row.provider.as_str() == "codex" && !row.model.service_tiers.is_empty(), |column| {
                 let selected = self.chosen_speed().filter(|tier| row.model.service_tiers.contains(tier)).unwrap_or(CodexSpeed::Normal);
                 column.child(subdued("速度", theme)).children(
@@ -602,5 +634,21 @@ impl RootView {
                 root.picker.focus = PickerFocus::Search;
                 cx.notify();
             }))
+    }
+}
+
+fn option_label(option: &model_catalog::ModelOption) -> String {
+    match option.id.as_str() {
+        "context" => "コンテキスト".into(),
+        "thinking" => "思考".into(),
+        _ => option.name.clone(),
+    }
+}
+
+fn choice_label(choice: &model_catalog::ModelChoice) -> String {
+    match choice.value.as_str() {
+        "true" => "オン".into(),
+        "false" => "オフ".into(),
+        _ => choice.name.clone(),
     }
 }

@@ -42,6 +42,45 @@ pub struct Model {
     pub default_effort: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort_labels: BTreeMap<String, String>,
+    /// 思考量のほかに選べる項目（コンテキスト、Fast など）。選んだ値はモデル ID の `[id=値,…]` に書く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ModelOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOption {
+    pub id: String,
+    pub name: String,
+    pub choices: Vec<ModelChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoice {
+    pub value: String,
+    pub name: String,
+}
+
+/// `grok-4.7[context=256k,fast=true]` を素の ID と項目に分ける。`[1m]` のような `=` の無い末尾は ID の一部。
+pub fn split_model_options(id: &str) -> (&str, Vec<(&str, &str)>) {
+    let Some((base, inner)) = id.strip_suffix(']').and_then(|rest| rest.rsplit_once('[')) else {
+        return (id, Vec::new());
+    };
+    if inner.is_empty() {
+        return (base, Vec::new());
+    }
+    match inner.split(',').map(|pair| pair.split_once('=')).collect() {
+        Some(options) => (base, options),
+        None => (id, Vec::new()),
+    }
+}
+
+pub fn join_model_options<'a>(base: &str, options: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let options: Vec<_> = options.into_iter().map(|(id, value)| format!("{id}={value}")).collect();
+    if options.is_empty() { base.to_owned() } else { format!("{base}[{}]", options.join(",")) }
 }
 
 /// 思考量の共通ラベル。プロバイダー固有の値は持たない。
@@ -61,6 +100,28 @@ pub fn common_effort_label(id: &str) -> Option<&'static str> {
 impl Model {
     pub fn matches_id(&self, id: &str) -> bool {
         self.id == id || self.resolved_id.as_deref() == Some(id)
+            || split_model_options(&self.id).0 == split_model_options(id).0
+    }
+
+    /// `id` で選ばれている値。`id` がこのモデルでないか、選べない値なら既定。
+    pub fn option_value<'a>(&'a self, option: &'a ModelOption, id: Option<&'a str>) -> Option<&'a str> {
+        id.filter(|id| self.matches_id(id))
+            .and_then(|id| split_model_options(id).1.into_iter().find(|(key, _)| *key == option.id))
+            .map(|(_, value)| value)
+            .filter(|value| option.choices.iter().any(|choice| choice.value == *value))
+            .or(option.default.as_deref())
+    }
+
+    /// 全項目の値を書いた ID。CLI が前回の値を覚えていても、画面に出した値で動く。
+    pub fn id_with_options(&self, current: Option<&str>, change: Option<(&str, &str)>) -> String {
+        if self.options.is_empty() {
+            return self.id.clone();
+        }
+        join_model_options(split_model_options(&self.id).0, self.options.iter().filter_map(|option| {
+            let value = change.filter(|(id, _)| *id == option.id).map(|(_, value)| value)
+                .or_else(|| self.option_value(option, current))?;
+            Some((option.id.as_str(), value))
+        }))
     }
 
     pub fn effort_label<'a>(&'a self, id: &'a str) -> &'a str {
@@ -520,6 +581,12 @@ fn load_cache(home: &Path) -> io::Result<Vec<ModelList>> {
             let mut entries: Vec<ModelList> =
                 serde_json::from_slice(&raw).map_err(io::Error::other)?;
             normalize_claude_names(&mut entries);
+            // 項目つきの ID で保存した一覧には選べる項目が無いので、期限を待たずに取り直す。
+            for entry in entries.iter_mut().filter(|entry| {
+                entry.models.iter().any(|model| split_model_options(&model.id).0 != model.id)
+            }) {
+                entry.fetched_at_ms = None;
+            }
             Ok(entries)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
