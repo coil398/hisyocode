@@ -150,6 +150,7 @@ fn mcp_action(connection: Option<McpConnection>) -> Option<McpAction> {
 fn render_mcp_row(
     index: usize,
     name: String,
+    source: Option<String>,
     detail: Option<String>,
     dot: Option<u32>,
     label: String,
@@ -162,7 +163,10 @@ fn render_mcp_row(
         .when_some(detail, |row, detail| row.tooltip(theme::tooltip(detail)))
         .flex().items_center().justify_between().flex_shrink_0().gap(theme::SP_2).py_1()
         .child(div().flex().flex_col().flex_1().min_w_0()
-            .child(single_line(name).text_size(TEXT_SM).text_color(rgb(theme.fg[0])))
+            .child(div().flex().items_center().gap(theme::SP_2).min_w_0()
+                .child(single_line(name).min_w_0().text_size(TEXT_SM).text_color(rgb(theme.fg[0])))
+                .when_some(source, |line, source| line.child(div().debug_selector(|| "mcp-source".into())
+                    .flex_shrink_0().text_size(TEXT_XS).text_color(rgb(theme.fg[1])).child(source))))
             .when(!label.is_empty(), |row| {
                 row.child(div().id(("mcp-status", index)).debug_selector(|| "mcp-status".into())
                     .flex().items_center().gap(theme::SP_1)
@@ -463,17 +467,17 @@ impl RootView {
                 }));
                 controls = Some(controls.unwrap_or_else(|| div().flex().flex_none().items_center().gap(theme::SP_1)).child(toggle));
             }
-            let detail = server.map(|server| {
-                let source = match server.source {
+            let source = server.map(|server| {
+                self.label(match server.source {
                     Source::User => "ユーザー",
                     Source::Project => "フォルダ",
                     Source::Plugin => "プラグイン",
                     Source::ClaudeAi => "claude.ai",
-                    Source::Hisyocode => "hisyocode",
-                };
-                [Some(self.label(source)), transport, target].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                    Source::Hisyocode => "アプリが追加",
+                }).to_owned()
             });
-            body = body.child(render_mcp_row(index, name.to_owned(), detail, dot, label,
+            let detail = [transport, target].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            body = body.child(render_mcp_row(index, name.to_owned(), source, (!detail.is_empty()).then_some(detail), dot, label,
                 runtime.and_then(|live| live.error.clone()), controls, theme));
         }
         body.into_any_element()
@@ -495,12 +499,13 @@ impl RootView {
                     })))))
             .when_some(cli.error.clone(), |body, error| body.child(ui::error_banner_shell(theme).child(error)))
             .children(cli.last.iter().flatten().enumerate().map(|(index, server)| {
-                let detail = [server.source.as_deref(), server.transport.as_deref(), server.target.as_deref()]
+                let detail = [server.transport.as_deref(), server.target.as_deref()]
                     .into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                 let connection = server.connection;
                 render_mcp_row(
                     index,
                     server.name.clone(),
+                    server.source.clone().filter(|source| !source.is_empty()),
                     (!detail.is_empty()).then_some(detail),
                     connection.map(|connection| connection_dot(connection, theme)),
                     server.status.clone().or_else(|| connection.map(|connection| connection_label(connection).to_owned())).unwrap_or_default(),

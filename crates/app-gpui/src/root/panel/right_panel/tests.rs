@@ -45,6 +45,7 @@ fn mcp_tab_lists_servers_the_selected_session_loads(cx: &mut gpui::TestAppContex
         assert_eq!(row.target.as_deref(), Some("fixture-mcp --stdio"));
     });
     assert!(cx.debug_bounds("mcp-server").is_some());
+    assert!(cx.debug_bounds("mcp-source").is_some_and(|bounds| bounds.size.width > px(0.)));
 }
 
 #[gpui::test]
@@ -71,6 +72,7 @@ fn mcp_tab_renders_cli_servers_with_the_shared_server_row(cx: &mut gpui::TestApp
     cx.run_until_parked();
     cx.update(crate::ui_diagnostics::draw_for_bounds);
     assert!(cx.debug_bounds("mcp-server").is_some());
+    assert!(cx.debug_bounds("mcp-source").is_some_and(|bounds| bounds.size.width > px(0.)));
     assert!(cx.debug_bounds("mcp-status").is_some());
 }
 

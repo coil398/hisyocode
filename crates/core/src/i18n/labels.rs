@@ -463,6 +463,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "HTTP 接続" => "HTTP connection",
         "全体" => "Global",
         "ユーザー" => "User",
+        "アプリが追加" => "Added by app",
         "claude.ai のコネクタ" => "claude.ai connectors",
         "ログインしていません" => "Not signed in",
         "ログイン中" => "Signed in",
