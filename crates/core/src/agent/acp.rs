@@ -227,14 +227,14 @@ impl Adapter for AcpAdapter {
         let cwd = location_cwd(&raw, &params.location, HostOs::current()).map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
-        let spec = self.launch(&params, &cwd)?;
+        let spec = self.launch_with_mode(&params, &cwd, true)?;
         let rpc = RpcClient::spawn_for(&spec, WireStyle::JsonRpc2, self.profile.id, &params)?;
         Ok(start_live(spec, rpc, params, cwd, self.profile.clone(), events)?)
     }
 }
 
 impl AcpAdapter {
-    fn launch(&self, params: &StartParams, cwd: &str) -> Result<LaunchSpec, AgentError> {
+    fn launch_with_mode(&self, params: &StartParams, cwd: &str, explicit: bool) -> Result<LaunchSpec, AgentError> {
         let converted;
         let effective = if matches!(params.location, Location::Wsl { .. })
             && !params.additional_folders.is_empty()
@@ -261,7 +261,8 @@ impl AcpAdapter {
         } else {
             (self.profile.program.into(), args)
         };
-        let env = location::agent_env(&params.location);
+        let env = if explicit { location::agent_env(&params.location) } else { location::agent_env_cached(&params.location) }
+            .map_err(|err| AgentError::Io { message: err.to_string() })?;
         build_launch(
             &params.location,
             &CommandSpec {
@@ -314,7 +315,7 @@ impl AcpAdapter {
             effort: None,
             location: location.clone(),
         };
-        let spec = self.launch(&params, &cwd).map_err(|_| "spawn")?;
+        let spec = self.launch_with_mode(&params, &cwd, false).map_err(|_| "spawn")?;
         let rpc = RpcClient::spawn(&spec, WireStyle::JsonRpc2).map_err(|_| "spawn")?;
         Ok((workspace, rpc, cwd))
     }

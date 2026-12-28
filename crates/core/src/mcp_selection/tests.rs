@@ -203,7 +203,7 @@ fn endpoint_token_includes_the_mcp_caller_only_during_launch() {
     };
     assert_eq!(with_mcp_caller("k1", || agent_endpoint(&params).unwrap().token), "hym_fixture.k1");
     assert_eq!(agent_endpoint(&params).unwrap().token, "hym_fixture");
-    let caller = || crate::agent::location::agent_env(&Location::Native).into_iter()
+    let caller = || crate::agent::location::agent_env(&Location::Native).unwrap().into_iter()
         .find(|(key, _)| key == CALLER_ENV).map(|(_, value)| value);
     assert_eq!(with_mcp_caller("k1", caller).as_deref(), Some("k1"));
     assert_eq!(caller(), None);

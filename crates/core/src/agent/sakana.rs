@@ -457,7 +457,7 @@ fn launch(
     {
         args.extend(["--effort".into(), effort.into()]);
     }
-    let env = location::agent_env(&params.location);
+    let env = location::agent_env(&params.location)?;
     location::build_launch(
         &params.location,
         &CommandSpec {

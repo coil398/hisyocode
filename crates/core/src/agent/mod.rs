@@ -747,6 +747,7 @@ impl AgentError {
         } else if matches!(self, Self::NotFound { .. }) || missing || raw.contains("command not found")
             || raw.contains("not installed") || (wsl && raw.lines().any(|line| line.trim_end().ends_with(": not found")))
         {
+            if let Location::Wsl { distro } = &params.location { location::invalidate_failed_wsl_paths(distro); }
             format!("プロバイダーが入っていません: {}（{place}）", provider.0)
         } else if matches!(self, Self::Io { .. } | Self::NotRunning | Self::Protocol { .. }) {
             format!("{} を起動できません: {cwd}（{place}）", provider.0)

@@ -392,7 +392,7 @@ impl TitleCli {
                         .map(str::to_owned)
                         .collect(),
                     cwd: Some(cwd),
-                    env: location::wsl_login_path(distro)
+                    env: location::wsl_login_path_cached(distro)
                         .map(|path| vec![("PATH".into(), path)])
                         .unwrap_or_default(),
                 }

@@ -140,7 +140,24 @@ pub(super) fn app_server_launch(
     profile: Option<&crate::providers::account_profiles::ProfilePaths>,
     mcp_env: Vec<(String, String)>,
 ) -> Result<LaunchSpec, AgentError> {
-    let mut env = super::super::location::agent_env(location);
+    app_server_launch_with_mode(location, cwd, host, overrides, profile, mcp_env, true)
+}
+
+fn app_server_launch_with_mode(
+    location: &Location,
+    cwd: Option<String>,
+    host: HostOs,
+    overrides: Vec<String>,
+    profile: Option<&crate::providers::account_profiles::ProfilePaths>,
+    mcp_env: Vec<(String, String)>,
+    explicit: bool,
+) -> Result<LaunchSpec, AgentError> {
+    let env = if explicit {
+        super::super::location::agent_env(location)
+    } else {
+        super::super::location::agent_env_cached(location)
+    }.map_err(|err| AgentError::Io { message: err.to_string() })?;
+    let mut env = env;
     env.extend(mcp_env);
     let mut args = vec!["app-server".into()];
     args.extend(SPEED_FEATURE_ARGS.iter().map(|arg| (*arg).to_owned()));
@@ -172,7 +189,7 @@ pub(in crate::agent) fn probe_rate_limits(location: &Location, account: Option<&
     } else {
         Vec::new()
     };
-    let launch = app_server_launch(location, cwd, HostOs::current(), overrides, profile.as_ref(), Vec::new())
+    let launch = app_server_launch_with_mode(location, cwd, HostOs::current(), overrides, profile.as_ref(), Vec::new(), false)
         .map_err(|_| "rate_probe_failed")?;
     let rpc = RpcClient::spawn(&launch, WireStyle::Lite).map_err(|_| "rate_probe_failed")?;
     handshake(&rpc).map_err(|_| "rate_probe_failed")?;

@@ -705,7 +705,7 @@ fn fetch_non_acp(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Mo
         Location::Wsl { distro } => {
             let program = location::wsl_program_path(distro, cli.official_name)
                 .map_err(|_| "location")?.ok_or("not_installed")?;
-            if let Some(path) = location::wsl_login_path(distro) { env.push(("PATH".into(), path)); }
+            if let Some(path) = location::wsl_login_path_cached(distro) { env.push(("PATH".into(), path)); }
             (program, location::wsl_home(distro).ok())
         }
     };

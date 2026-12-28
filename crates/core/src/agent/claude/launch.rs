@@ -410,7 +410,7 @@ pub(super) fn launch_spec(
         .map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
-    let mut env = super::super::location::agent_env(&params.location);
+    let mut env = super::super::location::agent_env(&params.location).map_err(|err| AgentError::Io { message: err.to_string() })?;
     env.extend(mcp.env.iter().cloned());
     let (program, args) = if matches!(params.location, Location::Native) {
         native_claude_command(args)

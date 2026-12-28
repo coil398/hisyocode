@@ -182,7 +182,8 @@ pub fn launch(
                 .map(provider_login::shell_quote)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let path = location::wsl_login_path(distro)
+            let path = location::try_wsl_login_path(distro)
+                .map_err(|err| err.to_string())?
                 .map(|path| format!("export PATH={}; ", provider_login::shell_quote(&path)))
                 .unwrap_or_default();
             let script = format!("{path}cd && exec {command}");

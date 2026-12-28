@@ -141,7 +141,7 @@ pub(in crate::agent) fn probe_rate_limits(
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--no-session-persistence", "--setting-sources=", "--strict-mcp-config",
     ].map(String::from).into();
-    let env = super::super::location::agent_env(location);
+    let env = super::super::location::agent_env_cached(location).map_err(|_| "rate_launch_failed")?;
     let (program, args) = if matches!(location, Location::Native) {
         native_claude_command(args)
     } else {

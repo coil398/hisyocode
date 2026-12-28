@@ -137,11 +137,14 @@ pub fn account_launch(
     };
     let (program, cwd, env) = match place {
         Location::Native => (cli.program, Some(profile.host.to_string_lossy().into_owned()), Vec::new()),
-        Location::Wsl { distro } => (
-            cli.official_name.into(),
-            Some(profile.cli_path().into()),
-            location::wsl_login_path(distro).map(|path| vec![("PATH".into(), path)]).unwrap_or_default(),
-        ),
+        Location::Wsl { distro } => {
+            let path = match action {
+                AccountAction::Status => location::wsl_login_path_cached(distro),
+                AccountAction::Login | AccountAction::Logout => location::try_wsl_login_path(distro)
+                    .map_err(|err| err.to_string())?,
+            };
+            (cli.official_name.into(), Some(profile.cli_path().into()), path.map(|path| vec![("PATH".into(), path)]).unwrap_or_default())
+        },
     };
     let mut spec = CommandSpec { program, args: args.iter().map(|arg| (*arg).into()).collect(), cwd, env };
     #[cfg(windows)]

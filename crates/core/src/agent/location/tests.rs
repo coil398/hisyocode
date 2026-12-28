@@ -537,7 +537,7 @@ fn wsl_probe_shares_negative_lookups_and_retries_failures_after_cooldown() {
     let probe = WslProbe::<Option<String>>::default();
     assert_eq!(probe.get(Some(ttl), Some(ttl), || Err(LocationError::Timeout)), Err(LocationError::Timeout));
     assert_eq!(probe.get(Some(ttl), Some(ttl), || panic!("repeated failure")), Err(LocationError::Timeout));
-    probe.0.lock().unwrap().as_mut().unwrap().0 -= ttl;
+    probe.0.lock().unwrap().as_mut().unwrap().at -= ttl;
     assert_eq!(probe.get(Some(ttl), Some(ttl), || Ok(None)), Ok(None));
     assert_eq!(probe.get(Some(ttl), Some(ttl), || panic!("repeated miss")), Ok(None));
 
@@ -549,27 +549,27 @@ fn wsl_probe_shares_negative_lookups_and_retries_failures_after_cooldown() {
 #[test]
 fn wsl_launch_path_includes_interactive_path_after_five_minutes() {
     let interactive = WslProbe::default();
-    let collect = |probe: fn() -> Result<String, LocationError>| collect_wsl_login_path(
+    let collect = |probe: fn() -> Result<String, LocationError>| collect_wsl_login_path_result(
         Ok("/usr/bin:/bin".into()),
         |failure_ttl| interactive.get(None, failure_ttl, probe).ok(),
         |probe_terminal, _| {
             assert!(!probe_terminal);
             Some("/tty/bin:/usr/bin".into())
         },
-    );
+    ).ok().flatten();
     let expected = Some("/nvm/bin:/usr/bin:/tty/bin:/bin");
     assert_eq!(collect(|| Ok("/nvm/bin:/usr/bin".into())).as_deref(), expected);
-    interactive.0.lock().unwrap().as_mut().unwrap().0 -= Duration::from_secs(301);
+    interactive.0.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(301);
     assert_eq!(collect(|| panic!("repeated interactive probe")).as_deref(), expected);
-    assert_eq!(collect_wsl_login_path(Ok("/usr/bin".into()), |_| None, |probe_terminal, _| {
+    assert_eq!(collect_wsl_login_path_result(Ok("/usr/bin".into()), |_| None, |probe_terminal, _| {
         assert!(probe_terminal);
         Some("/tty/bin".into())
-    }).as_deref(), Some("/tty/bin:/usr/bin"));
+    }).unwrap().as_deref(), Some("/tty/bin:/usr/bin"));
 }
 
 #[test]
 fn wsl_launch_path_prefers_interactive_node() {
-    let path = collect_wsl_login_path(
+    let path = collect_wsl_login_path_result(
         Ok("/usr/bin:/bin".into()),
         |_| Some("/nvm/bin:/usr/bin".into()),
         |probe_terminal, _| {
@@ -577,7 +577,7 @@ fn wsl_launch_path_prefers_interactive_node() {
             None
         },
     );
-    assert_eq!(path.as_deref(), Some("/nvm/bin:/usr/bin:/bin"));
+    assert_eq!(path.unwrap().as_deref(), Some("/nvm/bin:/usr/bin:/bin"));
 }
 
 #[test]
@@ -590,7 +590,7 @@ fn wsl_launch_path_retries_failed_shells_only_without_a_primary_path() {
         let expected = primary.as_ref().ok().cloned();
         let interactive = WslProbe::default();
         let terminal = WslProbe::default();
-        let collect = |probe: fn() -> Result<String, LocationError>| collect_wsl_login_path(
+        let collect = |probe: fn() -> Result<String, LocationError>| collect_wsl_login_path_result(
             primary.clone(),
             |failure_ttl| interactive.get(None, failure_ttl, probe).ok(),
             |probe_terminal, failure_ttl| {
@@ -598,15 +598,15 @@ fn wsl_launch_path_retries_failed_shells_only_without_a_primary_path() {
                 terminal.get(None, failure_ttl, probe).ok()
             },
         );
-        assert_eq!(collect(|| Err(LocationError::Timeout)), expected);
+        assert_eq!(collect(|| Err(LocationError::Timeout)).unwrap(), expected);
         for probe in [&interactive, &terminal] {
-            probe.0.lock().unwrap().as_mut().unwrap().0 -= WSL_PATH_RETRY_AFTER;
+            probe.0.lock().unwrap().as_mut().unwrap().at -= WSL_PATH_RETRY_AFTER;
         }
         if has_primary {
-            assert_eq!(collect(|| panic!("repeated failed shell probe")), expected);
+            assert_eq!(collect(|| panic!("repeated failed shell probe")).unwrap(), expected);
         } else {
             let calls = std::cell::Cell::new(0);
-            let path = collect_wsl_login_path(
+            let path = collect_wsl_login_path_result(
                 Err(LocationError::Spawn("login shell did not report PATH".into())),
                 |failure_ttl| interactive.get(None, failure_ttl, || {
                     calls.set(calls.get() + 1);
@@ -618,9 +618,140 @@ fn wsl_launch_path_retries_failed_shells_only_without_a_primary_path() {
                 },
             );
             assert_eq!(calls.get(), 1);
-            assert_eq!(path.as_deref(), Some("/tty/bin"));
+            assert_eq!(path.unwrap().as_deref(), Some("/tty/bin"));
         }
     }
+}
+
+#[test]
+fn wsl_login_path_explicit_bypasses_background_timeout_and_shares_recovery() {
+    let primary = WslProbe::<String>::default();
+    assert_eq!(
+        primary.get_with_mode(None, Some(WSL_PATH_RETRY_AFTER), false, || Err(
+            LocationError::Timeout
+        )),
+        Err(LocationError::Timeout)
+    );
+    assert_eq!(
+        primary.get_with_mode(None, Some(WSL_PATH_RETRY_AFTER), false, || panic!(
+            "cached background timeout"
+        )),
+        Err(LocationError::Timeout)
+    );
+    assert_eq!(
+        primary.get_with_mode(None, Some(Duration::ZERO), true, || Err(
+            LocationError::Timeout
+        )),
+        Err(LocationError::Timeout)
+    );
+    assert!(
+        primary
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|entry| entry.background_failure)
+    );
+    let path = primary
+        .get_with_mode(None, Some(Duration::ZERO), true, || Ok("/usr/bin".into()))
+        .unwrap();
+    assert_eq!(path, "/usr/bin");
+    assert_eq!(
+        primary.get_with_mode(None, Some(WSL_PATH_RETRY_AFTER), false, || panic!(
+            "shared success"
+        )),
+        Ok(path)
+    );
+}
+
+#[test]
+fn wsl_login_path_explicit_bypasses_background_interactive_failure_and_recovers_after_clear() {
+    let primary = Ok("/usr/bin:/bin".to_owned());
+    let interactive = WslProbe::<String>::default();
+    let terminal = WslProbe::<String>::default();
+    let collect = |explicit,
+                   iprobe: fn() -> Result<String, LocationError>,
+                   tprobe: fn() -> Result<String, LocationError>| {
+        collect_wsl_login_path_result(
+            primary.clone(),
+            |ttl| interactive.get_with_mode(None, ttl, explicit, iprobe).ok(),
+            |probe_terminal, ttl| {
+                if probe_terminal {
+                    terminal.get_with_mode(None, ttl, explicit, tprobe).ok()
+                } else {
+                    None
+                }
+            },
+        )
+    };
+    assert_eq!(
+        collect(
+            false,
+            || Err(LocationError::Timeout),
+            || Err(LocationError::Timeout)
+        )
+        .unwrap()
+        .as_deref(),
+        Some("/usr/bin:/bin")
+    );
+    assert_eq!(
+        collect(
+            false,
+            || panic!("background failure cached"),
+            || panic!("background failure cached")
+        )
+        .unwrap()
+        .as_deref(),
+        Some("/usr/bin:/bin")
+    );
+    assert_eq!(
+        collect(
+            true,
+            || Ok("/nvm/bin:/usr/bin:/bin".into()),
+            || panic!("interactive succeeded")
+        )
+        .unwrap()
+        .as_deref(),
+        Some("/nvm/bin:/usr/bin:/bin")
+    );
+    assert_eq!(
+        interactive.get_with_mode(None, Some(WSL_PATH_RETRY_AFTER), false, || panic!(
+            "shared success"
+        )),
+        Ok("/nvm/bin:/usr/bin:/bin".into())
+    );
+
+    let retry = WslProbe::<String>::default();
+    assert_eq!(
+        retry.get_with_mode(None, None, true, || Err(LocationError::Timeout)),
+        Err(LocationError::Timeout)
+    );
+    assert_eq!(
+        retry.get_with_mode(None, None, true, || panic!(
+            "explicit failure cached forever until invalidated"
+        )),
+        Err(LocationError::Timeout)
+    );
+    retry.0.lock().unwrap().as_mut().unwrap().at -= WSL_PATH_RETRY_AFTER;
+    assert_eq!(
+        retry.get_with_mode(None, Some(WSL_PATH_RETRY_AFTER), false, || Err(LocationError::Timeout)),
+        Err(LocationError::Timeout)
+    );
+    assert!(retry.0.lock().unwrap().as_ref().is_some_and(|entry| !entry.background_failure));
+    assert_eq!(
+        retry.get_with_mode(None, Some(WSL_PATH_RETRY_AFTER), true, || panic!("explicit failure retained")),
+        Err(LocationError::Timeout)
+    );
+    retry.clear_failure();
+    assert_eq!(
+        retry.get_with_mode(None, None, true, || Ok("/recovered".into())),
+        Ok("/recovered".into())
+    );
+    retry.clear_failure();
+    assert_eq!(
+        retry.get_with_mode(None, None, true, || panic!("success cache preserved")),
+        Ok("/recovered".into())
+    );
 }
 
 #[test]
@@ -635,12 +766,12 @@ fn wsl_timeout_on_non_interactive_short_circuits_program_and_path_probes() {
         Err(LocationError::Timeout),
     );
     assert_eq!(
-        collect_wsl_login_path(
+        collect_wsl_login_path_result(
             Err(LocationError::Timeout),
             |_| panic!("interactive probe after timeout"),
             |_, _| panic!("terminal probe after timeout"),
         ),
-        None,
+        Err(LocationError::Timeout),
     );
 }
 
@@ -657,7 +788,7 @@ fn wsl_distro_caches_share_results_and_respect_ttls() {
         Ok(vec!["Ubuntu".to_owned(), "Debian".to_owned()]),
     );
     assert_eq!(cached_quiet_distros(&quiet, || panic!("cached quiet hit")), Ok(vec!["Ubuntu".to_owned(), "Debian".to_owned()]));
-    quiet.0.lock().unwrap().as_mut().unwrap().0 -= WSL_QUIET_DISTROS_TTL;
+    quiet.0.lock().unwrap().as_mut().unwrap().at -= WSL_QUIET_DISTROS_TTL;
     assert_eq!(
         cached_quiet_distros(&quiet, || {
             calls.set(calls.get() + 1);
@@ -666,7 +797,7 @@ fn wsl_distro_caches_share_results_and_respect_ttls() {
         Err(LocationError::Timeout),
     );
     assert_eq!(cached_quiet_distros(&quiet, || panic!("cached quiet failure")), Err(LocationError::Timeout));
-    quiet.0.lock().unwrap().as_mut().unwrap().0 -= WSL_DISTRO_FAILURE_TTL;
+    quiet.0.lock().unwrap().as_mut().unwrap().at -= WSL_DISTRO_FAILURE_TTL;
     assert_eq!(
         cached_quiet_distros(&quiet, || {
             calls.set(calls.get() + 1);
@@ -682,10 +813,10 @@ fn wsl_distro_caches_share_results_and_respect_ttls() {
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].name, "Ubuntu");
     assert_eq!(cached_distro_list(&list, || panic!("cached list hit")).unwrap(), parsed);
-    list.0.lock().unwrap().as_mut().unwrap().0 -= WSL_DISTRO_LIST_TTL;
+    list.0.lock().unwrap().as_mut().unwrap().at -= WSL_DISTRO_LIST_TTL;
     assert_eq!(cached_distro_list(&list, || Err(LocationError::Timeout)), Err(LocationError::Timeout));
     assert_eq!(cached_distro_list(&list, || panic!("cached list failure")), Err(LocationError::Timeout));
-    list.0.lock().unwrap().as_mut().unwrap().0 -= WSL_DISTRO_FAILURE_TTL;
+    list.0.lock().unwrap().as_mut().unwrap().at -= WSL_DISTRO_FAILURE_TTL;
     assert_eq!(cached_distro_list(&list, || Ok(table.clone())).unwrap(), parsed);
 }
 

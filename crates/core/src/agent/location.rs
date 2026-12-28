@@ -702,57 +702,96 @@ pub fn which_launch(distro: &str, program: &str, login_path: Option<&str>) -> Re
 }
 
 /// 起動するエージェントに足す環境変数。端末と同じ PATH と、呼び出し元のキー。
-pub(crate) fn agent_env(location: &Location) -> Vec<(String, String)> {
+pub(crate) fn agent_env(location: &Location) -> Result<Vec<(String, String)>, LocationError> {
+    agent_env_with_mode(location, true)
+}
+
+pub(crate) fn agent_env_cached(location: &Location) -> Result<Vec<(String, String)>, LocationError> {
+    agent_env_with_mode(location, false)
+}
+
+fn agent_env_with_mode(location: &Location, explicit: bool) -> Result<Vec<(String, String)>, LocationError> {
     let path = match location {
-        Location::Wsl { distro } => wsl_login_path(distro),
+        Location::Wsl { distro } => wsl_login_path_with_mode(distro, explicit)?,
         Location::Native => crate::sys::agent_path(),
     };
     let caller = crate::mcp_selection::mcp_caller();
-    path.map(|path| ("PATH".to_owned(), path)).into_iter()
+    Ok(path
+        .map(|path| ("PATH".to_owned(), path))
+        .into_iter()
         .chain(caller.map(|key| (crate::mcp_selection::CALLER_ENV.to_owned(), key)))
-        .collect()
+        .collect())
 }
 
 /// Windows ではログイン PATH と探索済みの補完パスを返す。
 pub fn wsl_login_path(distro: &str) -> Option<String> {
+    wsl_login_path_with_mode(distro, true).ok().flatten()
+}
+
+pub(crate) fn wsl_login_path_cached(distro: &str) -> Option<String> {
+    wsl_login_path_with_mode(distro, false).ok().flatten()
+}
+
+pub(crate) fn try_wsl_login_path(distro: &str) -> Result<Option<String>, LocationError> {
+    wsl_login_path_with_mode(distro, true)
+}
+
+#[cfg(windows)]
+fn wsl_login_path_with_mode(distro: &str, explicit: bool) -> Result<Option<String>, LocationError> {
+    let paths = WslPaths::for_distro(distro)?;
+    let primary_failure_ttl = if explicit {
+        Some(Duration::ZERO)
+    } else {
+        Some(WSL_PATH_RETRY_AFTER)
+    };
+    collect_wsl_login_path_result(
+        paths.non_interactive(distro, primary_failure_ttl, explicit),
+        |failure_ttl| paths.interactive(distro, failure_ttl, explicit).ok(),
+        |probe_terminal, failure_ttl| {
+            if probe_terminal {
+                paths.terminal(distro, failure_ttl, explicit).ok()
+            } else {
+                paths.terminal.success()
+            }
+        },
+    )
+}
+
+#[cfg(not(windows))]
+fn wsl_login_path_with_mode(
+    _distro: &str,
+    _explicit: bool,
+) -> Result<Option<String>, LocationError> {
+    Ok(None)
+}
+
+pub(crate) fn invalidate_failed_wsl_paths(distro: &str) {
     #[cfg(windows)]
-    {
-        let paths = WslPaths::for_distro(distro).ok()?;
-        collect_wsl_login_path(
-            paths.non_interactive(distro),
-            |failure_ttl| paths.interactive(distro, failure_ttl).ok(),
-            |probe_terminal, failure_ttl| {
-                if probe_terminal {
-                    paths.terminal(distro, failure_ttl).ok()
-                } else {
-                    paths.terminal.success()
-                }
-            },
-        )
+    if let Ok(paths) = WslPaths::for_distro(distro) {
+        paths.clear_failures();
     }
     #[cfg(not(windows))]
-    {
-        let _ = distro;
-        None
-    }
+    let _ = distro;
 }
 
 #[cfg(any(windows, test))]
-fn collect_wsl_login_path(
+fn collect_wsl_login_path_result(
     primary: Result<String, LocationError>,
     interactive: impl FnOnce(Option<Duration>) -> Option<String>,
     terminal: impl FnOnce(bool, Option<Duration>) -> Option<String>,
-) -> Option<String> {
+) -> Result<Option<String>, LocationError> {
     let primary = match primary {
         Ok(path) => Some(path),
-        Err(LocationError::Timeout) => return None,
+        Err(LocationError::Timeout) => return Err(LocationError::Timeout),
         Err(_) => None,
     };
     let failure_ttl = primary.is_none().then_some(WSL_PATH_RETRY_AFTER);
     let interactive = interactive(failure_ttl);
     let terminal = terminal(interactive.is_none(), failure_ttl);
     let mut paths = [interactive, terminal, primary].into_iter().flatten();
-    let mut path = paths.next()?;
+    let Some(mut path) = paths.next() else {
+        return Ok(None);
+    };
     for extra in paths {
         for dir in extra.split(':').filter(|dir| !dir.is_empty()) {
             if !path.split(':').any(|entry| entry == dir) {
@@ -761,7 +800,7 @@ fn collect_wsl_login_path(
             }
         }
     }
-    Some(path)
+    Ok(Some(path))
 }
 
 #[cfg(windows)]
@@ -775,7 +814,14 @@ struct WslPaths {
 }
 
 #[cfg(any(windows, test))]
-struct WslProbe<T>(std::sync::Mutex<Option<(Instant, Result<T, LocationError>)>>);
+struct CachedProbe<T> {
+    at: Instant,
+    result: Result<T, LocationError>,
+    background_failure: bool,
+}
+
+#[cfg(any(windows, test))]
+struct WslProbe<T>(std::sync::Mutex<Option<CachedProbe<T>>>);
 
 #[cfg(any(windows, test))]
 const WSL_PATH_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -796,14 +842,12 @@ impl<T> WslProbe<T> {
         Self(std::sync::Mutex::new(None))
     }
 }
-
 #[cfg(any(windows, test))]
 impl<T> Default for WslProbe<T> {
     fn default() -> Self {
         Self::new()
     }
 }
-
 #[cfg(any(windows, test))]
 impl<T: Clone> WslProbe<T> {
     fn get(
@@ -812,23 +856,55 @@ impl<T: Clone> WslProbe<T> {
         failure_ttl: Option<Duration>,
         probe: impl FnOnce() -> Result<T, LocationError>,
     ) -> Result<T, LocationError> {
+        self.get_with_mode(success_ttl, failure_ttl, false, probe)
+    }
+    fn get_with_mode(
+        &self,
+        success_ttl: Option<Duration>,
+        failure_ttl: Option<Duration>,
+        explicit: bool,
+        probe: impl FnOnce() -> Result<T, LocationError>,
+    ) -> Result<T, LocationError> {
         let mut cached = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some((at, result)) = cached.as_ref() {
-            let ttl = if result.is_ok() { success_ttl } else { failure_ttl };
-            if ttl.is_none_or(|ttl| at.elapsed() < ttl) {
-                return result.clone();
+        if let Some(entry) = cached.as_ref() {
+            if entry.result.is_ok() && success_ttl.is_none_or(|ttl| entry.at.elapsed() < ttl) {
+                return entry.result.clone();
+            }
+            if entry.result.is_err()
+                && !(explicit && entry.background_failure)
+                && failure_ttl.is_none_or(|ttl| entry.at.elapsed() < ttl)
+            {
+                return entry.result.clone();
             }
         }
         let result = probe();
-        *cached = (result.is_ok() || failure_ttl != Some(Duration::ZERO))
-            .then(|| (Instant::now(), result.clone()));
+        if result.is_ok() {
+            *cached = Some(CachedProbe {
+                at: Instant::now(),
+                result: result.clone(),
+                background_failure: false,
+            });
+        } else if failure_ttl != Some(Duration::ZERO) {
+            let keep_explicit = cached.as_ref().is_some_and(|entry| entry.result.is_err() && !entry.background_failure);
+            *cached = Some(CachedProbe {
+                at: Instant::now(),
+                result: result.clone(),
+                background_failure: !explicit && !keep_explicit,
+            });
+        }
         result
     }
-
     #[cfg(windows)]
     fn success(&self) -> Option<T> {
         let cached = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        cached.as_ref()?.1.as_ref().ok().cloned()
+        cached.as_ref()?.result.as_ref().ok().cloned()
+    }
+    fn clear_failure(&self) {
+        if let Ok(mut cached) = self.0.try_lock() {
+            if cached.as_ref().is_some_and(|entry| entry.result.is_err()) {
+                *cached = None;
+            }
+        }
     }
 }
 
@@ -841,19 +917,42 @@ impl WslPaths {
         Ok(cache.lock().unwrap_or_else(|err| err.into_inner())
             .entry(distro.to_lowercase()).or_default().clone())
     }
-
-    fn non_interactive(&self, distro: &str) -> Result<String, LocationError> {
-        self.non_interactive.get(None, Some(WSL_PATH_RETRY_AFTER), || Self::probe(distro, "non_interactive"))
+    fn non_interactive(
+        &self,
+        distro: &str,
+        failure_ttl: Option<Duration>,
+        explicit: bool,
+    ) -> Result<String, LocationError> {
+        self.non_interactive
+            .get_with_mode(None, failure_ttl, explicit, || {
+                Self::probe(distro, "non_interactive")
+            })
     }
-
-    fn interactive(&self, distro: &str, failure_ttl: Option<Duration>) -> Result<String, LocationError> {
-        self.interactive.get(None, failure_ttl, || Self::probe(distro, "interactive"))
+    fn interactive(
+        &self,
+        distro: &str,
+        failure_ttl: Option<Duration>,
+        explicit: bool,
+    ) -> Result<String, LocationError> {
+        self.interactive
+            .get_with_mode(None, failure_ttl, explicit, || {
+                Self::probe(distro, "interactive")
+            })
     }
-
-    fn terminal(&self, distro: &str, failure_ttl: Option<Duration>) -> Result<String, LocationError> {
-        self.terminal.get(None, failure_ttl, || Self::probe(distro, "tty"))
+    fn terminal(
+        &self,
+        distro: &str,
+        failure_ttl: Option<Duration>,
+        explicit: bool,
+    ) -> Result<String, LocationError> {
+        self.terminal
+            .get_with_mode(None, failure_ttl, explicit, || Self::probe(distro, "tty"))
     }
-
+    fn clear_failures(&self) {
+        self.non_interactive.clear_failure();
+        self.interactive.clear_failure();
+        self.terminal.clear_failure();
+    }
     fn probe(distro: &str, mode: &str) -> Result<String, LocationError> {
         let started = std::time::Instant::now();
         let result = capture_wsl_with_timeout(&[
@@ -894,9 +993,9 @@ pub(crate) fn wsl_program_path(distro: &str, program: &str) -> Result<Option<Str
         };
         probe.get(Some(Duration::from_secs(60)), Some(WSL_PATH_RETRY_AFTER), || {
             resolve_wsl_program(
-                || paths.non_interactive(distro),
-                || paths.interactive(distro, Some(WSL_PATH_RETRY_AFTER)),
-                || paths.terminal(distro, Some(WSL_PATH_RETRY_AFTER)),
+                || paths.non_interactive(distro, Some(WSL_PATH_RETRY_AFTER), false),
+                || paths.interactive(distro, Some(WSL_PATH_RETRY_AFTER), false),
+                || paths.terminal(distro, Some(WSL_PATH_RETRY_AFTER), false),
                 check,
             )
         })
@@ -1244,7 +1343,7 @@ fn wsl_home_with_failure_ttl(distro: &str, failure_ttl: Duration) -> Result<Stri
 pub(crate) fn remember_wsl_home(distro: &str, home: String) {
     if let Ok(paths) = WslPaths::for_distro(distro) {
         let mut cached = paths.home.0.lock().unwrap_or_else(|err| err.into_inner());
-        *cached = Some((Instant::now(), Ok(home)));
+        *cached = Some(CachedProbe { at: Instant::now(), result: Ok(home), background_failure: false });
     }
 }
 

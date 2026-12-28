@@ -463,7 +463,7 @@ fn run_in_captured(
                     env: Vec::new(),
                 }, location::HostOs::current()).ok()?;
                 location::apply_to_command(&launch, &mut cmd);
-            } else if let Some(path) = location::wsl_login_path(distro) {
+            } else if let Some(path) = location::wsl_login_path_cached(distro) {
                 let path_env = format!("PATH={path}");
                 cmd.args(["-d", distro, "--exec", "env", path_env.as_str(), program]);
                 cmd.args(args);
