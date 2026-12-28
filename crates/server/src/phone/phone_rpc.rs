@@ -114,9 +114,15 @@ fn page_before(body: &Value) -> Result<Option<u64>, String> {
 pub(crate) fn read_page(sidebar: &SidebarSnapshot, body: &Value) -> Option<HistoryPage> {
     let _timer = hisyocode_core::dlog::slow("phone.page");
     let target: Target = decode(body.clone()).ok()?;
-    let id = &sidebar.session(&target.key, target.thread_id.as_deref())?.id.0;
+    let summary = sidebar.session(&target.key, target.thread_id.as_deref())?;
+    let id = &summary.id.0;
     let before = page_before(body).ok()?;
-    let (session, total) = sidebar.history.as_ref()?(id, before, PAGE_TURNS)?;
+    // No turn precedes index zero. The sidebar already has the composer state.
+    let (session, total) = if before == Some(0) {
+        (summary.clone(), summary.turns.len())
+    } else {
+        sidebar.history.as_ref()?(id, before, PAGE_TURNS)?
+    };
     Some(HistoryPage { id: id.clone(), before, session, total })
 }
 

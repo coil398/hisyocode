@@ -118,7 +118,7 @@ export async function request(url, options, limit = 10000) {
   }
 }
 
-const slowMethods = ["phone.commit", "phone.git", "phone.gitFile", "phone.review", "phone.prs", "phone.projectTask"];
+const slowMethods = ["phone.detail", "phone.commit", "phone.git", "phone.gitFile", "phone.review", "phone.prs", "phone.projectTask"];
 
 export async function rpc(method, body = {}, sidebarEdit = false) {
   const frame = rpcFrame(method, body);

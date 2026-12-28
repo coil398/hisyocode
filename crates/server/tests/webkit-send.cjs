@@ -15,9 +15,18 @@ async function main() {
     const messages = ["続けて"];
     const sends = [];
     let queue = [];
+    let releaseHistory;
+    let history = new Promise(resolve => { releaseHistory = resolve; });
+    let statusReads = 0;
+    let historyReads = 0;
     let answer = async () => ({ body: { queued: false } });
     await page.route("**/phone", async route => {
       const { id, method, body } = route.request().postDataJSON();
+      if (method === "phone.status") statusReads++;
+      if (method === "phone.detail" && body.before == null) {
+        historyReads++;
+        await history;
+      }
       if (method === "phone.send") {
         sends.push({ id: body.sendId, text: body.parts[0].text });
         const reply = await answer(body);
@@ -29,7 +38,7 @@ async function main() {
       const result = await response.json();
       delete result.body?.etag;
       if (method === "phone.detail") {
-        result.body.turns = messages.map((text, index) => ({ index, items: [{ kind: "user", text }, { kind: "assistant", text: `返信 ${index}` }] }));
+        result.body.turns = body.before === 0 ? [] : messages.map((text, index) => ({ index, items: [{ kind: "user", text }, { kind: "assistant", text: `返信 ${index}` }] }));
         result.body.totalTurns = messages.length;
         result.body.queue = queue;
         result.body.canSend = true;
@@ -39,7 +48,7 @@ async function main() {
 
     await page.goto(process.argv[2]);
     await page.locator("a.thread").first().click();
-    await page.getByText("返信 0").waitFor();
+
     const prompt = page.locator("#prompt");
     const outbox = page.locator("#outbox .message.user");
     const press = async text => {
@@ -55,6 +64,32 @@ async function main() {
       for (let n = 0; n < 200 && !check(); n += 1) await page.waitForTimeout(25);
       assert.ok(check());
     };
+
+    // A cold open can send while the first history page takes longer than the normal RPC timeout.
+    await page.getByText("会話を読み込み中", { exact: true }).waitFor();
+    await page.waitForTimeout(10100);
+    assert.ok(statusReads > 0);
+    assert.equal(historyReads, 1);
+    assert.equal(await page.locator("#connection").isVisible(), false);
+    await press("履歴を待たずに送る");
+    await until(() => sends.length === 1);
+    assert.equal(sends[0].text, "履歴を待たずに送る");
+    messages.push(sends[0].text);
+    releaseHistory();
+    await page.getByText("返信 0").waitFor();
+    await outbox.waitFor({ state: "detached" });
+    sends.length = 0;
+
+    // A cached conversation becomes interactive again before its history refresh finishes.
+    history = new Promise(resolve => { releaseHistory = resolve; });
+    statusReads = 0;
+    await page.reload();
+    await page.getByText("返信 0").waitFor();
+    await until(() => statusReads > 0);
+    await page.waitForFunction(() => !document.querySelector("#compose").inert);
+    await prompt.fill("書きかけ");
+    releaseHistory();
+    await prompt.fill("");
 
     // The PC is slow. An older message with the same text must not hide the new one.
     let release;
@@ -74,7 +109,7 @@ async function main() {
     await until(() => sends.length === 2);
     assert.equal(sends[1].text, "次も");
     messages.push("続けて");
-    await page.getByText("返信 1").waitFor();
+    await page.getByText("返信 2").waitFor();
     assert.deepEqual(await outbox.locator("p").allTextContents(), ["次も"]);
     queue = [{ id: sends[1].id, text: "次も", images: 0, error: null }];
     await page.locator("#queue .queued").waitFor();

@@ -132,6 +132,45 @@ export function restartRefresh() {
   if (state.connected && document.visibilityState === "visible") refresh();
 }
 
+// The PC can accept prompts while its history reader is still replaying a long thread.
+async function readConversation(selected, revision) {
+  let pending = true;
+  const current = () => pending && revision === state.revision && state.connected;
+  let timer;
+  async function checkConnection() {
+    if (!current()) return;
+    let reached = false;
+    try {
+      await rpc("phone.status");
+      reached = true;
+      if (!current()) return;
+      setOnline(true);
+      if (!state.detail) {
+        const header = await rpc("phone.detail", { ...selected, web: true, before: 0 });
+        if (current() && !state.detail) {
+          applyDetail(header, false);
+          $("turns").replaceChildren(element("p", "会話を読み込み中", "loading muted shimmer"));
+        }
+      }
+    } catch (error) {
+      if (current() && !(reached && error === unreachable)) handleError(error);
+    } finally {
+      if (current()) timer = setTimeout(checkConnection, 4000);
+    }
+  }
+  timer = setTimeout(checkConnection, state.online ? 1000 : 0);
+  try {
+    return await readChanges(state.detail ? liveRead : rpc, "phone.detail", { ...selected, web: true });
+  } catch (error) {
+    if (error !== unreachable || !current()) throw error;
+    await checkConnection();
+    return null;
+  } finally {
+    pending = false;
+    clearTimeout(timer);
+  }
+}
+
 async function refresh() {
   const revision = state.revision;
   const selected = state.target;
@@ -140,10 +179,10 @@ async function refresh() {
   let delay = 2000;
   try {
     if (selected) {
-      const read = state.detail ? liveRead : rpc;
-      const detail = await readChanges(read, "phone.detail", { ...selected, web: true });
-      if (revision !== state.revision) return;
+      const detail = await readConversation(selected, revision);
+      if (revision !== state.revision || !detail) return;
       setOnline(true);
+      $("turns").querySelector(":scope > .loading")?.remove();
       applyDetail(detail);
       delay = isActive(detail.thread.status) ? 350 : 1200;
       if (wide.matches) {

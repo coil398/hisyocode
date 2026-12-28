@@ -196,7 +196,7 @@ fn phone_posts_respond_while_a_conversation_is_read() {
         project_boards: Default::default(),
         history: Some(Arc::new(move |_, _, _| {
             entered.send(()).unwrap();
-            let _ = lock(&blocked).recv();
+            let _ = lock(&blocked).recv_timeout(Duration::from_secs(20));
             Some((page.clone(), 7))
         })),
     });
@@ -207,16 +207,20 @@ fn phone_posts_respond_while_a_conversation_is_read() {
     let rpc = |method, body| phone_response(
         &server.shared, &paired.token, frame("phone", method, body).as_bytes(), DeviceKind::Web, false,
     );
-    let (status, detail) = thread::scope(|scope| {
+    let (status, header, detail) = thread::scope(|scope| {
         let detail = scope.spawn(|| rpc("phone.detail", serde_json::json!({ "key": key.0, "web": true })));
         reading.recv_timeout(Duration::from_secs(20)).expect("history read started");
         let status = rpc("phone.status", serde_json::json!({}));
+        let header = rpc("phone.detail", serde_json::json!({ "key": key.0, "web": true, "before": 0 }));
         release.send(()).unwrap();
         drop(release);
-        (status, detail.join().unwrap())
+        (status, header, detail.join().unwrap())
     });
     assert_eq!(status.error, None, "other requests do not wait for the read");
     assert_eq!(detail.error, None);
+    let header = header.body.unwrap();
+    assert_eq!(header["turns"], serde_json::json!([]));
+    assert_eq!(header["canSend"], true);
     assert_eq!(detail.body.unwrap()["totalTurns"], 7);
     assert!(reading.try_recv().is_err(), "one request reads the history once");
 }
