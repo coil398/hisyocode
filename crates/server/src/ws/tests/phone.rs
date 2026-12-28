@@ -194,7 +194,9 @@ fn phone_posts_respond_while_a_conversation_is_read() {
         host_pins: true, collapsed_sections: Default::default(), groups: Vec::new(), sections: Vec::new(),
         projects: Vec::new(), sessions: Arc::new(vec![session]), thread_keys: [key.clone()].into_iter().collect(),
         project_boards: Default::default(),
-        history: Some(Arc::new(move |_, _, _| {
+        history: Some(Arc::new(move |_, before, limit| {
+            assert_eq!(before, None);
+            assert_eq!(limit, 1, "live reads must not restore older turns");
             entered.send(()).unwrap();
             let _ = lock(&blocked).recv_timeout(Duration::from_secs(20));
             Some((page.clone(), 7))
@@ -931,7 +933,7 @@ fn phone_webkit_long_thread() {
     asleep.turns = vec![row];
     let mut unopened = fixture_session("unopened", "Unopened", AgentKind::Codex);
     unopened.turns = vec![turn(vec![TurnItem::AssistantMessage { text: "short reply".into() }])];
-    let sessions = vec![asleep, unopened];
+    let sessions = Arc::new(vec![asleep, unopened]);
     let keys: Vec<_> = sessions.iter().map(ThreadKey::of).collect();
     let sidebar = PhoneSidebar::default();
     sidebar.publish(SidebarSnapshot {
@@ -949,8 +951,14 @@ fn phone_webkit_long_thread() {
                 completed_at: None, completed_ago: None,
             }).collect(),
         }],
-        projects: Vec::new(), sessions: Arc::new(sessions), thread_keys: keys.iter().cloned().collect(),
-        project_boards: Default::default(), history: None,
+        projects: Vec::new(), sessions: sessions.clone(), thread_keys: keys.iter().cloned().collect(),
+        project_boards: Default::default(),
+        history: Some(Arc::new(move |id, before, limit| {
+            assert_eq!(limit, 1, "the long turn and its earlier parts stay on the same turn");
+            let session = sessions.iter().find(|session| session.id.0 == id)?;
+            assert!(before.is_none_or(|end| end == 1));
+            Some((session.clone(), 1))
+        })),
     });
     // Another host name keeps the cookies of the two addresses apart.
     let https = format!("https://localhost:{}", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port());

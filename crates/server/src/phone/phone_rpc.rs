@@ -105,6 +105,12 @@ pub(crate) struct HistoryPage {
     total: usize,
 }
 
+// Poll the newest turn without replaying older turns from disk. A cursor within
+// a long turn also needs only that turn. The reader fetches older turns on scroll.
+fn web_page_limit(body: &Value) -> usize {
+    if body.get("before").and_then(Value::as_u64).is_none() || before_part(body) > 0 { 1 } else { PAGE_TURNS }
+}
+
 fn page_before(body: &Value) -> Result<Option<u64>, String> {
     let before: Option<u64> = decode(body.get("before").cloned().unwrap_or(Value::Null))?;
     // The cursor can point into a turn, which then belongs to the page itself.
@@ -121,7 +127,7 @@ pub(crate) fn read_page(sidebar: &SidebarSnapshot, body: &Value) -> Option<Histo
     let (session, total) = if before == Some(0) {
         (summary.clone(), summary.turns.len())
     } else {
-        sidebar.history.as_ref()?(id, before, PAGE_TURNS)?
+        sidebar.history.as_ref()?(id, before, web_page_limit(body))?
     };
     Some(HistoryPage { id: id.clone(), before, session, total })
 }
@@ -853,7 +859,10 @@ impl Phone {
                     let page = self.page.take().filter(|page| page.id == summary.id.0 && page.before == before);
                     let cached = (method == "phone.detail").then(|| match page {
                         Some(page) => Some((page.session, page.total)),
-                        None => snapshot.history.as_ref()?.as_ref()(&summary.id.0, before, PAGE_TURNS),
+                        None => {
+                            let limit = if web_device { web_page_limit(&body) } else { PAGE_TURNS };
+                            snapshot.history.as_ref()?.as_ref()(&summary.id.0, before, limit)
+                        }
                     }).flatten();
                     if let Some((mut detail, count)) = cached {
                         detail.id.0.clone_from(&summary.id.0);

@@ -145,12 +145,12 @@ async function readConversation(selected, revision) {
       reached = true;
       if (!current()) return;
       setOnline(true);
-      if (!state.detail) {
-        const header = await rpc("phone.detail", { ...selected, web: true, before: 0 });
-        if (current() && !state.detail) {
-          applyDetail(header, false);
-          $("turns").replaceChildren(element("p", "会話を読み込み中", "loading muted shimmer"));
-        }
+      const header = await rpc("phone.detail", { ...selected, web: true, before: 0 });
+      if (!current()) return;
+      const cached = state.detail;
+      applyDetail(cached ? { ...header, turns: cached.turns, totalTurns: cached.totalTurns } : header, false);
+      if (!cached?.turns.length) {
+        $("turns").replaceChildren(element("p", "会話を読み込み中", "loading muted shimmer"));
       }
     } catch (error) {
       if (current() && !(reached && error === unreachable)) handleError(error);

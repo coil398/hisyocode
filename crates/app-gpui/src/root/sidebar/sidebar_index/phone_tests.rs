@@ -494,13 +494,16 @@ fn web_api_matches_desktop_sidebar_and_reads_cached_history() {
     let detail = rpc("phone.detail", json!({"key": CHAT, "web": true}))["body"].clone();
     assert_eq!(detail["thread"]["title"], "リリース手順");
     assert_eq!(detail["totalTurns"], 27);
-    assert_eq!(detail["turns"].as_array().unwrap().len(), 25);
-    assert!(detail["turns"][0].to_string().contains("リリース手順を確認します（3）"));
-    let before = &detail["turns"][0]["index"];
-    let older = rpc("phone.detail", json!({"key": CHAT, "before": before, "web": true}))["body"].clone();
-    assert_eq!(older["turns"].as_array().unwrap().len(), 2);
-    assert!(older["turns"][0].to_string().contains("リリース手順を確認します（1）"));
-    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(detail["turns"].as_array().unwrap().len(), 1);
+    let older = rpc("phone.detail", json!({"key": CHAT, "before": detail["turns"][0]["index"], "web": true}))["body"].clone();
+    assert_eq!(older["turns"].as_array().unwrap().len(), 25);
+    let first = rpc("phone.detail", json!({"key": CHAT, "before": older["turns"][0]["index"], "web": true}))["body"].clone();
+    assert_eq!(first["turns"].as_array().unwrap().len(), 1);
+    let turns = [&first, &older, &detail].into_iter().flat_map(|page| page["turns"].as_array().unwrap());
+    for (index, turn) in turns.enumerate() {
+        assert!(turn.to_string().contains(&format!("リリース手順を確認します（{}）", index + 1)));
+    }
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 3);
 
     root.list_mode = ListMode::Status;
     root.publish_phone_sidebar(&root.compute_sidebar_index());

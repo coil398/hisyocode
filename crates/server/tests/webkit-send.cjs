@@ -18,6 +18,7 @@ async function main() {
     let releaseHistory;
     let history = new Promise(resolve => { releaseHistory = resolve; });
     let statusReads = 0;
+    let refreshing = false;
     let historyReads = 0;
     let answer = async () => ({ body: { queued: false } });
     await page.route("**/phone", async route => {
@@ -39,6 +40,8 @@ async function main() {
       delete result.body?.etag;
       if (method === "phone.detail") {
         result.body.turns = body.before === 0 ? [] : messages.map((text, index) => ({ index, items: [{ kind: "user", text }, { kind: "assistant", text: `返信 ${index}` }] }));
+        result.body.thread.status = refreshing ? "running" : "completed";
+        result.body.thread.statusLabel = refreshing ? "実行中" : "完了";
         result.body.totalTurns = messages.length;
         result.body.queue = queue;
         result.body.canSend = true;
@@ -83,9 +86,12 @@ async function main() {
     // A cached conversation becomes interactive again before its history refresh finishes.
     history = new Promise(resolve => { releaseHistory = resolve; });
     statusReads = 0;
+    refreshing = true;
     await page.reload();
     await page.getByText("返信 0").waitFor();
     await until(() => statusReads > 0);
+    await page.locator('#thread-status[data-status="running"]', { hasText: '実行中' }).waitFor();
+    await page.getByText("返信 0").waitFor();
     await page.waitForFunction(() => !document.querySelector("#compose").inert);
     await prompt.fill("書きかけ");
     releaseHistory();
