@@ -660,7 +660,7 @@ impl ReplayState {
                     {
                         items.remove(key);
                     } else if matches!(stream, DeltaStream::Message | DeltaStream::Reasoning | DeltaStream::UserMessage)
-                        && turn.items[slot.1 + 1..].iter().any(|entry| separates_stream(*stream, entry))
+                        && turn.items[slot.1 + 1..].iter().any(|entry| separates_stream(agent, *stream, entry))
                     {
                         let mut prefix = stream_prefixes.remove(&slot).unwrap_or_default();
                         prefix.push(slot.1);

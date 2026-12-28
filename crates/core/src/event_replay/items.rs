@@ -37,8 +37,10 @@ pub(super) fn shown_stream(stream: DeltaStream, item_id: &str) -> DeltaStream {
     if stream == DeltaStream::Reasoning && is_claude_note(item_id) { DeltaStream::Message } else { stream }
 }
 
-pub(super) fn separates_stream(stream: DeltaStream, entry: &TurnItem) -> bool {
-    crate::session::tool_view::is_tool(entry)
+pub(super) fn separates_stream(agent: &AgentKind, stream: DeltaStream, entry: &TurnItem) -> bool {
+    // Codex can start a background tool between chunks of the same reply.
+    let codex_reply = *agent == AgentKind::Codex && stream == DeltaStream::Message;
+    (!codex_reply && crate::session::tool_view::is_tool(entry))
         || match entry {
             TurnItem::UserMessage { .. } => stream != DeltaStream::UserMessage,
             TurnItem::AssistantMessage { .. } => stream != DeltaStream::Message,

@@ -354,6 +354,34 @@ fn reasoning_prefix_does_not_leak_into_message_split_after_tool() {
 }
 
 #[test]
+fn codex_background_command_keeps_one_reply_during_streaming_and_after_completion() {
+    let meta = ThreadMeta {
+        thread_id: "h-1".into(), agent: "codex".into(), cwd: None, location: Some(Location::Native),
+        title: None, native_session_id: None, model: None, parent: None, side_session: false, account_profile: None,
+    };
+    let delta = |text: &str| AgentEvent::Delta {
+        turn_id: "t".into(), item_id: "msg_1".into(), stream: DeltaStream::Message, text: text.into(),
+    };
+    let item = |id: &str, kind, phase, text: &str| AgentEvent::Item {
+        turn_id: "t".into(), item_id: id.into(), phase, kind, text: text.into(), exit_code: None, outcome: None,
+    };
+    let events = [
+        ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+        ev(2, delta("4種類")),
+        ev(3, item("exec-1", ItemKind::Command, ItemPhase::Started, "cargo check")),
+        ev(4, delta("をビルド中です。")),
+        ev(5, item("msg_1", ItemKind::AgentMessage, ItemPhase::Completed, "4種類をビルド中です。")),
+        ev(6, item("exec-1", ItemKind::Command, ItemPhase::Completed, "cargo check")),
+    ];
+    for end in [4, 6] {
+        let session = session_from_events("h-1", Some(&meta), &events[..end]);
+        assert!(matches!(session.turns[0].items.as_slice(), [
+            TurnItem::AssistantMessage { text }, TurnItem::Command { .. },
+        ] if text == "4種類をビルド中です。"));
+    }
+}
+
+#[test]
 fn assistant_message_stays_in_order_across_tools_and_steered_user_messages() {
     let native = "ses-agy";
     let delta = |text: &str| AgentEvent::Delta {
