@@ -1284,6 +1284,11 @@ fn cursor_model_options_are_picked_in_the_right_column(cx: &mut gpui::TestAppCon
         cx.notify();
     });
     cx.update(crate::ui_diagnostics::draw_for_bounds);
+    view.read_with(cx, |root, _| {
+        let row = root.current_model().unwrap();
+        // モデル名、思考量の見出し、2 段、見出し、2 つ、見出し、2 つ。
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|index| super::super::picker::setting_child(row, index)), [2, 3, 5, 6, 8, 9]);
+    });
     // 思考量 2 段の下に、コンテキスト 2 つ、Fast 2 つ。
     let off = cx.debug_bounds("model-option-5").expect("Fast オフ").center();
     assert!(cx.debug_bounds("model-option-6").is_none());

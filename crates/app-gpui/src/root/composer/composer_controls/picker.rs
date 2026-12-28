@@ -56,6 +56,7 @@ pub(in crate::root) struct Picker {
     pub(super) scroll: UniformListScrollHandle,
     pub(super) folder: FolderBrowser,
     pub(super) workspace_folder_scroll: ScrollHandle,
+    pub(super) effort_scroll: ScrollHandle,
     pub(super) auto_favorites: bool,
     pub(super) recent: bool,
     pub(super) recent_order: Vec<FavoriteModel>,
@@ -230,6 +231,18 @@ pub(super) fn provider_disabled(
 
 pub(super) fn model_matches(model: &Model, id: &str) -> bool {
     model.matches_id(id)
+}
+
+/// 右列の上からの順番を、見出しも数えた子の位置にする。
+pub(super) fn setting_child(model: &Model, setting: usize) -> usize {
+    let mut end = model.efforts.len();
+    let effort_label = usize::from(end > 0);
+    let option_labels = model.options.iter().take_while(|option| {
+        let start = end;
+        end += option.choices.len();
+        setting >= start
+    }).count();
+    1 + effort_label + option_labels + setting
 }
 
 fn model_group<'a>(model: &'a Model, provider: &ProviderId) -> Option<&'a str> {
@@ -1152,6 +1165,9 @@ impl RootView {
                             self.picker.effort_highlight = index;
                         }
                     }
+                }
+                if let Some((_, row)) = target {
+                    self.picker.effort_scroll.scroll_to_item(setting_child(&row.model, self.picker.effort_highlight));
                 }
             }
             PickerFocus::Search => match key {

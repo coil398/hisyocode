@@ -509,6 +509,7 @@ impl RootView {
             .flex_shrink_0()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.picker.effort_scroll)
             .flex()
             .flex_col()
             .gap_1()
@@ -516,6 +517,7 @@ impl RootView {
             .bg(rgb(theme.bg[2]))
             .child(
                 crate::theme::single_line(row.model.display_name().to_owned())
+                    .flex_shrink_0()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(crate::theme::TEXT_XS),
             )
