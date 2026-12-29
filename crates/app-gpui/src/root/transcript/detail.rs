@@ -329,6 +329,9 @@ impl RootView {
                 return;
             };
             let last = self.detail_rows.len() - 1;
+            // 先頭まで描画されたフレームでも、画面に入らない過去の行は読まない。
+            const TAIL_ROW_CAP: usize = 128;
+            let first = first.max(last.saturating_sub(TAIL_ROW_CAP));
             (first.saturating_sub(1).min(last), last)
         } else {
             let first = top.saturating_sub(1);
@@ -504,6 +507,7 @@ impl RootView {
             if self.detail_list_key != key {
                 self.detail_list_key = key.clone();
                 self.detail_list.reset(rows.len() + 1);
+                self.detail_list_drawn = None;
                 self.detail_list_hit = None;
                 let previous = self.detail_follow.last_key.borrow_mut().take();
                 if key.as_ref().map(|key| &key.0) == previous.as_ref() && max > 0.0 && offset + max > 1.0 {

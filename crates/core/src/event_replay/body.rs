@@ -81,6 +81,28 @@ impl Index {
         let Some(edits) = self.0.get(&pos) else {
             return Ok(turn);
         };
+        if let Some((start, bytes)) = read_ordered_span(file, &edits.runs)? {
+            for run in &edits.runs {
+                let from = (run.source.offset - start) as usize;
+                let to = from + run.source.len;
+                let mut slice = bytes.get(from..to).ok_or_else(unexpected_record)?;
+                for order in run.source.order..run.source.order + run.count {
+                    let split = slice
+                        .iter()
+                        .position(|&byte| byte == b'\n')
+                        .map_or(slice.len(), |at| at + 1);
+                    let (line, rest) = slice.split_at(split);
+                    slice = rest;
+                    let event: ThreadEvent =
+                        serde_json::from_slice(line).map_err(io::Error::other)?;
+                    apply_change(&mut turn, &event, &run.change, order)?;
+                }
+                if !slice.is_empty() {
+                    return Err(unexpected_record());
+                }
+            }
+            return Ok(turn);
+        }
         let mut reader = BufReader::new(file);
         let mut offset = None;
         let mut bytes = Vec::new();
@@ -108,6 +130,36 @@ impl Index {
         }
         Ok(turn)
     }
+}
+
+const MAX_RESTORE_SPAN: u64 = 16 * 1024 * 1024;
+
+fn read_ordered_span(
+    file: &mut (impl Read + Seek),
+    runs: &[Run],
+) -> io::Result<Option<(u64, Vec<u8>)>> {
+    let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+        return Ok(None);
+    };
+    if !runs.windows(2).all(|pair| {
+        pair[0].source.offset + pair[0].source.len as u64 <= pair[1].source.offset
+    }) {
+        return Ok(None);
+    }
+    let start = first.source.offset;
+    let end = last.source.offset + last.source.len as u64;
+    let payload: u64 = runs.iter().map(|run| run.source.len as u64).sum();
+    // 後からの更新で先頭と末尾が離れたときは、あいだの無関係な記録まで読まない。
+    if end < start
+        || end - start > MAX_RESTORE_SPAN
+        || end - start > payload.saturating_mul(2).saturating_add(64 * 1024)
+    {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0; (end - start) as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(Some((start, bytes)))
 }
 
 fn apply_change(

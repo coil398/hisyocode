@@ -1334,3 +1334,103 @@ fn app_watcher_loads_owned_history_and_ignores_provider_roots() {
     drop(watcher);
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[gpui::test]
+fn opening_a_long_thread_at_the_tail_loads_only_visible_turns(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::agent::TurnOutcome;
+
+    let clock = cx.executor();
+    let home = tempfile::tempdir().unwrap();
+    let write_thread = |id: &str, turns: usize, prefix: &str| {
+        let thread_id = ThreadId(id.into());
+        for turn in 0..turns {
+            let turn_id = format!("turn-{turn}");
+            let events = [
+                AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+                AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage, text: format!("{prefix}-{turn}"),
+                    exit_code: None, outcome: None,
+                },
+                AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed },
+            ];
+            for (index, event) in events.into_iter().enumerate() {
+                let seq = turn as u64 * 3 + index as u64 + 1;
+                event_replay::append(home.path(), &ThreadEvent {
+                    thread_id: thread_id.clone(), seq, at_ms: seq, event,
+                }).unwrap();
+            }
+        }
+    };
+    write_thread("h-short-tail", 40, "short-tail");
+    let turns = 200usize;
+    write_thread("h-visible-tail", turns, "visible-tail");
+    let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+    let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
+    let short = list.sessions.iter().position(|session| session.id.0 == "h-short-tail").unwrap();
+    let long = list.sessions.iter().position(|session| session.id.0 == "h-visible-tail").unwrap();
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(list.sessions);
+        root.list.select(short);
+        root.desktop_services = true;
+        root.refresh.home = Some(home.path().to_owned());
+        root.refresh.owned_watcher = Some(watcher);
+        root
+    });
+    cx.simulate_resize(gpui::size(px(960.), px(1800.)));
+    let mut min_start = turns;
+    let observe = |cx: &mut gpui::VisualTestContext, min_start: &mut usize| {
+        view.read_with(cx, |root, _| {
+            let Some(session) = root.list.selected_session() else {
+                return;
+            };
+            if session.id.0 != "h-visible-tail" {
+                return;
+            }
+            let window = root.refresh.window.clone();
+            assert!(
+                session.turns[0].items.is_empty(),
+                "opening at the tail restored turn 0; window={window:?}"
+            );
+            if !window.is_empty() {
+                *min_start = (*min_start).min(window.start);
+            }
+        });
+    };
+    for _ in 0..8 {
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        clock.advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+    }
+    view.update(cx, |root, cx| {
+        root.list.select(long);
+        cx.notify();
+    });
+    for _ in 0..8 {
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        clock.advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        observe(cx, &mut min_start);
+    }
+    view.read_with(cx, |root, _| {
+        let session = root.list.selected_session().unwrap();
+        let window = root.refresh.window.clone();
+        assert_eq!(session.id.0, "h-visible-tail");
+        assert!(
+            min_start >= turns.saturating_sub(48),
+            "tail window started far above the visible tail; min_start={min_start} window={window:?}"
+        );
+        assert!(
+            root.detail_rows.contains(&session_list::TranscriptRow::History(0)),
+            "turn 0 should stay a placeholder; window={window:?}"
+        );
+        assert!(
+            session.turns[turns - 1].items.iter().any(|item| matches!(item, TurnItem::UserMessage { text } if text == "visible-tail-199")),
+            "the newest turn should be loaded on the first tail paint"
+        );
+        let loaded_tail = (turns.saturating_sub(8)..turns).all(|pos| !session.turns[pos].items.is_empty());
+        assert!(loaded_tail, "the visible tail turns should be loaded; window={window:?}");
+    });
+}
