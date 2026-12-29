@@ -13,7 +13,7 @@ fn replacing_shell_items_clears_old_item_times() {
         started_at: None,
         completed_at: None,
         items: vec![TurnItem::Reasoning { text: "old".into() }],
-        user_message_sends: Default::default(),
+        user_message_sends: Default::default(), user_message_texts: Default::default(),
         tool_updates: Default::default(),
         event_ids: Default::default(),
         item_times: [(0, crate::session::ItemTime { started_at: 1, updated_at: 2 })].into(),

@@ -603,3 +603,22 @@ fn scroll_restores_only_requested_turns_and_eviction_preserves_usage_and_find() 
     assert!(history.resident.is_empty());
     assert_eq!(history.summary(None).usage, saved.usage);
 }
+
+#[test]
+fn eviction_keeps_user_message_texts_after_clearing_turn_items() {
+    let (home, path, mut history) = fixture();
+    append(&path, &events());
+    assert!(history.refresh().unwrap());
+    let saved = replay(home.path(), ID).unwrap();
+    let (visible, stubs) = history.snapshot(None);
+    assert!(stubs.contains_key(&0));
+    assert!(visible.turns[0].items.is_empty());
+    assert!(
+        visible.turns[0]
+            .user_message_texts
+            .values()
+            .any(|text| text == "prompt 0")
+    );
+    history.set_window(0..1).unwrap();
+    assert_eq!(history.snapshot(None).0.turns[0], saved.turns[0]);
+}

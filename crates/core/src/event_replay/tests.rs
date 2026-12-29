@@ -952,7 +952,7 @@ fn merge_prefers_owned_turns() {
         completed_at: None,
         items: vec![TurnItem::UserMessage { text: "hi".into() }],
         usage: None,
-        user_message_sends: Default::default(),
+        user_message_sends: Default::default(), user_message_texts: Default::default(),
         tool_updates: Default::default(),
         event_ids: Default::default(),
         reported_usage: Vec::new(),

@@ -367,7 +367,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id": "thread", "agent": "Codex", "model": {}, "turns": [Turn {
                 index: 0, status: TurnStatus::Completed, started_at: None, completed_at: None,
-                items, user_message_sends: Default::default(), tool_updates: Default::default(),
+                items, user_message_sends: Default::default(), user_message_texts: Default::default(), tool_updates: Default::default(),
                 event_ids: Default::default(),
                 usage: None, reported_usage: Vec::new(), item_times: Default::default(), checkpoint: None,
             }], "pending_approvals": [],

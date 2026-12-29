@@ -208,6 +208,8 @@ pub struct Turn {
     pub item_times: BTreeMap<usize, ItemTime>,
     #[serde(skip)]
     pub user_message_sends: BTreeMap<usize, String>,
+    #[serde(skip)]
+    pub user_message_texts: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_updates: BTreeMap<usize, ToolUpdate>,
     #[serde(default, skip_serializing_if = "TurnEventIds::is_empty")]
@@ -287,12 +289,30 @@ impl Turn {
             .map(|(index, time)| (if index >= from { index + count } else { index }, time)).collect();
     }
 
+    pub(crate) fn remember_user_message(&mut self, slot: usize) {
+        if let Some(TurnItem::UserMessage { text }) = self.items.get(slot) {
+            self.user_message_texts.insert(slot, text.clone());
+        } else {
+            self.user_message_texts.remove(&slot);
+        }
+    }
+
+    pub(crate) fn remember_user_messages(&mut self) {
+        self.user_message_texts.clear();
+        for slot in 0..self.items.len() {
+            self.remember_user_message(slot);
+        }
+    }
+
     pub(crate) fn prepend_user_message(&mut self, text: String) {
-        self.items.insert(0, TurnItem::UserMessage { text });
+        self.items.insert(0, TurnItem::UserMessage { text: text.clone() });
         self.shift_item_times(0, 1);
         self.event_ids.shift_work_items(1);
         self.user_message_sends = std::mem::take(&mut self.user_message_sends).into_iter()
             .map(|(index, id)| (index + 1, id)).collect();
+        self.user_message_texts = std::mem::take(&mut self.user_message_texts).into_iter()
+            .map(|(index, text)| (index + 1, text)).collect();
+        self.user_message_texts.insert(0, text);
         self.tool_updates = std::mem::take(&mut self.tool_updates).into_iter()
             .map(|(index, update)| (index + 1, update)).collect();
     }

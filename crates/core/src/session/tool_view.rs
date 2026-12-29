@@ -599,7 +599,7 @@ mod tests {
     fn timed_turn(status: crate::session::TurnStatus, items: Vec<TurnItem>, times: &[(usize,u64,u64)]) -> Turn {
         Turn { index: 0, status, started_at: Some(1_000), completed_at: None, items,
             item_times: times.iter().map(|&(i,s,e)| (i, ItemTime { started_at:s, updated_at:e })).collect(),
-            user_message_sends: Default::default(), tool_updates: Default::default(), event_ids: Default::default(),
+            user_message_sends: Default::default(), user_message_texts: Default::default(), tool_updates: Default::default(), event_ids: Default::default(),
             usage: None, reported_usage: Vec::new(), checkpoint: None }
     }
 

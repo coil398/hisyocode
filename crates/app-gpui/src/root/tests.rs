@@ -66,7 +66,7 @@ pub(crate) fn session(id: &str, title: &str, status: TurnStatus) -> Session {
         completed_at: None,
         items: Vec::new(),
         usage: None,
-        user_message_sends: Default::default(),
+        user_message_sends: Default::default(), user_message_texts: Default::default(),
         tool_updates: Default::default(),
         event_ids: Default::default(),
         reported_usage: Vec::new(),

@@ -155,6 +155,7 @@ pub(super) fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, 
             output,
         });
     }
+    turn.remember_user_message(slot);
 }
 
 pub(super) fn record_work_item_id(turn: &mut Turn, slot: usize, seq: u64, part: usize) {
@@ -453,6 +454,7 @@ pub(super) fn apply_delta_content(turn: &mut Turn, slot: usize, stream: DeltaStr
         turn.items.push(item);
     }
     turn.record_item_time(slot, at);
+    turn.remember_user_message(slot);
     if stream == DeltaStream::CommandOutput {
         let update = turn.tool_updates.entry(slot).or_insert(ToolUpdate {
             order: index, finished: false, operation: None, arguments: None, outcome: None, output: None,

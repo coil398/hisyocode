@@ -586,6 +586,7 @@ impl History {
                 .parent
                 .as_ref()
                 .and_then(|_| child_preview(turn));
+            turn.remember_user_messages();
             self.stubs.insert(
                 pos,
                 TurnStub {
@@ -651,7 +652,7 @@ impl History {
                     completed_at: turn.completed_at,
                     items: Vec::new(),
                     usage: turn.usage.clone(),
-                    user_message_sends: Default::default(),
+                    user_message_sends: Default::default(), user_message_texts: Default::default(),
                     tool_updates: Default::default(),
                     event_ids: Default::default(),
                     reported_usage: Vec::new(),
@@ -731,7 +732,7 @@ impl History {
                 completed_at: turn.completed_at,
                 items,
                 usage: turn.usage.clone(),
-                user_message_sends: Default::default(),
+                user_message_sends: Default::default(), user_message_texts: Default::default(),
                 tool_updates,
                 event_ids,
                 reported_usage: Vec::new(),

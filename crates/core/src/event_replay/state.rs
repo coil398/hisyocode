@@ -950,7 +950,7 @@ pub(super) fn new_turn(index: usize, event: &ThreadEvent, status: TurnStatus) ->
         completed_at: None,
         items: Vec::new(),
         usage: None,
-        user_message_sends: Default::default(),
+        user_message_sends: Default::default(), user_message_texts: Default::default(),
         tool_updates: Default::default(),
         event_ids: TurnEventIds { turn: Some(event.seq), ..Default::default() },
         reported_usage: Vec::new(),

@@ -239,10 +239,7 @@ pub(in crate::root) fn reconcile_prompts(
                     let TurnItem::UserMessage { text: actual } = &turn.items[item_index] else {
                         return None;
                     };
-                    if actual.trim() != text
-                        && (actual.len() <= ITEM_TEXT_MAX_BYTES
-                            || bound(actual, ITEM_TEXT_MAX_BYTES).trim() != text)
-                    {
+                    if !user_text_matches(actual, text) {
                         return None;
                     }
                     user_message_attachments(turn, item_index)
@@ -276,11 +273,50 @@ pub(in crate::root) fn reconcile_prompts(
                 return false;
             }
             rows[row_index] = TranscriptRow::Pending(prompt.id);
+        } else if let Some(next) = delivered_echo(session, prompt, text) {
+            from = next;
+            return false;
         } else {
             rows.push(TranscriptRow::Pending(prompt.id));
         }
         true
     });
+}
+
+fn user_text_matches(actual: &str, text: &str) -> bool {
+    actual.trim() == text
+        || (actual.len() > ITEM_TEXT_MAX_BYTES && bound(actual, ITEM_TEXT_MAX_BYTES).trim() == text)
+}
+
+fn delivered_echo(session: &Session, prompt: &PendingPrompt, text: &str) -> Option<(u32, usize)> {
+    if let Some(wanted) = &prompt.send_id {
+        return session.turns.iter().find_map(|turn| {
+            turn.user_message_sends.iter().find_map(|(&item, id)| {
+                (id == wanted).then_some((turn.index, item + 1))
+            })
+        });
+    }
+    session.turns.iter().find_map(|turn| {
+        if turn.items.is_empty() {
+            return turn.user_message_texts.iter().find_map(|(&item, actual)| {
+                ((turn.index, item) >= prompt.from && user_text_matches(actual, text))
+                    .then_some((turn.index, item + 1))
+            });
+        }
+        turn.items.iter().enumerate().find_map(|(item, entry)| {
+            if (turn.index, item) < prompt.from {
+                return None;
+            }
+            let TurnItem::UserMessage { text: actual } = entry else {
+                return None;
+            };
+            if !user_text_matches(actual, text) {
+                return None;
+            }
+            let paths = user_message_attachments(turn, item);
+            prompt.images.iter().all(|path| paths.contains(path)).then_some((turn.index, item + 1))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -582,5 +618,102 @@ mod tests {
             ]
         );
         assert!(prompts.is_empty());
+    }
+
+    /// 届いた送信のターンが履歴の窓から外れて項目が空になっても、送信中の吹き出しを末尾へ戻さない。
+    #[test]
+    fn a_confirmed_claude_send_does_not_return_after_its_turn_is_evicted() {
+        let mut session = super::super::test_session("evicted", "later", TurnStatus::Completed);
+        session.agent = hisyocode_core::session::AgentKind::Claude;
+        session.turns[0].items = vec![
+            TurnItem::UserMessage { text: "失敗時の再送はちゃんとデザインしてもらえよ".into() },
+            TurnItem::AssistantMessage { text: "working".into() },
+        ];
+        session.turns.push(hisyocode_core::session::Turn {
+            index: 1,
+            status: TurnStatus::Completed,
+            started_at: None,
+            completed_at: None,
+            items: vec![TurnItem::AssistantMessage { text: "done".into() }],
+            usage: None,
+            user_message_sends: Default::default(), user_message_texts: Default::default(),
+            tool_updates: Default::default(),
+            event_ids: Default::default(),
+            reported_usage: Vec::new(),
+            item_times: Default::default(),
+            checkpoint: None,
+        });
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session.clone()]);
+        let pending = root.show_pending_prompt(&key, "失敗時の再送はちゃんとデザインしてもらえよ", &[], false);
+        let send_id = root.track_pending_send(&key, pending).expect("Claude send id");
+        session.turns[0].user_message_sends.insert(0, send_id);
+        session.turns[0].items.clear();
+        session.turns[0].item_times.clear();
+        let prompts = root.pending_prompts.get_mut(&key).unwrap();
+        let mut rows = crate::session_list::transcript_rows(&session, TranscriptDetail::Replies, None, None);
+        reconcile_prompts(&session, prompts, &mut rows, |_, _| {});
+        assert!(prompts.is_empty());
+        assert!(!rows.iter().any(|row| matches!(row, TranscriptRow::Pending(_))), "{rows:?}");
+    }
+
+    /// 本文だけで照合する送信も、ターンの項目が空になったあとに末尾へ戻さない。
+    #[test]
+    fn a_confirmed_text_send_does_not_return_after_its_turn_is_evicted() {
+        let mut session = super::super::test_session("evicted-text", "later", TurnStatus::Completed);
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session.clone()]);
+        root.show_pending_prompt(&key, "失敗時の再送はちゃんとデザインしてもらえよ", &[], false).unwrap();
+        session.turns[0].items = vec![
+            TurnItem::UserMessage { text: "失敗時の再送はちゃんとデザインしてもらえよ".into() },
+            TurnItem::AssistantMessage { text: "working".into() },
+        ];
+        session.turns.push(hisyocode_core::session::Turn {
+            index: 1,
+            status: TurnStatus::Completed,
+            started_at: None,
+            completed_at: None,
+            items: vec![TurnItem::AssistantMessage { text: "done".into() }],
+            usage: None,
+            user_message_sends: Default::default(), user_message_texts: Default::default(),
+            tool_updates: Default::default(),
+            event_ids: Default::default(),
+            reported_usage: Vec::new(),
+            item_times: Default::default(),
+            checkpoint: None,
+        });
+        session.turns[0]
+            .user_message_texts
+            .insert(0, "失敗時の再送はちゃんとデザインしてもらえよ".into());
+        session.turns[0].items.clear();
+        session.turns[0].item_times.clear();
+        let prompts = root.pending_prompts.get_mut(&key).unwrap();
+        let mut rows = crate::session_list::transcript_rows(&session, TranscriptDetail::Replies, None, None);
+        reconcile_prompts(&session, prompts, &mut rows, |_, _| {});
+        assert!(prompts.is_empty());
+        assert!(!rows.iter().any(|row| matches!(row, TranscriptRow::Pending(_))), "{rows:?}");
+    }
+
+    /// まだ届いていない送信は、ほかのターンが退避しても送信中の吹き出しを残す。
+    #[test]
+    fn an_undelivered_pending_prompt_still_shows_after_another_turn_is_evicted() {
+        let mut session = super::super::test_session("undelivered", "later", TurnStatus::Completed);
+        session.agent = hisyocode_core::session::AgentKind::Claude;
+        session.turns[0].items = vec![
+            TurnItem::UserMessage { text: "earlier".into() },
+            TurnItem::AssistantMessage { text: "working".into() },
+        ];
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session.clone()]);
+        let pending = root.show_pending_prompt(&key, "まだ届いていない", &[], false);
+        let send_id = root.track_pending_send(&key, pending).expect("Claude send id");
+        session.turns[0].items.clear();
+        session.turns[0].item_times.clear();
+        let prompts = root.pending_prompts.get_mut(&key).unwrap();
+        let mut rows = crate::session_list::transcript_rows(&session, TranscriptDetail::Replies, None, None);
+        reconcile_prompts(&session, prompts, &mut rows, |_, _| {});
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].send_id.as_deref(), Some(send_id.as_str()));
+        assert!(rows.contains(&TranscriptRow::Pending(pending.unwrap())), "{rows:?}");
     }
 }

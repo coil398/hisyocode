@@ -29,7 +29,7 @@ fn guest_link_isolated_from_other_threads_and_device_routes() {
         let mut session = fixture_session(id, title, agent);
         session.turns.push(Turn {
             index: 0, status: TurnStatus::Completed, started_at: None, completed_at: None,
-            items, user_message_sends: Default::default(), tool_updates: Default::default(),
+            items, user_message_sends: Default::default(), user_message_texts: Default::default(), tool_updates: Default::default(),
             event_ids: Default::default(), usage: None, reported_usage: Vec::new(), item_times: Default::default(), checkpoint: None,
         });
         session
@@ -371,7 +371,7 @@ fn webkit_guest_conversation_and_reply() {
     row.turns.push(Turn {
         index: 0, status: TurnStatus::Completed, started_at: None, completed_at: None,
         items: vec![TurnItem::AssistantMessage { text: r#"<img src=x onerror="alert(1)">"#.into() }],
-        user_message_sends: Default::default(), tool_updates: Default::default(), event_ids: Default::default(),
+        user_message_sends: Default::default(), user_message_texts: Default::default(), tool_updates: Default::default(), event_ids: Default::default(),
         usage: None, reported_usage: Vec::new(), item_times: Default::default(), checkpoint: None,
     });
     backend.insert_session(row);
@@ -379,7 +379,7 @@ fn webkit_guest_conversation_and_reply() {
     next.turns.push(Turn {
         index: 0, status: TurnStatus::Completed, started_at: None, completed_at: None,
         items: vec![TurnItem::AssistantMessage { text: "Next conversation message".into() }],
-        user_message_sends: Default::default(), tool_updates: Default::default(), event_ids: Default::default(),
+        user_message_sends: Default::default(), user_message_texts: Default::default(), tool_updates: Default::default(), event_ids: Default::default(),
         usage: None, reported_usage: Vec::new(), item_times: Default::default(), checkpoint: None,
     });
     backend.insert_session(next);

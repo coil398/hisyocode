@@ -96,7 +96,7 @@ fn session() -> Session {
                 end: Default::default(),
             },
         ],
-        user_message_sends: Default::default(),
+        user_message_sends: Default::default(), user_message_texts: Default::default(),
         tool_updates: Default::default(),
         event_ids: Default::default(),
         usage: None,

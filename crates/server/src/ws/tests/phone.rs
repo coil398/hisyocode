@@ -746,7 +746,7 @@ fn phone_workspace_webkit() {
             hisyocode_core::session::TurnItem::UserMessage { text: "見て".into() },
             hisyocode_core::session::TurnItem::AssistantMessage { text: "[main.rs](src/main.rs:1) を直しました".into() },
         ],
-        user_message_sends: Default::default(),
+        user_message_sends: Default::default(), user_message_texts: Default::default(),
         tool_updates: Default::default(),
         event_ids: Default::default(),
         usage: None,
@@ -834,7 +834,7 @@ fn phone_tool_labels_webkit() {
                     end: if complete { CommandEnd::Succeeded } else { CommandEnd::Unspecified },
                 },
             ],
-            user_message_sends: Default::default(),
+            user_message_sends: Default::default(), user_message_texts: Default::default(),
             tool_updates: Default::default(),
             event_ids: Default::default(),
             usage: None,
@@ -912,7 +912,7 @@ fn phone_webkit_long_thread() {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
     let turn = |items: Vec<TurnItem>| Turn {
         index: 0, status: TurnStatus::Running, started_at: Some(now - 41 * 3_600_000), completed_at: None, items,
-        item_times: Default::default(), user_message_sends: Default::default(), tool_updates: Default::default(),
+        item_times: Default::default(), user_message_sends: Default::default(), user_message_texts: Default::default(), tool_updates: Default::default(),
         event_ids: Default::default(), usage: None, reported_usage: Vec::new(), checkpoint: None,
     };
     let mut asleep = fixture_session("asleep", "Asleep", AgentKind::Codex);
