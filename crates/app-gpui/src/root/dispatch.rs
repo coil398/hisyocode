@@ -391,6 +391,12 @@ impl RootView {
                 Ok(())
             }
             "panel.plan" => { self.show_panel_tab(PanelTab::Plan); Ok(()) }
+            "panel.swarm" => {
+                if !self.is_agy_panel_session() {
+                    return Err("Antigravity の会話で開けます".into());
+                }
+                self.toggle_panel_tab(PanelTab::Swarm)
+            }
             "plan.start" => self.start_work_from_plan(),
             "composer.permissionPicker" => { self.toggle_composer_menu(ComposerMenu::Approval); Ok(()) },
             "git.branchPicker" => {

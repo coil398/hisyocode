@@ -250,7 +250,7 @@ impl RootView {
         if !prefs.open {
             return None;
         }
-        if prefs.tab == PanelTab::Worker && !self.is_agy_panel_session() {
+        if matches!(prefs.tab, PanelTab::Worker | PanelTab::Swarm) && !self.is_agy_panel_session() {
             return Some(PanelTab::Files);
         }
         Some(prefs.tab)

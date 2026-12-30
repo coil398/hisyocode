@@ -295,6 +295,7 @@ impl RootView {
                     | PanelTab::Hooks
                     | PanelTab::Prompts
                     | PanelTab::Worker
+                    | PanelTab::Swarm
                     | PanelTab::Mcp
             )
         ) {

@@ -4,6 +4,7 @@ use crate::session::{Session, SessionId, Timestamp, TurnItem};
 use serde::{Deserialize, Serialize};
 
 pub mod agy;
+pub mod agy_swarm;
 
 pub mod external;
 

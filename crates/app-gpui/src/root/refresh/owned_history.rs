@@ -226,7 +226,7 @@ impl RootView {
             && !self.palette.open && !self.settings.open && !self.usage_page.open
             && !self.new_thread.open && !self.find.open
             && !matches!(self.rendered_right_panel_tab(),
-                Some(PanelTab::Artifacts | PanelTab::Subagents | PanelTab::Worker | PanelTab::Projects));
+                Some(PanelTab::Artifacts | PanelTab::Subagents | PanelTab::Worker | PanelTab::Swarm | PanelTab::Projects));
         // A selected history can change without changing its sidebar summary.
         if !sidebar_only || selected.as_ref().is_some_and(|key| changed.contains(key)) {
             self.refresh.detail_source_revision += 1;

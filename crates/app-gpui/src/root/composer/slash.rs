@@ -36,7 +36,7 @@ impl RootView {
             return Some(self.send_question_to_side_session(&args));
         }
         Some(self.composer.take_sent().and_then(|_| {
-            if self.empty_composer() && !matches!(action, AppSlash::New | AppSlash::Fork) {
+            if self.empty_composer() && !matches!(action, AppSlash::New | AppSlash::Fork | AppSlash::SwarmBoard) {
                 self.open_new_thread()?;
             }
             match action {
@@ -73,6 +73,13 @@ impl RootView {
                 AppSlash::Exit => self.dispatch_inner("thread.stop"),
                 AppSlash::Help => { self.focus_composer(); self.composer.set_draft("/"); Ok(()) }
                 AppSlash::Usage => self.dispatch_inner("usage.open"),
+                AppSlash::SwarmBoard => {
+                    if !self.is_agy_panel_session() {
+                        return Err("Antigravity の会話で開けます".into());
+                    }
+                    self.show_panel_tab(PanelTab::Swarm);
+                    Ok(())
+                }
             }
         }))
     }

@@ -538,6 +538,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("composer.permissionPicker", "承認方法を選択"),
         ("plan.toggle", "計画モードを切り替え"),
         ("panel.plan", "計画を開く"),
+        ("panel.swarm", "Swarm を開く"),
         ("plan.start", "確定した計画で作業を始める"),
         ("git.branchPicker", "ブランチを選択"),
         ("composer.toggleWysiwyg", "入力欄の書式表示を切り替え"),

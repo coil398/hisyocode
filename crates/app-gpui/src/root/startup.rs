@@ -702,6 +702,7 @@ pub(super) fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>
                         root.sync_project_git(cx);
                         root.sync_browser_ports(cx);
                         root.sync_agy_subagents(cx);
+                        root.sync_agy_swarm(cx);
                         root.sync_shell_subagents(cx);
                     }
                     let _span = ui_diagnostics::span("refresh.tick.github");

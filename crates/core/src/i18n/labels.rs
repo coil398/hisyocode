@@ -1047,6 +1047,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "承認方法を選択" => "Choose approval mode",
         "計画モードを切り替え" => "Toggle plan mode",
         "計画を開く" => "Open plan",
+        "Swarm を開く" => "Open Swarm",
         "確定した計画で作業を始める" => "Start work with the approved plan",
         "ブランチを選択" => "Choose branch",
         "入力欄の書式表示を切り替え" => "Toggle rich text input",

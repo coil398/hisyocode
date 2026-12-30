@@ -871,3 +871,193 @@ fn agy_worker_tab_is_visible_only_for_agy_and_shows_orchestrator_progress(
 
     fs::remove_dir_all(home).unwrap();
 }
+
+#[gpui::test]
+fn agy_swarm_tab_renders_live_state_fallback_and_toggle(cx: &mut gpui::TestAppContext) {
+    const COORD: &str = "77777777-7777-4777-8777-777777777777";
+    const WORKER: &str = "88888888-8888-4888-8888-888888888888";
+
+    let home = temp_home("agy-swarm");
+    event_replay::save_meta(
+        &home,
+        &event_replay::ThreadMeta {
+            side_session: false,
+            account_profile: None,
+            thread_id: "h-agy-swarm".into(),
+            agent: "agy".into(),
+            cwd: None,
+            location: Some(Location::Native),
+            title: None,
+            native_session_id: Some(COORD.into()),
+            model: None,
+            parent: None,
+        },
+    )
+    .unwrap();
+
+    let swarm_dir = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(COORD)
+        .join(".system_generated/swarm");
+    fs::create_dir_all(&swarm_dir).unwrap();
+    fs::write(
+        swarm_dir.join("members.json"),
+        format!(
+            r#"{{
+  "title": "Swarm 検証",
+  "members": {{
+    "coordinator": {{
+      "conversation_id": "{COORD}",
+      "role": "coordinator",
+      "wake_mode": "working",
+      "model": "gemini-pro",
+      "last_read_seq": 2,
+      "killed": false
+    }},
+    "impl-ui": {{
+      "conversation_id": "{WORKER}",
+      "role": "worker",
+      "wake_mode": "mentions",
+      "model": "gemini-flash",
+      "last_read_seq": 1,
+      "killed": false
+    }}
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        swarm_dir.join("plan.json"),
+        r#"{
+  "goal": {"title": "右パネル対応", "line": "Swarm ボードを表示する"},
+  "tasks": {"impl-ui": "UI とテストを実装"},
+  "threads": [{"title": "UI", "goal": "ライブ表示", "tasks": ["swarm_view.rs"]}]
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        swarm_dir.join("board.jsonl"),
+        concat!(
+            r#"{"seq":1,"agent":"coordinator","text":"1行目\n2行目の詳細","time":"09:00:00","kind":"brief"}"#,
+            "\n",
+            r#"{"seq":2,"agent":"impl-ui","text":"短い進捗","time":"09:01:00"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let mut agy_thread = session("h-agy-swarm", "Agy Swarm", TurnStatus::Running);
+    agy_thread.agent = AgentKind::Other("agy".into());
+    let agy_key = ThreadKey::of(&agy_thread);
+
+    let mut empty_agy = session("h-agy-empty", "Agy Empty", TurnStatus::Completed);
+    empty_agy.agent = AgentKind::Other("agy".into());
+    let empty_key = ThreadKey::of(&empty_agy);
+
+    let other = session("other-swarm", "Codex Thread", TurnStatus::Completed);
+    let other_key = ThreadKey::of(&other);
+
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![agy_thread, empty_agy, other]);
+        root.term_base = Some(home.clone());
+        root.select_key(&other_key);
+        root.show_panel_tab(PanelTab::Files);
+        root
+    });
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+    cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+    draw(cx);
+
+    assert!(cx.debug_bounds("right-panel-tab-swarm").is_none());
+    view.update(cx, |root, _| {
+        assert_eq!(
+            root.dispatch("panel.swarm"),
+            Err("Antigravity の会話で開けます".into())
+        );
+    });
+
+    view.update(cx, |root, cx| {
+        root.select_key(&agy_key);
+        root.dispatch("panel.swarm").unwrap();
+        cx.notify();
+    });
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.panel_tab(), Some(PanelTab::Swarm));
+    });
+    for selector in [
+        "right-panel-swarm-scroll",
+        "agy-swarm-summary",
+        "agy-swarm-plan",
+        "agy-swarm-members",
+        "agy-swarm-member-0",
+        "agy-swarm-member-1",
+        "agy-swarm-board",
+        "agy-swarm-msg-2",
+        "agy-swarm-msg-1",
+        "agy-swarm-msg-body-2",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+    }
+    // 降順表示（#2 が #1 より上）
+    let msg2_top = cx.debug_bounds("agy-swarm-msg-2").unwrap().top();
+    let msg1_top = cx.debug_bounds("agy-swarm-msg-1").unwrap().top();
+    assert!(msg2_top < msg1_top, "expected #2 above #1");
+
+    // 複数行メッセージ（#1）はクリックで展開・折畳できる
+    assert!(cx.debug_bounds("agy-swarm-msg-body-1").is_none());
+    let msg1_center = cx.debug_bounds("agy-swarm-msg-1").unwrap().center();
+    cx.simulate_click(msg1_center, gpui::Modifiers::default());
+    draw(cx);
+    assert!(cx.debug_bounds("agy-swarm-msg-body-1").is_some());
+
+    // 同じ内容で再同期しても右パネルを再描画しない
+    let count = crate::root::root_regions::NotifyCount::watch(&view, cx);
+    view.update(cx, |root, cx| {
+        root.right_panel.swarm.checked_at = Some(Instant::now() - Duration::from_secs(60));
+        root.sync_agy_swarm(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(count.take(), (0, 0));
+
+    // Swarm がない agy スレッドに切り替えると空状態になる
+    view.update(cx, |root, cx| {
+        root.select_key(&empty_key);
+        root.sync_agy_swarm(cx);
+        cx.notify();
+    });
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("agy-swarm-empty").is_some());
+
+    // 非 agy スレッドに切り替えると Files タブにフォールバックする
+    view.update(cx, |root, cx| {
+        root.select_key(&other_key);
+        cx.notify();
+    });
+    draw(cx);
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.panel_tab(), Some(PanelTab::Files));
+    });
+
+    // agy スレッドで panel.swarm をもう一度呼ぶと右パネルが閉じる
+    view.update(cx, |root, cx| {
+        root.select_key(&agy_key);
+        cx.notify();
+    });
+    draw(cx);
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.panel_tab(), Some(PanelTab::Swarm));
+    });
+    view.update(cx, |root, _| {
+        root.dispatch("panel.swarm").unwrap();
+        assert_eq!(root.panel_tab(), None);
+    });
+
+    fs::remove_dir_all(home).unwrap();
+}

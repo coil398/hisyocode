@@ -17,6 +17,7 @@ description: hisyocode の操作と接続を案内する。
 - 「秘書に作業を分けてもらう」で案を編集・開始・中断。`hisyocode split`/`splits`。
 - 「作業場所を移す」で会話と未コミット変更を別 worktree・他 PC へ。
 - Alt/Option+↑/↓ で発言移動。
+- Antigravity の Swarm は右パネルの「Swarm」（Alt/Option+S・`/swarm board`）。
 - Hermes は `/` でコマンド補完。空入力の「止める」で中断。
 - 図・MCP UI は「プレビューを開く」。操作は確認して下書きへ。
 - この PC・WSL の HTML は「ブラウザ」、原文は右クリックの「ソースを開く」。

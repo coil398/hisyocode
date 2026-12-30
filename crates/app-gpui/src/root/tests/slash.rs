@@ -64,6 +64,34 @@ fn app_slash_executes_before_the_queue_and_fresh_launch() {
     assert!(root.slash_commands().iter().any(|command| command.name == "mcp"));
 }
 
+#[test]
+fn swarm_board_slash_opens_tab_only_for_agy_and_leaves_swarm_to_provider() {
+    let mut agy = session("slash-swarm-agy", "Agy", TurnStatus::Running);
+    agy.agent = AgentKind::Other("agy".into());
+    let agy_key = ThreadKey::of(&agy);
+    let mut codex = session("slash-swarm-codex", "Codex", TurnStatus::Running);
+    codex.agent = AgentKind::Codex;
+    let codex_key = ThreadKey::of(&codex);
+    let mut root = RootView::with_sessions(vec![agy, codex]);
+    root.focus = Focus::Composer;
+
+    root.select_key(&agy_key);
+    root.composer.set_draft("/swarm");
+    assert!(root.app_slash_route().is_none());
+
+    root.composer.set_draft("/swarm board");
+    root.handle_key("enter").unwrap();
+    assert_eq!(root.panel_tab(), Some(PanelTab::Swarm));
+    assert!(root.composer.draft.is_empty());
+
+    root.select_key(&codex_key);
+    root.composer.set_draft("/swarm board");
+    assert_eq!(
+        root.handle_key("enter"),
+        Err("Antigravity の会話で開けます".into())
+    );
+}
+
 #[gpui::test]
 fn claude_slash_popup_uses_the_selected_threads_report(cx: &mut gpui::TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, _| {

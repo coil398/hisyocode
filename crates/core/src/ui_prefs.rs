@@ -69,6 +69,7 @@ pub enum PanelTab {
     Hooks,
     Prompts,
     Worker,
+    Swarm,
     Issue,
     Pull,
     Actions,

@@ -159,6 +159,7 @@ Claude の自動圧縮は、入力欄の「…」→「Claude の自動圧縮」
 | ファイル | Ctrl+Shift+E（Cmd+Shift+E） |
 | 設定 | Ctrl+,（Cmd+,） |
 | サイドセッションを開く／しまう | Ctrl+J（Cmd+J） |
+| Swarm を開く／閉じる（Antigravity） | Alt+S（Option+S） |
 | 全画面ターミナルを開く／戻る | Ctrl+Shift+T（Cmd+Shift+T） |
 | 送信 | Ctrl+Enter（Cmd+Enter）。入力欄では既定で Enter |
 | 承認（今回だけ許可） | Ctrl+Y（Cmd+Y）。許可の要求があるときだけ |
@@ -453,6 +454,10 @@ Antigravity では、この PC や WSL で起動した子の状態が更新さ�
 Antigravity のスレッドを選ぶと右パネルに「ワーカー」タブが出る。この PC、WSL、つないだ PC の記録を表示する。プランナーとワーカーの状態、ステップ一覧、モデルごとのステップ数とトークン内訳が出る。新しいターンと引き継ぎ直後は、応答が記録されるとモデル名が出る。計画、差し戻し、直近の動きの行を押すと詳細が開く。
 
 記録へのリンクは、Antigravity の `brain` フォルダ内を指すものを読める。「記録のリンク先が範囲外」「記録のリンク切れ」が出たら、記録ファイルの場所とリンク先を確認する。
+
+### Swarm（Antigravity）
+
+Antigravity のスレッドを選ぶと右パネルに「Swarm」タブが出る。Alt+S（macOS は Option+S）やパレットの「Swarm を開く」で開閉でき、入力欄の `/swarm board` でも開ける。この PC と WSL で動いている Swarm の計画、メンバーの状態と未読数、ボードのやり取りを自動で更新して表示する。ワーカー側のスレッドからも親の Swarm を見られる。長いメッセージは行を押して開閉する。
 
 ### Issue・PR・Actions
 

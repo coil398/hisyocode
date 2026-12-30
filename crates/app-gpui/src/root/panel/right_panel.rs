@@ -52,6 +52,7 @@ pub(in crate::root) use hisyocode_core::ui_prefs::PanelTab;
 mod agy_view;
 mod artifacts;
 mod rows;
+mod swarm_view;
 
 use agy_view::{AgySource, AgySubagents};
 use artifacts::Artifacts;
@@ -98,6 +99,7 @@ pub(in crate::root) struct RightPanel {
     port_reading: bool,
     expanded: BTreeSet<(ThreadKey, String)>,
     agy: AgySubagents,
+    swarm: swarm_view::SwarmPanel,
     shell: ShellSubagents,
     filesystems: session_hooks::Filesystems,
     hooks: HookPanel,
@@ -258,6 +260,7 @@ impl HookPanel {
 fn panel_tab_selector(tab: PanelTab, index: usize) -> String {
     match tab {
         PanelTab::Worker => "right-panel-tab-worker".into(),
+        PanelTab::Swarm => "right-panel-tab-swarm".into(),
         PanelTab::Plan => "right-panel-tab-plan".into(),
         PanelTab::Hermes => "right-panel-tab-hermes".into(),
         _ => format!("right-panel-tab-{}", index.saturating_sub(usize::from(index > 2))),
@@ -350,6 +353,7 @@ impl RootView {
             if !self.settings.open && !self.usage_page.open {
                 self.sync_browser_ports(cx);
                 self.sync_agy_subagents(cx);
+                self.sync_agy_swarm(cx);
                 self.sync_shell_subagents(cx);
             }
             self.sync_github(cx);
@@ -402,6 +406,7 @@ impl RootView {
         let mut choices = TABS.to_vec();
         if self.is_agy_panel_session() {
             choices.push((PanelTab::Worker, "ワーカー"));
+            choices.push((PanelTab::Swarm, "Swarm"));
         }
         if self.hermes.enabled() || self.displaying_hermes() || tab == PanelTab::Hermes {
             choices.push((PanelTab::Hermes, "Hermes"));
@@ -485,6 +490,7 @@ impl RootView {
             PanelTab::Mcp => self.render_mcp_tab(theme, cx),
             PanelTab::Devices => self.render_devices_tab(theme, cx),
             PanelTab::Worker => self.render_agy_worker_tab(theme, cx),
+            PanelTab::Swarm => self.render_swarm_tab(theme, cx),
             PanelTab::Tracker => self.render_tracker_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions | PanelTab::Projects => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),

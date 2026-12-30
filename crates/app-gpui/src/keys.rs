@@ -116,6 +116,7 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "ctrl-alt-]", command: "thread.forward" },
         Binding { keys: "cmd-alt-]", command: "thread.forward" },
         Binding { keys: "f2", command: "thread.renameInline" },
+        Binding { keys: "alt-s", command: "panel.swarm" },
         Binding { keys: "tab", command: "focus.next" },
         Binding { keys: "shift-tab", command: "focus.prev" },
     ]
@@ -615,6 +616,7 @@ mod tests {
         assert_eq!(lookup_default("ctrl-,"), Some("settings.open"));
         assert_eq!(lookup_default("cmd-comma"), Some("settings.open"));
         assert_eq!(lookup_default("ctrl-backspace"), Some("approval.deny"));
+        assert_eq!(lookup_default("alt-s"), Some("panel.swarm"));
     }
 
     #[test]

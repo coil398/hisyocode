@@ -90,7 +90,7 @@ pub fn parse_slash(text: &str) -> Option<SlashOp> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSlash {
-    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, DiffReview, Side, Plan, Rename, Exit, Help, Usage, Fork, Fast,
+    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, DiffReview, Side, Plan, Rename, Exit, Help, Usage, Fork, Fast, SwarmBoard,
 }
 
 pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
@@ -132,6 +132,9 @@ pub fn app_slash<'a>(
     let Some(slash) = text.trim().strip_prefix('/') else { return AppSlashRoute::Provider };
     let (name, args) = slash.split_once(char::is_whitespace).unwrap_or((slash, ""));
     let args = args.trim();
+    if name == "swarm" && args == "board" {
+        return AppSlashRoute::App(AppSlash::SwarmBoard, "");
+    }
     let Some(&(_, _, action)) = APP_SLASH_COMMANDS.iter().find(|(id, _, _)| *id == name) else {
         return AppSlashRoute::Provider;
     };
@@ -272,6 +275,16 @@ mod tests {
         }
         for command in ["/compact", "/clear", "/goal", "/context"] {
             assert_eq!(app_slash(command, Some("claude"), &[], true), Provider);
+        }
+        let swarm_announced = [super::super::SlashCommand { name: "/swarm".into(), description: String::new() }];
+        for provider in [None, Some("agy"), Some("claude"), Some("codex")] {
+            for has_thread in [false, true] {
+                assert_eq!(app_slash("/swarm board", provider, &swarm_announced, has_thread), App(AppSlash::SwarmBoard, ""));
+                assert_eq!(app_slash("  /swarm   board  ", provider, &[], has_thread), App(AppSlash::SwarmBoard, ""));
+                assert_eq!(app_slash("/swarm", provider, &swarm_announced, has_thread), Provider);
+                assert_eq!(app_slash("/swarm status", provider, &[], has_thread), Provider);
+                assert_eq!(app_slash("/swarm board extra", provider, &[], has_thread), Provider);
+            }
         }
     }
 
