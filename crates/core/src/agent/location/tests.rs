@@ -1133,3 +1133,35 @@ fn location_json_and_start_params_without_location() {
     let back: StartParams = serde_json::from_str(raw).unwrap();
     assert_eq!(back.location, Location::Native);
 }
+
+#[cfg(unix)]
+#[test]
+fn wsl_connected_exec_marks_the_start_and_keeps_argv_output_and_exit_code() {
+    let args: Vec<String> = ["-d", "Ubuntu", "--cd", "~", "--exec", "/bin/sh", "-c",
+        r#"printf '%s|' "$@"; echo err >&2; exit 3"#, "name", "a b", "$(false)"].map(str::to_owned).into();
+    let marked = wsl_connected_args(&args).unwrap();
+    let exec = args.iter().position(|arg| arg == "--exec").unwrap();
+    assert_eq!(marked[..=exec], args[..=exec]);
+    let output = std::process::Command::new(&marked[exec + 1]).args(&marked[exec + 2..]).output().unwrap();
+    let mut connected = false;
+    let stdout = read_after_connected(output.stdout.as_slice(), || connected = true);
+    assert!(connected);
+    assert_eq!(stdout, b"a b|$(false)|");
+    assert_eq!(output.stderr, b"err\n");
+    assert_eq!(output.status.code(), Some(3));
+
+    let failure = utf16("Wsl/Service/0x8007274c", true);
+    assert_eq!(read_after_connected(failure.as_slice(), || panic!("never connected")), failure);
+    assert_eq!(wsl_connected_args(&["--list".into(), "--quiet".into()]), None);
+}
+
+#[test]
+fn wsl_connection_retry_covers_a_stalled_connection_only() {
+    let secs = Duration::from_secs;
+    // 設定の誤りはすぐ終わる。待ち切った分はもう一度待たない。
+    assert!(!wsl_connection_lost(secs(2)) && !wsl_connection_lost(WSL_CONNECT_TIMEOUT));
+    // 自分の接続が 30 秒で落ちた場合と、先の 1 本を待ってから落ちた場合。
+    assert!(wsl_connection_lost(secs(30)) && wsl_connection_lost(secs(61)));
+    assert_eq!(wsl_connect_budget(Duration::ZERO), WSL_CONNECT_TIMEOUT);
+    assert_eq!(wsl_connect_budget(secs(61)), secs(30));
+}

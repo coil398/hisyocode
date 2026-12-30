@@ -298,7 +298,7 @@ impl SupervisorCall {
             | Steer { .. }
             | SteerPrompt { .. }
             | ActOnQueuedTurn { .. }
-            | Clear { .. } => 60,
+            | Clear { .. } => 120, // A WSL launch can wait for two stalled wsl.exe connections.
             _ => 5,
         })
     }

@@ -541,7 +541,7 @@ fn resident_supervisor_reconciles_lost_delegate_task_and_report_responses() {
             let result = resident_http(port, &token, &call, timeout, lose);
             if let Call::SendPrompt { thread, options, .. } = &call {
                 if lose {
-                    assert_eq!(timeout, Duration::from_secs(60));
+                    assert_eq!(timeout, call.timeout());
                     let item = format!("hisyocode-send:{}", options.send_id.as_deref().unwrap());
                     wait_for_supervisor(|| observer.events_since(thread, 0).unwrap().events.iter().any(|event| {
                         matches!(&event.event, AgentEvent::Item { item_id, .. } if item_id == &item)

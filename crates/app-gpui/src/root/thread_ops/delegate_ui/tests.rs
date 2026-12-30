@@ -932,9 +932,7 @@ fn delegate_stop_disconnected_child_and_grandchild_excludes_exited_and_removed()
         root.drive_pending_remote_stops();
         root.pending_remote_stop_ids().is_empty()
     });
-    for id in [child, grandchild] {
-        assert!(sup.status(&id).unwrap().is_exited());
-    }
+    wait_until(|| [&child, &grandchild].iter().all(|id| sup.status(id).unwrap().is_exited()));
     assert!(!root.thread_errors.contains_key(&key));
     assert_eq!(peer.finish().iter().filter(|method| *method == "agent.stop").count(), 2);
 }

@@ -148,6 +148,44 @@ impl ChildProc {
         spec: &LaunchSpec, session_owner: Option<(String, location::Location)>, lease: Option<SessionLease>, remove: &[&str],
         allow_stdin_eof: bool,
     ) -> Result<Self, AgentError> {
+        #[cfg(windows)]
+        let started = Instant::now();
+        let opened = Self::open(spec, session_owner.clone(), remove, Duration::ZERO);
+        #[cfg(windows)]
+        let opened = match opened {
+            // 監視シェルが始まる前に落とされたので、エージェントはまだ動いていない。
+            Err(error) if spec.program.eq_ignore_ascii_case("wsl.exe") && location::wsl_connection_lost(started.elapsed()) => {
+                let elapsed = started.elapsed();
+                crate::dlog::kv("wsl.connect.retry", &[
+                    ("elapsed_ms", &elapsed.as_millis().to_string()), ("message", &error.to_string()),
+                ]);
+                Self::open(spec, session_owner, remove, elapsed)
+            }
+            opened => opened,
+        };
+        let (proc, rx) = opened?;
+        if let Some(lease) = lease {
+            proc.publish_lease(lease)?;
+        }
+        let wsl = proc.shared.wsl;
+        if cfg!(unix) || wsl {
+            proc.write_line(if allow_stdin_eof { "start-with-stdin-eof" } else { "start" })?;
+        }
+        #[cfg(windows)]
+        if !wsl {
+            if let Some(child) = lock(&proc.shared.child).child.as_mut() {
+                child.start().map_err(io_agent)?;
+            }
+        }
+        *lock(&proc.lines) = Some(rx);
+        Ok(proc)
+    }
+
+    /// プロセスを作り、監視シェルの準備ができるまで待つ。エージェントはまだ始めない。
+    /// `waited` は同じ起動でここまでに待った長さ。
+    fn open(
+        spec: &LaunchSpec, session_owner: Option<(String, location::Location)>, remove: &[&str], waited: Duration,
+    ) -> Result<(Self, std::sync::mpsc::Receiver<ProcLine>), AgentError> {
         let wsl = spec.program.eq_ignore_ascii_case("wsl.exe");
         #[cfg(unix)]
         let mut child = spawn_from_keeper(managed_command(spec, remove)).map_err(io_agent)?;
@@ -214,22 +252,9 @@ impl ChildProc {
         *lock(&proc.stderr_thread) = Some(thread::Builder::new().name("agent-stderr".into())
             .spawn(move || stderr_loop(shared, stderr)).map_err(io_agent)?);
         if monitored {
-            proc.identity = monitor_ready(&rx, &proc)?;
+            proc.identity = monitor_ready(&rx, &proc, waited)?;
         }
-        if let Some(lease) = lease {
-            proc.publish_lease(lease)?;
-        }
-        if monitored {
-            proc.write_line(if allow_stdin_eof { "start-with-stdin-eof" } else { "start" })?;
-        }
-        #[cfg(windows)]
-        if !wsl {
-            if let Some(child) = lock(&proc.shared.child).child.as_mut() {
-                child.start().map_err(io_agent)?;
-            }
-        }
-        *lock(&proc.lines) = Some(rx);
-        Ok(proc)
+        Ok((proc, rx))
     }
 
     pub(super) fn bind_session(&self, id: &str) -> Result<(), AgentError> {
@@ -495,9 +520,10 @@ enum ReadyFailure {
     Malformed { line: String },
 }
 
-fn monitor_ready(rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc) -> Result<ProcessIdentity, AgentError> {
-    // WSL startup can take tens of seconds under load. Leave room in the 60s supervisor call.
-    let timeout = Duration::from_secs(if proc.shared.wsl { 30 } else { 10 });
+fn monitor_ready(
+    rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc, waited: Duration,
+) -> Result<ProcessIdentity, AgentError> {
+    let timeout = if proc.shared.wsl { location::wsl_connect_budget(waited) } else { Duration::from_secs(10) };
     monitor_ready_with(rx, proc, timeout)
 }
 

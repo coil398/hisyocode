@@ -64,8 +64,9 @@ use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 #[cfg(windows)]
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 #[cfg(any(windows, test))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +98,53 @@ exec "$shell" -lic 'printf "\n__HISYOCODE_PATH__%s\n" "$PATH"' </dev/null
 
 #[cfg(windows)]
 const WSL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// メモリが断片化した WSL は Windows との接続を開けず、30 秒後にその `wsl.exe` を落とす。
+/// その間は後から起動した `wsl.exe` も待たされるので、先の 1 本と自分の分を待てる長さにする。
+const WSL_CONNECT_TIMEOUT: Duration = Duration::from_secs(75);
+#[cfg(any(windows, test))]
+const WSL_CONNECT_LOST_AFTER: Duration = Duration::from_secs(20);
+/// コマンドの前に標準出力へ書く 1 バイト。届けば WSL につながっている。
+#[cfg(any(windows, test))]
+const WSL_CONNECTED: u8 = 0x1e;
+#[cfg(any(windows, test))]
+const WSL_CONNECTED_EXEC: &str = r#"printf '\036'; exec "$@""#;
+
+/// `wsl.exe` がコマンドを始めないまま終わったとき、接続待ちで落とされたとみなせるか。
+#[cfg(any(windows, test))]
+pub(super) fn wsl_connection_lost(elapsed: Duration) -> bool {
+    (WSL_CONNECT_LOST_AFTER..WSL_CONNECT_TIMEOUT).contains(&elapsed)
+}
+
+/// 起動を始めてから `elapsed` たった時点で、次の `wsl.exe` の接続を待つ長さ。
+pub(super) fn wsl_connect_budget(elapsed: Duration) -> Duration {
+    WSL_CONNECT_TIMEOUT.saturating_sub(elapsed).max(Duration::from_secs(30))
+}
+
+/// 接続の合図を付けた引数。`--exec` のない照会は WSL の中へつながないので `None`。
+#[cfg(any(windows, test))]
+fn wsl_connected_args(args: &[String]) -> Option<Vec<String>> {
+    let exec = args.iter().position(|arg| arg == "--exec")?;
+    let mut args = args.to_vec();
+    args.splice(exec + 1..exec + 1, ["/bin/sh", "-c", WSL_CONNECTED_EXEC, "hisyocode"].map(str::to_owned));
+    Some(args)
+}
+
+/// 合図までを捨てて残りを読む。合図がなければ全部を返す。
+#[cfg(any(windows, test))]
+fn read_after_connected(mut pipe: impl std::io::Read, connected: impl FnOnce()) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut byte = [0];
+    while matches!(pipe.read(&mut byte), Ok(1)) {
+        if byte[0] == WSL_CONNECTED {
+            bytes.clear();
+            connected();
+            let _ = pipe.read_to_end(&mut bytes);
+            break;
+        }
+        bytes.push(byte[0]);
+    }
+    bytes
+}
 
 /// サーバープロセスが動いている OS。本番は `current`、テストは両方を渡す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -955,11 +1003,12 @@ impl WslPaths {
     }
     fn probe(distro: &str, mode: &str) -> Result<String, LocationError> {
         let started = std::time::Instant::now();
-        let result = capture_wsl_with_timeout(&[
+        let result = capture_wsl_connected(&[
             "-d".into(), distro.into(), "--cd".into(), "~".into(),
             "--exec".into(), "/bin/sh".into(), "-c".into(), LOGIN_PATH_SCRIPT.into(),
             "hisyocode".into(), mode.into(),
         ], std::time::Duration::from_secs(15))
+        .and_then(wsl_stdout_or_error)
         .and_then(|bytes| parse_login_path(&bytes)
             .ok_or_else(|| LocationError::Spawn("login shell did not report PATH".into())));
         crate::dlog::kv("wsl-login-path", &[
@@ -1392,21 +1441,43 @@ fn wsl_stdout_or_error(output: WslOutput) -> Result<Vec<u8>, LocationError> {
 
 #[cfg(windows)]
 pub(crate) fn capture_wsl(args: &[String]) -> Result<Vec<u8>, LocationError> {
-    capture_wsl_with_timeout(args, WSL_TIMEOUT)
+    capture_wsl_connected(args, WSL_TIMEOUT).and_then(wsl_stdout_or_error)
 }
 
 #[cfg(windows)]
 pub(crate) fn capture_wsl_output(args: &[String]) -> Result<WslOutput, LocationError> {
-    capture_wsl_output_with_timeout(args, WSL_TIMEOUT)
+    capture_wsl_connected(args, WSL_TIMEOUT)
+}
+
+/// WSL につながるまで待ち、`timeout` はつながってから数える。
+/// コマンドが始まる前に落とされたときは 1 回だけ起動し直す。
+#[cfg(windows)]
+fn capture_wsl_connected(args: &[String], timeout: Duration) -> Result<WslOutput, LocationError> {
+    let Some(args) = wsl_connected_args(args) else {
+        return run_wsl(args, None, timeout).map(|(output, _)| output);
+    };
+    let started = Instant::now();
+    let (output, connected) = run_wsl(&args, Some(WSL_CONNECT_TIMEOUT), timeout)?;
+    let elapsed = started.elapsed();
+    if connected || !wsl_connection_lost(elapsed) {
+        return Ok(output);
+    }
+    crate::dlog::kv("wsl.connect.retry", &[
+        ("elapsed_ms", &elapsed.as_millis().to_string()), ("message", &wsl_error_message(&output)),
+    ]);
+    let (output, connected) = run_wsl(&args, Some(wsl_connect_budget(elapsed)), timeout)?;
+    if connected { Ok(output) } else { Err(LocationError::Timeout) }
 }
 
 #[cfg(windows)]
 pub(crate) fn capture_wsl_with_timeout(args: &[String], timeout: Duration) -> Result<Vec<u8>, LocationError> {
-    capture_wsl_output_with_timeout(args, timeout).and_then(wsl_stdout_or_error)
+    run_wsl(args, None, timeout).and_then(|(output, _)| wsl_stdout_or_error(output))
 }
 
+/// `connect` があれば合図が届くまでその長さを待ち、`timeout` は合図から数える。
+/// 戻り値の `bool` は合図が届いたか。
 #[cfg(windows)]
-fn capture_wsl_output_with_timeout(args: &[String], timeout: Duration) -> Result<WslOutput, LocationError> {
+fn run_wsl(args: &[String], connect: Option<Duration>, timeout: Duration) -> Result<(WslOutput, bool), LocationError> {
     use std::thread;
 
     let spec = LaunchSpec {
@@ -1420,7 +1491,12 @@ fn capture_wsl_output_with_timeout(args: &[String], timeout: Duration) -> Result
     drop(child.stdin.take());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let out_thread = thread::spawn(move || read_pipe(stdout));
+    let connected = Arc::new(OnceLock::new());
+    let signal = Arc::clone(&connected);
+    let out_thread = thread::spawn(move || match stdout {
+        Some(stdout) if connect.is_some() => read_after_connected(stdout, || { let _ = signal.set(Instant::now()); }),
+        stdout => read_pipe(stdout),
+    });
     let err_thread = thread::spawn(move || read_pipe(stderr));
     if let Err(err) = child.start() {
         child.kill_tree();
@@ -1430,10 +1506,14 @@ fn capture_wsl_output_with_timeout(args: &[String], timeout: Duration) -> Result
         return Err(LocationError::Spawn(err.to_string()));
     }
     let started = Instant::now();
+    let expired = || match (connect, connected.get()) {
+        (Some(connect), None) => started.elapsed() >= connect,
+        (_, connected) => connected.unwrap_or(&started).elapsed() >= timeout,
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= timeout => {
+            Ok(None) if expired() => {
                 child.kill_tree();
                 let deadline = Instant::now() + Duration::from_millis(200);
                 join_bounded(out_thread, deadline);
@@ -1452,11 +1532,11 @@ fn capture_wsl_output_with_timeout(args: &[String], timeout: Duration) -> Result
     };
     let stdout = out_thread.join().unwrap_or_default();
     let stderr = err_thread.join().unwrap_or_default();
-    Ok(WslOutput {
+    Ok((WslOutput {
         code: status.code(),
         stdout,
         stderr,
-    })
+    }, connected.get().is_some()))
 }
 
 #[cfg(windows)]

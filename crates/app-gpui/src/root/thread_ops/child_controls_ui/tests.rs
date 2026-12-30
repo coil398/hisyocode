@@ -270,9 +270,12 @@ fn wait_for(
     }
 }
 
-fn wait_for_stops(root: &mut RootView) {
+fn wait_for_stops(root: &mut RootView, exited: &[&ThreadId]) {
+    let supervisor = root.live.supervisor_handle().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !root.thread_controls.is_empty() {
+    while !root.thread_controls.is_empty()
+        || !exited.iter().all(|id| supervisor.status(id).unwrap().is_exited())
+    {
         root.finish_thread_controls();
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
@@ -1115,10 +1118,7 @@ fn stop_one_or_all_descendants_without_stopping_parent() {
     }
     root.live.refresh();
     root.dispatch("thread.stopChildren").unwrap();
-    wait_for_stops(&mut root);
-    for index in [1, 3] {
-        assert!(supervisor.status(&ids[index]).unwrap().is_exited());
-    }
+    wait_for_stops(&mut root, &[&ids[1], &ids[3]]);
     assert!(!supervisor.status(&ids[0]).unwrap().is_exited());
     assert_eq!(root.displayed_key(), parent);
 }
@@ -1139,15 +1139,7 @@ fn stopping_parent_also_stops_descendants_even_after_parent_exit() {
         }
         let parent = root.displayed_key();
         root.dispatch("thread.stop").unwrap();
-        wait_for_stops(&mut root);
-        assert!(ids.iter().all(|id| {
-            root.live
-                .supervisor_handle()
-                .unwrap()
-                .status(id)
-                .unwrap()
-                .is_exited()
-        }));
+        wait_for_stops(&mut root, &ids.iter().collect::<Vec<_>>());
         assert_eq!(root.displayed_key(), parent);
     }
 }
@@ -1343,8 +1335,9 @@ fn native_forks_and_transfers_are_excluded_from_both_group_stops() {
             .unwrap_or_else(|error| {
                 assert_eq!(error, "実行中の子スレッドはありません");
             });
-        wait_for_stops(&mut root);
-        assert!(supervisor.status(&ids[1]).unwrap().is_exited());
+        let mut exited = vec![&ids[1]];
+        if command == "thread.stop" { exited.push(&ids[0]); }
+        wait_for_stops(&mut root, &exited);
         assert!(!supervisor.status(&fork).unwrap().is_exited());
         assert!(!supervisor.status(&ids[2]).unwrap().is_exited());
         assert_eq!(
