@@ -3,6 +3,7 @@
   flex: 1;
   min-height: 0;
   overflow: hidden auto;
+  overflow-anchor: none;
   overscroll-behavior-y: contain;
   padding: var(--sp-2) var(--gutter) var(--sp-3);
   --scroll-inset: var(--sp-3);

@@ -5,7 +5,7 @@ import { listLoading, request, resetConnection, revoked, rpc, setOnline, unreach
 import { observeGalleries } from "./images.js";
 import { fetchSidebar, forgetSidebar, updateSidebar } from "./list.js";
 import { setPromptText } from "./composer.js";
-import { followTranscript } from "./conversation.js";
+import { followTranscript, resetTranscriptScroll } from "./conversation.js";
 import { clearOutbox } from "./outbox.js";
 import { turnOptions } from "./launch.js";
 import { heading, restartRefresh, routeToLocation } from "./route.js";
@@ -15,7 +15,8 @@ import "./thread-menu.js";
 
 export function showPair() {
   state.connected = false;
-  Object.assign(state, { detail: null, earlier: [], route: "", target: null, project: null, marked: null });
+  Object.assign(state, { detail: null, earlier: [], route: "", target: null, project: null, marked: null, following: true });
+  resetTranscriptScroll();
   state.revision += 1;
   clearTimeout(state.timer);
   state.drafts.clear();

@@ -1,10 +1,34 @@
 // iOS hides its scroll bars at rest, so wide content draws its own to show that it continues.
 const minimumThumb = 24;
 const overflow = new WeakMap();
+let scrollPreserver = (frame, update) => update();
+
+export function setScrollPreserver(fn) {
+  scrollPreserver = typeof fn === "function" ? fn : (frame, update) => update();
+}
 
 // Showing a bar changes the height of everything around it, so it waits for the next frame.
 const resized = new ResizeObserver(entries => requestAnimationFrame(() => {
-  for (const { target } of entries) syncScroll(target.closest(".scroll-x")?.firstElementChild);
+  const views = new Set();
+  for (const { target } of entries) {
+    const view = target.closest(".scroll-x")?.firstElementChild;
+    if (view) views.add(view);
+  }
+  const toggling = [];
+  const steady = [];
+  for (const view of views) {
+    const frame = view.parentElement;
+    if (!frame || frame.isConnected === false) continue;
+    const overflows = view.scrollWidth - view.clientWidth > 1;
+    if (Boolean(overflow.get(frame)) !== overflows) toggling.push(view);
+    else steady.push(view);
+  }
+  for (const view of steady) syncScroll(view);
+  if (!toggling.length) return;
+  const anchor = toggling.find(view => view.parentElement?.closest?.(".transcript"))?.parentElement || toggling[0].parentElement;
+  scrollPreserver(anchor, () => {
+    for (const view of toggling) syncScroll(view);
+  });
 }));
 
 export function syncScroll(view) {

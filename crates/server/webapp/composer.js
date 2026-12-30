@@ -1,6 +1,7 @@
 import { $, element, errorMessage, icon, show } from "./dom.js";
 import { plainModel, providerName, providers, state } from "./session.js";
 import { queueSend } from "./outbox.js";
+import { jumpToLatest } from "./conversation.js";
 import { turnOptions, updateLaunchDraft } from "./launch.js";
 import { act } from "./route.js";
 
@@ -114,7 +115,7 @@ function send() {
   $("photos").value = "";
   photosChanged();
   errorMessage(null);
-  state.following = true;
+  jumpToLatest();
   queueSend(text, files, { model, effort });
 }
 

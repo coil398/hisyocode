@@ -4,7 +4,7 @@ import { closeImage } from "./images.js";
 import { drawUnread, handleError, isBusy, liveRead, listLoading, readChanges, rpc, setOnline, unreachable } from "./connection.js";
 import { fetchSidebar, flushSidebarEdits, markCurrent, sidebarThreads, updateListActions } from "./list.js";
 import { agentProjectId } from "./project.js";
-import { applyDetail, followTranscript } from "./conversation.js";
+import { applyDetail, followTranscript, resetTranscriptScroll } from "./conversation.js";
 import { photosChanged, promptText, setPromptText } from "./composer.js";
 import { openShare, syncSettings } from "./views.js";
 
@@ -39,6 +39,7 @@ function clearConversation() {
   setPromptText($("prompt"), state.drafts.get(state.route) || "");
   $("photos").value = "";
   photosChanged();
+  resetTranscriptScroll();
   followTranscript();
   for (const id of ["turns", "approvals", "pending", "outbox", "queue", "phone-progress"]) {
     $(id).replaceChildren();
@@ -74,6 +75,7 @@ export function routeToLocation({ freshList = false } = {}) {
   state.earlier = [];
   state.marked = null;
   state.following = true;
+  resetTranscriptScroll();
   // The conversation stays drawn while it slides away, until the next one replaces it.
   if (state.target || wide.matches) clearConversation();
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();

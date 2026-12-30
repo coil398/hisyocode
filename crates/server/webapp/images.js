@@ -3,13 +3,27 @@ import { button, element, icon, iconButton } from "./dom.js";
 const idPattern = /^[0-9a-f]{64}$/;
 const originals = id => "/phone/image/" + id;
 const thumbnails = id => "/phone/thumbnail/" + id;
+let imagePreserver = (thumbnail, update) => update();
+
+export function setImagePreserver(fn) {
+  imagePreserver = typeof fn === "function" ? fn : (thumbnail, update) => update();
+}
+
 const previews = new IntersectionObserver(entries => {
   for (const { target, isIntersecting } of entries) {
     const image = target.querySelector("img");
-    if (isIntersecting) image.src = thumbnails(target.dataset.thumbnail);
-    else image.removeAttribute("src");
+    if (isIntersecting) {
+      const url = thumbnails(target.dataset.thumbnail);
+      if (image.getAttribute("src") !== url) image.src = url;
+    } else {
+      if (target.dataset.state === "ready") {
+        const height = target.getBoundingClientRect().height;
+        if (height > 0) target.style.minHeight = `${height}px`;
+      }
+      image.removeAttribute("src");
+    }
   }
-});
+}, { rootMargin: "800px 0px" });
 
 export function observeGalleries(container) {
   const selector = "[data-thumbnail]";
@@ -46,17 +60,26 @@ export function gallery(items) {
     const fallback = element("span", item.name || item.label, "image-label");
     fallback.hidden = true;
     image.addEventListener("load", () => {
-      if (image.hasAttribute("src")) {
+      if (!image.hasAttribute("src")) return;
+      const update = () => {
         image.width = image.naturalWidth;
         image.height = image.naturalHeight;
         thumbnail.dataset.state = "ready";
+        thumbnail.style.minHeight = "";
         fallback.hidden = true;
-      }
+      };
+      if (thumbnail.closest?.(".transcript")) imagePreserver(thumbnail, update);
+      else update();
     });
     image.addEventListener("error", () => {
       if (!image.hasAttribute("src")) return;
-      thumbnail.dataset.state = "failed";
-      fallback.hidden = false;
+      const update = () => {
+        thumbnail.dataset.state = "failed";
+        thumbnail.style.minHeight = "";
+        fallback.hidden = false;
+      };
+      if (thumbnail.closest?.(".transcript")) imagePreserver(thumbnail, update);
+      else update();
     });
     thumbnail.append(image, fallback);
     grid.append(thumbnail);

@@ -9,7 +9,7 @@ export const isActive = status => ["starting", "running", "waitingApproval"].inc
 export const target = thread => ({ key: thread.key, threadId: thread.threadId });
 
 export const state = {
-  connected: false, sidebar: null, detail: null, earlier: [], route: "", target: null, project: null,
+  connected: false, sidebar: null, detail: null, earlier: [], frozenTurns: null, reachedStart: false, route: "", target: null, project: null,
   marked: null, timer: null, revision: 0, drafts: new Map(), outbox: [], collapsed: new Set(), opened: new Set(), openThreads: new Map(),
   online: false, connectionSince: 0, following: true, renderedQuery: null,
 };

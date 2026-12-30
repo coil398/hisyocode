@@ -2,8 +2,9 @@ import { $, arrange, button, chevron, element, icon, iconButton, setText, show }
 import { isActive, state } from "./session.js";
 import { gallery, installMarkdownImages } from "./images.js";
 import { copyText, markdownMessage } from "./markdown.js";
-import { scrollX } from "./scroll.js";
+import { scrollX, syncScroll } from "./scroll.js";
 import { clock } from "./motion.js";
+import { setScrollTop } from "./conversation.js";
 import { focusPromptEnd, insertPrompt } from "./composer.js";
 import { showDiff } from "./diff.js";
 import { openLaunch } from "./launch.js";
@@ -16,13 +17,14 @@ const steps = {
 };
 
 export function drawTurns() {
-  const turns = [...state.earlier, ...state.detail.turns];
-  show("older", turns.length > 0 && (turns[0].part > 0 || new Set(turns.map(turn => turn.index)).size < state.detail.totalTurns));
+  const turns = state.frozenTurns || [...state.earlier, ...state.detail.turns];
+  show("older", turns.length > 0 && !state.reachedStart && (turns[0].index > 0 || (turns[0].part || 0) > 0) && (turns[0].part > 0 || new Set(turns.map(turn => turn.index)).size < state.detail.totalTurns));
   const body = $("turns");
   const old = new Map(Array.from(body.children, node => [node.dataset.index, node]));
+  const redrawn = [];
   arrange(body, turns.map(turn => {
     const index = `${turn.index}:${turn.part || 0}`;
-    const last = turn === turns.at(-1);
+    const last = !state.frozenTurns && turn === turns.at(-1);
     const view = {
       last,
       running: last && state.detail.thread.status === "running",
@@ -39,8 +41,12 @@ export function drawTurns() {
     // A prompt sent from here is already on screen, so its turn takes over in place.
     block.toggleAttribute("data-enter", !prior && last && old.size > 0 && !state.outbox.length);
     drawTurn(block, turn, view);
+    redrawn.push(block);
     return block;
   }));
+  for (const block of redrawn) {
+    for (const view of block.querySelectorAll(".scroll-x-view")) syncScroll(view);
+  }
 }
 
 const messageItem = item => (item.kind === "assistant" || item.kind === "user") && item.text;
@@ -77,6 +83,7 @@ function drawTurn(block, turn, { running, active, stopped }) {
     if (source) drawn.set(source, [...(drawn.get(source) || []), node]);
   }
   const replies = new Map(Array.from(block.querySelectorAll(":scope > .assistant"), node => [node.dataset.item, node]));
+  const tools = new Map(Array.from(block.querySelectorAll(".work-entry[data-work]"), node => [node.dataset.work, node]));
   const used = new Set();
   const keep = (values, create) => {
     const source = JSON.stringify(values);
@@ -139,10 +146,15 @@ function drawTurn(block, turn, { running, active, stopped }) {
     } else {
       if (!work) {
         const start = groupStart;
-        work = { start, entries: [], group: keep(["work", start], () => workGroup(start)) };
+        work = { start, entries: [], group: keep(["work", start], () => workGroup(start, opened)) };
         nodes.push(work.group);
       }
-      work.entries.push(keep([index, item], () => workEntry(item, index, opened)));
+      const workKey = `tool-${index}`;
+      work.entries.push(keep([index, item], () => {
+        const existing = tools.get(workKey);
+        if (existing && !used.has(existing)) return updateWorkEntry(existing, item, index, opened);
+        return workEntry(item, index, opened);
+      }));
     }
   }
   finishWork(true);
@@ -179,9 +191,10 @@ function messageNode(item, interrupted) {
   return message;
 }
 
-function workGroup(start) {
+function workGroup(start, opened) {
   const group = element("details", null, "work");
   group.dataset.work = `group-${start}`;
+  group.open = opened.has(group.dataset.work);
   const clip = element("div", null, "disclosure-content");
   clip.append(element("div", null, "work-content"));
   group.append(element("summary", null, "line-button"), clip);
@@ -215,6 +228,40 @@ function drawWorkHeader(group, turn, start, activity) {
   for (const step of group.querySelectorAll(".work-step .work-label")) {
     step.classList.toggle("shimmer", Boolean(activity) && step.textContent === activity);
   }
+}
+
+function updateWorkEntry(entry, item, index, opened) {
+  const [mark, name] = steps[item.kind] || ["terminal", "操作"];
+  const command = item.arguments || (!item.tool && item.text);
+  const hasOutput = command || item.detail;
+  if (!hasOutput) return workEntry(item, index, opened);
+  const header = entry.firstElementChild;
+  const iconUse = header.querySelector("svg.icon:not(.chevron) use");
+  if (iconUse && iconUse.getAttribute("href") !== "#icon-" + mark) iconUse.setAttribute("href", "#icon-" + mark);
+  const label = header.querySelector(".work-label");
+  if (label) setText(label, item.tool?.text || name);
+  let output = entry.querySelector(".work-output");
+  if (!output) {
+    const clip = element("div", null, "disclosure-content");
+    output = element("div", null, "work-output");
+    clip.append(output);
+    entry.append(clip);
+  }
+  const findOutput = ariaLabel => Array.from(output.children).find(frame => frame.firstElementChild?.getAttribute("aria-label") === ariaLabel);
+  const updateScroll = (node, text, ariaLabel) => {
+    if (node) {
+      setText(node.querySelector("pre"), text);
+      return node;
+    }
+    return scrollX(element("pre", text), ariaLabel);
+  };
+  const nextOutputs = [];
+  if (command) nextOutputs.push(updateScroll(findOutput("コマンド"), command, "コマンド"));
+  if (item.detail) nextOutputs.push(updateScroll(findOutput("出力"), item.detail, "出力"));
+  arrange(output, nextOutputs);
+  const shouldOpen = opened.has(entry.dataset.work);
+  if (entry.open !== shouldOpen) entry.open = shouldOpen;
+  return entry;
 }
 
 function workEntry(item, index, opened) {
@@ -277,6 +324,10 @@ $("turns").addEventListener("click", event => {
   const message = event.target.closest(".message");
   if (!message?.querySelector(":scope > .message-actions") ||
       event.target.closest("a, button, summary, .scroll-x, .message-actions") || !getSelection().isCollapsed) return;
+  const scroll = $("transcript");
+  const before = message.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
   closeActions(message);
   message.toggleAttribute("data-open");
+  const delta = (message.getBoundingClientRect().top - scroll.getBoundingClientRect().top) - before;
+  if (Math.abs(delta) >= 0.5) setScrollTop(scroll, scroll.scrollTop + delta);
 });
