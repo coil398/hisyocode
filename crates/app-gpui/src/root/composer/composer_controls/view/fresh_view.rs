@@ -49,14 +49,15 @@ impl RootView {
     fn render_folder_picker(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let workspace = (self.composer_menu == Some(ComposerMenu::WorkspaceFolders))
-            .then(|| self.current_workspace()).flatten();
+            .then(|| self.folder_set(None)).flatten();
+        let workspace = workspace.as_deref();
         let height = window.viewport_size().height;
         let (above, below) = self.folder_anchor.get().map_or((height * 0.48, px(0.)), |bounds| {
             ((bounds.top() - SP_2 - SP_1_5).max(px(0.)),
                 (height - bounds.bottom() - SP_2 - SP_1_5).max(px(0.)))
         });
         let desired = workspace.map_or(px(640.), |workspace| {
-            px(104. + workspace.additional_folders.len() as f32 * 44.)
+            px(106. + workspace.additional_folders.len() as f32 * 54.)
         }).min(height * 0.75);
         let opens_below = below >= desired || below >= above;
         let max_height = (if opens_below { below } else { above }).min(desired);
@@ -297,12 +298,15 @@ impl RootView {
         let theme = Theme::current();
         let terminal_open = self.project_terminal_open();
         let file_open = self.file_view().is_some();
-        let workspace = self.current_workspace();
-        let title = self.label("新規スレッド");
+        let folders = self.folder_set(None);
+        let workspace = folders.as_deref();
+        let project = self.fresh_project_launch();
+        let title = self.label(if project.as_ref().is_some_and(|launch| launch.coordinator) { "調整役を開始" } else { "新規スレッド" });
+        let name = project.and_then(|_| self.agent_projects.get(self.new_thread.project.as_ref()?))
+            .map(|project| &project.name).or(workspace.map(|workspace| &workspace.name));
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
-            .text_size(TEXT_TITLE).child(workspace
-                .map_or_else(|| title.into(), |workspace| format!("{title} · {}", workspace.name)));
+            .text_size(TEXT_TITLE).child(name.map_or_else(|| title.into(), |name| format!("{title} · {name}")));
         div()
             .id("fresh-chat").debug_selector(|| "fresh-chat".into())
             .flex()
@@ -388,6 +392,12 @@ impl RootView {
             folder.to_owned()
         };
         let folder_label = format!("fresh-folder-label-{folder_display}");
+        let additional = self.composer_provider().filter(|_| !folder.is_empty())
+            .map_or_else(Vec::new, |provider| self.composer_additional_folders(&provider, folder));
+        let folder_display = std::iter::once(folder_display)
+            .chain(additional.iter().map(|path| workspaces::folder_name(path)))
+            .collect::<Vec<_>>().join(" + ");
+        let folder_tooltip = std::iter::once(folder_tooltip).chain(additional).collect::<Vec<_>>().join("\n");
         let location = self.composer_location_label();
         let folder_anchor = self.folder_anchor.clone();
         let folder_open = !self.folder_editor_open()
@@ -415,7 +425,7 @@ impl RootView {
                     .child(
                         crate::ui::button_shell("fresh-folder", ButtonVariant::Ghost, false, true, theme)
                         .h(CONTROL_SM_H).px(SP_2).min_w_0()
-                        .max_w(crate::theme::MENU_W_MIN)
+                        .max_w(crate::theme::MENU_W_MAX)
                         .debug_selector(|| "fresh-folder".into())
                         .tooltip(crate::theme::tooltip(folder_tooltip))
                         .child(icon(Icon::Folder, SP_4, theme.fg[1]))
@@ -459,43 +469,6 @@ impl RootView {
                         },
                     ),
             )
-            .when(self.new_thread.remote.is_none() && !self.agent_projects.entries.is_empty(), |row| {
-                let project = self.new_thread.project.as_ref().and_then(|id| self.agent_projects.get(id));
-                let label = self.label("プロジェクト");
-                let name = match project {
-                    Some(project) if self.fresh_project_launch().is_some_and(|launch| launch.coordinator) =>
-                        format!("{}・{}", project.name, self.label("調整役")),
-                    Some(project) => project.name.clone(),
-                    None => label.to_owned(),
-                };
-                row.child(div().relative().min_w_0().flex_shrink()
-                    .child(crate::ui::button_shell("fresh-project", ButtonVariant::Ghost, false, true, theme)
-                        .h(CONTROL_SM_H).px(SP_2).min_w_0().max_w(crate::theme::MENU_W_MIN)
-                        .debug_selector(|| "fresh-project".into())
-                        .tooltip(crate::theme::tooltip(label))
-                        .child(chip_label(name))
-                        .child(icon(Icon::ChevronDown, SP_3, theme.fg[1]))
-                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                            root.toggle_composer_menu(ComposerMenu::Project);
-                            cx.notify();
-                        })))
-                    .when(self.composer_menu == Some(ComposerMenu::Project), |trigger| {
-                        let panel = popup_surface("fresh-project-popup", theme).w(MENU_W_MAX)
-                            .overflow_y_scroll().p(SP_1)
-                            .children(self.fresh_project_options().into_iter()
-                                .enumerate().map(|(index, option)| {
-                                    crate::ui::menu_row(("fresh-project-option", index), None, option.label, option.selected, true, theme)
-                                        .debug_selector(move || format!("fresh-project-option-{index}"))
-                                        .flex_shrink_0()
-                                        .when(self.picker.highlight == Some(index), |row| row.bg(rgb(theme.bg[2])))
-                                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                            root.select_fresh_project(option.project.clone(), option.coordinator);
-                                            cx.notify();
-                                        }))
-                                }));
-                        trigger.child(self.composer_popover(Corner::BottomLeft, panel))
-                    }))
-            })
             .child(self.render_fresh_git_controls(cx))
     }
 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{ProjectLaunch, location::Location};
 use crate::session::Timestamp;
 use crate::threads::ThreadKey;
-use crate::project::work_split::UuidString;
+use crate::project::{work_split::UuidString, workspaces};
 
 pub mod accounts;
 pub mod memory;
@@ -55,6 +55,17 @@ pub struct ProjectFolder {
 impl AgentProject {
     pub fn local_folders(&self) -> impl Iterator<Item = &ProjectFolder> {
         self.folders.iter().filter(|folder| folder.remote.is_none())
+    }
+
+    /// `cwd` で動くスレッドに、作業場所のほかに渡すフォルダ。
+    pub fn additional_folders(&self, provider: &str, location: &Location, cwd: &str) -> Vec<String> {
+        if !workspaces::supports_additional_folders(provider) {
+            return Vec::new();
+        }
+        self.local_folders()
+            .filter(|folder| folder.location == *location && !workspaces::same_folder(&folder.path, cwd, location))
+            .map(|folder| folder.path.clone())
+            .collect()
     }
 }
 

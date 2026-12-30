@@ -12,7 +12,7 @@ pub(crate) fn project_board(
     home: &Path, body: &Value, sidebar: Option<&SidebarSnapshot>, sessions: &[Session],
     supervisor: Option<&Supervisor>,
 ) -> Result<Value, String> {
-    let _span = hisyocode_core::dlog::slow("phone.project");
+    let _span = hisyocode_core::dlog::slow("phone.projectBoard");
     let id: UuidString = decode(body["id"].clone())?;
     let project = agent_projects::load(home, &id)?.ok_or("プロジェクトが見つかりません")?;
     let board = tasks::load(home, &id)?;

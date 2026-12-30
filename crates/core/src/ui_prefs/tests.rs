@@ -285,7 +285,6 @@ fn last_permission_falls_back_to_previous_new_thread_choice() {
     use crate::session::PermissionMode;
     let mut prefs = UiPrefs::default();
     prefs.new_thread = Some(NewThreadChoice {
-        project: None,
         account_profile: None,
         location: crate::agent::location::Location::Native,
         remote: None,
@@ -307,7 +306,6 @@ fn picked_permission_ignores_unselected_new_thread_default() {
     use crate::session::PermissionMode;
     let mut prefs = UiPrefs::default();
     prefs.new_thread = Some(NewThreadChoice {
-        project: None,
         account_profile: None,
         location: crate::agent::location::Location::Native,
         remote: None,

@@ -10,14 +10,13 @@ export function agentProjectId(section) {
   return section.id.startsWith(prefix) && !section.id.includes("/") ? section.id.slice(prefix.length) : null;
 }
 
-export async function openProjectLaunch(id, board = null) {
+async function openProjectLaunch(board) {
   if (!state.online) return;
   const route = state.route;
   try {
-    board ??= await rpc("phone.project", { id });
-    if (state.route !== route) return;
+    const { id } = board;
     const preferred = board.folder ? { id, name: board.folder.cwd.split(/[\\/]/).filter(Boolean).at(-1), ...board.folder } : null;
-    await openLaunch({ preferred, projectLaunch: { id, name: board.name, needsCoordinator: !board.coordinator } });
+    await openLaunch({ preferred, projectLaunch: { id, name: board.name } });
   } catch (error) {
     if (state.route === route) handleError(error);
   }
@@ -82,7 +81,7 @@ export function renderProjectBoard(board) {
       open.append(icon("message-square"), element("span", "調整役"), icon("chevron-right"));
       content.append(open);
     } else {
-      content.append(button("調整役を開始", () => openProjectLaunch(board.id, board), "primary"));
+      content.append(button("調整役を開始", () => openProjectLaunch(board), "primary"));
     }
     if (board.deliveryError) {
       const error = element("div", null, "error");

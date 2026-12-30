@@ -478,10 +478,6 @@ impl Phone {
                     json!(self.projects(&meta, &reads, &project_meta::load(home), &live, &provider_switch::load(home), backend.now_ms()))
                 })
             }
-            "phone.project" => {
-                if sidebar.is_none() { self.refresh(backend); }
-                project_board(home, &body, sidebar.as_deref(), &self.sessions, backend.supervisor())
-            }
             "phone.projectTask" => project_task(home, body, backend.supervisor(), desktop.as_ref()),
             "phone.start" => self.start(backend, home, body, sidebar.as_deref(), kind == DeviceKind::Web),
             "phone.options" => phone_options(backend, home, &body),
@@ -696,6 +692,9 @@ impl Phone {
             let project = agent_projects::load(home, &id)?.ok_or("プロジェクトが見つかりません")?;
             project_folder = project.local_folders().next().cloned();
             if let Some(folder) = &project_folder {
+                body["additionalFolders"] = json!(project.additional_folders(
+                    body["provider"].as_str().unwrap_or_default(), &folder.location, &folder.path,
+                ));
                 body["cwd"] = json!(folder.path);
                 body["location"] = json!(folder.location);
             }
@@ -756,6 +755,7 @@ impl Phone {
             "agent.start",
             json!({
                 "provider": incoming.provider, "cwd": incoming.cwd, "location": incoming.location,
+                "additionalFolders": incoming.additional_folders,
                 "model": incoming.model, "effort": incoming.effort, "project": incoming.project,
                 "initialPrompt": if parts.is_empty() { incoming.initial_prompt } else { None },
                 "accountProfile": incoming.account_profile, "permissionMode": incoming.permission_mode,

@@ -555,11 +555,7 @@ fn phone_project_orders_tasks_by_board_status_then_recent_activity() {
     let path = home.join(".hisyocode/agent-projects").join(project.id.to_string()).join("tasks.json");
     std::fs::write(path, serde_json::to_vec(&board).unwrap()).unwrap();
 
-    let mut phone = Phone::default();
-    let mut backend = Loopback::new(MemoryBackend::default());
-    let response = call(&mut phone, &mut backend, home, "phone.project", json!({ "id": project.id }));
-    assert!(response.error.is_none(), "{:?}", response.error);
-    let response = response.body.unwrap();
+    let response = project_board(home, &json!({ "id": project.id }), None, &[], None).unwrap();
     assert_eq!(response["name"], "開発");
     assert_eq!(response["goal"], "動作確認");
     assert_eq!(response["coordinator"], Value::Null);
@@ -591,20 +587,26 @@ fn phone_start_records_project_membership_and_coordinator() {
     agent_projects::update(home, &project.id, |project| project.folders.insert(0, agent_projects::ProjectFolder {
         location: Location::Native, remote: Some("other-pc".into()), path: "/other-pc/project".into(),
     })).unwrap();
-    let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("phone-project-test")))]);
+    let supervisor = {
+        let mut script = FakeScript::new("phone-project-test");
+        script.provider_id = Some("codex".into());
+        Supervisor::new(vec![Arc::new(FakeAdapter::new(script))])
+    };
     hisyocode_core::event_replay::persist_supervised(home.to_owned(), &supervisor);
     let mut backend = Loopback::new(MemoryBackend::with_supervisor(supervisor.handle()));
     let mut phone = Phone::default();
 
     let mut launch = |coordinator| {
         let response = call(&mut phone, &mut backend, home, "phone.start", json!({
-            "provider": "fake", "cwd": second.path(), "project": project.id, "coordinator": coordinator,
+            "provider": "codex", "cwd": second.path(), "project": project.id, "coordinator": coordinator,
         }));
         assert!(response.error.is_none(), "{:?}", response.error);
         let response = response.body.unwrap();
         let id = response["threadId"].as_str().unwrap();
-        assert_eq!(supervisor.start_meta(&ThreadId(id.into())).unwrap().1.cwd, first.path());
-        ThreadKey::for_runtime("fake", id)
+        let params = supervisor.start_meta(&ThreadId(id.into())).unwrap().1;
+        assert_eq!(params.cwd, first.path());
+        assert_eq!(params.additional_folders, [second.path().to_str().unwrap()]);
+        ThreadKey::for_runtime("codex", id)
     };
 
     let member = launch(false);
@@ -728,7 +730,6 @@ fn phone_options_include_recent_new_thread_choice_for_matching_provider() {
     let mut backend = Loopback::new(backend);
     let mut prefs = hisyocode_core::ui_prefs::UiPrefs::default();
     prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
-        project: None,
         account_profile: None,
         location: Location::Native,
         remote: None,

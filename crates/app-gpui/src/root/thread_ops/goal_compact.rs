@@ -37,7 +37,7 @@ impl GoalAction {
 
 /// 表示中のスレッドへの操作。失敗はそのスレッドを開いている間だけ出す。
 pub(in crate::root) fn thread_scoped_command(command: &str) -> bool {
-    matches!(command, "composer.send" | "composer.justDo" | "composer.interruptAndSend" | "composer.sendAndNew" | "composer.steer" | "composer.cyclePermission"
+    matches!(command, "composer.send" | "composer.interruptAndSend" | "composer.sendAndNew" | "composer.steer" | "composer.cyclePermission"
         | "composer.cycleEffort" | "events.rollback")
         || command.starts_with("queue.") || command.starts_with("approval.")
         || (command.starts_with("thread.")

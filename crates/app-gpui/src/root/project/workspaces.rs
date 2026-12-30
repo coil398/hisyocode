@@ -17,7 +17,7 @@ use crate::{
     root::toolbar_button,
     settings::control_button,
     theme::Theme,
-    ui::{compact_button, icon_button, popover_surface, ButtonVariant, Icon},
+    ui::{icon_button, menu_row, popover_surface, ButtonVariant, Icon},
 };
 
 pub(in crate::root) type Sections = Vec<(String, String, Vec<ThreadKey>)>;
@@ -512,20 +512,10 @@ impl RootView {
                 let new_selector = id.map_or_else(|| format!("project-new-{}", project.as_ref().unwrap()), |id| format!("workspace-new-{id}"));
                 let edit_selector = id.map_or_else(|| format!("project-edit-{}", project.as_ref().unwrap()), |id| format!("workspace-edit-{id}"));
                 let edit_label = self.label(if project_group { "プロジェクトを編集" } else { "ワークスペースを編集" });
+                let can_start = project.as_ref().is_none_or(|id| self.needs_coordinator(id));
                 let new_project = project.clone();
                 let board_project = project.clone();
                 row.child(div().id("workspace-actions").flex().flex_shrink_0().gap_1()
-                    .child(reveal_workspace_action(workspace_button(
-                        SharedString::from(new_selector.clone()), Icon::Plus, self.label("ここで新規スレッド"), theme,
-                    ), selected, &hover_group, theme)
-                        .debug_selector(move || new_selector)
-                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.last_error = if let Some(id) = &new_project {
-                                root.open_project_thread(id.clone()).err()
-                            } else { root.open_workspace_thread(id.unwrap()).err() };
-                            root.ensure_focus(cx).focus(window);
-                            cx.notify();
-                        })))
                     .child(reveal_workspace_action(workspace_button(
                         SharedString::from(edit_selector.clone()), Icon::Ellipsis, edit_label, theme,
                     ), selected, &hover_group, theme)
@@ -546,7 +536,19 @@ impl RootView {
                             root.ensure_focus(cx).focus(window);
                             cx.notify();
                         })))
-                    }))
+                    })
+                    .when(can_start, |actions| actions.child(reveal_workspace_action(workspace_button(
+                        SharedString::from(new_selector.clone()), Icon::Plus,
+                        self.label(if project_group { "調整役を開始" } else { "ここで新規スレッド" }), theme,
+                    ), selected || project_group, &hover_group, theme)
+                        .debug_selector(move || new_selector)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.last_error = if let Some(id) = &new_project {
+                                root.open_project_thread(id.clone()).err()
+                            } else { root.open_workspace_thread(id.unwrap()).err() };
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })))))
             })
             .when(id.is_none() && !project_group, |row| row.child(
                 reveal_workspace_action(
@@ -566,10 +568,10 @@ impl RootView {
 
     pub(in crate::root) fn folder_menu(&self, group: String, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let keys = self.section_read_keys(Some(&group));
-        popover_surface(theme).p_1().flex().flex_col()
+        popover_surface(theme).w(crate::theme::MENU_W_MIN).p_1().flex().flex_col()
             .child(self.mark_all_read_row(keys, Vec::new(), theme, cx))
             .child(self.group_mute_row(group.clone(), theme, cx))
-            .child(compact_button("folder-remove", "一覧から消す", ButtonVariant::Ghost, false, true, theme)
+            .child(menu_row("folder-remove", None, self.label("一覧から消す"), false, true, theme)
                 .debug_selector(|| "folder-remove".into())
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                     root.sidebar_context = None;

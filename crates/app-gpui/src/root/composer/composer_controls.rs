@@ -48,7 +48,6 @@ pub(in crate::root) enum ComposerMenu {
     Overflow,
     Folder,
     WorkspaceFolders,
-    Project,
     Location,
     Stashes,
 }
@@ -64,8 +63,6 @@ pub(in crate::root) struct FreshThread {
     pub(in crate::root) cwd: String,
     pub(in crate::root) workspace: Option<u64>,
     pub(in crate::root) project: Option<hisyocode_core::project::work_split::UuidString>,
-    /// 調整役がいないプロジェクトで、普通のスレッドを選んだ。
-    pub(in crate::root) ordinary: bool,
     pub(in crate::root) provider: Option<ProviderId>,
     pub(in crate::root) location: Location,
     pub(in crate::root) remote: Option<String>,

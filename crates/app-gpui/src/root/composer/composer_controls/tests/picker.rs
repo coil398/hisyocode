@@ -260,7 +260,6 @@ fn reopened_claude_session_restores_effort_and_keeps_explicit_permission() {
     let mut after = RootView::with_sessions(vec![session]);
     after.list.select(0);
     after.fill.prefs.new_thread = Some(NewThreadChoice {
-        project: None,
         account_profile: None, location: Location::Native, remote: None,
         provider: Some(ProviderId("claude".into())), model: None, effort: None, service_tier: None, ultracode: false,
         permission: PermissionMode::Auto,
@@ -459,7 +458,6 @@ fn provider_switch_restores_saved_account_for_the_selected_provider() {
         ..root.live.providers[0].clone()
     });
     root.fill.prefs.new_thread = Some(NewThreadChoice {
-        project: None,
         service_tier: None,
         account_profile: Some("work".into()),
         location: Location::Native,

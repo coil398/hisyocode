@@ -113,8 +113,6 @@ pub(crate) use buttons::{command_button, toolbar_button};
 use composer::queue::{GoalAction, force_queued_prompt, queue_thread_busy};
 pub use composer::render::usage_limited;
 use composer::send::{AcceptedPrompt, DUPLICATE_QUEUE_WINDOW, LocalSendTarget, QueueDelivery, QueuedLocalSend};
-#[cfg(test)]
-use composer::send::JUST_DO_PROMPT;
 pub(crate) use composer::send::QueueSendAction;
 use confirm::confirm_ignores_enter;
 use diff_prompt::{ComposerSend, DiffPromptBatch};

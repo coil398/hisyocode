@@ -490,69 +490,6 @@ fn queue_interrupt_and_send_overrides_steer_and_mid_turn_actions() {
 }
 
 #[test]
-fn just_do_restarts_codex_waiting_under_previous_permissions() {
-    use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, TurnOutcome};
-    use hisyocode_core::session::PermissionMode;
-
-    let mut script = FakeScript::new("native-codex-approval");
-    script.provider_id = Some("codex".into());
-    script.rules.push(FakeRule {
-        text: "working".into(),
-        events: vec![
-            AgentEvent::TurnStarted { turn_id: "original".into() },
-            AgentEvent::Status { status: hisyocode_core::agent::RunStatus::WaitingApproval },
-            AgentEvent::Approval { request: ApprovalRequest {
-                id: "command".into(), turn_id: "original".into(), item_id: None,
-                kind: ApprovalKind::Command { command: "pwd".into(), cwd: "/tmp".into() },
-                detail: None, reason: None, diff: None,
-            } },
-        ],
-    });
-    let mut root = RootView::new();
-    root.live = LivePanel::fake(script);
-    let supervisor = root.live.supervisor_handle().unwrap();
-    let (tx, rx) = mpsc::channel();
-    supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
-    let thread = supervisor.start(&ProviderId("codex".into()), StartParams {
-        project: None, side_session: false, account_profile: None,
-        cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
-        permission_mode: PermissionMode::Supervised, initial_prompt: None,
-        resume_native_id: None, fork_from_native_id: None, service_tier: None,
-        effort: None, location: Location::Native,
-    }).unwrap();
-    supervisor.send(&thread, "working").unwrap();
-    while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::Approval { .. }) {}
-    root.live.refresh();
-    let mut row = session(&thread.0, "Codex", TurnStatus::WaitingApproval);
-    row.agent = AgentKind::Codex;
-    root.list = SessionList::new(vec![row]);
-    root.list.select(0);
-    let key = root.selected_key().unwrap();
-    root.save_thread_permission(key.clone(), PermissionMode::FullAccess);
-    root.composer.set_draft("下書き");
-    let edit = root.queue.enqueue(key.clone(), "後で送る", 1).unwrap();
-    root.queue_selected = Some(edit.id.clone());
-    root.queue_edit().unwrap();
-    root.composer.set_draft("編集中の文");
-    root.desktop_services = true;
-
-    assert!(root.just_do_interrupts_for_permission());
-    root.dispatch("composer.justDo").unwrap();
-    root.dispatch("composer.justDo").unwrap();
-    refresh::wait_agent_jobs(&mut root);
-
-    assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnCompleted {
-        outcome: TurnOutcome::Interrupted, ..
-    }));
-    assert_eq!(root.composer.draft, "編集中の文");
-    assert_eq!(root.queue_editing.as_ref().unwrap().id, edit.id);
-    assert_eq!(root.queue.list(&key).len(), 2);
-    let next = root.next_queued_prompt(&key, ThreadState::Idle).unwrap();
-    assert_eq!(next.text, JUST_DO_PROMPT);
-    assert_eq!(root.thread_turn_options(&key).permission_mode, Some(PermissionMode::FullAccess));
-}
-
-#[test]
 fn composer_now_steers_and_explicit_interrupt_overrides_provider_capabilities() {
     use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, SessionStatus, StartParams, TurnOutcome};
     use std::sync::{mpsc, Arc};

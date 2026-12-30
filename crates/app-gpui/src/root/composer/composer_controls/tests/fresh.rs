@@ -129,7 +129,6 @@ fn unpicked_new_thread_permission_does_not_override_configured_default() {
     let mut root = RootView::with_sessions(Vec::new());
     root.fill.prefs.last_permissions.clear();
     root.fill.prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
-        project: None,
         account_profile: None,
         location: Location::Native,
         remote: None,
@@ -216,7 +215,6 @@ fn empty_composer_applies_default_permission_after_frame_load() {
     let mut root = RootView::with_sessions(Vec::new());
     root.fill.prefs.last_permissions.clear();
     root.fill.prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
-        project: None,
         account_profile: None,
         location: Location::Native,
         remote: None,

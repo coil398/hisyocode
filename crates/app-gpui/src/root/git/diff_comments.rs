@@ -158,7 +158,7 @@ impl RootView {
             return Err("この会話にはまだ送信できません".into());
         }
         if self.desktop_services {
-            self.schedule_local_send(text, Vec::new(), false, Some(batch), false)
+            self.schedule_local_send(text, Vec::new(), false, Some(batch))
         } else {
             self.send_local_prompt(&text, &[], "composer_send", false, None)
                 .inspect_err(|_| batch.log_result("failed"))?;

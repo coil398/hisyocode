@@ -1,7 +1,7 @@
 import { $, arrange, button, chevron, element, icon, iconButton, setText, setThreadStatus, show } from "./dom.js";
 import { cache, providerName, providers, saveCache, state, threadStatusName, wide } from "./session.js";
 import { RpcRejection, handleError, liveRead, listLoading, readChanges, rpc, setOnline, unreachable } from "./connection.js";
-import { agentProjectId, openProjectLaunch, renderProjectBoard, showProjectError } from "./project.js";
+import { agentProjectId, renderProjectBoard, showProjectError } from "./project.js";
 import { openThread, restartRefresh, routeToLocation } from "./route.js";
 
 export function threadHash(thread) {
@@ -352,7 +352,7 @@ function sectionHeading(section, hasChildren, total) {
     header.append(button("状況", () => {
       history.pushState({ fromList: true }, "", "#" + new URLSearchParams({ project }));
       routeToLocation();
-    }, "quiet"), iconButton("plus", "新規スレッド", () => openProjectLaunch(project)));
+    }, "quiet"));
   }
   return header;
 }

@@ -75,8 +75,8 @@ impl RootView {
         // スレッドへの操作のエラーは、そのスレッドを開いている間だけ出す。
         let error_owner = (sends_prompt || thread_scoped_command(command)).then(|| self.displayed_key()).flatten();
         let result = match command {
-            "queue.sendNow" => self.queue_send_now(shown, true),
-            "queue.interruptAndSend" => self.queue_interrupt_and_send(true),
+            "queue.sendNow" => self.queue_send_now(shown),
+            "queue.interruptAndSend" => self.queue_interrupt_and_send(),
             _ => self.dispatch_inner(command),
         };
         match &result {
@@ -362,7 +362,6 @@ impl RootView {
             }
             "composer.send" => self.send_composer(),
             "composer.interruptAndSend" => self.composer_interrupt_and_send(),
-            "composer.justDo" => self.send_just_do(),
             "composer.recallPrevious" => {
                 if !self.composer_secret() {
                     self.composer.recall_previous();

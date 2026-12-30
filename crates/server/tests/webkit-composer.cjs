@@ -99,14 +99,17 @@ const server = http.createServer((request, response) => {
     const { id, method, body: params } = JSON.parse(data);
     let body = {};
     switch (method) {
-      case "phone.list": listReads++; body = projectView ? projectSidebar : sidebar; break;
+      case "phone.list":
+        listReads++;
+        body = projectView ? projectSidebar : sidebar;
+        if (params.project) body = { ...body, projectBoard: { id: "release", name: "Release", coordinator: projectCoordinator,
+          folder: { cwd: project.cwd, location }, tasks: [] } };
+        break;
       case "phone.detail": body = detail(params.threadId); break;
       case "phone.settings": body = settings; break;
       case "phone.notifications": body = { registered: false, filters: {} }; break;
       case "phone.options": body = agents; break;
       case "agent.models": body = models; break;
-      case "phone.project": body = { id: "release", name: "Release", coordinator: projectCoordinator,
-        folder: { cwd: project.cwd, location }, tasks: [] }; break;
       case "phone.start": started++; starts.push(params); body = { threadId: `new-${started}` }; break;
       case "phone.send": sends.push(params); break;
       default: body = {};
@@ -383,27 +386,20 @@ async function main() {
     await row("codex/thread-3").waitFor();
     await projects.getByRole("button", { name: "子スレッドを閉じる", exact: true }).first().click();
     assert.deepEqual(await projects.locator("#list [data-thread]").evaluateAll(rows => rows.map(row => row.dataset.thread)), ["codex/thread-1"]);
-    const launchProject = async (title, change) => {
-      const heading = projects.locator('[data-section="agent-project:release"]');
-      await heading.getByRole("button", { name: "新規スレッド", exact: true }).click();
-      await projects.locator("#model-submit:not([disabled])").waitFor();
-      assert.equal(await projects.locator("#model-title").textContent(), title);
-      await change?.();
-      await projects.locator("#initial-prompt").fill("依頼");
-      await projects.locator("#model-submit").click();
-      await projects.locator("#model").waitFor({ state: "hidden" });
-      await projects.locator("#back").click();
-      return starts.at(-1);
-    };
-    assert.partialDeepStrictEqual(await launchProject("Release・調整役"), { project: "release", coordinator: true });
-    assert.partialDeepStrictEqual(await launchProject("Release・調整役", async () => {
-      await projects.locator("#role").selectOption("ordinary");
-      assert.equal(await projects.locator("#model-title").textContent(), "Release · 新規スレッド");
-    }), { project: "release", coordinator: false });
+    const heading = projects.locator('[data-section="agent-project:release"]');
+    assert.equal(await heading.getByRole("button", { name: "新規スレッド", exact: true }).count(), 0);
+    await heading.getByRole("button", { name: "状況", exact: true }).click();
+    await projects.getByRole("button", { name: "調整役を開始", exact: true }).click();
+    await projects.locator("#model-submit:not([disabled])").waitFor();
+    assert.equal(await projects.locator("#model-title").textContent(), "Release・調整役");
+    await projects.locator("#initial-prompt").fill("依頼");
+    await projects.locator("#model-submit").click();
+    await projects.locator("#model").waitFor({ state: "hidden" });
+    assert.partialDeepStrictEqual(starts.at(-1), { project: "release", coordinator: true });
     await fixture({ projectCoordinator: "codex/thread-1" });
-    assert.partialDeepStrictEqual(await launchProject("Release · 新規スレッド", async () => {
-      assert.equal(await projects.locator("#role-label").isVisible(), false);
-    }), { project: "release", coordinator: false });
+    await projects.goto(`${origin}/#project=release`);
+    await projects.locator(".project-coordinator").waitFor();
+    assert.equal(await projects.getByRole("button", { name: "調整役を開始", exact: true }).count(), 0);
     console.log("WebKit composer passed (iPhone 13, running/waiting sends, multiline drafts, plain text/image paste, launch selection memory)");
   } finally {
     await browser.close();

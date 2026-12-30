@@ -773,7 +773,6 @@ impl RootView {
 
     pub(super) fn remember_fresh_choice(&mut self) {
         let choice = hisyocode_core::ui_prefs::NewThreadChoice {
-            project: self.new_thread.project.clone(),
             account_profile: self.new_thread.account_profile.clone(),
             location: self.composer_location(),
             remote: self.new_thread.remote.clone(),

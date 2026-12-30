@@ -400,7 +400,7 @@ impl RootView {
         Ok((action, Some(thread)))
     }
 
-    pub(in crate::root) fn queue_send_now(&mut self, shown: Option<QueueSendAction>, cancel_queue_edit: bool) -> Result<(), String> {
+    pub(in crate::root) fn queue_send_now(&mut self, shown: Option<QueueSendAction>) -> Result<(), String> {
         let _span = ui_diagnostics::span("queue.send_now");
         let selected = self.selected_queue_item()?;
         let mut plan = self.queue_send_plan(selected);
@@ -412,7 +412,7 @@ impl RootView {
         }
         if matches!(plan, Ok((QueueSendAction::Interrupt, _))) {
             if shown == Some(QueueSendAction::Interrupt) {
-                return self.queue_interrupt_and_send(cancel_queue_edit);
+                return self.queue_interrupt_and_send();
             }
             plan = Ok((QueueSendAction::Wait, None));
         }
@@ -423,7 +423,7 @@ impl RootView {
         self.queue_selected = Some(id.clone());
         let result = (|| {
             let (action, thread) = plan?;
-            if cancel_queue_edit && self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
+            if self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
                 self.cancel_queue_edit();
             }
             if self.remote_selected.is_some() {
@@ -462,7 +462,7 @@ impl RootView {
             }
             if action == QueueSendAction::Wait {
                 self.defer_queue_send(&id)?;
-                if !cancel_queue_edit || self.queue_is_held() {
+                if self.queue_is_held() {
                     self.queue_send_now_item.insert(key.clone(), id.clone());
                 }
                 return Ok(());
@@ -485,14 +485,12 @@ impl RootView {
             .is_some_and(|caps| caps.interrupt)
     }
 
-    pub(in crate::root) fn queue_interrupt_and_send(&mut self, cancel_queue_edit: bool) -> Result<(), String> {
+    pub(in crate::root) fn queue_interrupt_and_send(&mut self) -> Result<(), String> {
         let selected = self.selected_queue_item()?;
         let (id, key) = (selected.id.clone(), selected.thread.clone());
         let (action, thread) = self.queue_send_plan(selected)?;
-        if matches!(action, QueueSendAction::Send | QueueSendAction::Wait)
-            && (cancel_queue_edit || !self.desktop_services)
-        {
-            return self.queue_send_now(None, cancel_queue_edit);
+        if matches!(action, QueueSendAction::Send | QueueSendAction::Wait) {
+            return self.queue_send_now(None);
         }
         let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
         if thread.as_ref().is_some_and(|thread| {
@@ -503,7 +501,7 @@ impl RootView {
         let queue_id = id.clone();
         self.update_queue(move |queue| queue.send_now(&queue_id))?;
         self.queue_selected = Some(id.clone());
-        if cancel_queue_edit && self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
+        if self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
             self.cancel_queue_edit();
         }
         if self.desktop_services {
@@ -520,7 +518,7 @@ impl RootView {
             let item = self.queue_items().first().cloned().ok_or("キューに項目がありません")?;
             let delivered = force_queued_prompt(&supervisor, &thread, &item, QueueSendAction::Interrupt);
             if matches!(delivered, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready))
-                && (!cancel_queue_edit || self.queue_is_held())
+                && self.queue_is_held()
             {
                 self.queue_send_now_item.insert(key.clone(), id.clone());
             }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use gpui::AnyElement;
@@ -5,7 +6,7 @@ use crate::settings::control_button;
 use hisyocode_core::{
     agent::ProjectLaunch,
     agent_projects::{self, AgentProject, Member, ProjectFolder, tasks::{self, Board}},
-    project::work_split::UuidString,
+    project::{work_split::UuidString, workspaces::{same_folder, Workspace}},
 };
 
 use super::*;
@@ -66,13 +67,6 @@ impl Projects {
     pub(in crate::root) fn project_of(&self, key: &ThreadKey) -> Option<&AgentProject> {
         self.get(self.members.get(key)?.project.as_ref()?)
     }
-}
-
-pub(in crate::root) struct FreshProjectOption {
-    pub(in crate::root) project: Option<UuidString>,
-    pub(in crate::root) coordinator: bool,
-    pub(in crate::root) label: String,
-    pub(in crate::root) selected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -226,7 +220,7 @@ impl RootView {
         }
         hisyocode_core::dlog::kv("agent_projects.removed", &[("project", &id.to_string())]);
         if self.new_thread.project.as_ref() == Some(&id) {
-            self.select_fresh_project(None, false);
+            self.new_thread.project = None;
         }
         self.reload_agent_projects();
         self.close_project_editor();
@@ -330,40 +324,53 @@ impl RootView {
         let project = self.agent_projects.get(self.new_thread.project.as_ref()?)?;
         Some(ProjectLaunch {
             id: project.id.to_string(), instructions: None,
-            coordinator: !self.new_thread.ordinary && self.needs_coordinator(&project.id),
+            coordinator: self.needs_coordinator(&project.id),
         })
     }
 
     /// 開ける調整役がいない。起動中と、一覧を読み込む前の調整役は「いる」とみなす。
-    fn needs_coordinator(&self, project: &UuidString) -> bool {
+    pub(in crate::root) fn needs_coordinator(&self, project: &UuidString) -> bool {
         let board = self.agent_projects.board(project);
         !(board.is_some_and(|board| self.board_coordinator(board).is_some()
                 || self.initial_list_pending() && board.coordinator.is_some())
             || self.fresh_launches.values().any(|launch| launch.starting_coordinator(project)))
     }
 
-    /// 新しいスレッドで選べるプロジェクト。調整役がいなければ、調整役と普通のスレッドを並べる。
-    pub(in crate::root) fn fresh_project_options(&self) -> Vec<FreshProjectOption> {
-        let chosen = self.fresh_project_launch();
-        let mut options = vec![FreshProjectOption {
-            project: None, coordinator: false, label: self.label("なし").to_owned(), selected: chosen.is_none(),
-        }];
-        for project in &self.agent_projects.entries {
-            let roles: &[_] = if self.needs_coordinator(&project.id) {
-                &[(true, Some("調整役")), (false, Some("普通のスレッド"))]
-            } else {
-                &[(false, None)]
-            };
-            options.extend(roles.iter().map(|&(coordinator, role)| FreshProjectOption {
-                project: Some(project.id.clone()),
-                coordinator,
-                label: role.map_or_else(|| project.name.clone(), |role| format!("{}・{}", project.name, self.label(role))),
-                selected: chosen.as_ref().is_some_and(|chosen| {
-                    chosen.id == project.id.to_string() && chosen.coordinator == coordinator
-                }),
-            }));
+    /// スレッドで使うフォルダのまとまり。ワークスペースのフォルダに、プロジェクトの同じ場所のフォルダを続ける。
+    /// `key` がなければ、開いている新規スレッドか表示中のスレッドのもの。
+    pub(in crate::root) fn folder_set(&self, key: Option<&ThreadKey>) -> Option<Cow<'_, Workspace>> {
+        let displayed = if key.is_none() && !self.new_thread.open { self.displayed_key() } else { None };
+        let key = key.or(displayed.as_ref());
+        let workspace = match key {
+            Some(key) => self.workspace_for_key(key),
+            None => self.current_workspace(),
+        };
+        self.project_folder_set(key, workspace).map(Cow::Owned).or(workspace.map(Cow::Borrowed))
+    }
+
+    fn project_folder_set(&self, key: Option<&ThreadKey>, workspace: Option<&Workspace>) -> Option<Workspace> {
+        if workspace.is_some_and(|workspace| workspace.remote.is_some()) { return None; }
+        let (project, location) = match key {
+            Some(key) if key.0.starts_with('@') => return None,
+            Some(key) => (self.thread_agent_project(key)?, self.live.session_location(self.sidebar_session(key)?)),
+            None if !self.new_thread.open || self.new_thread.remote.is_some() => return None,
+            None => (self.agent_projects.get(self.new_thread.project.as_ref()?)?, self.composer_location()),
+        };
+        let mut folders: Vec<String> = workspace.into_iter().flat_map(Workspace::folders).map(str::to_owned).collect();
+        for folder in project.local_folders().filter(|folder| folder.location == location) {
+            if !folders.iter().any(|path| same_folder(path, &folder.path, &location)) {
+                folders.push(folder.path.clone());
+            }
         }
-        options
+        if folders.is_empty() { return None; }
+        Some(Workspace {
+            id: workspace.map_or(0, |workspace| workspace.id),
+            name: workspace.map_or(&project.name, |workspace| &workspace.name).clone(),
+            folder: folders.remove(0),
+            additional_folders: folders,
+            location,
+            remote: None,
+        })
     }
 
     /// メニューで選んだスレッドが、いま入っているプロジェクト。

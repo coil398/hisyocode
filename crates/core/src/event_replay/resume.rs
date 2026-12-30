@@ -309,12 +309,21 @@ fn owned_params(
     let cwd = meta_cwd.or_else(|| session.cwd.clone()).ok_or("フォルダがありません")?;
     let location = meta_location.or_else(|| session.location.clone()).unwrap_or_default();
     let previous = saved_native.filter(|id| id != &thread.0);
+    let provider = session.agent.runtime_name();
+    let additional_folders = crate::agent_projects::project_of(base, &crate::threads::ThreadKey::for_runtime(provider, &thread.0))
+        .and_then(|id| id.map_or(Ok(None), |id| crate::agent_projects::load(base, &id)))
+        .unwrap_or_else(|error| {
+            crate::dlog::err("agent_projects.resume_folders", &format!("thread={} {error}", thread.0));
+            None
+        })
+        .map(|project| project.additional_folders(provider, &location, &cwd.to_string_lossy()))
+        .unwrap_or_default();
     let params = crate::agent::StartParams {
         project: None,
         side_session: meta.as_ref().is_some_and(|item| item.side_session),
         account_profile: meta.and_then(|item| item.account_profile),
         cwd,
-        additional_folders: Vec::new(),
+        additional_folders,
         model: options.model.clone().or(saved_model).or_else(|| session.model.model.clone()),
         permission_mode: options.permission_mode.clone().unwrap_or(permission),
         initial_prompt: None,

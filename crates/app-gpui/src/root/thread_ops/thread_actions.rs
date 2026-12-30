@@ -475,18 +475,20 @@ impl RootView {
                                 .when_some(*workspace, |menu, id| menu.child(self.workspace_mute_row(id, theme, cx)))
                                 .when_some(group.clone(), |menu, group| menu.child(self.group_mute_row(group, theme, cx)))
                                 .when_some(group.as_deref().and_then(projects::group_project_id), |menu, id| {
-                                    let board = self.project_board_button("project-board-menu", id.clone(), theme, cx);
+                                    let board = self.project_board_button(crate::ui::menu_row(
+                                        "project-board-menu", None, self.label("状況"), false, true, theme,
+                                    ).debug_selector(|| "project-board-menu".into()), id.clone(), cx);
                                     let add_project = id.clone();
-                                    menu.child(crate::ui::compact_button(
-                                        "project-add-threads-menu", self.label("スレッドを追加"), crate::ui::ButtonVariant::Ghost, false, true, theme,
+                                    menu.child(crate::ui::menu_row(
+                                        "project-add-threads-menu", None, self.label("スレッドを追加"), false, true, theme,
                                     ).debug_selector(|| "project-add-threads-menu".into())
                                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                                             root.open_project_thread_picker(add_project.clone());
                                             root.ensure_focus(cx).focus(window);
                                             cx.notify();
                                         })))
-                                        .child(crate::ui::compact_button(
-                                        "project-memory-menu", self.label("記憶"), crate::ui::ButtonVariant::Ghost, false, true, theme,
+                                        .child(crate::ui::menu_row(
+                                        "project-memory-menu", None, self.label("記憶"), false, true, theme,
                                     ).debug_selector(|| "project-memory-menu".into())
                                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                                             root.open_project_memory(id.clone());
@@ -510,8 +512,7 @@ impl RootView {
     pub(in crate::root) fn mark_all_read_row(
         &self, keys: Vec<ThreadKey>, web: Vec<String>, theme: Theme, cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        crate::ui::compact_button("sidebar-mark-all-read", self.label("すべて既読にする"),
-            crate::ui::ButtonVariant::Ghost, false, true, theme)
+        crate::ui::menu_row("sidebar-mark-all-read", None, self.label("すべて既読にする"), false, true, theme)
             .debug_selector(|| "sidebar-mark-all-read".into())
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.sidebar_context = None;
@@ -525,8 +526,8 @@ impl RootView {
 
     fn workspace_mute_row(&self, id: u64, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = self.workspaces.muted.contains(&id);
-        crate::ui::compact_button("workspace-mute", self.label(if muted { "通知を再開" } else { "通知を止める" }),
-            crate::ui::ButtonVariant::Ghost, false, true, theme)
+        crate::ui::menu_row("workspace-mute", None, self.label(if muted { "通知を再開" } else { "通知を止める" }),
+            false, true, theme)
             .debug_selector(|| "workspace-mute".into())
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.sidebar_context = None;
@@ -541,8 +542,8 @@ impl RootView {
 
     pub(in crate::root) fn group_mute_row(&self, group: String, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = self.workspaces.muted_groups.contains(&group);
-        crate::ui::compact_button("group-mute", self.label(if muted { "通知を再開" } else { "通知を止める" }),
-            crate::ui::ButtonVariant::Ghost, false, true, theme)
+        crate::ui::menu_row("group-mute", None, self.label(if muted { "通知を再開" } else { "通知を止める" }),
+            false, true, theme)
             .debug_selector(|| "group-mute".into())
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.sidebar_context = None;

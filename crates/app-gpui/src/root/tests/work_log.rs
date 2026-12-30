@@ -387,7 +387,7 @@ fn conversation_work_log_and_tool_row_open_by_click_and_enter(cx: &mut gpui::Tes
     assert!(cx.debug_bounds("work-log").is_some());
     assert!(cx.debug_bounds("tool-row").is_none());
     // The composer attachment and voice buttons are in the same tab order as the disclosures.
-    cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(29)));
+    cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(28)));
     cx.update(crate::ui_diagnostics::draw_for_bounds);
     assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
     let row = cx.debug_bounds("tool-row").unwrap();

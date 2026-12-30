@@ -229,7 +229,7 @@ fn project_thread_menu_moves_the_switched_row_and_its_child(cx: &mut gpui::TestA
 }
 
 #[gpui::test]
-fn project_plus_launches_in_first_folder_and_restores_fresh_choice(cx: &mut gpui::TestAppContext) {
+fn project_plus_launches_in_first_folder_and_other_new_threads_stay_outside(cx: &mut gpui::TestAppContext) {
     let home = tempfile::tempdir().unwrap();
     let first = home.path().join("first");
     std::fs::create_dir(&first).unwrap();
@@ -254,19 +254,66 @@ fn project_plus_launches_in_first_folder_and_restores_fresh_choice(cx: &mut gpui
     let header = cx.debug_bounds(group).unwrap().center();
     cx.simulate_mouse_move(header, None, gpui::Modifiers::default());
     click(cx, plus);
-    click(cx, "fresh-project");
-    cx.simulate_keystrokes("escape");
     view.update(cx, |root, _| {
         assert_eq!(root.new_thread.project.as_ref(), Some(&project.id));
+        root.open_new_thread().unwrap();
+        assert_eq!(root.new_thread.project, None);
+        root.open_project_thread(project.id.clone()).unwrap();
         root.close_new_thread();
         root.open_new_thread().unwrap();
-        assert_eq!(root.new_thread.project.as_ref(), Some(&project.id));
+        assert_eq!(root.new_thread.project, None);
+        root.open_project_thread(project.id.clone()).unwrap();
         root.type_text("Launch");
         root.dispatch("composer.send").unwrap();
         let threads = root.live.supervisor_handle().unwrap().list();
         assert_eq!(threads.len(), 1);
         assert_eq!(Path::new(&root.live.cwd), first);
         assert_eq!(agent_projects::project_of(home.path(), &ThreadKey::of_agent(&threads[0])).unwrap(), Some(project.id));
+    });
+}
+
+#[gpui::test]
+fn a_new_project_thread_shows_and_passes_every_project_folder(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let paths = ["skills", "prism"].map(|name| {
+        let path = home.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path.to_string_lossy().into_owned()
+    });
+    let folder = |path: &str, location| ProjectFolder { path: path.into(), location, remote: None };
+    let project = agent_projects::create(home, "Prism".into(), String::new(), String::new(), vec![
+        folder(&paths[0], Location::Native), folder(&paths[1], Location::Native),
+        folder("/elsewhere", Location::Wsl { distro: "Other".into() }),
+    ]).unwrap();
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![]);
+        root.refresh.home = Some(home.to_owned());
+        root.term_base = Some(home.to_owned());
+        let mut script = FakeScript::new("native-project-folders");
+        script.provider_id = Some("codex".into());
+        root.live = LivePanel::fake(script);
+        root.reload_agent_projects();
+        root.open_project_thread(project.id.clone()).unwrap();
+        root
+    });
+    let additional = |root: &RootView| {
+        root.composer_additional_folders(&hisyocode_core::agent::ProviderId("codex".into()), &root.new_thread.cwd)
+    };
+    draw(cx);
+    assert!(cx.debug_bounds("fresh-workspace-folder-1").is_some());
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.new_thread.cwd, paths[0]);
+        assert_eq!(additional(root), [paths[1].clone()]);
+    });
+    click(cx, "fresh-folder");
+    draw(cx);
+    click(cx, "workspace-folder-option-1");
+    view.update(cx, |root, _| {
+        assert_eq!(root.new_thread.cwd, paths[1]);
+        assert_eq!(additional(root), [paths[0].clone()]);
+        root.open_new_thread().unwrap();
+        assert!(additional(root).is_empty());
     });
 }
 
@@ -289,17 +336,10 @@ fn a_project_without_a_coordinator_starts_with_one_and_later_threads_are_ordinar
         root.open_project_thread(project.id.clone()).unwrap();
         root
     });
-    let labels = |root: &RootView| root.fresh_project_options().into_iter().map(|option| option.label).collect::<Vec<_>>();
+    let plus = format!("project-new-{}", project.id).leak();
     let coordinator = |root: &RootView| root.fresh_project_launch().unwrap().coordinator;
-    view.read_with(cx, |root, _| {
-        assert_eq!(labels(root), ["なし", "Release・調整役", "Release・普通のスレッド"]);
-        assert!(coordinator(root));
-    });
-    click(cx, "fresh-project");
-    cx.simulate_keystrokes("down enter");
-    view.read_with(cx, |root, _| assert!(!coordinator(root)));
-    click(cx, "fresh-project");
-    cx.simulate_keystrokes("up enter");
+    draw(cx);
+    assert!(cx.debug_bounds(plus).is_some());
     let key = view.update(cx, |root, _| {
         assert!(coordinator(root));
         root.type_text("Coordinate");
@@ -307,9 +347,10 @@ fn a_project_without_a_coordinator_starts_with_one_and_later_threads_are_ordinar
         root.displayed_key().unwrap()
     });
     assert_eq!(tasks::load(home, &project.id).unwrap().coordinator.as_ref(), Some(&key));
+    draw(cx);
+    assert!(cx.debug_bounds(plus).is_none());
     view.update(cx, |root, _| {
         root.open_project_thread(project.id.clone()).unwrap();
-        assert_eq!(labels(root), ["なし", "Release"]);
         assert!(!coordinator(root));
         root.type_text("Ordinary");
         root.dispatch("composer.send").unwrap();
@@ -321,6 +362,8 @@ fn a_project_without_a_coordinator_starts_with_one_and_later_threads_are_ordinar
         root.open_project_thread(project.id.clone()).unwrap();
         assert!(coordinator(root));
     });
+    draw(cx);
+    assert!(cx.debug_bounds(plus).is_some());
 }
 
 #[gpui::test]
@@ -415,35 +458,6 @@ fn thread_menu_replaces_the_coordinator_and_nests_its_past_launches(cx: &mut gpu
                 else { panic!("missing switch target") };
             assert_eq!(params.project.unwrap().coordinator, coordinator, "{id}");
         }
-    });
-}
-
-#[gpui::test]
-fn workspace_thread_does_not_inherit_fresh_project_but_keeps_choice(cx: &mut gpui::TestAppContext) {
-    let home = tempfile::tempdir().unwrap();
-    let project = agent_projects::create(home.path(), "Release".into(), String::new(), String::new(), vec![]).unwrap();
-    let (view, cx) = cx.add_window_view(|_, _| {
-        let mut session = super::super::tests::session("workspace-seed", "Seed", TurnStatus::Running);
-        session.cwd = Some(home.path().to_owned());
-        let mut root = RootView::with_sessions(vec![session]);
-        root.refresh.home = Some(home.path().to_owned());
-        root.list.select(0);
-        root.reload_agent_projects();
-        root.workspaces.put(hisyocode_core::project::workspaces::Workspace {
-            name: "Workspace".into(), folder: home.path().to_string_lossy().into_owned(), ..Default::default()
-        });
-        root.open_new_thread().unwrap();
-        root.select_fresh_project(Some(project.id.clone()), false);
-        root.close_new_thread();
-        root
-    });
-    view.update(cx, |root, _| {
-        root.open_workspace_thread(1).unwrap();
-        assert_eq!(root.new_thread.project, None);
-        assert_eq!(root.fresh_project_launch(), None);
-        root.close_new_thread();
-        root.open_new_thread().unwrap();
-        assert_eq!(root.new_thread.project.as_ref(), Some(&project.id));
     });
 }
 

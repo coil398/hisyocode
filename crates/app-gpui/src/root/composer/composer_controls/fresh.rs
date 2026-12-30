@@ -10,6 +10,7 @@ impl RootView {
             return Ok(());
         }
         self.leave_plugin();
+        self.new_thread.project = None;
         if self.new_thread.open {
             self.close_overlays();
             self.focus_composer();
@@ -190,7 +191,6 @@ impl RootView {
         self.new_thread = FreshThread {
             account_profile,
             provider_accounts,
-            project: saved.filter(|_| remote_id.is_none()).and_then(|choice| choice.project.clone()),
             open, cwd, provider: provider.clone(), location, remote: remote_id,
             previous_composer: open.then_some(previous_composer), empty_initialized: !open,
             waiting_default_permission,
@@ -255,17 +255,10 @@ impl RootView {
             self.set_fresh_target(None, Location::Native);
         }
         self.apply_fresh_defaults();
-        self.select_fresh_project(Some(id), true);
-        Ok(())
-    }
-
-    pub(in crate::root) fn select_fresh_project(
-        &mut self, project: Option<hisyocode_core::project::work_split::UuidString>, coordinator: bool,
-    ) {
-        self.new_thread.project = project;
-        self.new_thread.ordinary = !coordinator;
+        self.new_thread.project = Some(id);
         self.remember_fresh_choice();
         self.focus_composer();
+        Ok(())
     }
 
     pub(in crate::root) fn open_workspace_thread(&mut self, id: u64) -> Result<(), String> {
@@ -294,7 +287,6 @@ impl RootView {
         }
         self.new_thread.workspace = Some(id);
         self.new_thread.project = None;
-        self.new_thread.ordinary = false;
         self.apply_fresh_defaults();
         self.remember_fresh_folder();
         Ok(())
@@ -314,7 +306,7 @@ impl RootView {
             self.composer = previous;
         }
         self.new_thread.open = false;
-        self.new_thread.ordinary = false;
+        self.new_thread.project = None;
         self.new_thread.waiting_default_permission = false;
         self.sync_thread_draft();
         if let Some(key) = self.displayed_key() {
@@ -409,7 +401,6 @@ impl RootView {
             self.new_thread.provider_accounts.clear();
             if remote.is_some() {
                 self.new_thread.project = None;
-                self.new_thread.ordinary = false;
             }
             self.new_thread.remote = remote;
             self.new_thread.location = location;
@@ -439,7 +430,7 @@ impl RootView {
     }
 
     pub(in crate::root) fn composer_additional_folders(&self, provider: &ProviderId, cwd: &str) -> Vec<String> {
-        self.current_workspace()
+        self.folder_set(None)
             .filter(|_| hisyocode_core::project::workspaces::supports_additional_folders(&provider.0))
             .map(|workspace| workspace.folders()
                 .filter(|folder| !same_folder(folder, cwd, &workspace.location))
@@ -449,7 +440,7 @@ impl RootView {
     }
 
     pub(super) fn render_workspace_folder_notice(&self, theme: Theme) -> Option<impl IntoElement> {
-        let workspace = self.workspaces.get(self.new_thread.workspace?)?;
+        let workspace = self.folder_set(None)?;
         let provider = self.composer_provider()?;
         if workspace.additional_folders.is_empty()
             || hisyocode_core::project::workspaces::supports_additional_folders(provider.as_str())

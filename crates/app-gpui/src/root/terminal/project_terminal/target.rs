@@ -191,8 +191,7 @@ impl RootView {
     }
 
     pub(crate) fn checkpoint_folders(&self, key: Option<&super::super::ThreadKey>, cwd: &Path) -> CheckpointFolders {
-        let workspace = if let Some(key) = key { self.workspace_for_key(key) } else { self.current_workspace() };
-        let Some(workspace) = workspace.filter(|workspace| workspace.remote.is_none()) else {
+        let Some(workspace) = self.folder_set(key).filter(|workspace| workspace.remote.is_none()) else {
             return CheckpointFolders::default();
         };
         let additional = if workspace.additional_folders.iter().any(|path| hisyocode_core::project::workspaces::same_folder(path, &cwd.to_string_lossy(), &workspace.location)) {
@@ -226,8 +225,8 @@ impl RootView {
                 }
             }
         }
-        if let Some(workspace) = self.current_workspace() {
-            for path in &workspace.additional_folders {
+        if let Some(workspace) = self.folder_set(None) {
+            for path in workspace.folders() {
                 if let Ok(target) = primary.with_cwd(Path::new(path)) { add(target); }
             }
         }

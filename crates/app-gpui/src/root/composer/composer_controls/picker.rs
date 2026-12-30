@@ -1029,21 +1029,6 @@ impl RootView {
         if menu == ComposerMenu::WorkspaceFolders {
             return self.workspace_folder_picker_key(key);
         }
-        if menu == ComposerMenu::Project {
-            let mut options = self.fresh_project_options();
-            let row = self.picker.highlight
-                .unwrap_or_else(|| options.iter().position(|option| option.selected).unwrap_or(0));
-            match key {
-                "up" => self.picker.highlight = Some(row.saturating_sub(1)),
-                "down" => self.picker.highlight = Some((row + 1).min(options.len() - 1)),
-                "enter" => {
-                    let option = options.swap_remove(row.min(options.len() - 1));
-                    self.select_fresh_project(option.project, option.coordinator);
-                }
-                _ => return false,
-            }
-            return true;
-        }
         if menu == ComposerMenu::Model && self.picker.focus == PickerFocus::Search {
             match key {
                 "ctrl-a" | "cmd-a" => {
@@ -1235,7 +1220,7 @@ impl RootView {
 
     pub(crate) fn open_folder_picker(&mut self) {
         if self.composer_menu != Some(ComposerMenu::Folder)
-            && self.new_thread.open && self.current_workspace().is_some()
+            && self.new_thread.open && self.folder_set(None).is_some()
         {
             self.toggle_composer_menu(ComposerMenu::WorkspaceFolders);
         } else {
@@ -1248,7 +1233,7 @@ impl RootView {
     }
 
     fn workspace_folder_picker_key(&mut self, key: &str) -> bool {
-        let Some(workspace) = self.current_workspace() else { return false };
+        let Some(workspace) = self.folder_set(None) else { return false };
         let other = workspace.additional_folders.len() + 1;
         let index = self.picker.highlight.unwrap_or_else(|| {
             workspace.folders()

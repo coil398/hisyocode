@@ -247,17 +247,6 @@ async function openTurnModel() {
   }
 }
 
-// A project starts with its coordinator until someone picks a regular thread.
-function startsCoordinator({ projectLaunch }) {
-  return Boolean(projectLaunch?.needsCoordinator) && $("role").value === "coordinator";
-}
-
-function drawLaunchRole() {
-  const launch = picker.projectLaunch;
-  $("model-title").textContent = !launch ? "新規スレッド" :
-    startsCoordinator(picker) ? `${launch.name}・調整役` : `${launch.name} · 新規スレッド`;
-}
-
 export async function openLaunch({ source = null, spawnQuote = null, preferred = null, projectLaunch = null } = {}) {
   if (!state.online || $("model").open) return;
   const projects = preferred && (preferred.repository || projectLaunch) ? [preferred] : state.sidebar.projects;
@@ -265,10 +254,7 @@ export async function openLaunch({ source = null, spawnQuote = null, preferred =
     JSON.stringify(row.location) === JSON.stringify(source.thread.location)) || preferred || projects[0];
   if (!project) return;
   const current = startPicker({ project, projects, source, spawnQuote, projectLaunch, starting: false });
-  $("role").value = "coordinator";
-  syncPick($("role"));
-  show("role-label", Boolean(projectLaunch?.needsCoordinator));
-  drawLaunchRole();
+  $("model-title").textContent = projectLaunch ? `${projectLaunch.name}・調整役` : "新規スレッド";
   const action = source ? "開く" : "送信";
   $("model-submit").setAttribute("aria-label", action);
   $("model-submit").title = action;
@@ -339,7 +325,7 @@ async function startThread(event) {
     ...(current.model && { model: chosenModel() }), ...(current.effort && { effort: current.effort }),
     provider: current.provider, cwd: project.cwd, location: project.location,
     repository: project.repository,
-    ...(current.projectLaunch && { project: current.projectLaunch.id, coordinator: startsCoordinator(current) }),
+    ...(current.projectLaunch && { project: current.projectLaunch.id, coordinator: true }),
     permissionMode: $("permission").value || "Supervised", accountProfile: $("account").value || null,
   };
   if (fields.provider === "claude") {
@@ -387,5 +373,4 @@ $("empty-new-thread").addEventListener("click", () => openLaunch());
 $("launch-model-button").addEventListener("click", () => $("launch-model").showModal());
 $("model").addEventListener("close", () => { if (!$("model").open) $("launch-model").close(); });
 $("project").addEventListener("change", changeProject);
-$("role").addEventListener("change", drawLaunchRole);
 $("model-search").addEventListener("input", drawModels);

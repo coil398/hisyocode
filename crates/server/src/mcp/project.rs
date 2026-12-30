@@ -196,13 +196,7 @@ pub(super) fn call_project_task(
                 project.local_folders().find(|entry| Path::new(&entry.path) == folder)
                     .map_or(params.location, |entry| entry.location.clone())
             });
-            let additional_folders = project.local_folders()
-                .filter(|entry| entry.location == location
-                    && !hisyocode_core::project::workspaces::same_folder(
-                        &entry.path, &folder.to_string_lossy(), &location,
-                    ))
-                .map(|entry| entry.path.clone())
-                .collect();
+            let additional_folders = project.additional_folders(&target_provider, &location, &folder.to_string_lossy());
             let launch_args = Launch {
                 workspace: None,
                 folder: Some(folder),

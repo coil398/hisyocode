@@ -99,7 +99,12 @@ impl RootView {
                                     cx.notify();
                                 }))))
                         .when_some(session.and_then(|session| self.coordinated_project(&ThreadKey::of(session))).cloned(), |controls, project| {
-                                controls.child(self.project_board_button("thread-project-board", project, theme, cx))
+                                controls.child(self.project_board_button(
+                                    crate::ui::compact_button("thread-project-board", self.label("状況"),
+                                        crate::ui::ButtonVariant::Ghost, false, true, theme)
+                                        .debug_selector(|| "thread-project-board".into()),
+                                    project, cx,
+                                ))
                             })
                         .child(self.render_terminal_toggle(cx))
                         .child(self.render_right_panel_toggle(cx))

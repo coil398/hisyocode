@@ -41,7 +41,7 @@ fn ignored_acp_cancel_restarts_the_process_and_flushes_the_queue(cx: &mut gpui::
         location: Location::Native,
     }, thread.clone()).unwrap();
     root.composer.set_draft("ignore cancel");
-    root.schedule_local_send("ignore cancel".into(), Vec::new(), false, None, false).unwrap();
+    root.schedule_local_send("ignore cancel".into(), Vec::new(), false, None).unwrap();
     expect_event(&events, |event| matches!(event, AgentEvent::Delta { .. }));
     root.live.refresh();
     root.queue.enqueue(key.clone(), "finish immediately", 1).unwrap();
@@ -658,7 +658,7 @@ fn dedicated_queue_worker_saves_without_waiting_for_blocked_file_worker() {
 }
 
 #[test]
-fn just_do_and_schedule_local_send_do_not_block_when_send_is_pending() {
+fn schedule_local_send_does_not_block_when_send_is_pending() {
     let (mut root, key, events) = queued_root(TurnStatus::Completed);
     resume(&root);
     let (release, gate) = mpsc::channel::<()>();
@@ -674,15 +674,8 @@ fn just_do_and_schedule_local_send_do_not_block_when_send_is_pending() {
     });
     assert!(root.thread_send_pending(&key));
 
-    root.dispatch("composer.justDo").unwrap();
-    assert_eq!(
-        root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
-        ["確認はいらない。止まったところからそのまま進めて"],
-    );
-    root.queue.remove(&root.queue.list(&key)[0].id.clone()).unwrap();
-
     root.composer.set_draft(MESSAGE);
-    root.schedule_local_send(MESSAGE.into(), Vec::new(), false, None, false).unwrap();
+    root.schedule_local_send(MESSAGE.into(), Vec::new(), false, None).unwrap();
     assert!(root.composer.draft.is_empty());
     assert_eq!(root.queued_local_sends.get(&key).map(VecDeque::len), Some(1));
     assert!(root.pending_prompts.contains_key(&key));

@@ -312,15 +312,13 @@ impl RootView {
     }
 
     pub(in crate::root) fn project_board_button(
-        &self, id: &'static str, project: UuidString, theme: Theme, cx: &mut Context<Self>,
+        &self, button: gpui::Stateful<gpui::Div>, project: UuidString, cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        ui::compact_button(id, self.label("状況"), ui::ButtonVariant::Ghost, false, true, theme)
-            .debug_selector(move || id.into())
-            .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                root.open_project_board(project.clone());
-                root.ensure_focus(cx).focus(window);
-                cx.notify();
-            }))
+        button.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+            root.open_project_board(project.clone());
+            root.ensure_focus(cx).focus(window);
+            cx.notify();
+        }))
     }
 
     fn board_button(
@@ -755,9 +753,6 @@ mod tests {
             assert_eq!(Path::new(&root.new_thread.cwd), home);
             assert!(root.fresh_project_launch().unwrap().coordinator);
         });
-        click(cx, "fresh-project");
-        click(cx, "fresh-project-option-2");
-        view.read_with(cx, |root, _| assert!(!root.fresh_project_launch().unwrap().coordinator));
         view.update(cx, |root, cx| {
             root.open_project_board(project.id.clone());
             cx.notify();
