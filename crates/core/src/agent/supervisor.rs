@@ -182,6 +182,7 @@ struct SessionRec {
     cleared_after: u64,
     ring: std::collections::VecDeque<ThreadEvent>,
     pump: Option<JoinHandle<()>>,
+    writer_lease: Weak<super::session_lease::ThreadWriterLease>,
 }
 
 impl SessionRec {

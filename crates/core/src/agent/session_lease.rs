@@ -1,5 +1,6 @@
 //! Ownership of a provider conversation, independent of the app's thread ID.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -17,6 +18,22 @@ use super::{location::Location, AgentError};
 static CHECKED_WSL_SESSIONS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+thread_local! {
+    static REQUIRE_OWNED_RESUME: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn with_owned_resume<T>(run: impl FnOnce() -> T) -> T {
+    REQUIRE_OWNED_RESUME.with(|required| {
+        let previous = required.replace(true);
+        struct Restore<'a>(&'a Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(required, previous);
+        run()
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct ProcessIdentity {
     pub pid: u32,
@@ -32,6 +49,55 @@ pub(super) struct SessionLease {
 }
 
 impl SessionLease {
+    fn key(place: &str, provider: &str, id: &str) -> Result<String, AgentError> {
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(place, provider, id)).map_err(io_error)?)))
+    }
+
+    pub(super) fn active_at(home: &Path, provider: &str, location: &Location, id: &str) -> bool {
+        Self::active_in(&home.join(".hisyocode/agent-processes"), provider, location, id)
+    }
+
+    pub(super) fn acquire_previous(home: Option<&Path>, provider: &str, location: &Location, id: &str) -> Result<Self, AgentError> {
+        let lease = match home {
+            Some(home) => Self::acquire_in(&home.join(".hisyocode/agent-processes"), provider, location, id, true)?,
+            None => Self::acquire(provider, location, id, true)?,
+        };
+        if home.is_some() && !lease.owns() {
+            return Err(AgentError::Rejected { message: crate::agent::HISTORY_IN_USE.into() });
+        }
+        Ok(lease)
+    }
+
+    pub(super) fn acquire_for_spawn(provider: &str, location: &Location, id: &str) -> Result<Self, AgentError> {
+        let lease = Self::acquire(provider, location, id, true)?;
+        Self::check_spawn_owner(lease)
+    }
+
+    #[cfg(test)]
+    fn acquire_for_spawn_in(dir: &Path, provider: &str, location: &Location, id: &str) -> Result<Self, AgentError> {
+        let lease = Self::acquire_in(dir, provider, location, id, true)?;
+        Self::check_spawn_owner(lease)
+    }
+
+    fn check_spawn_owner(lease: Self) -> Result<Self, AgentError> {
+        if REQUIRE_OWNED_RESUME.with(Cell::get) && !lease.owns() {
+            return Err(AgentError::Rejected { message: crate::agent::HISTORY_IN_USE.into() });
+        }
+        Ok(lease)
+    }
+
+    fn active_in(dir: &Path, provider: &str, location: &Location, id: &str) -> bool {
+        let place = location_key(location);
+        let Ok(key) = Self::key(&place, provider, id) else { return false };
+        let path = dir.join(format!("{key}.lease"));
+        held(&path)
+    }
+
+    pub(super) fn history_writer_active(home: &Path, thread_id: &str, provider: &str, location: &Location, native_id: &str) -> bool {
+        let supervised = crate::events::log_path(home, thread_id).ok().is_some_and(|path| held(&path.with_extension("lease")));
+        supervised || Self::active_at(home, provider, location, native_id)
+    }
+
     pub fn acquire(
         provider: &str,
         location: &Location,
@@ -50,14 +116,8 @@ impl SessionLease {
         resume: bool,
     ) -> Result<Self, AgentError> {
         fs::create_dir_all(dir).map_err(io_error)?;
-        let place = match location {
-            Location::Native => "native".into(),
-            Location::Wsl { distro } => format!("wsl:{}", distro.to_ascii_lowercase()),
-        };
-        let key = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&(&place, provider, id)).map_err(io_error)?)
-        );
+        let place = location_key(location);
+        let key = Self::key(&place, provider, id)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -164,6 +224,10 @@ impl SessionLease {
                 .insert(self.record.clone());
         }
         Ok(())
+    }
+
+    pub(super) fn owns(&self) -> bool {
+        self.lock.is_some()
     }
 
     fn clear_record(&self) -> io::Result<()> {
@@ -283,6 +347,90 @@ mod reap_args_tests {
         owner.finish_reaped().unwrap();
         assert!(read_identity(&owner.record).unwrap().is_none());
     }
+
+    #[test]
+    fn wsl_codex_probe_matches_held_lease_from_supplied_home() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".hisyocode/agent-processes");
+        let location = Location::Wsl { distro: "Ubuntu".into() };
+        let owner = SessionLease::acquire_in(&dir, "codex", &location, "held-native", false).unwrap();
+        assert!(crate::agent::history_writer_active(home.path(), "h-thread", "codex", &Location::Wsl { distro: "uBuntu".into() }, "held-native"));
+        assert!(!crate::agent::history_writer_active(home.path(), "h-thread", "claude", &location, "held-native"));
+        assert!(!crate::agent::history_writer_active(home.path(), "h-thread", "codex", &Location::Native, "held-native"));
+        assert!(!crate::agent::history_writer_active(home.path(), "h-thread", "codex", &Location::Wsl { distro: "Debian".into() }, "held-native"));
+        drop(owner);
+        assert!(dir.join(format!("{}.lease", SessionLease::key("wsl:ubuntu", "codex", "held-native").unwrap())).exists());
+        assert!(!crate::agent::history_writer_active(home.path(), "h-thread", "codex", &location, "held-native"));
+    }
+
+    #[test]
+    fn restored_codex_rejects_native_lease_before_adapter_start() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".hisyocode/agent-processes");
+        let native = SessionLease::acquire_in(&dir, "codex", &Location::Native, "held-native", false).unwrap();
+        let mut script = crate::agent::FakeScript::new("fresh");
+        script.provider_id = Some("codex".into());
+        let adapter = std::sync::Arc::new(crate::agent::FakeAdapter::new(script));
+        let supervisor = crate::agent::Supervisor::new(vec![adapter.clone()]);
+        crate::event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let params = crate::agent::StartParams {
+            project: None, side_session: false, account_profile: None,
+            cwd: std::path::PathBuf::from("."), additional_folders: Vec::new(), model: None,
+            permission_mode: crate::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: Some("held-native".into()), service_tier: None,
+            fork_from_native_id: None, effort: None, location: Location::Native,
+        };
+        let error = supervisor.resume_owned(&crate::agent::ProviderId("codex".into()), params, crate::agent::ThreadId("h-legacy".into()), 1).unwrap_err();
+        assert!(matches!(error, AgentError::Rejected { .. }));
+        assert!(adapter.calls().is_empty());
+        drop(native);
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn owned_resume_rejects_a_native_lease_acquired_during_adapter_start() {
+        let home = tempfile::tempdir().unwrap();
+        let location = Location::Native;
+        let _owner = SessionLease::acquire_in(
+            &home.path().join(".hisyocode/agent-processes"), "codex", &location, "late-owner", false,
+        ).unwrap();
+        let shared = with_owned_resume(|| SessionLease::acquire_for_spawn_in(
+            &home.path().join(".hisyocode/agent-processes"), "codex", &location, "late-owner",
+        ));
+        assert!(matches!(shared, Err(AgentError::Rejected { message }) if message == crate::agent::HISTORY_IN_USE));
+        assert!(!SessionLease::acquire_for_spawn_in(
+            &home.path().join(".hisyocode/agent-processes"), "codex", &location, "late-owner",
+        ).unwrap().owns());
+    }
+
+    #[test]
+    fn same_or_smaller_tail_sequence_refreshes_to_latest_native_generation() {
+        for tail_seq in [5018, 5013] {
+            let home = tempfile::tempdir().unwrap();
+            let thread_id = "h-generation";
+            for (seq, event) in [
+                (5018, crate::agent::AgentEvent::Started { native_session_id: "native-a".into(), model: "m".into() }),
+                (5018, crate::agent::AgentEvent::Exited { code: Some(0) }),
+                (tail_seq, crate::agent::AgentEvent::Started { native_session_id: "native-b".into(), model: "m".into() }),
+                (tail_seq, crate::agent::AgentEvent::Exited { code: Some(0) }),
+            ] {
+                crate::events::append(home.path(), &crate::agent::ThreadEvent {
+                    thread_id: crate::agent::ThreadId(thread_id.into()), seq, at_ms: seq,
+                    event,
+                }).unwrap();
+            }
+            crate::event_replay::save_meta(home.path(), &crate::event_replay::ThreadMeta {
+                thread_id: thread_id.into(), agent: "codex".into(), cwd: None,
+                location: Some(Location::Native), title: None,
+                native_session_id: Some("native-b".into()), model: None,
+                side_session: false, account_profile: None, parent: None,
+            }).unwrap();
+            let tail = changed_thread_tail(home.path(), thread_id, 5018, Some("native-a")).unwrap().unwrap();
+            assert_eq!(tail.seq, 5018);
+            assert_eq!(tail.native_session_id.as_deref(), Some("native-b"));
+        }
+    }
+
 }
 
 fn reap_wsl(
@@ -420,6 +568,96 @@ fn io_error(error: impl std::fmt::Display) -> AgentError {
     }
 }
 
+fn location_key(location: &Location) -> String {
+    match location {
+        Location::Native => "native".into(),
+        Location::Wsl { distro } => format!("wsl:{}", distro.to_ascii_lowercase()),
+    }
+}
+
+fn held(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else { return false };
+    match file.try_lock_shared() {
+        Ok(()) => { let _ = file.unlock(); false }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
+pub(super) fn thread_tail_seq(home: &Path, thread_id: &str) -> io::Result<Option<u64>> {
+    let path = crate::events::log_path(home, thread_id)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    crate::events::find_from_log_end(file, |line| {
+        serde_json::from_slice::<crate::agent::ThreadEvent>(line).ok().map(|event| event.seq)
+    })
+}
+
+pub(super) struct ThreadTail {
+    pub seq: u64,
+    pub native_session_id: Option<String>,
+}
+
+pub(super) fn changed_thread_tail(home: &Path, thread_id: &str, current_seq: u64, current_native_id: Option<&str>) -> Result<Option<ThreadTail>, AgentError> {
+    let seq = thread_tail_seq(home, thread_id)
+        .map_err(|error| AgentError::Io { message: format!("会話の履歴を読み込めませんでした: {error}") })?
+        .unwrap_or(current_seq)
+        .max(current_seq);
+    let meta_native_id = crate::event_replay::load_meta(home, thread_id)
+        .and_then(|meta| meta.native_session_id)
+        .filter(|id| !id.is_empty());
+    let meta_changed = meta_native_id.as_deref().is_some_and(|id| Some(id) != current_native_id);
+    let native_session_id = if seq > current_seq || meta_changed {
+        latest_native_id(home, thread_id)?.or(meta_native_id)
+    } else {
+        meta_native_id
+    };
+    let native_changed = native_session_id.as_deref().is_some_and(|id| Some(id) != current_native_id);
+    if seq > current_seq || native_changed {
+        Ok(Some(ThreadTail { seq, native_session_id }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn latest_native_id(home: &Path, thread_id: &str) -> Result<Option<String>, AgentError> {
+    let path = crate::events::log_path(home, thread_id).map_err(io_error)?;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    };
+    crate::events::find_from_log_end(file, |line| {
+        let event = serde_json::from_slice::<crate::agent::ThreadEvent>(line).ok()?;
+        match event.event {
+            crate::agent::AgentEvent::Started { native_session_id, .. } if !native_session_id.is_empty() => Some(native_session_id),
+            crate::agent::AgentEvent::TurnReverted { native_session_id: Some(native_session_id), .. } => Some(native_session_id),
+            _ => None,
+        }
+    }).map_err(io_error)
+}
+
+pub(super) struct ThreadWriterLease {
+    _file: File,
+}
+
+impl ThreadWriterLease {
+    pub(super) fn acquire(home: &Path, thread_id: &str) -> Result<Self, AgentError> {
+        let path = crate::events::log_path(home, thread_id).map_err(io_error)?.with_extension("lease");
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(io_error)?; }
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(io_error)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(TryLockError::WouldBlock) => Err(AgentError::Rejected { message: crate::agent::HISTORY_IN_USE.into() }),
+            Err(TryLockError::Error(error)) => Err(io_error(error)),
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -448,4 +686,5 @@ mod tests {
         };
         assert!(!reap_native(&process).unwrap());
     }
+
 }

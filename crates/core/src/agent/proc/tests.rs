@@ -577,3 +577,21 @@ fn monitor_ready_clears_pre_ready_raw_on_success() {
     assert!(lock(&proc.shared.pre_ready_raw).is_none());
     let _ = proc.stop(Duration::ZERO);
 }
+
+#[cfg(unix)]
+#[test]
+fn late_child_exit_reaps_session_lease_after_stdout_closed() {
+    let home = tempfile::tempdir().unwrap();
+    let location = location::Location::Native;
+    let (proc, lines) = spawn_raw_proc("exec 1>&-; read -r done; exit 0", false);
+    let lease = SessionLease::acquire_in(
+        &home.path().join(".hisyocode/agent-processes"), "fake", &location, "late-exit", false,
+    ).unwrap();
+    proc.publish_lease(lease).unwrap();
+    assert_eq!(lines.recv_timeout(Duration::from_secs(1)).unwrap(), ProcLine::Closed { code: None });
+    assert!(crate::agent::history_writer_active(home.path(), "h-thread", "fake", &location, "late-exit"));
+    proc.write_line("done").unwrap();
+    assert!(poll_until(Duration::from_secs(2), || {
+        !crate::agent::history_writer_active(home.path(), "h-thread", "fake", &location, "late-exit")
+    }));
+}

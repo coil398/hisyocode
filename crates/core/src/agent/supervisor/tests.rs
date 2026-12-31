@@ -1323,3 +1323,179 @@ fn images_stay_with_the_message_when_the_turn_ends_before_the_send_returns() {
     ] if *path == image), "{events:?}");
     assert_eq!(events.iter().filter(|row| matches!(row.event, AgentEvent::Attachment { .. })).count(), 1);
 }
+
+#[test]
+fn persisted_owner_rejects_duplicate_restore_until_owner_exits() {
+    let home = tempfile::tempdir().unwrap();
+    let first_fake = Arc::new(FakeAdapter::new(FakeScript::new("persisted-owner")));
+    let first = Supervisor::new(vec![first_fake]);
+    crate::event_replay::persist_supervised(home.path().to_path_buf(), &first);
+    let thread = first.start(&provider(), params()).unwrap();
+    first.clear(&thread).unwrap();
+
+    let competing_fake = Arc::new(FakeAdapter::new(FakeScript::new("persisted-owner")));
+    let competing = Supervisor::new(vec![competing_fake.clone()]);
+    crate::event_replay::persist_supervised(home.path().to_path_buf(), &competing);
+    let error = competing.resume_owned(&provider(), params(), thread.clone(), 1).unwrap_err();
+    assert!(matches!(error, AgentError::Rejected { .. }));
+    assert!(!competing_fake.calls().iter().any(|call| matches!(call, FakeOp::Start(_))));
+
+    first.shutdown();
+    let retry_fake = Arc::new(FakeAdapter::new(FakeScript::new("persisted-owner")));
+    let retry = Supervisor::new(vec![retry_fake]);
+    crate::event_replay::persist_supervised(home.path().to_path_buf(), &retry);
+    retry.resume_owned(&provider(), params(), thread.clone(), 1).unwrap();
+    assert!(retry.list().iter().any(|info| info.thread_id == thread));
+    retry.shutdown();
+}
+
+#[test]
+fn restored_start_uses_persisted_tail_after_slow_adapter_start() {
+    struct SlowStart {
+        fake: FakeAdapter,
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<Receiver<()>>,
+    }
+    impl Adapter for SlowStart {
+        fn id(&self) -> ProviderId { self.fake.id() }
+        fn capabilities(&self) -> Capabilities { self.fake.capabilities() }
+        fn probe(&self) -> Availability { self.fake.probe() }
+        fn start(&self, params: StartParams, events: std::sync::mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            self.fake.start(params, events)
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let adapter = Arc::new(SlowStart {
+        fake: FakeAdapter::new(FakeScript::new("slow-restore")),
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    });
+    let sup = Arc::new(Supervisor::new(vec![adapter]));
+    crate::event_replay::persist_supervised(home.path().to_path_buf(), &sup);
+    let thread = ThreadId("h-slow-restore".into());
+    let starting = {
+        let sup = sup.clone();
+        let thread = thread.clone();
+        std::thread::spawn(move || sup.resume_owned(&provider(), params(), thread, 2))
+    };
+    entered_rx.recv_timeout(WAIT).unwrap();
+    events::append(home.path(), &ThreadEvent {
+        thread_id: thread.clone(), seq: 7, at_ms: 7,
+        event: AgentEvent::Title { title: "tail".into() },
+    }).unwrap();
+    release_tx.send(()).unwrap();
+    starting.join().unwrap().unwrap();
+    let started = sup.events_since(&thread, 0).unwrap().events.into_iter()
+        .find(|event| matches!(event.event, AgentEvent::Started { .. })).unwrap();
+    assert_eq!(started.seq, 8);
+    sup.shutdown();
+}
+
+#[test]
+fn persisted_owner_releases_after_final_exit_event() {
+    let home = tempfile::tempdir().unwrap();
+    let mut script = FakeScript::new("exit-owner");
+    script.after_start.push(AgentEvent::Exited { code: Some(0) });
+    let first = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+    crate::event_replay::persist_supervised(home.path().to_path_buf(), &first);
+    let events = tap(&first);
+    let thread = first.start(&provider(), params()).unwrap();
+    wait_until(&events, |event| event.thread_id == thread && matches!(event.event, AgentEvent::Exited { .. }));
+    let deadline = Instant::now() + WAIT;
+    while crate::agent::history_writer_active(home.path(), &thread.0, "fake", &Location::Native, "") {
+        assert!(Instant::now() < deadline, "writer lease remained after Exited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let second = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("exit-owner")))]);
+    crate::event_replay::persist_supervised(home.path().to_path_buf(), &second);
+    second.resume_owned(&provider(), params(), thread.clone(), 2).unwrap();
+    assert!(second.list().iter().any(|info| info.thread_id == thread));
+    first.shutdown();
+    second.shutdown();
+}
+
+#[test]
+fn stale_owner_actions_refresh_disk_sequence_and_native_id() {
+    let home = tempfile::tempdir().unwrap();
+    let original = Arc::new(FakeAdapter::new(FakeScript::new("b-native")));
+    let stale = Supervisor::new(vec![original]);
+    crate::event_replay::persist_supervised(home.path().to_owned(), &stale);
+    let stale_events = tap(&stale);
+    let thread = stale.start(&provider(), params()).unwrap();
+    stale.stop(&thread).unwrap();
+    wait_until(&stale_events, |event| event.thread_id == thread && matches!(event.event, AgentEvent::Exited { .. }));
+
+    struct CaptureResume {
+        fake: FakeAdapter,
+        seen: Arc<Mutex<Vec<Option<String>>>>,
+    }
+    impl Adapter for CaptureResume {
+        fn id(&self) -> ProviderId { self.fake.id() }
+        fn capabilities(&self) -> Capabilities { self.fake.capabilities() }
+        fn probe(&self) -> Availability { self.fake.probe() }
+        fn start(&self, params: StartParams, events: std::sync::mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+            self.seen.lock().unwrap().push(params.resume_native_id.clone());
+            self.fake.start(params, events)
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let replacement = Arc::new(CaptureResume { fake: FakeAdapter::new(FakeScript::new("a-native")), seen: seen.clone() });
+    let active = Supervisor::new(vec![replacement]);
+    crate::event_replay::persist_supervised(home.path().to_owned(), &active);
+    let active_events = tap(&active);
+    let mut stale_resume = params();
+    stale_resume.resume_native_id = Some("stale-native".into());
+    active.resume_owned(&provider(), stale_resume, thread.clone(), 1).unwrap();
+    assert_eq!(seen.lock().unwrap().as_slice(), &[Some("b-native".into())]);
+    assert!(matches!(stale.set_name(&thread, "競合中のタイトル"), Err(AgentError::Rejected { .. })));
+    active.stop(&thread).unwrap();
+    wait_until(&active_events, |event| event.thread_id == thread && matches!(event.event, AgentEvent::Exited { .. }));
+    let deadline = Instant::now() + WAIT;
+    while crate::agent::history_writer_active(home.path(), &thread.0, "fake", &Location::Native, "") {
+        assert!(Instant::now() < deadline, "replacement writer lease remained after Exited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    stale.set_name(&thread, "同期後のタイトル").unwrap();
+    let meta = crate::event_replay::load_meta(home.path(), &thread.0).unwrap();
+    assert_eq!(meta.native_session_id.as_deref(), Some("a-native"));
+    let events = crate::events::load(home.path(), &thread.0).unwrap();
+    assert!(events.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
+    assert_eq!(events.last().unwrap().seq, 5);
+
+    stale.clear(&thread).unwrap();
+    let deadline = Instant::now() + WAIT;
+    let events = loop {
+        let events = crate::events::load(home.path(), &thread.0).unwrap();
+        if events.last().is_some_and(|event| event.seq >= 6) { break events; }
+        assert!(Instant::now() < deadline, "clear start event was not persisted");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(events.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
+    assert_eq!(events.last().unwrap().seq, 6);
+    active.shutdown();
+    stale.shutdown();
+}
+
+#[test]
+fn persisted_restart_and_clear_reject_an_active_native_owner() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeAdapter::new(FakeScript::new("held-native")));
+    let supervisor = Supervisor::new(vec![fake.clone()]);
+    crate::event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+    let thread = supervisor.start(&provider(), params()).unwrap();
+    let owner = super::super::session_lease::SessionLease::acquire_in(
+        &home.path().join(".hisyocode/agent-processes"), "fake", &Location::Native, "held-native", false,
+    ).unwrap();
+    assert!(matches!(supervisor.restart_owned(&provider(), params(), thread.clone(), 1, Some("held-native")), Err(AgentError::Rejected { .. })));
+    assert!(matches!(supervisor.clear(&thread), Err(AgentError::Rejected { .. })));
+    assert_eq!(fake.calls().iter().filter(|call| matches!(call, FakeOp::Start(_))).count(), 1);
+    drop(owner);
+    supervisor.shutdown();
+}

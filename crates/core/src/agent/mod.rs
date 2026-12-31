@@ -10,6 +10,10 @@ pub mod launch;
 pub mod location;
 pub mod proc;
 mod session_lease;
+pub const HISTORY_IN_USE: &str = "別のプロセスがこの会話を使用中です";
+pub fn history_writer_active(home: &std::path::Path, thread_id: &str, provider: &str, location: &location::Location, native_id: &str) -> bool {
+    session_lease::SessionLease::history_writer_active(home, thread_id, provider, location, native_id)
+}
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use session_lease::native_start as process_start;
 #[cfg(windows)]

@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn pump(inner: Arc<Mutex<Inner>>, thread_id: ThreadId, provider: ProviderId, rx: Receiver<AgentEvent>) {
+pub(super) fn pump(inner: Arc<Mutex<Inner>>, thread_id: ThreadId, provider: ProviderId, rx: Receiver<AgentEvent>, _writer_lease: Option<Arc<super::super::session_lease::ThreadWriterLease>>) {
     loop {
         match rx.recv() {
             Ok(event) => {

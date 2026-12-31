@@ -142,9 +142,19 @@ impl Supervisor {
         &self, provider: &ProviderId, params: StartParams, thread: ThreadId, seq: u64, previous: Option<&str>,
     ) -> Result<ThreadId, AgentError> {
         resident_call!(self, SupervisorCall::RestartOwned { provider: provider.clone(), params, thread, seq, previous: previous.map(str::to_owned) });
-        let _previous = previous.map(|id| super::super::session_lease::SessionLease::acquire(
-            &provider.0, &params.location, id, true,
+        let home = self.lock().history_home.clone();
+        let mut previous = previous.map(str::to_owned);
+        if let Some(home) = home.as_deref() {
+            if let Some(tail) = super::super::session_lease::changed_thread_tail(home, &thread.0, seq, previous.as_deref().or(params.resume_native_id.as_deref()))? {
+                if let Some(native_id) = tail.native_session_id {
+                    previous = Some(native_id);
+                }
+            }
+        }
+        let previous_lease = previous.as_deref().map(|id| super::super::session_lease::SessionLease::acquire_previous(
+            home.as_deref(), &provider.0, &params.location, id,
         )).transpose()?;
+        let _previous = previous_lease;
         self.resume_owned(provider, params, thread, seq)
     }
 
@@ -263,6 +273,10 @@ impl Supervisor {
             message: err.to_string(),
         }.for_launch(provider, &params))?;
         let home = self.lock().history_home.clone();
+        if home.is_some() && matches!(launch_id, LaunchId::New) {
+            let id = next_thread_id(&mut self.lock());
+            launch_id = LaunchId::Reserved(id);
+        }
         let mut delegated = remote_child || (parent.is_some() && fork.is_none());
         if let LaunchId::Restored(thread, seq) = &mut launch_id {
             if let Some(home) = &home {
@@ -296,6 +310,26 @@ impl Supervisor {
                 let _ = pump.join();
             }
         }
+        let writer_lease = if let (Some(home), LaunchId::Reserved(id) | LaunchId::Restored(id, _)) = (home.as_deref(), &launch_id) {
+            Some(Arc::new(super::super::session_lease::ThreadWriterLease::acquire(home, &id.0)?))
+        } else {
+            None
+        };
+        if let (Some(home), LaunchId::Restored(id, seq)) = (home.as_deref(), &mut launch_id) {
+            if let Some(tail) = super::super::session_lease::changed_thread_tail(home, &id.0, *seq, params.resume_native_id.as_deref())? {
+                *seq = tail.seq;
+                if params.resume_native_id.is_some() {
+                    if let Some(native_id) = tail.native_session_id {
+                        params.resume_native_id = Some(native_id);
+                    }
+                }
+            }
+        }
+        if let (Some(home), LaunchId::Restored(..), Some(native_id)) = (home.as_deref(), &launch_id, params.resume_native_id.as_deref()) {
+            if super::super::session_lease::SessionLease::active_at(home, provider.as_str(), &params.location, native_id) {
+                return Err(AgentError::Rejected { message: crate::agent::HISTORY_IN_USE.into() });
+            }
+        }
         let prompt_title = fork.as_ref().map(|(title, _)| title.clone())
             .or_else(|| params.initial_prompt.as_deref().and_then(crate::session::titles::from_prompt));
         let restored = matches!(launch_id, LaunchId::Restored(..));
@@ -322,14 +356,37 @@ impl Supervisor {
         let stored = params.clone();
         let (tx, rx) = mpsc::channel();
         let mcp_caller = uuid::Uuid::new_v4().simple().to_string();
-        let started = crate::mcp_selection::with_mcp_caller(&mcp_caller, || match &fork {
+        let start = || crate::mcp_selection::with_mcp_caller(&mcp_caller, || match &fork {
             Some((title, _)) if provider.0 == "claude" && stored.fork_from_native_id.is_some() => {
                 super::super::claude::start_claude(params, tx, Some(title), None)
             }
             _ => reg.adapter.start(params, tx),
         });
+        let started = if restored && home.is_some() {
+            super::super::session_lease::with_owned_resume(start)
+        } else {
+            start()
+        };
         let live: Arc<dyn Live> = Arc::from(started.map_err(|error| error.for_launch(&reg.id, &stored))?);
         let native_session_id = stored.resume_native_id.clone();
+        if let (Some(home), LaunchId::Restored(id, seq)) = (home.as_deref(), &mut launch_id) {
+            match super::super::session_lease::changed_thread_tail(home, &id.0, *seq, stored.resume_native_id.as_deref()) {
+                Ok(Some(tail)) => {
+                    if stored.resume_native_id.is_some()
+                        && tail.native_session_id.is_some_and(|native| Some(native) != stored.resume_native_id)
+                    {
+                        let _ = live.stop();
+                        return Err(AgentError::Rejected { message: "会話の状態が変わりました。もう一度開いてください".into() });
+                    }
+                    *seq = tail.seq;
+                }
+                Ok(None) => {},
+                Err(error) => {
+                    let _ = live.stop();
+                    return Err(error);
+                }
+            }
+        }
         let (id, retired) = {
             let mut guard = self.lock();
             let (id, seq, resumed_after) = match launch_id {
@@ -381,6 +438,7 @@ impl Supervisor {
                 cleared_after: 0,
                 ring: std::collections::VecDeque::new(),
                 pump: None,
+                writer_lease: writer_lease.as_ref().map(Arc::downgrade).unwrap_or_default(),
             });
             (id, retired)
         };
@@ -441,7 +499,7 @@ impl Supervisor {
             let inner = Arc::clone(&self.local().inner);
             let pump_id = id.clone();
             let provider = provider.clone();
-            session.pump = Some(std::thread::spawn(move || pump(inner, pump_id, provider, rx)));
+            session.pump = Some(std::thread::spawn(move || pump(inner, pump_id, provider, rx, writer_lease)));
         }
         Ok(id)
     }

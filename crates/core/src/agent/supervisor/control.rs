@@ -1,6 +1,51 @@
 use super::*;
 
 impl Supervisor {
+    fn control_writer_lease(
+        &self, thread_id: &ThreadId,
+    ) -> Result<Option<Arc<super::super::session_lease::ThreadWriterLease>>, AgentError> {
+        let (home, generation, seq, native_id, provider, location, exited, active) = {
+            let guard = self.lock();
+            let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
+                what: thread_id.0.clone(),
+            })?;
+            (guard.history_home.clone(), session.generation, session.seq,
+                session.native_session_id.clone(), session.provider.clone(), session.location.clone(),
+                session.status.is_exited(), session.writer_lease.upgrade())
+        };
+        let Some(home) = home else { return Ok(None) };
+        if let Some(active) = active {
+            if exited && native_id.as_deref().is_some_and(|id| {
+                super::super::session_lease::SessionLease::active_at(&home, &provider.0, &location, id)
+            }) {
+                return Err(AgentError::Rejected { message: crate::agent::HISTORY_IN_USE.into() });
+            }
+            return Ok(Some(active));
+        }
+
+        let lease = Arc::new(super::super::session_lease::ThreadWriterLease::acquire(&home, &thread_id.0)?);
+        let tail = super::super::session_lease::changed_thread_tail(&home, &thread_id.0, seq, native_id.as_deref())?;
+        let current_native = {
+            let mut guard = self.lock();
+            let session = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id)
+                .filter(|session| session.generation == generation)
+                .ok_or_else(|| AgentError::Rejected { message: crate::agent::HISTORY_IN_USE.into() })?;
+            if let Some(tail) = tail {
+                session.seq = session.seq.max(tail.seq);
+                if let Some(native_id) = tail.native_session_id {
+                    session.native_session_id = Some(native_id);
+                }
+            }
+            session.native_session_id.clone()
+        };
+        if exited && current_native.as_deref().is_some_and(|id| {
+            super::super::session_lease::SessionLease::active_at(&home, &provider.0, &location, id)
+        }) {
+            return Err(AgentError::Rejected { message: crate::agent::HISTORY_IN_USE.into() });
+        }
+        Ok(Some(lease))
+    }
+
     pub fn send(&self, thread_id: &ThreadId, text: &str) -> Result<(), AgentError> {
         resident_call!(self, SupervisorCall::Send { thread: thread_id.clone(), text: text.into() });
         let (provider, live) = self.running_with_provider(thread_id)?;
@@ -282,7 +327,7 @@ impl Supervisor {
 
     pub fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), AgentError> {
         resident_call!(self, SupervisorCall::Revert { thread: thread_id.clone(), before_turn_id: before_turn_id.into() });
-        let (provider, mut params, native_id, title, old_live, mcp_caller, home) = {
+        let (provider, mut params, title, old_live, mcp_caller, home) = {
             let guard = self.lock();
             if guard.closed {
                 return Err(AgentError::NotRunning);
@@ -293,9 +338,13 @@ impl Supervisor {
             if !matches!(session.status, SessionStatus::Idle | SessionStatus::Exited { .. }) {
                 return Err(AgentError::Rejected { message: "応答が終わってから巻き戻してください".into() });
             }
-            (session.provider.clone(), session.params.clone(), session.native_session_id.clone(),
-                session.prompt_title.clone(), Arc::clone(&session.live), session.mcp_caller.clone(), guard.history_home.clone())
+            (session.provider.clone(), session.params.clone(), session.prompt_title.clone(),
+                Arc::clone(&session.live), session.mcp_caller.clone(), guard.history_home.clone())
         };
+        let writer_lease = self.control_writer_lease(thread_id)?;
+        let native_id = self.lock().sessions.iter().find(|session| &session.thread_id == thread_id)
+            .and_then(|session| session.native_session_id.clone());
+        if native_id.is_some() { params.resume_native_id = native_id.clone(); }
         let started = std::time::Instant::now();
         if provider.0 == "claude" {
             let native_id = native_id.ok_or_else(|| AgentError::Rejected { message: "会話 ID がありません".into() })?;
@@ -325,6 +374,7 @@ impl Supervisor {
                 let session = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id)
                     .ok_or_else(|| AgentError::NotFound { what: thread_id.0.clone() })?;
                 session.live = Arc::from(live);
+                session.writer_lease = writer_lease.as_ref().map(Arc::downgrade).unwrap_or_default();
                 session.available_commands = None;
                 session.status = SessionStatus::Idle;
                 session.pending.clear();
@@ -343,7 +393,7 @@ impl Supervisor {
                 let inner = Arc::clone(&self.local().inner);
                 let id = thread_id.clone();
                 let provider = provider.clone();
-                session.pump = Some(std::thread::spawn(move || pump(inner, id, provider, rx)));
+                session.pump = Some(std::thread::spawn(move || pump(inner, id, provider, rx, writer_lease)));
             }
         } else {
             old_live.revert(before_turn_id)?;
@@ -363,14 +413,20 @@ impl Supervisor {
         if name.trim().is_empty() {
             return Err(AgentError::Rejected { message: "タイトルを入力してください".into() });
         }
-        let (provider, live) = {
-            let guard = self.lock();
-            let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
+        let (provider, live, exited_pump) = {
+            let mut guard = self.lock();
+            let index = guard.sessions.iter().position(|session| &session.thread_id == thread_id).ok_or_else(|| AgentError::NotFound {
                 what: thread_id.0.clone(),
             })?;
-            let live = (!session.status.is_exited()).then(|| Arc::clone(&session.live));
-            (session.provider.clone(), live)
+            let session = &guard.sessions[index];
+            let provider = session.provider.clone();
+            let exited = session.status.is_exited();
+            let live = (!exited).then(|| Arc::clone(&session.live));
+            let exited_pump = if exited { guard.sessions[index].pump.take() } else { None };
+            (provider, live, exited_pump)
         };
+        if let Some(pump) = exited_pump { let _ = pump.join(); }
+        let _writer_lease = self.control_writer_lease(thread_id)?;
         let local = match live.map(|live| live.set_name(name)) {
             Some(Ok(())) => None,
             None | Some(Err(AgentError::Unsupported { .. } | AgentError::NotRunning)) => Some(name.to_owned()),
@@ -508,7 +564,7 @@ impl Supervisor {
     /// 同じスレッドで新しいプロバイダセッションを始める。ログファイルは消さない。
     pub fn clear(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
         resident_call!(self, SupervisorCall::Clear { thread: thread_id.clone() });
-        let (provider, mut params, previous, old_live, mcp_caller, home) = {
+        let (provider, mut params, old_live, mcp_caller, home) = {
             let guard = self.lock();
             if guard.closed {
                 return Err(AgentError::Rejected {
@@ -529,17 +585,21 @@ impl Supervisor {
             params.resume_native_id = None;
             params.fork_from_native_id = None;
             let old_live = Arc::clone(&session.live);
-            (provider, params, session.native_session_id.clone(), old_live, session.mcp_caller.clone(), guard.history_home.clone())
+            (provider, params, old_live, session.mcp_caller.clone(), guard.history_home.clone())
         };
+        let writer_lease = self.control_writer_lease(thread_id)?;
         old_live.stop()?;
         let old_pump = self.lock().sessions.iter_mut()
             .find(|session| &session.thread_id == thread_id).and_then(|session| session.pump.take());
         if let Some(handle) = old_pump {
             let _ = handle.join();
         }
-        let _previous = previous.as_deref().map(|id| super::super::session_lease::SessionLease::acquire(
-            &provider.0, &params.location, id, true,
+        let previous = self.lock().sessions.iter().find(|session| &session.thread_id == thread_id)
+            .and_then(|session| session.native_session_id.clone());
+        let previous_lease = previous.as_deref().map(|id| super::super::session_lease::SessionLease::acquire_previous(
+            home.as_deref(), &provider.0, &params.location, id,
         )).transpose()?;
+        let _previous = previous_lease;
         let reg = self.local()
             .registered
             .iter()
@@ -576,6 +636,7 @@ impl Supervisor {
                 });
             };
             session.live = live;
+            session.writer_lease = writer_lease.as_ref().map(Arc::downgrade).unwrap_or_default();
             session.available_commands = None;
             session.params = stored;
             session.native_session_id = None;
@@ -593,7 +654,7 @@ impl Supervisor {
         if let Some(session) = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
             let inner = Arc::clone(&self.local().inner);
             let pump_id = thread_id.clone();
-            session.pump = Some(std::thread::spawn(move || pump(inner, pump_id, provider, rx)));
+            session.pump = Some(std::thread::spawn(move || pump(inner, pump_id, provider, rx, writer_lease)));
         }
         Ok(())
     }

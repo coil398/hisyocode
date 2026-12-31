@@ -138,7 +138,7 @@ impl ChildProc {
     pub(super) fn spawn_for(spec: &LaunchSpec, provider: &str, params: &StartParams) -> Result<Self, AgentError> {
         let lease = params.resume_native_id.as_deref()
             .filter(|_| params.fork_from_native_id.is_none())
-            .map(|id| SessionLease::acquire(provider, &params.location, id, true)).transpose()?;
+            .map(|id| SessionLease::acquire_for_spawn(provider, &params.location, id)).transpose()?;
         let owner = (provider.to_owned(), params.location.clone());
         let remove = if provider == "claude" && params.account_profile.is_some() { super::claude::PROFILE_ENV_REMOVE } else { &[] };
         Self::spawn_inner(spec, Some(owner), lease, remove, false)
@@ -462,6 +462,10 @@ impl ProcShared {
         }
     }
 
+    fn has_session_lease(&self) -> bool {
+        !lock(&self.child).leases.is_empty()
+    }
+
     fn kill_tree(&self) {
         let mut slot = lock(&self.child);
         if slot.code.is_some() {
@@ -660,8 +664,22 @@ fn stdout_loop(shared: Arc<ProcShared>, stdout: ChildStdout, tx: std::sync::mpsc
     }
     // A provider can close stdout without exiting. Allow an exit already in flight
     // to publish its code, then report the broken stream independently.
-    let code = shared.wait_reaped(Duration::from_millis(50)).flatten();
+    let reaped = shared.wait_reaped(Duration::from_millis(50));
+    let code = reaped.flatten();
     let _ = tx.send(ProcLine::Closed { code });
+    drop(tx);
+    let monitor = Arc::downgrade(&shared);
+    let owns_lease = shared.has_session_lease();
+    drop(shared);
+    if owns_lease {
+        while let Some(shared) = monitor.upgrade() {
+            if shared.try_reap().is_some() {
+                break;
+            }
+            drop(shared);
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 fn stderr_loop(shared: Arc<ProcShared>, mut stderr: ChildStderr) {
