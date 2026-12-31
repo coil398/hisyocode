@@ -299,3 +299,85 @@ fn codex_prices_each_response_on_its_own_day_and_skips_repeated_snapshots() {
         assert!((total.cost.unwrap() - 0.548).abs() < 1e-10);
     }
 }
+
+#[test]
+fn usage_reader_continues_growing_codex_logs_like_a_full_read() {
+    use std::io::Write;
+    use crate::agent::{ItemPhase, TurnOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.jsonl");
+    let meta = ThreadMeta {
+        thread_id: "t".into(), agent: "codex".into(), title: Some("題名".into()), parent: Some("parent".into()),
+        side_session: false, account_profile: None, cwd: None, location: None, native_session_id: None, model: None,
+    };
+    let usage = |input| AgentEvent::Usage { usage: TokenUsage { input, ..TokenUsage::default() } };
+    let hook = |phase| AgentEvent::Item {
+        turn_id: "one".into(), item_id: "hook".into(), phase,
+        kind: ItemKind::Hook { event: "PreToolUse".into(), label: Default::default(), status: crate::agent::HookStatus::Running, source: Default::default(), duration_ms: None }, text: "確認".into(),
+        exit_code: None, outcome: None,
+    };
+    let output = |turn: &str, text: &str| AgentEvent::Delta {
+        turn_id: turn.into(), item_id: "cmd".into(), stream: DeltaStream::CommandOutput, text: text.into(),
+    };
+    let start = |turn: &str| AgentEvent::TurnStarted { turn_id: turn.into() };
+    let events = [
+        AgentEvent::Started { native_session_id: "native".into(), model: "a".into() },
+        start("one"), hook(ItemPhase::Started), output("one", "出力"), usage(10),
+        output("one", "続き"), hook(ItemPhase::Completed), usage(20),
+        AgentEvent::TurnCompleted { turn_id: "one".into(), outcome: TurnOutcome::Completed },
+        start("two"), usage(30), AgentEvent::TurnReverted { before_turn_id: "two".into(), native_session_id: None },
+        output("late", "開始の通知がないターン"), start("three"), usage(40),
+        AgentEvent::Error { message: "失敗".into(), fatal: true },
+    ];
+    let line = |seq: usize, event: &AgentEvent| {
+        let event = ThreadEvent { thread_id: ThreadId("t".into()), seq: seq as u64, at_ms: 100 + seq as u64, event: event.clone() };
+        serde_json::to_string(&event).unwrap() + "\n"
+    };
+    let check = |reader: &mut UsageReader, resumed: bool| {
+        assert_eq!(reader.tail.is_some(), resumed);
+        let (session, usage) = reader.read(&path, "t", Some(&meta), true).unwrap();
+        let full = UsageLog::load(&path, true).unwrap();
+        assert_eq!(reader.prefix.0.len(), full.prefix.0.len());
+        assert!(reader.prefix.0.iter().zip(full.prefix.0.iter()).all(|(a, b)| a.at_ms == b.at_ms && a.digest == b.digest));
+        let (full_session, full_usage) = full.replay("t", Some(&meta));
+        assert_eq!(session.id, full_session.id);
+        assert_eq!(session.title, full_session.title);
+        assert_eq!(session.model, full_session.model);
+        assert_eq!(session.usage, full_session.usage);
+        for inherited in [0, 6] {
+            assert!(usage.after_prefix(inherited) == full_usage.after_prefix(inherited));
+        }
+        session.usage.input
+    };
+    let append = |text: &str| {
+        std::fs::File::options().create(true).append(true).open(&path).unwrap().write_all(text.as_bytes()).unwrap();
+    };
+    let mut reader = UsageReader::default();
+    for (index, event) in events.iter().enumerate() {
+        // 書きかけの行、書き終えた行、同じ行の書き直しを順に読む。
+        let line = line(index + 1, event);
+        let half = line.len() / 2;
+        let half = (half..).find(|&at| line.is_char_boundary(at)).unwrap();
+        append(&line[..half]);
+        check(&mut reader, index != 0);
+        append(&line[half..]);
+        check(&mut reader, true);
+        append(&line);
+    }
+    assert_eq!(check(&mut reader, true), 70);
+    assert!(reader.tail.as_ref().unwrap().replay.turns().iter().all(|turn| turn.items.is_empty()));
+
+    // 順番が戻った記録は、並べ替えるために全体を読む。
+    append(&line(3, &usage(5)));
+    check(&mut reader, true);
+    assert!(reader.tail.is_none());
+
+    // 短くなった記録と、同じ長さで書き換えられた記録は続きから読まない。
+    std::fs::write(&path, [line(1, &start("one")), line(2, &usage(7))].concat()).unwrap();
+    assert_eq!(check(&mut reader, false), 7);
+    std::fs::write(&path, line(1, &start("one"))).unwrap();
+    assert_eq!(check(&mut reader, true), 0);
+    std::fs::write(&path, line(1, &start("two"))).unwrap();
+    append(&line(2, &usage(9)));
+    assert_eq!(check(&mut reader, true), 9);
+}

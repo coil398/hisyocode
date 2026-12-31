@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -144,7 +144,7 @@ impl ThreadUsage {
     pub(crate) fn from_stamps(
         session: &Session, stamps: &[Option<event_replay::UsageStamp>], inherited: usize,
     ) -> Self {
-        let records = stamped_turns(session, stamps)
+        let records = stamped_turns(&session.turns, stamps)
             .flat_map(|(turn, stamp)| stamp.records(turn).enumerate()
                 .filter_map(move |(i, record)| (stamp.record_index(i) >= inherited).then_some(record)))
             .collect();
@@ -169,9 +169,9 @@ impl ThreadUsage {
 }
 
 fn stamped_turns<'a>(
-    session: &'a Session, stamps: &'a [Option<event_replay::UsageStamp>],
+    turns: &'a [Turn], stamps: &'a [Option<event_replay::UsageStamp>],
 ) -> impl Iterator<Item = (&'a Turn, &'a event_replay::UsageStamp)> {
-    session.turns.iter().zip(stamps).filter_map(|(turn, stamp)| Some((turn, stamp.as_ref()?)))
+    turns.iter().zip(stamps).filter_map(|(turn, stamp)| Some((turn, stamp.as_ref()?)))
 }
 
 pub fn is_agy(provider: &str) -> bool {
@@ -457,8 +457,9 @@ impl UsageFileStamp {
 /// Ordered event identities for fork comparison. Keeping these across refreshes
 /// lets a new or changed fork compare with its parent without rereading its log.
 #[derive(Clone, Default)]
-pub struct ForkPrefix(Arc<[ForkEvent]>);
+pub struct ForkPrefix(Arc<Vec<ForkEvent>>);
 
+#[derive(Clone)]
 struct ForkEvent {
     at_ms: Timestamp,
     digest: [u8; 32],
@@ -473,47 +474,22 @@ impl ForkPrefix {
     }
 }
 
-pub struct UsageLog {
+struct UsageLog {
     events: Vec<ThreadEvent>,
-    pub prefix: ForkPrefix,
+    prefix: ForkPrefix,
 }
 
 impl UsageLog {
     /// Full replay keeps implicit/legacy turns, model changes, reverts and limits.
     /// Conversation bodies that cannot affect usage or the source title are elided.
-    pub fn load(path: &Path, has_title: bool) -> io::Result<Self> {
+    fn load(path: &Path, has_title: bool) -> io::Result<Self> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
         let mut line = String::new();
         let mut encoded = Vec::new();
         let mut events = Vec::new();
         while reader.read_line(&mut line)? != 0 {
-            if let Some((mut event, body)) = usage_event(&line) {
-                encoded.clear();
-                // Hash typed values so field order, legacy defaults and JSON escapes
-                // have the same equality as the ordinary event reader.
-                event.event.serialize(&mut serde_json::Serializer::with_formatter(
-                    &mut encoded, EventFingerprintFormatter,
-                ))?;
-                let mut digest = Sha256::new();
-                digest.update(&encoded);
-                if let Some(body) = body {
-                    digest.update(body.as_bytes());
-                    // An older tool result can reuse a user item ID and update the
-                    // prompt text. Keep that text when a title may be inferred.
-                    if !has_title {
-                        if let AgentEvent::Item { text, .. } = &mut event.event {
-                            *text = body.into_owned();
-                        }
-                    }
-                }
-                let prefix = ForkEvent {
-                    at_ms: event.at_ms,
-                    digest: digest.finalize().into(),
-                    inherited: inherited_by_fork(&event.event),
-                };
-                events.push((event, prefix));
-            }
+            events.extend(fingerprinted_event(&line, has_title, &mut encoded)?);
             line.clear();
         }
         crate::events::order_generations(
@@ -522,28 +498,161 @@ impl UsageLog {
         );
         events.dedup_by(|(a, a_prefix), (b, b_prefix)| a.seq == b.seq && a_prefix.digest == b_prefix.digest);
         let (events, prefix): (Vec<_>, Vec<_>) = events.into_iter().unzip();
-        Ok(Self { events, prefix: ForkPrefix(prefix.into()) })
+        Ok(Self { events, prefix: ForkPrefix(Arc::new(prefix)) })
     }
 
-    pub fn replay(self, id: &str, meta: Option<&ThreadMeta>) -> (Session, StampedUsage) {
+    fn replay(self, id: &str, meta: Option<&ThreadMeta>) -> (Session, StampedUsage) {
         let mut stamps = Vec::new();
         let session = event_replay::replay_events(id, meta, &self.events, Some(&mut stamps));
-        let track_prefix = meta.is_some_and(|meta| meta.parent.is_some());
-        let mut event_indices = Vec::new();
-        let mut records = Vec::new();
-        for (turn, stamp) in stamped_turns(&session, &stamps) {
-            for (i, record) in stamp.records(turn).enumerate() {
-                records.push(record);
-                if track_prefix {
-                    event_indices.push(stamp.record_index(i));
-                }
-            }
-        }
         let mut limits = None;
         for event in &self.events {
             observe_limits(&mut limits, event);
         }
-        (session, StampedUsage { full: Arc::new(ThreadUsage { records, limits }), event_indices })
+        let usage = StampedUsage::new(&session.turns, &stamps, limits, meta);
+        (session, usage)
+    }
+}
+
+fn fingerprinted_event(
+    line: &str, has_title: bool, encoded: &mut Vec<u8>,
+) -> io::Result<Option<(ThreadEvent, ForkEvent)>> {
+    let Some((mut event, body)) = usage_event(line) else { return Ok(None) };
+    encoded.clear();
+    // Hash typed values so field order, legacy defaults and JSON escapes
+    // have the same equality as the ordinary event reader.
+    event.event.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut *encoded, EventFingerprintFormatter,
+    ))?;
+    let mut digest = Sha256::new();
+    digest.update(&*encoded);
+    if let Some(body) = body {
+        digest.update(body.as_bytes());
+        // An older tool result can reuse a user item ID and update the
+        // prompt text. Keep that text when a title may be inferred.
+        if !has_title {
+            if let AgentEvent::Item { text, .. } = &mut event.event {
+                *text = body.into_owned();
+            }
+        }
+    }
+    let prefix = ForkEvent {
+        at_ms: event.at_ms,
+        digest: digest.finalize().into(),
+        inherited: inherited_by_fork(&event.event),
+    };
+    Ok(Some((event, prefix)))
+}
+
+/// 本文を捨てる間隔。長い会話の本文をすべてメモリに載せないため。
+const FORGET_EVERY: usize = 4_096;
+const TAIL_ANCHOR: usize = 128;
+
+/// スレッド 1 件の記録を読む。実行中の Codex の記録は数百 MB まで伸びるので、増えた分だけを読む。
+#[derive(Default)]
+pub struct UsageReader {
+    pub prefix: ForkPrefix,
+    tail: Option<UsageTail>,
+}
+
+struct UsageTail {
+    replay: event_replay::UsageReplay,
+    identity: (u64, u64),
+    offset: u64,
+    /// `offset` の直前の内容。書き換えられた記録を続きから読まないように照合する。
+    anchor: Vec<u8>,
+    last_seq: Option<u64>,
+}
+
+impl UsageReader {
+    /// `resume` はスレッドの情報が前回から変わっていないとき。読めなければ `prefix` は前の値を保つ。
+    pub fn read(
+        &mut self, path: &Path, id: &str, meta: Option<&ThreadMeta>, resume: bool,
+    ) -> io::Result<(Session, StampedUsage)> {
+        let tail = self.tail.take().filter(|_| resume);
+        let has_title = meta.is_some_and(|meta| meta.title.is_some());
+        if let Some(meta) = meta.filter(|meta| has_title && meta.agent == "codex") {
+            let mut file = File::open(path)?;
+            let identity = event_replay::file_identity(&file, &file.metadata()?)?;
+            let read = match tail {
+                Some(mut tail) if tail.identity == identity && tail.anchor_matches(&mut file)? => {
+                    let prefix = Arc::make_mut(&mut self.prefix.0);
+                    tail.read(&mut file, prefix)?.then_some(tail)
+                }
+                _ => {
+                    file.seek(SeekFrom::Start(0))?;
+                    let mut tail = UsageTail {
+                        replay: event_replay::UsageReplay::new(id, meta), identity, offset: 0,
+                        anchor: Vec::new(), last_seq: None,
+                    };
+                    let mut prefix = Vec::new();
+                    tail.read(&mut file, &mut prefix)?.then(|| {
+                        self.prefix = ForkPrefix(Arc::new(prefix));
+                        tail
+                    })
+                }
+            };
+            if let Some(tail) = read {
+                let replay = &tail.replay;
+                let usage = StampedUsage::new(replay.turns(), &replay.stamps, replay.limits.clone(), Some(meta));
+                let session = replay.header();
+                self.tail = Some(tail);
+                return Ok((session, usage));
+            }
+        }
+        let log = UsageLog::load(path, has_title)?;
+        self.prefix = log.prefix.clone();
+        Ok(log.replay(id, meta))
+    }
+}
+
+impl UsageTail {
+    fn anchor_matches(&self, file: &mut File) -> io::Result<bool> {
+        if file.metadata()?.len() < self.offset {
+            return Ok(false);
+        }
+        let mut bytes = vec![0; self.anchor.len()];
+        file.seek(SeekFrom::Start(self.offset - bytes.len() as u64))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes == self.anchor)
+    }
+
+    /// `file` の今の位置から終わりまで読む。並べ替えが要る記録なら `false`。
+    fn read(&mut self, file: &mut File, prefix: &mut Vec<ForkEvent>) -> io::Result<bool> {
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut encoded = Vec::new();
+        let mut applied = 0;
+        while reader.read_line(&mut line)? != 0 {
+            let event = fingerprinted_event(&line, true, &mut encoded)?;
+            // 書きかけの行は、書き終わってから読む。
+            if event.is_none() && !line.ends_with('\n') {
+                break;
+            }
+            if let Some((event, fork)) = event {
+                if self.last_seq.is_some_and(|last| event.seq < last) {
+                    return Ok(false);
+                }
+                let repeated = self.last_seq == Some(event.seq)
+                    && prefix.last().is_some_and(|last| last.digest == fork.digest);
+                if !repeated {
+                    self.replay.apply(&event);
+                    self.last_seq = Some(event.seq);
+                    prefix.push(fork);
+                    applied += 1;
+                    if applied % FORGET_EVERY == 0 {
+                        self.replay.forget_items();
+                    }
+                }
+            }
+            self.offset += line.len() as u64;
+            let tail = &line.as_bytes()[line.len().saturating_sub(TAIL_ANCHOR)..];
+            let discard = (self.anchor.len() + tail.len()).saturating_sub(TAIL_ANCHOR);
+            self.anchor.drain(..discard);
+            self.anchor.extend_from_slice(tail);
+            line.clear();
+        }
+        self.replay.forget_items();
+        Ok(true)
     }
 }
 
@@ -554,6 +663,24 @@ pub struct StampedUsage {
 }
 
 impl StampedUsage {
+    fn new(
+        turns: &[Turn], stamps: &[Option<event_replay::UsageStamp>], limits: Option<UsageState>,
+        meta: Option<&ThreadMeta>,
+    ) -> Self {
+        let track_prefix = meta.is_some_and(|meta| meta.parent.is_some());
+        let mut event_indices = Vec::new();
+        let mut records = Vec::new();
+        for (turn, stamp) in stamped_turns(turns, stamps) {
+            for (i, record) in stamp.records(turn).enumerate() {
+                records.push(record);
+                if track_prefix {
+                    event_indices.push(stamp.record_index(i));
+                }
+            }
+        }
+        Self { full: Arc::new(ThreadUsage { records, limits }), event_indices }
+    }
+
     pub fn after_prefix(&self, inherited: usize) -> Arc<ThreadUsage> {
         if inherited == 0 || self.event_indices.iter().all(|&index| index >= inherited) {
             return self.full.clone();

@@ -787,6 +787,36 @@ pub(crate) struct UsageStamp {
     pub requests: Vec<(Timestamp, usize)>,
 }
 
+/// 使用量だけを取り出す再生。長い会話を続きから集計できるよう、本文を持たずに状態を残す。
+pub(crate) struct UsageReplay {
+    state: ReplayState,
+    pub stamps: Vec<Option<UsageStamp>>,
+    pub limits: Option<crate::agent::UsageState>,
+}
+
+impl UsageReplay {
+    pub fn new(thread_id: &str, meta: &ThreadMeta) -> Self {
+        Self { state: ReplayState::new(thread_id, Some(meta)), stamps: Vec::new(), limits: None }
+    }
+
+    pub fn apply(&mut self, event: &ThreadEvent) {
+        self.state.apply(event, Some(&mut self.stamps), None);
+        crate::usage::usage_history::observe_limits(&mut self.limits, event);
+    }
+
+    pub fn forget_items(&mut self) {
+        self.state.forget_items();
+    }
+
+    pub fn turns(&self) -> &[Turn] {
+        &self.state.session.turns
+    }
+
+    pub fn header(&self) -> Session {
+        self.state.header()
+    }
+}
+
 struct CachedTurnUsage {
     event_index: usize,
     records: Vec<crate::usage::usage_history::UsageRecord>,

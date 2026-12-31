@@ -17,7 +17,7 @@ use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{format_exact_tokens, Forecast, format_usage_tokens, format_usage_usd, quote_usage};
 use hisyocode_core::usage::usage_history::{
     self, day_label, AgyCache, Day, LimitCache, ModelSummary, Project, ThreadUsage, Totals,
-    ForkPrefix, StampedUsage, UsageFileStamp, UsageLog, UsageReport, UsageThread,
+    StampedUsage, UsageFileStamp, UsageReader, UsageReport, UsageThread,
 };
 use hisyocode_core::{providers::account_profiles, dlog, event_replay, events, providers::model_prefs, sys, project::workspaces::Workspaces};
 
@@ -286,7 +286,7 @@ struct CachedThreadUsage {
     stamp: ThreadStamp,
     parent: Option<PathBuf>,
     parent_stamp: Option<ThreadStamp>,
-    prefix: ForkPrefix,
+    reader: UsageReader,
     stamped_usage: StampedUsage,
     source: Source,
     opencode: Option<(ThreadKey, TokenUsage, ModelSelection)>,
@@ -329,10 +329,17 @@ impl LocalUsageCache {
                 if self.threads.get(id).is_none_or(|cached| cached.stamp != stamp) {
                     reads += 1;
                     let meta = event_replay::load_meta(home, id);
-                    let log = UsageLog::load(&path, meta.as_ref().is_some_and(|meta| meta.title.is_some()))
-                        .map_err(|error| error.to_string())?;
-                    let prefix = log.prefix.clone();
-                    let (session, stamped_usage) = log.replay(id, meta.as_ref());
+                    let (mut reader, resume) = self.threads.get_mut(id).map_or_else(Default::default, |cached| {
+                        (std::mem::take(&mut cached.reader), cached.stamp.meta == stamp.meta)
+                    });
+                    let read = reader.read(&path, id, meta.as_ref(), resume);
+                    let (session, stamped_usage) = match read {
+                        Ok(read) => read,
+                        Err(error) => {
+                            if let Some(cached) = self.threads.get_mut(id) { cached.reader = reader; }
+                            return Err(error.to_string());
+                        }
+                    };
                     let parent = meta.as_ref().and_then(|meta| meta.parent.as_deref())
                         .filter(|parent| *parent != id)
                         .and_then(|parent| events::log_path(home, parent).ok());
@@ -347,7 +354,7 @@ impl LocalUsageCache {
                     );
                     source.agy = agy;
                     self.threads.insert(id.clone(), CachedThreadUsage {
-                        stamp: stamp.clone(), parent, parent_stamp: None, prefix, stamped_usage, source, opencode,
+                        stamp: stamp.clone(), parent, parent_stamp: None, reader, stamped_usage, source, opencode,
                     });
                 }
                 Ok(())
@@ -358,7 +365,7 @@ impl LocalUsageCache {
             // 読めなかった会話は、前に読めた分で集計を続ける。
             match self.threads.get(id) {
                 Some(cached) => {
-                    prefixes.insert(path, (cached.stamp.clone(), cached.prefix.clone()));
+                    prefixes.insert(path, (cached.stamp.clone(), cached.reader.prefix.clone()));
                 }
                 None => local.skipped += 1,
             }
@@ -368,7 +375,7 @@ impl LocalUsageCache {
             let parent = cached.parent.as_ref().and_then(|path| prefixes.get(path));
             let parent_stamp = parent.map(|(stamp, _)| stamp);
             if cached.parent_stamp.as_ref() != parent_stamp {
-                let inherited = parent.map_or(0, |(_, prefix)| cached.prefix.inherited_from(prefix));
+                let inherited = parent.map_or(0, |(_, prefix)| cached.reader.prefix.inherited_from(prefix));
                 cached.source.usage = cached.stamped_usage.after_prefix(inherited);
                 cached.parent_stamp = parent_stamp.cloned();
             }

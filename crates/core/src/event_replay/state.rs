@@ -117,6 +117,26 @@ impl ReplayState {
         }
     }
 
+    /// 集計は会話の本文を使わない。Codex では本文がターンの区切りや使用量に影響しないので捨てられる。
+    /// 終わっていない Hook は完了時に元の項目を書き換えるので、そのターンだけ残す。
+    pub(super) fn forget_items(&mut self) {
+        let open: std::collections::BTreeSet<usize> = self.hook_runs.values().flatten().map(|run| run.turn).collect();
+        for (pos, turn) in self.session.turns.iter_mut().enumerate() {
+            if turn.items.is_empty() || open.contains(&pos) {
+                continue;
+            }
+            turn.items = Vec::new();
+            turn.item_times.clear();
+            turn.user_message_sends.clear();
+            turn.user_message_texts.clear();
+            turn.tool_updates.clear();
+            turn.event_ids = TurnEventIds { turn: turn.event_ids.turn, ..Default::default() };
+        }
+        self.items.retain(|_, (pos, _)| open.contains(pos));
+        self.stream_prefixes.retain(|(pos, _), _| open.contains(pos));
+        self.subagent_items.retain(|_, (pos, _)| open.contains(pos));
+    }
+
     fn provider_named(&self) -> bool {
         self.title_from_event && (self.session.title_from_provider || self.session.title != self.prompt_title)
     }
