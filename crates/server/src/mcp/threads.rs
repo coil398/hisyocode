@@ -102,6 +102,68 @@ pub(super) fn display_status(info: &ThreadInfo) -> SessionStatus {
     }
 }
 
+fn external_owner(home: &Path, thread_id: &str, meta: &event_replay::ThreadMeta) -> bool {
+    let native_id = meta.native_session_id.clone().unwrap_or_else(|| thread_id.to_owned());
+    hisyocode_core::agent::history_writer_active(
+        home,
+        thread_id,
+        &meta.agent,
+        &meta.location.clone().unwrap_or_default(),
+        &native_id,
+    )
+}
+
+pub(super) struct ResolvedThreadState {
+    pub(super) status: SessionStatus,
+    pub(super) last_error: Option<String>,
+    pub(super) pending_approvals: Option<Vec<hisyocode_core::agent::ApprovalRequest>>,
+}
+
+pub(super) fn resolved_thread_state(
+    home: &Path,
+    thread_id: &str,
+    info: Option<&ThreadInfo>,
+    meta: Option<&event_replay::ThreadMeta>,
+) -> ResolvedThreadState {
+    let loaded_meta;
+    let meta = match meta {
+        Some(meta) => Some(meta),
+        None => {
+            loaded_meta = event_replay::load_meta(home, thread_id);
+            loaded_meta.as_ref()
+        }
+    };
+    if let Some(info) = info.filter(|info| !info.status.is_exited()) {
+        return ResolvedThreadState {
+            status: display_status(info),
+            last_error: last_error(home, Some(info), thread_id),
+            pending_approvals: None,
+        };
+    }
+    if meta.is_some_and(|meta| external_owner(home, thread_id, meta)) {
+        return match hisyocode_core::events::active_thread_state(home, thread_id) {
+            Some(state) => ResolvedThreadState {
+                status: state.status,
+                last_error: state.last_error,
+                pending_approvals: Some(state.pending_approvals),
+            },
+            None => ResolvedThreadState {
+                status: SessionStatus::Idle,
+                last_error: None,
+                pending_approvals: Some(Vec::new()),
+            },
+        };
+    }
+    let exited_info = info.filter(|info| info.status.is_exited());
+    ResolvedThreadState {
+        status: info.map_or(SessionStatus::Exited { code: None }, display_status),
+        last_error: exited_info.map_or_else(|| last_error(home, info, thread_id), |_| {
+            hisyocode_core::events::last_turn_error(home, thread_id)
+        }),
+        pending_approvals: None,
+    }
+}
+
 pub(super) fn live_thread(supervisor: &Supervisor, id: &ThreadId) -> Option<ThreadInfo> {
     supervisor
         .list()
@@ -249,15 +311,15 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
         })
         .collect();
     stopped.sort();
-    for (meta, status, info) in live
+    for (meta, info) in live
         .iter()
-        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info), Some(info))))
+        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, Some(info))))
         .chain(stopped.into_iter().filter_map(|(_, id)| {
-            event_replay::load_meta(home, &id).map(|meta| (meta, SessionStatus::Exited { code: None }, None))
+            event_replay::load_meta(home, &id).map(|meta| (meta, None))
         }))
     {
-        let last_error = last_error(home, info, &meta.thread_id);
-        if append(meta, status, last_error) {
+        let state = resolved_thread_state(home, &meta.thread_id, info, Some(&meta));
+        if append(meta, state.status, state.last_error) {
             break;
         }
     }
@@ -314,12 +376,12 @@ pub(super) fn read(
     let archived = hisyocode_core::threads::is_archived(saved);
     let title = event_replay::presented_title(home, &id.0, &mut session, saved)
         .or(session.title.clone());
-    let status = info
-        .as_ref()
-        .map_or(SessionStatus::Exited { code: None }, display_status);
-    let last_error = last_error(home, info.as_ref(), &id.0);
+    let thread_meta = event_replay::load_meta(home, &id.0);
+    let resolved = resolved_thread_state(home, &id.0, info.as_ref(), thread_meta.as_ref());
+    let status = resolved.status;
+    let last_error = resolved.last_error;
     let settings = info.as_ref().and_then(|info| live_meta(supervisor, info))
-        .or_else(|| event_replay::load_meta(home, &id.0))
+        .or(thread_meta.clone())
         .map(|meta| thread_settings(supervisor, home, &meta, saved));
     if let Some(model) = settings.as_ref().and_then(|settings| settings.model.clone()) {
         session.model.model = Some(model);
@@ -331,7 +393,8 @@ pub(super) fn read(
         "account":settings.as_ref().and_then(|settings| settings.account.as_ref()),
         "account_name":settings.as_ref().and_then(|settings| settings.account_name.as_ref()),
         "pinned":pinned,"archived":archived,
-        "status":status,"state":state_with_error(status, last_error.is_some()),"last_error":last_error,"pending_approvals":supervisor.pending_requests(&id),
+        "status":status,"state":state_with_error(status, last_error.is_some()),"last_error":last_error,
+        "pending_approvals":resolved.pending_approvals.unwrap_or_else(|| supervisor.pending_requests(&id)),
         "turns":turns,"offset":offset,"total":total,"next_offset":(end < total).then_some(end)
     }))
 }
@@ -768,18 +831,92 @@ pub(super) fn wait(
     }));
     let deadline =
         Instant::now() + Duration::from_millis(args.timeout_ms.unwrap_or(20_000).min(30_000));
+    let after = args.after_seq.unwrap_or(0);
+    let mut history = event_replay::History::new(home, &id.0);
+    let mut external_events = std::collections::VecDeque::new();
+    let mut external_observed = false;
+    let mut external_max_seq = 0;
+    let mut cursor_collision = false;
+    let mut external_overflow = false;
     let result = (|| loop {
         if !active() {
             return Err("接続が終了".into());
         }
         let expired = Instant::now() >= deadline;
-        let Some(info) = live_thread(supervisor, &id) else {
+        let info = live_thread(supervisor, &id);
+        let external_candidate = info.as_ref().is_none_or(|info| info.status.is_exited());
+        let meta = external_candidate.then(|| event_replay::load_meta(home, &id.0)).flatten();
+        let external_owner = meta.as_ref().is_some_and(|meta| external_owner(home, &id.0, meta));
+        if external_candidate && (external_owner || external_observed) {
+            thread_header(supervisor, home, &id, None).ok_or(NOT_FOUND)?;
+            external_observed |= external_owner;
+            history.refresh_observing(|event| {
+                let starts_generation = matches!(event.event, AgentEvent::Started { .. });
+                if starts_generation && external_max_seq >= event.seq {
+                    external_events.clear();
+                    cursor_collision |= args.after_seq.is_some_and(|after| after <= external_max_seq);
+                    external_overflow = false;
+                    external_max_seq = event.seq;
+                } else {
+                    external_max_seq = external_max_seq.max(event.seq);
+                }
+                if args.after_seq.is_some() && event.seq <= after { return; }
+                if args.after_seq.is_none() && matches!(event.event, AgentEvent::TurnStarted { .. }) {
+                    external_events.clear();
+                    external_overflow = false;
+                }
+                external_events.push_back(event.clone());
+                if external_events.len() > hisyocode_core::agent::EVENT_RING {
+                    external_events.pop_front();
+                    external_overflow = true;
+                }
+            })?;
+            let (session, _) = history.summary_raw();
+            let external_question = session.pending_approvals.iter().any(|request|
+                matches!(request.kind, hisyocode_core::session::ApprovalKind::UserInput));
+            let mut status = if external_owner {
+                if !session.pending_approvals.is_empty() {
+                    SessionStatus::WaitingApproval
+                } else {
+                    match session.turns.last().map(|turn| &turn.status) {
+                        Some(hisyocode_core::session::TurnStatus::Running) => SessionStatus::Running,
+                        Some(hisyocode_core::session::TurnStatus::WaitingApproval) => SessionStatus::WaitingApproval,
+                        _ => SessionStatus::Idle,
+                    }
+                }
+            } else {
+                info.as_ref().map_or(SessionStatus::Exited { code: None }, display_status)
+            };
+            let events = external_events.make_contiguous();
+            let completed = events.iter().rev().find_map(|event| match &event.event {
+                AgentEvent::TurnStarted { .. } => Some(false),
+                AgentEvent::TurnCompleted { .. } => Some(event.seq > after),
+                _ => None,
+            }).unwrap_or(false);
+            if !external_owner && completed { status = SessionStatus::Idle; }
+            let reason = if status.is_exited() { Some(if completed { "turn_end" } else { "exited" }) }
+                else if status == SessionStatus::WaitingApproval {
+                    Some(if external_question { "question" } else { "approval" })
+                } else if status == SessionStatus::Idle && completed { Some("turn_end") }
+                else if expired { Some("timeout") }
+                else { None };
+            if let Some(reason) = reason {
+                let last_error = hisyocode_core::events::last_turn_error(home, &id.0);
+                let (page, next_seq, truncated) = wait_page(events, args.after_seq);
+                let has_more = events.iter().any(|event| event.seq > next_seq);
+                return Ok(json!({"reason":reason,"status":status,"events":page,"last_error":last_error,
+                    "next_seq":next_seq,"has_more":has_more,
+                    "truncated":cursor_collision || external_overflow || truncated}));
+            }
+            let _ = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(200)));
+            continue;
+        }
+        let Some(info) = info else {
             thread_header(supervisor, home, &id, None).ok_or(NOT_FOUND)?;
             return Ok(
                 json!({"reason":"exited","events":[],"next_seq":args.after_seq.unwrap_or(0)}),
             );
         };
-        let after = args.after_seq.unwrap_or(0);
         let window = supervisor
             .events_since(&id, after)
             .map_err(|e| e.to_string())?;

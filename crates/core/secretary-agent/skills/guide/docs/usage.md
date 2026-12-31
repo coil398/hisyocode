@@ -929,6 +929,8 @@ Serve が設定済みなら、アプリの起動後に Tailscale がつながっ
 
 `hisyocode_thread_read` は直近のターンから返す。長いコマンド出力は途中を省き、量が多いと `limit` より少ないターンで区切る。前のターンは返ってきた `offset` より小さい `offset`、続きは `next_offset` を `offset` に渡して読む。`hisyocode_thread_wait` は `after_seq` を省くと直近のターンのイベントを返す。`has_more` が true のときは、`next_seq` を `after_seq` に渡すと続きを読める。
 
+同じ PC の別プロセスが会話を使用中でも、`hisyocode_thread_list`・`hisyocode_thread_read`・`hisyocode_thread_wait` で一覧・状態・進行を読める。`hisyocode_thread_send` は相手が会話を閉じてから送る。デスクトップの入力欄のようにキューには入らない。履歴の連番が重なり、`hisyocode_thread_wait` が `truncated: true` を返したときは、`hisyocode_thread_read` で会話を確認する。
+
 `hisyocode_thread_launch` に `workspace` と `folder` を一緒に渡すと、そのワークスペースの場所で `folder` を作業フォルダにする。スレッド ID は `codex/h-…` のように AI の名前が付いた形でも使える。
 
 Codex から同じ PC の Codex を `hisyocode_thread_launch` で始めるとき、`model` を省くと呼び出し元のモデルを使う。`effort` も省くと呼び出し元の思考量を引き継ぐ。`model` だけを指定すると、そのモデルの既定の思考量を使う。対応する思考量は `hisyocode_providers_list` で確認できる。

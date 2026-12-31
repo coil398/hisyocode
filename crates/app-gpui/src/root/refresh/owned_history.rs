@@ -567,7 +567,7 @@ impl RootView {
                 if unread.is_empty() { Ok(page) } else { read(&unread).map(|(page, _)| page) }
             });
             let result = page.map(|(mut session, total, process_started_seq)| {
-                hisyocode_core::event_replay::finish_live(supervisor.as_ref(), id, &mut session, process_started_seq);
+                hisyocode_core::event_replay::finish_live(home.as_path(), supervisor.as_ref(), id, &mut session, process_started_seq);
                 (session, total)
             });
             hisyocode_core::dlog::ok_err("phone.history.page", &result);
@@ -807,7 +807,7 @@ impl RootView {
                         return None;
                     }
                 };
-                hisyocode_core::event_replay::finish_live(supervisor.as_ref(), &thread, &mut session, process_started_seq);
+                hisyocode_core::event_replay::finish_live(home.as_path(), supervisor.as_ref(), &thread, &mut session, process_started_seq);
                 let (session, _) = session_list::finish_owned_thread(&home, &thread, session);
                 let progress = session.turns.last().filter(|turn| turn.status.is_active()).map(TurnProgress::from_turn);
                 let plan = session_list::TranscriptPlan::prepare(&session, Some(&stubs));

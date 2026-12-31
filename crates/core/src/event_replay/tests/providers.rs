@@ -70,6 +70,65 @@ fn replay_keeps_a_finished_process_before_a_restarted_process_with_seq_rollback(
 }
 
 #[test]
+fn initial_summary_keeps_rollback_turn_running_only_while_writer_lease_is_held() {
+    let base = tempfile::tempdir().unwrap();
+    let id = "h-large-seq-rollback";
+    let mut records = vec![ev(1, AgentEvent::Started {
+        native_session_id: "native-old".into(), model: "old-model".into(),
+    }), ev(2, AgentEvent::TurnStarted { turn_id: "old-turn".into() })];
+    for seq in 3..39 {
+        records.push(ev(seq, AgentEvent::Item {
+            turn_id: "old-turn".into(), item_id: format!("large-{seq}"),
+            phase: ItemPhase::Completed, kind: ItemKind::Reasoning,
+            text: "x".repeat(crate::agent::ITEM_TEXT_MAX_BYTES), exit_code: None, outcome: None,
+        }));
+    }
+    records.extend([
+        ev(39, AgentEvent::TurnCompleted {
+            turn_id: "old-turn".into(), outcome: TurnOutcome::Completed,
+        }),
+        ev(40, AgentEvent::Exited { code: Some(0) }),
+        ev(41, AgentEvent::Title { title: "old title".into() }),
+        ev(2, AgentEvent::Started {
+            native_session_id: "native-new".into(), model: "new-model".into(),
+        }),
+        ev(3, AgentEvent::TurnStarted { turn_id: "new-turn".into() }),
+    ]);
+    let hint = MetaHint {
+        agent: "codex".into(), location: Some(Location::Wsl { distro: "Ubuntu".into() }),
+        ..Default::default()
+    };
+    for mut record in records {
+        record.thread_id = ThreadId(id.into());
+        persist(base.path(), &record, Some(&hint)).unwrap();
+    }
+    let path = events::log_path(base.path(), id).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 512 * 1024);
+
+    let mut initial = History::initial_summary(base.path(), id).unwrap().unwrap();
+    assert_eq!(initial.summary.agent, AgentKind::Codex);
+    assert_eq!(initial.summary.id.0, "native-new");
+    assert_eq!(initial.summary.model.model.as_deref(), Some("new-model"));
+    assert_eq!(initial.summary.turns.last().unwrap().started_at, Some(1003));
+    assert_eq!(initial.summary.turns.last().unwrap().status, TurnStatus::Running);
+
+    let lease_path = path.with_extension("lease");
+    let lease = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(lease_path).unwrap();
+    lease.try_lock().unwrap();
+    crate::event_replay::finish_initial_summary(
+        base.path(), id, None, &mut initial.summary, initial.process_started_seq,
+    );
+    assert_eq!(initial.summary.turns.last().unwrap().status, TurnStatus::Running);
+    drop(lease);
+
+    crate::event_replay::finish_initial_summary(
+        base.path(), id, None, &mut initial.summary, initial.process_started_seq,
+    );
+    assert_eq!(initial.summary.turns.last().unwrap().status, TurnStatus::Interrupted);
+}
+
+#[test]
 fn real_agy_log_replays_progress_and_preserves_reasoning_after_completion() {
     let base = tempfile::tempdir().unwrap();
     let id = "h-22f4cab700000001";

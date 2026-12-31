@@ -286,16 +286,17 @@ fn project_task_row(
     let mut last_reply = None;
     if let Some(thread) = &task.thread {
         let info = live.iter().find(|info| &info.thread_id == thread);
-        let status = info.map_or(SessionStatus::Exited { code: None }, display_status);
-        state = Some(state_with_error(status, last_error(home, info, thread.as_str()).is_some()));
-        for request in supervisor.pending_requests(thread) {
+        let meta = event_replay::load_meta(home, thread.as_str());
+        let resolved = super::threads::resolved_thread_state(home, &thread.0, info, meta.as_ref());
+        state = Some(state_with_error(resolved.status, resolved.last_error.is_some()));
+        for request in resolved.pending_approvals.unwrap_or_else(|| supervisor.pending_requests(thread)) {
             if matches!(request.kind, ApprovalKind::UserInput { .. }) {
                 waiting_question = true;
             } else {
                 waiting_approval = true;
             }
         }
-        if info.is_some() || event_replay::load_meta(home, thread.as_str()).is_some() {
+        if info.is_some() || meta.is_some() {
             match ThreadPages::open(supervisor, home, thread, info, None).and_then(|mut pages| pages.read(None, 10)) {
                 Ok((history, _)) => {
                     last_reply = history.turns.iter().rev().flat_map(|turn| turn.items.iter().rev())

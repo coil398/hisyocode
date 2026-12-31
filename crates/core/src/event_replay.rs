@@ -374,7 +374,7 @@ fn replay_loaded(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, events: &[ThreadEvent],
 ) -> Session {
     let (mut session, process_started_seq) = replay_raw(base, thread_id, events);
-    finish_live(supervisor, thread_id, &mut session, process_started_seq);
+    finish_live(base, supervisor, thread_id, &mut session, process_started_seq);
     session
 }
 
@@ -436,7 +436,7 @@ pub fn finish_summary(
     session: &mut Session, process_started_seq: Option<u64>,
 ) {
     let _ = finish_replay(base, thread_id, meta, session, 0, |_| false);
-    finish_live(supervisor, thread_id, session, process_started_seq);
+    finish_live(base, supervisor, thread_id, session, process_started_seq);
     apply_native_title(base, thread_id, session);
 }
 
@@ -462,7 +462,7 @@ pub fn finish_summary_pending(
     session: &mut Session,
 ) {
     let _ = finish_replay(base, thread_id, meta, session, 0, |_| false);
-    finish_status(|| pending.clone().map(|ids| ids.map(|ids| (ids, None))), session, None);
+    finish_status(|| pending.clone().map(|ids| ids.map(|ids| (ids, None))), session, None, Some((base, thread_id)));
     apply_native_title(base, thread_id, session);
 }
 
@@ -473,26 +473,28 @@ pub fn finish_initial_summary(
 ) {
     #[cfg(windows)]
     restore_legacy_codex_location_from_roots(base, thread_id, session);
+    // The first list skips resident calls for unknown threads, including external writers.
+    let Some(supervisor) = supervisor else {
+        return finish_status(|| Ok(None), session, process_started_seq, Some((base, thread_id)));
+    };
     if session.agent == AgentKind::Claude && process_started_seq.is_none() {
         finish_status(|| {
-            let live = supervisor.map_or(Ok(None), |supervisor| {
-                supervisor.history_state(&crate::agent::ThreadId(thread_id.into()))
-            });
+            let live = supervisor.history_state(&crate::agent::ThreadId(thread_id.into()));
             if let Ok(Some((pending, Some(resumed_after)))) = &live {
                 if latest_started_after(base, thread_id, *resumed_after).is_some() {
                     return Ok(Some((pending.clone(), None)));
                 }
             }
             live
-        }, session, process_started_seq);
+        }, session, process_started_seq, Some((base, thread_id)));
     } else {
-        finish_live(supervisor, thread_id, session, process_started_seq);
+        finish_live(base, Some(supervisor), thread_id, session, process_started_seq);
     }
 }
 
 /// Settle open turns and approvals against the running process. This can wait for the resident supervisor.
 pub fn finish_live(
-    supervisor: Option<&crate::agent::Supervisor>, thread_id: &str,
+    base: &Path, supervisor: Option<&crate::agent::Supervisor>, thread_id: &str,
     session: &mut Session, process_started_seq: Option<u64>,
 ) {
     let is_claude = session.agent == AgentKind::Claude;
@@ -503,7 +505,14 @@ pub fn finish_live(
         } else {
             supervisor.pending_ids(&thread).map(|pending| pending.map(|pending| (pending, None)))
         }
-    }), session, process_started_seq);
+    }), session, process_started_seq, supervisor.map(|_| (base, thread_id)));
+}
+
+fn history_writer_active(base: &Path, thread_id: &str, session: &Session) -> bool {
+    crate::agent::history_writer_active(
+        base, thread_id, session.agent.runtime_name(),
+        &session.location.clone().unwrap_or_default(), &session.id.0,
+    )
 }
 
 fn latest_started_after(base: &Path, thread_id: &str, resumed_after: u64) -> Option<u64> {
@@ -610,7 +619,7 @@ fn legacy_native_prompt<'a>(
 
 fn finish_status(
     live: impl FnOnce() -> Result<Option<(std::collections::BTreeSet<String>, Option<u64>)>, crate::agent::AgentError>,
-    session: &mut Session, process_started_seq: Option<u64>,
+    session: &mut Session, process_started_seq: Option<u64>, external: Option<(&Path, &str)>,
 ) {
     if session.pending_approvals.is_empty() && session.compacting_since.is_none()
         && !session.turns.iter().any(|turn| matches!(turn.status, TurnStatus::Running | TurnStatus::WaitingApproval))
@@ -618,6 +627,13 @@ fn finish_status(
         return;
     }
     let Ok(live) = live() else { return };
+    if live.is_none()
+        && external.is_some_and(|(base, thread_id)| history_writer_active(base, thread_id, session))
+        && (!session.pending_approvals.is_empty()
+            || session.turns.last().is_some_and(|turn| matches!(turn.status, TurnStatus::Running | TurnStatus::WaitingApproval)))
+    {
+        return;
+    }
     if let Some((pending, resumed_after)) = live {
         if session.agent == AgentKind::Claude && resumed_after.is_some_and(|seq| process_started_seq.unwrap_or(0) <= seq) {
             // Claude can send Running and startup hooks before publishing Started.

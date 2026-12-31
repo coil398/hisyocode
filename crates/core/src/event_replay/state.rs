@@ -313,6 +313,7 @@ impl ReplayState {
             AgentEvent::TurnCompleted { turn_id, outcome } => {
                 *cache_compacting = false;
                 *compacting_since = None;
+                pending.clear();
                 let pos = if let Some(pos) = legacy_claude_turn.take() {
                     // Old Claude logs use the session ID for output and the result UUID for completion.
                     *native_seed_used |= !*native_from_event;

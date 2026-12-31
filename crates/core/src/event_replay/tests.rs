@@ -43,7 +43,7 @@ fn resumed_claude_started_after_the_tail_keeps_its_open_turn_running() {
     assert_eq!(latest_started_after(home.path(), thread_id, 3), Some(4));
     let tail = [ev(5, AgentEvent::TurnStarted { turn_id: "resumed".into() })];
     let mut session = session_from_events(thread_id, Some(&meta), &tail);
-    finish_status(|| Ok(Some((Default::default(), Some(3)))), &mut session, Some(4));
+    finish_status(|| Ok(Some((Default::default(), Some(3)))), &mut session, Some(4), None);
     assert_eq!(session.turns.last().unwrap().status, TurnStatus::Running);
 }
 
@@ -379,10 +379,10 @@ fn cache_compaction_stays_running_until_its_turn_ends() {
     assert!(!crate::session::tool_view::compaction_running(done.compacting_since, &done.turns[0], 0));
 
     let mut stopped = session_from_events("h-1", None, &events[..4]);
-    finish_status(|| Ok(None), &mut stopped, None);
+    finish_status(|| Ok(None), &mut stopped, None, None);
     assert_eq!(stopped.compacting_since, None);
     // Nothing is left for the process to settle, so the supervisor is not asked.
-    finish_status(|| panic!("a settled thread asked the supervisor"), &mut stopped, None);
+    finish_status(|| panic!("a settled thread asked the supervisor"), &mut stopped, None, None);
 }
 
 #[test]
@@ -505,7 +505,7 @@ fn dead_owned_thread_releases_approval_even_without_exit() {
     let before = unavailable.clone();
     finish_status(|| Err(crate::agent::AgentError::SupervisorUnavailable {
         message: "応答なし".into(),
-    }), &mut unavailable, None);
+    }), &mut unavailable, None, None);
     assert_eq!(unavailable, before);
 
     let dead = replay(&base, id).unwrap();

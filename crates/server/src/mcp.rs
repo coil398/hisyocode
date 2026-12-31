@@ -29,7 +29,7 @@ mod tools;
 
 use project::{call_project_memory, call_project_task};
 use threads::{
-    caller_permission, display_status, last_error, launch, list, live_thread, lookup_caller, read, resolve_launch,
+    caller_permission, launch, list, live_thread, lookup_caller, read, resolve_launch,
     send_to_thread, set_thread_permission, state_with_error, visible_thread_permission, wait, Launch,
     LaunchPermission, Read, SendPrompt, Thread, WorkSplitDraft,
 };
@@ -756,7 +756,7 @@ impl<'a> ThreadPages<'a> {
         let history = self.own.as_ref().unwrap();
         let unread = event_replay::unread_events(Some(self.supervisor), &self.id.0, history.seq());
         let (mut session, total, process_started_seq) = history.snapshot_page_with(&unread, before, limit)?;
-        event_replay::finish_live(Some(self.supervisor), &self.id.0, &mut session, process_started_seq);
+        event_replay::finish_live(self.home, Some(self.supervisor), &self.id.0, &mut session, process_started_seq);
         Ok((session, total))
     }
 }

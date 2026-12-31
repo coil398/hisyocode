@@ -843,7 +843,7 @@ impl History {
         supervisor: Option<&crate::agent::Supervisor>,
     ) -> (Session, BTreeMap<usize, TurnStub>) {
         let (mut session, stubs, process_started_seq) = self.snapshot_raw();
-        finish_live(supervisor, &self.id, &mut session, process_started_seq);
+        finish_live(&self.base, supervisor, &self.id, &mut session, process_started_seq);
         (session, stubs)
     }
 

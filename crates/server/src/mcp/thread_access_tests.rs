@@ -45,6 +45,265 @@ fn settled(home: &Path, id: &str, turns: usize) {
     }
 }
 
+#[test]
+fn observer_read_send_waits_for_owner_then_resumes_same_thread_at_next_sequence() {
+    use hisyocode_core::agent::{ApprovalRequest, FakeAdapter, FakeRule, FakeScript};
+    let home = tempfile::tempdir().unwrap();
+    let mut owner_script = FakeScript::new("native-owner");
+    owner_script.provider_id = Some("codex".into());
+    owner_script.rules.push(FakeRule {
+        text: "hold".into(),
+        events: vec![
+            AgentEvent::TurnStarted { turn_id: "owner-turn".into() },
+            item("owner-turn", "before-approval", ItemKind::AgentMessage, "owner started".into()),
+            AgentEvent::Approval { request: ApprovalRequest {
+                id: "owner-gate".into(), turn_id: "owner-turn".into(), item_id: None,
+                kind: hisyocode_core::agent::ApprovalKind::Other { summary: "continue".into() },
+                detail: None, reason: None, diff: None,
+            } },
+            item("owner-turn", "after-approval", ItemKind::AgentMessage, "owner finished".into()),
+            AgentEvent::TurnCompleted { turn_id: "owner-turn".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::Status { status: hisyocode_core::agent::RunStatus::Idle },
+        ],
+    });
+    let mut observer_script = FakeScript::new("native-observer");
+    observer_script.provider_id = Some("codex".into());
+    observer_script.rules.push(FakeRule {
+        text: "continue".into(),
+        events: vec![
+            AgentEvent::TurnStarted { turn_id: "observer-turn".into() },
+            item("observer-turn", "observer-reply", ItemKind::AgentMessage, "resumed".into()),
+            AgentEvent::TurnCompleted { turn_id: "observer-turn".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::Status { status: hisyocode_core::agent::RunStatus::Idle },
+        ],
+    });
+    let owner = Supervisor::new(vec![Arc::new(FakeAdapter::new(owner_script))]);
+    let observer = Supervisor::new(vec![Arc::new(FakeAdapter::new(observer_script))]);
+    event_replay::persist_supervised(home.path().to_owned(), &owner);
+    event_replay::persist_supervised(home.path().to_owned(), &observer);
+    let launched = call(&owner, home.path(), Scope::Full, "thread_launch", json!({
+        "folder":home.path(), "provider":"codex", "permission_mode":"supervised", "prompt":"initial"
+    }), || true, None).unwrap();
+    let id = ThreadId(launched["thread_id"].as_str().unwrap().into());
+    call(&owner, home.path(), Scope::Full, "thread_send", json!({"thread_id":id,"prompt":"hold"}), || true, None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hisyocode_core::events::load(home.path(), &id.0).unwrap().iter().any(|event|
+        matches!(event.event, AgentEvent::Approval { .. }))
+    {
+        assert!(Instant::now() < deadline, "owner approval was not persisted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let read = call(&observer, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+    assert_eq!(read["status"]["type"], "waiting_approval");
+    assert_eq!(read["pending_approvals"].as_array().unwrap().len(), 1);
+    let duplicate = call(&observer, home.path(), Scope::Full, "thread_send", json!({"thread_id":id,"prompt":"continue"}), || true, None).unwrap_err();
+    assert!(duplicate.contains(hisyocode_core::agent::HISTORY_IN_USE), "{duplicate}");
+    assert!(observer.list().is_empty(), "observer must not start a duplicate owner");
+
+    owner.approve(&id, "owner-gate", hisyocode_core::agent::ApprovalDecision::Accept).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hisyocode_core::events::load(home.path(), &id.0).unwrap().iter().any(|event|
+        matches!(&event.event, AgentEvent::TurnCompleted { turn_id, .. } if turn_id == "owner-turn"))
+    {
+        assert!(Instant::now() < deadline, "owner turn did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    owner.stop(&id).unwrap();
+    owner.shutdown();
+    let before = hisyocode_core::events::load(home.path(), &id.0).unwrap();
+    assert!(matches!(before.last().map(|event| &event.event), Some(AgentEvent::Exited { .. })));
+    let next_seq = before.last().unwrap().seq + 1;
+    call(&observer, home.path(), Scope::Full, "thread_send", json!({"thread_id":id,"prompt":"continue"}), || true, None).unwrap();
+    assert_eq!(observer.list().len(), 1);
+    assert_eq!(observer.list()[0].thread_id, id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let after = loop {
+        let events = hisyocode_core::events::load(home.path(), &id.0).unwrap();
+        if events.iter().any(|event| matches!(&event.event,
+            AgentEvent::TurnCompleted { turn_id, .. } if turn_id == "observer-turn")) { break events; }
+        assert!(Instant::now() < deadline, "resumed observer turn did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let appended: Vec<_> = after.iter().filter(|event| event.seq >= next_seq).map(|event| event.seq).collect();
+    assert_eq!(appended, (next_seq..=after.last().unwrap().seq).collect::<Vec<_>>());
+    assert_eq!(after.iter().filter(|event| matches!(event.event, AgentEvent::Started { .. })).count(), 2);
+    observer.shutdown();
+}
+
+#[test]
+fn independent_observer_reports_the_history_writer_until_its_lease_is_released() {
+    use hisyocode_core::agent::ThreadEvent;
+    use hisyocode_core::agent::location::Location;
+    let home = tempfile::tempdir().unwrap();
+    let id = "h-external-owner";
+    let place = Location::Native;
+    let hint = event_replay::MetaHint {
+        side_session: false,
+        account_profile: None,
+        agent: "codex".into(),
+        cwd: Some(home.path().to_string_lossy().into_owned()),
+        model: Some("model".into()),
+        native_session_id: Some("native-session".into()),
+        location: Some(place),
+        parent: None,
+        title: Some("External".into()),
+    };
+    for (seq, event) in [
+        AgentEvent::Started { native_session_id: "native-session".into(), model: "model".into() },
+        AgentEvent::TurnStarted { turn_id: "turn-old".into() },
+        AgentEvent::TurnCompleted { turn_id: "turn-old".into(), outcome: TurnOutcome::Failed { message: "old failure".into() } },
+        AgentEvent::TurnStarted { turn_id: "turn-1".into() },
+    ].into_iter().enumerate() {
+        event_replay::persist(home.path(), &ThreadEvent {
+            thread_id: hisyocode_core::agent::ThreadId(id.into()),
+            seq: seq as u64 + 1,
+            at_ms: seq as u64 + 1,
+            event,
+        }, Some(&hint)).unwrap();
+    }
+    let lease_path = hisyocode_core::events::log_path(home.path(), id).unwrap().with_extension("lease");
+    std::fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+    let lease = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lease_path).unwrap();
+    lease.try_lock().unwrap();
+    let observer = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("observer")))]);
+    let listed = call(&observer, home.path(), Scope::Read, "thread_list", json!({}), || true, None).unwrap();
+    assert_eq!(listed["threads"].as_array().unwrap().iter().find(|row| row["thread_id"] == id).unwrap()["status"]["type"], "running");
+    let read = call(&observer, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+    assert_eq!(read["status"]["type"], "running");
+    assert_eq!(read["turns"][1]["status"], "Running");
+    assert!(read["pending_approvals"].as_array().unwrap().is_empty());
+    let waited = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"timeout_ms":0}), || true, None).unwrap();
+    assert_eq!(waited["reason"], "timeout");
+    event_replay::persist(home.path(), &ThreadEvent {
+        thread_id: hisyocode_core::agent::ThreadId(id.into()), seq: 5, at_ms: 5,
+        event: AgentEvent::Approval { request: hisyocode_core::agent::ApprovalRequest {
+            id: "ask".into(), turn_id: "turn-1".into(), item_id: None,
+            kind: hisyocode_core::agent::ApprovalKind::UserInput { prompt: "answer?".into(), questions: Vec::new() },
+            detail: None, reason: None, diff: None,
+        } },
+    }, None).unwrap();
+    let question = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"after_seq":4,"timeout_ms":0}), || true, None).unwrap();
+    assert_eq!(question["reason"], "question");
+    assert_eq!(question["events"][0]["seq"], 5);
+    event_replay::persist(home.path(), &ThreadEvent {
+        thread_id: hisyocode_core::agent::ThreadId(id.into()), seq: 6, at_ms: 6,
+        event: AgentEvent::TurnCompleted { turn_id: "turn-1".into(), outcome: TurnOutcome::Completed },
+    }, None).unwrap();
+    let read = call(&observer, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+    assert_eq!(read["status"]["type"], "idle");
+    assert_eq!(read["turns"][1]["status"], "Completed");
+    assert!(read["pending_approvals"].as_array().unwrap().is_empty());
+    assert!(read["last_error"].is_null());
+    let completed = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"after_seq":5,"timeout_ms":0}), || true, None).unwrap();
+    assert_eq!(completed["reason"], "turn_end");
+    assert!(completed["events"].as_array().unwrap().iter().any(|event| event["seq"] == 6));
+    event_replay::persist(home.path(), &ThreadEvent {
+        thread_id: hisyocode_core::agent::ThreadId(id.into()), seq: 7, at_ms: 7,
+        event: AgentEvent::Approval { request: hisyocode_core::agent::ApprovalRequest {
+            id: "ask-b".into(), turn_id: "turn-1".into(), item_id: None,
+            kind: hisyocode_core::agent::ApprovalKind::UserInput { prompt: "second question?".into(), questions: Vec::new() },
+            detail: None, reason: None, diff: None,
+        } },
+    }, None).unwrap();
+    let question_after_completion = call(&observer, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+    assert_eq!(question_after_completion["status"]["type"], "waiting_approval");
+    assert_eq!(question_after_completion["pending_approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(question_after_completion["pending_approvals"][0]["id"], "ask-b");
+    event_replay::persist(home.path(), &ThreadEvent {
+        thread_id: hisyocode_core::agent::ThreadId(id.into()), seq: 8, at_ms: 8,
+        event: AgentEvent::ApprovalResolved { approval_id: "ask-b".into(), decision: None },
+    }, None).unwrap();
+    let resolved_question = call(&observer, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+    assert_eq!(resolved_question["status"]["type"], "idle");
+    assert!(resolved_question["pending_approvals"].as_array().unwrap().is_empty());
+    for (seq, event) in [
+        (5018, AgentEvent::Exited { code: Some(0) }),
+        (5013, AgentEvent::Started { native_session_id: "native-session-2".into(), model: "model".into() }),
+        (5018, AgentEvent::TurnStarted { turn_id: "turn-reset".into() }),
+        (5019, AgentEvent::TurnCompleted { turn_id: "turn-reset".into(), outcome: TurnOutcome::Completed }),
+    ] {
+        event_replay::persist(home.path(), &ThreadEvent {
+            thread_id: hisyocode_core::agent::ThreadId(id.into()), seq, at_ms: seq,
+            event,
+        }, None).unwrap();
+    }
+    let before_boundary = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"after_seq":5009,"timeout_ms":0}), || true, None).unwrap();
+    assert_eq!(before_boundary["reason"], "turn_end");
+    assert!(before_boundary["truncated"].as_bool().unwrap());
+    assert!(before_boundary["events"].as_array().unwrap().iter().all(|event| event["seq"].as_u64().unwrap() > 5009));
+    assert!(before_boundary["events"].as_array().unwrap().iter().all(|event| event["event"]["type"] != "exited"));
+    let reset = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"after_seq":5018,"timeout_ms":0}), || true, None).unwrap();
+    assert_eq!(reset["reason"], "turn_end");
+    assert!(reset["truncated"].as_bool().unwrap());
+    assert_eq!(reset["next_seq"], 5019);
+    assert!(reset["events"].as_array().unwrap().iter().all(|event| event["seq"].as_u64().unwrap() > 5018));
+    assert!(reset["events"].as_array().unwrap().iter().any(|event| event["seq"] == 5019));
+    let read = call(&observer, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+    assert_eq!(read["turns"].as_array().unwrap().last().unwrap()["status"], "Completed");
+    let no_after = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"timeout_ms":0}), || true, None).unwrap();
+    assert_eq!(no_after["reason"], "turn_end");
+    assert!(no_after["events"].as_array().unwrap().iter().any(|event| event["event"]["type"] == "turn_started"));
+    for _ in 0..2 {
+        let repeated = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"after_seq":5019,"timeout_ms":0}), || true, None).unwrap();
+        assert_eq!(repeated["reason"], "timeout");
+        assert_eq!(repeated["next_seq"], 5019);
+        assert_eq!(repeated["truncated"], false);
+        assert!(repeated["events"].as_array().unwrap().is_empty());
+    }
+    event_replay::persist(home.path(), &ThreadEvent {
+        thread_id: hisyocode_core::agent::ThreadId(id.into()), seq: 5020, at_ms: 5020,
+        event: AgentEvent::Approval { request: hisyocode_core::agent::ApprovalRequest {
+            id: "ask-reset".into(), turn_id: "turn-reset".into(), item_id: None,
+            kind: hisyocode_core::agent::ApprovalKind::UserInput { prompt: "answer?".into(), questions: Vec::new() },
+            detail: None, reason: None, diff: None,
+        } },
+    }, None).unwrap();
+    let acknowledged = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"after_seq":5020,"timeout_ms":0}), || true, None).unwrap();
+    assert_eq!(acknowledged["reason"], "question");
+    assert!(acknowledged["events"].as_array().unwrap().is_empty());
+    for (seq, event) in [
+        (5021, AgentEvent::ApprovalResolved { approval_id: "ask-reset".into(), decision: None }),
+        (5022, AgentEvent::Approval { request: hisyocode_core::agent::ApprovalRequest {
+            id: "tool-reset".into(), turn_id: "turn-reset".into(), item_id: None,
+            kind: hisyocode_core::agent::ApprovalKind::Other { summary: "tool".into() },
+            detail: None, reason: None, diff: None,
+        } }),
+    ] {
+        event_replay::persist(home.path(), &ThreadEvent {
+            thread_id: hisyocode_core::agent::ThreadId(id.into()), seq, at_ms: seq, event,
+        }, None).unwrap();
+    }
+    let approved = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"after_seq":5022,"timeout_ms":0}), || true, None).unwrap();
+    assert_eq!(approved["reason"], "approval");
+    assert!(approved["events"].as_array().unwrap().is_empty());
+    let repeated_approval = call(&observer, home.path(), Scope::Read, "thread_wait", json!({"thread_id":id,"after_seq":5022,"timeout_ms":0}), || true, None).unwrap();
+    assert_eq!(repeated_approval["reason"], "approval");
+    assert!(repeated_approval["events"].as_array().unwrap().is_empty());
+    drop(lease);
+    let read = call(&observer, home.path(), Scope::Read, "thread_read", json!({"thread_id":id}), || true, None).unwrap();
+    assert_eq!(read["status"]["type"], "exited");
+    let interrupted_id = "h-interrupted";
+    for (seq, event) in [
+        AgentEvent::Started { native_session_id: "native-interrupted".into(), model: "model".into() },
+        AgentEvent::TurnStarted { turn_id: "turn-interrupted".into() },
+    ].into_iter().enumerate() {
+        event_replay::persist(home.path(), &ThreadEvent {
+            thread_id: hisyocode_core::agent::ThreadId(interrupted_id.into()),
+            seq: seq as u64 + 1,
+            at_ms: seq as u64 + 1,
+            event,
+        }, Some(&event_replay::MetaHint {
+            native_session_id: Some("native-interrupted".into()),
+            ..hint.clone()
+        })).unwrap();
+    }
+    let interrupted = call(&observer, home.path(), Scope::Read, "thread_read", json!({"thread_id":interrupted_id}), || true, None).unwrap();
+    assert_eq!(interrupted["status"]["type"], "exited");
+    assert_eq!(interrupted["turns"][0]["status"], "Interrupted");
+}
+
+
+
 fn request(supervisor: &Supervisor, home: &Path, caller: Option<&str>, method: &str, params: Value) -> Value {
     let auth = crate::mcp::mcp_auth::Authorization::memory();
     let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();

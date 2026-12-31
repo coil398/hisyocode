@@ -252,6 +252,69 @@ pub fn last_turn_error(base: &Path, thread_id: &str) -> Option<String> {
     }
 }
 
+pub struct ActiveThreadState {
+    pub status: crate::agent::SessionStatus,
+    pub pending_approvals: Vec<crate::agent::ApprovalRequest>,
+    pub last_error: Option<String>,
+}
+
+/// Reads the latest turn lifecycle and unresolved approvals from the log end.
+pub fn active_thread_state(base: &Path, thread_id: &str) -> Option<ActiveThreadState> {
+    let file = File::open(log_path(base, thread_id).ok()?).ok()?;
+    let mut tail = Vec::new();
+    find_from_log_end(file, |line| {
+        let record = serde_json::from_slice::<ThreadEvent>(line).ok()?;
+        let boundary = matches!(&record.event,
+            AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Started { .. } | AgentEvent::Exited { .. });
+        if boundary || matches!(&record.event,
+            AgentEvent::Status { .. } | AgentEvent::Approval { .. } | AgentEvent::ApprovalResolved { .. })
+        {
+            tail.push(record);
+        }
+        boundary.then_some(())
+    }).ok()?;
+    tail.reverse();
+
+    let mut status = crate::agent::SessionStatus::Idle;
+    let mut pending = std::collections::BTreeMap::new();
+    let mut last_error = None;
+    for record in tail {
+        match record.event {
+            AgentEvent::Started { .. } => {
+                status = crate::agent::SessionStatus::Idle;
+                pending.clear();
+            }
+            AgentEvent::TurnStarted { .. } => status = crate::agent::SessionStatus::Running,
+            AgentEvent::TurnCompleted { outcome, .. } => {
+                status = crate::agent::SessionStatus::Idle;
+                pending.clear();
+                last_error = match outcome {
+                    crate::agent::TurnOutcome::Failed { message } => Some(message),
+                    crate::agent::TurnOutcome::Completed | crate::agent::TurnOutcome::Interrupted => None,
+                };
+            }
+            AgentEvent::Status { status: run } => status = crate::agent::SessionStatus::from_run(run),
+            AgentEvent::Approval { request } => {
+                pending.insert(request.id.clone(), request);
+            }
+            AgentEvent::ApprovalResolved { approval_id, .. } => {
+                pending.remove(&approval_id);
+                if pending.is_empty() && status == crate::agent::SessionStatus::WaitingApproval {
+                    status = crate::agent::SessionStatus::Running;
+                }
+            }
+            AgentEvent::Exited { .. } => {
+                status = crate::agent::SessionStatus::Exited { code: None };
+                pending.clear();
+            }
+            _ => {}
+        }
+    }
+    if !pending.is_empty() { status = crate::agent::SessionStatus::WaitingApproval; }
+    Some(ActiveThreadState { status, pending_approvals: pending.into_values().collect(), last_error })
+}
+
 fn is_activity(event: &AgentEvent) -> bool {
     matches!(event,
         AgentEvent::Item { .. } | AgentEvent::Delta { .. } | AgentEvent::TurnStarted { .. }
