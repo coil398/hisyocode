@@ -345,12 +345,13 @@ impl RootView {
         let github = self.github.trim_cache(8);
         let usage = self.trim_usage_report();
         let trim_history = self.trim_history_cache();
-        let agy = self.usage_page.agy.clone();
+        // 使用量を表示している間に捨てると、次の集計で全会話を読み直してかえってメモリを使う。
+        let agy = (!self.usage_visible()).then(|| self.usage_page.agy.clone());
         cx.spawn(async move |root, cx| {
             let started = Instant::now();
             let (owned, agy) = cx.background_executor().spawn(async move {
                 let owned = trim_history();
-                let agy = agy.lock().unwrap().trim(4);
+                let agy = agy.map_or(0, |agy| agy.lock().unwrap().trim(4));
                 hisyocode_core::desktop::resources::release_unused_heap();
                 (owned, agy)
             }).await;

@@ -493,42 +493,40 @@ fn accept_lsof_wsl_output(output: crate::agent::location::WslOutput) -> Result<V
     Err(crate::agent::location::wsl_error_message(&output))
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn lsof_ports(
     root: &Path,
     run: impl Fn(&[&str]) -> Result<Vec<u8>, String>,
 ) -> Result<BTreeMap<u16, IpAddr>, String> {
-    let output = run(&["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpftn"])?;
-    let mut listeners: BTreeMap<&str, Vec<(u16, IpAddr)>> = BTreeMap::new();
-    let mut current = "";
-    let mut socket_type = None;
-    let text = String::from_utf8_lossy(&output);
-    for line in text.lines() {
-        if let Some(pid) = line.strip_prefix('p') {
-            current = pid;
-        } else if line.starts_with('f') {
-            socket_type = None;
-        } else if let Some(kind) = line.strip_prefix('t') {
-            socket_type = Some(kind);
-        } else if let Some(port) = line.strip_prefix('n').and_then(|addr| local_port(addr, socket_type)) {
-            listeners.entry(current).or_default().push(port);
-        }
-    }
-    if listeners.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let pids = listeners.keys().copied().collect::<Vec<_>>().join(",");
-    let output = run(&["-a", "-p", &pids, "-d", "cwd", "-Fpn"])?;
-    let mut current = "";
+    // 条件は「待ち受け中の TCP」または「作業フォルダ」。WSL への接続を1回で済ませる。
+    let output = run(&["-nP", "-iTCP", "-sTCP:LISTEN", "-d", "cwd", "-Fpftn"])?;
     let mut ports = BTreeMap::new();
-    for line in String::from_utf8_lossy(&output).as_ref().lines() {
-        if let Some(pid) = line.strip_prefix('p') {
-            current = pid;
-        } else if let Some(cwd) = line.strip_prefix('n') {
-            if Path::new(cwd).starts_with(root) {
-                ports.extend(listeners.get(current).into_iter().flatten().copied());
+    let mut listening = Vec::new();
+    let mut in_project = false;
+    let mut is_cwd = false;
+    let mut socket_type = None;
+    for line in String::from_utf8_lossy(&output).lines() {
+        let Some((field, value)) = line.split_at_checked(1) else { continue };
+        match field {
+            "p" => {
+                if in_project {
+                    ports.extend(listening.drain(..));
+                }
+                listening.clear();
+                in_project = false;
             }
+            "f" => {
+                is_cwd = value == "cwd";
+                socket_type = None;
+            }
+            "t" => socket_type = Some(value),
+            "n" if is_cwd => in_project = Path::new(value).starts_with(root),
+            "n" => listening.extend(local_port(value, socket_type)),
+            _ => {}
         }
+    }
+    if in_project {
+        ports.extend(listening);
     }
     Ok(ports)
 }
@@ -629,6 +627,24 @@ mod tests {
                 (4173, Ipv4Addr::LOCALHOST.into()),
             ]),
         );
+    }
+
+    #[test]
+    fn lsof_ports_match_listeners_to_the_project_in_one_call() {
+        let calls = std::cell::Cell::new(0);
+        let ports = lsof_ports(Path::new("/work/app"), |_| {
+            calls.set(calls.get() + 1);
+            Ok(concat!(
+                "p10\nfcwd\ntDIR\nn/work/app/web\nf20\ntIPv4\nn127.0.0.1:5173\nf21\ntIPv6\nn[::1]:5174\n",
+                "p11\nfcwd\ntDIR\nn/work/other\nf5\ntIPv4\nn*:8080\n",
+                "p12\nfcwd\ntunknown\nn/proc/12/cwd (readlink: Permission denied)\n",
+                "p13\nfcwd\ntDIR\nn/work/app\n",
+                "p14\nf5\ntIPv4\nn*:9090\n",
+                "p15\nfcwd\ntDIR\nn/work/app\nf7\ntIPv4\nn*:3000\n",
+            ).as_bytes().to_vec())
+        }).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(ports.into_keys().collect::<Vec<_>>(), [3000, 5173, 5174]);
     }
 
     #[test]

@@ -296,6 +296,7 @@ impl RootView {
             hisyocode_core::dlog::kv("agent.resume", &[
                 ("thread", &id.0), ("provider", &provider.0), ("reason", reason),
                 ("result", if result.is_ok() { "connected" } else { "failed" }),
+                ("error", result.as_ref().err().map_or("", String::as_str)),
                 ("elapsed_ms", &started.elapsed().as_millis().to_string()),
             ]);
             result

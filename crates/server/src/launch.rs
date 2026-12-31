@@ -181,6 +181,11 @@ struct DeferredLog {
 
 impl DeferredLog {
     fn should_log(&mut self, blockers: &str, now: Instant) -> bool {
+        // 受付中の要求の数は毎秒のように変わるので、待っている相手が同じなら同じ内容とみなす。
+        let blockers = match blockers.split_once(' ') {
+            Some((requests, work)) if requests.starts_with("requests=") => work,
+            _ => blockers,
+        };
         let log = match &self.last {
             Some((prev, at)) => {
                 prev != blockers || now.saturating_duration_since(*at) >= SHUTDOWN_DEFERRED_LOG_INTERVAL
@@ -760,5 +765,8 @@ mod deferred_log_tests {
         assert!(log.should_log("running=1(t1:Running)", t0 + Duration::from_secs(20)));
         assert!(!log.should_log("running=1(t1:Running)", t0 + Duration::from_secs(79)));
         assert!(log.should_log("running=1(t1:Running)", t0 + Duration::from_secs(80)));
+        assert!(!log.should_log("requests=1 running=1(t1:Running)", t0 + Duration::from_secs(81)));
+        assert!(!log.should_log("requests=2 running=1(t1:Running)", t0 + Duration::from_secs(82)));
+        assert!(log.should_log("requests=1 running=1(t2:Running)", t0 + Duration::from_secs(83)));
     }
 }

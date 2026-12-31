@@ -67,7 +67,8 @@ use stream::{acp_exit_message, handle_update};
 #[cfg(all(test, unix))]
 use stream::USAGE_READ_GATE;
 
-const INIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// 起動直後の応答と、会話を開く・読み込む応答を待つ長さ。混んでいると 20 秒を超えることがある。
+const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);

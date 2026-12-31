@@ -419,7 +419,7 @@ impl RootView {
         self.refresh_usage_report(home, cx);
     }
 
-    fn usage_visible(&self) -> bool {
+    pub(in crate::root) fn usage_visible(&self) -> bool {
         if self.fullscreen_terminal() {
             return false;
         }

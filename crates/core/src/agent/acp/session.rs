@@ -19,7 +19,7 @@ pub(super) fn initialize(rpc: &RpcClient, parameterized_models: bool) -> Result<
                 "version": env!("CARGO_PKG_VERSION")
             }
         }),
-        INIT_TIMEOUT,
+        OPEN_TIMEOUT,
     )?;
     let version = init["protocolVersion"].as_u64();
     if version != Some(ACP_VERSION) {
@@ -100,7 +100,7 @@ pub(super) fn handshake(
     }
     let opened = match resume {
         Some((_, method)) if method != "session/load" && can_resume(&caps) => {
-            match rpc.request(method, body.clone(), SESSION_TIMEOUT) {
+            match rpc.request(method, body.clone(), OPEN_TIMEOUT) {
                 Err(RpcError::Remote { code: -32601, .. }) if caps["loadSession"] == true => {
                     load_session(rpc, state, body)
                 }
@@ -110,14 +110,14 @@ pub(super) fn handshake(
         Some((_, method)) if caps["loadSession"] == true => {
             match load_session(rpc, state, body.clone()) {
                 Err(RpcError::Remote { code: -32601, .. }) if method != "session/load" => {
-                    rpc.request(method, body, SESSION_TIMEOUT)
+                    rpc.request(method, body, OPEN_TIMEOUT)
                 }
                 result => result,
             }
         }
         Some((_, "session/load")) => return Err(AgentError::Unsupported { op: "session/load".into() }),
-        Some((_, method)) => rpc.request(method, body, SESSION_TIMEOUT),
-        None => rpc.request("session/new", body, SESSION_TIMEOUT),
+        Some((_, method)) => rpc.request(method, body, OPEN_TIMEOUT),
+        None => rpc.request("session/new", body, OPEN_TIMEOUT),
     }.map_err(map_rpc)?;
     let session_id = opened_session_id(&opened, resume.map(|(id, _)| id))?;
     rpc.bind_session(&session_id)?;
@@ -164,7 +164,7 @@ fn load_session(rpc: &RpcClient, state: &Arc<Mutex<LiveState>>, params: Value) -
         let id = rpc.request_stream("session/load", params)?;
         state.loading = Some((id, tx));
     }
-    rx.recv_timeout(SESSION_TIMEOUT).map_err(|error| match error {
+    rx.recv_timeout(OPEN_TIMEOUT).map_err(|error| match error {
         mpsc::RecvTimeoutError::Timeout => RpcError::Timeout,
         mpsc::RecvTimeoutError::Disconnected => RpcError::Closed,
     })?

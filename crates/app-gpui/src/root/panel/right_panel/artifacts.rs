@@ -156,7 +156,7 @@ impl RootView {
                     };
                     let ports = match queried {
                         PanelSource::Local(project) => project_ports::listening(&project, &pids).map(|ports| {
-                            let name = project_ports::worktree_name(&project);
+                            let name = if ports.is_empty() { None } else { project_ports::worktree_name(&project) };
                             ports.into_iter().map(|port| {
                                 let url = name.as_deref()
                                     .map_or_else(|| format!("http://localhost:{port}"), |name| project_ports::named_url(name, port));

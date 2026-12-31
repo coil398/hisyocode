@@ -180,6 +180,8 @@ pub fn is_agy(provider: &str) -> bool {
 
 const AGY_DISTRO_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// 会話ごとの読み取り位置と使用量。集計は毎回すべての会話を順に読むので、件数で古い順に捨てると
+/// 上限を超えたときに全件を先頭から読み直すことになる。減らすのは `trim` を呼ぶ側が決める。
 #[derive(Default)]
 pub struct AgyCache {
     readers: BTreeMap<(PathBuf, Option<String>, String), (std::time::Instant, agy::Reader)>,
@@ -268,7 +270,6 @@ impl AgyCache {
             cost_basis: None,
             reported: None,
         }));
-        self.trim(64);
         records
     }
 }
@@ -874,6 +875,28 @@ mod tests;
 #[cfg(test)]
 mod agy_cache_tests {
     use super::*;
+
+    #[test]
+    fn agy_cache_keeps_every_conversation_between_passes() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cache = AgyCache::default();
+        let mut opens = 0;
+        for _ in 0..2 {
+            for n in 0..200 {
+                cache.read_with(
+                    home.path(), &Location::Native, &format!("00000000-0000-0000-0000-{n:012}"),
+                    std::time::Instant::now(),
+                    |home, location, id| {
+                        opens += 1;
+                        agy::Reader::open_usage(home, location, id)
+                    },
+                    |error| panic!("{error}"),
+                );
+            }
+        }
+        assert_eq!(opens, 200);
+        assert_eq!(cache.trim(4), 196);
+    }
 
     #[test]
     fn agy_cache_deduplicates_failed_wsl_distro_opens_within_ttl() {

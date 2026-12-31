@@ -54,6 +54,7 @@ impl LocalSendTarget {
                 hisyocode_core::dlog::kv("agent.resume", &[
                     ("thread", &session.id.0), ("provider", session_list::runtime_name(&session.agent)),
                     ("reason", reason), ("result", if result.is_ok() { "connected" } else { "failed" }),
+                    ("error", result.as_ref().err().map_or("", String::as_str)),
                 ]);
                 (result?, home, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, plan_mode: options.plan_mode, permission_mode: options.plan_mode.and(options.permission_mode), ..TurnOptions::default() }, folders)
             }
