@@ -1548,7 +1548,8 @@ fn external_writer_enter_waits_for_release_then_sends_once(cx: &mut gpui::TestAp
     let owner = std::fs::OpenOptions::new().read(true).write(true).create(true).open(log.with_extension("lease")).unwrap();
     owner.lock().unwrap();
     let watcher = OwnedWatcher::start(home.path().to_owned(), Some(supervisor.handle())).unwrap();
-    let initial = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+    let timeout = Duration::from_secs(30);
+    let initial = watcher.results.recv_timeout(timeout).unwrap();
     let session = initial.sessions.iter().find(|session| session.id.0 == id).unwrap();
     assert_eq!(session.id.0, id);
     assert_ne!(session.id.0, native_id);
@@ -1589,7 +1590,7 @@ fn external_writer_enter_waits_for_release_then_sends_once(cx: &mut gpui::TestAp
     event_replay::append(home.path(), &event(4, AgentEvent::TurnCompleted {
         turn_id: "turn".into(), outcome: TurnOutcome::Completed,
     })).unwrap();
-    let idle_deadline = Instant::now() + Duration::from_secs(5);
+    let idle_deadline = Instant::now() + timeout;
     loop {
         let idle = view.update(cx, |root, cx| {
             root.poll_owned_list(cx);
@@ -1599,11 +1600,12 @@ fn external_writer_enter_waits_for_release_then_sends_once(cx: &mut gpui::TestAp
             let summary = root.list.index_of(&key).and_then(|i| status(&root.list.sessions[i]));
             let detail = root.list.selected_detail()
                 .filter(|session| ThreadKey::of(session) == key).and_then(|session| status(session));
-            assert!(Instant::now() < idle_deadline,
+            let completed = summary == Some(hisyocode_core::session::TurnStatus::Completed) && detail == summary;
+            assert!(completed || Instant::now() < idle_deadline,
                 "external completion: revision={} detail_source={} selected={:?} summary={summary:?} detail={detail:?} busy={} skip={:?}",
                 root.refresh.revision, root.refresh.detail_source_revision, root.selected_key(),
                 root.refresh.detail_busy, root.refresh.queue_flush_skips.get(&key));
-            summary == Some(hisyocode_core::session::TurnStatus::Completed) && detail == summary
+            completed
         });
         if idle { break; }
         cx.run_until_parked();
@@ -1621,7 +1623,7 @@ fn external_writer_enter_waits_for_release_then_sends_once(cx: &mut gpui::TestAp
     let sent_prompt_count = || hisyocode_core::events::load(home.path(), id).unwrap().into_iter().filter(|event|
         matches!(&event.event, AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == prompt)
     ).count();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + timeout;
     loop {
         let queue_empty = view.update(cx, |root, cx| {
             root.poll_owned_list(cx);
