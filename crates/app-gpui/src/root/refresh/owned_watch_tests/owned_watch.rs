@@ -1,5 +1,114 @@
 use super::*;
 
+#[test]
+fn owned_watcher_publishes_a_title_preview_before_replaying_its_body() {
+    let home = tempfile::tempdir().unwrap();
+    let id = "h-owned-live-preview";
+    let native = "native-session-preview";
+    event_replay::persist(home.path(), &owned_event(id, 1, AgentEvent::Started {
+        native_session_id: native.into(), model: "model".into(),
+    }), Some(&MetaHint {
+        agent: "codex".into(), title: Some("保存済みの表示名".into()), ..Default::default()
+    })).unwrap();
+    event_replay::append(home.path(), &owned_event(id, 2, AgentEvent::TurnStarted { turn_id: "turn".into() })).unwrap();
+
+    let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+    let preview = watcher.results.previews.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(preview.id.0, id);
+    assert_eq!(preview.title.as_deref(), Some("保存済みの表示名"));
+    assert_eq!(preview.agent, AgentKind::Codex);
+    assert!(preview.turns.is_empty(), "a title preview must not replay the conversation body");
+    assert_eq!(event_replay::load_meta(home.path(), id).unwrap().native_session_id.as_deref(), Some(native));
+}
+
+#[gpui::test]
+fn owned_title_previews_open_detail_before_the_initial_list_is_ready(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let id = "h-owned-title-preview";
+    seed_owned_thread(home.path(), id);
+    event_replay::append(home.path(), &owned_event(id, 2, AgentEvent::Item {
+        turn_id: "turn".into(), item_id: "body".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::UserMessage, text: "プレビューから開いた本文".into(), exit_code: None, outcome: None,
+    })).unwrap();
+
+    let watcher_home = tempfile::tempdir().unwrap();
+    let mut watcher = OwnedWatcher::start(watcher_home.path().to_owned(), None).unwrap();
+    let latest = Arc::new(Mutex::new(None));
+    let (wake_tx, wake) = mpsc::sync_channel(1);
+    let (preview_tx, previews) = mpsc::channel();
+    watcher.results = OwnedResults { latest: latest.clone(), wake, previews };
+    let first_meta = event_replay::load_meta(home.path(), id).unwrap();
+    assert_eq!(first_meta.agent, "claude");
+    assert_eq!(first_meta.title.as_deref(), Some(id));
+    let first = event_replay::session_from_events(id, Some(&first_meta), &[]);
+    let mut second_meta = first_meta.clone();
+    second_meta.thread_id = "h-owned-title-preview-2".into();
+    second_meta.title = Some("2つ目の保存済みタイトル".into());
+    let second = event_replay::session_from_events(&second_meta.thread_id, Some(&second_meta), &[]);
+    let view = cx.new(|_| {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.desktop_services = true;
+        root.refresh.home = Some(home.path().to_owned());
+        root.refresh.owned_watcher = Some(watcher);
+        root
+    });
+
+    preview_tx.send(first.clone()).unwrap();
+    view.update(cx, |root, cx| root.poll_owned_list(cx));
+    view.read_with(cx, |root, _| {
+        let key = ThreadKey::of(&first);
+        assert_eq!(first.title.as_deref(), Some(id));
+        assert_eq!(root.refresh.revision, 0, "the complete list must still be pending");
+        assert!(root.refresh.owned_previews.contains_key(&key));
+        let sidebar = root.compute_sidebar_index();
+        assert!(sidebar.layout.0.iter().flat_map(|(_, _, keys)| keys).any(|sidebar_key| sidebar_key == &key),
+            "the preview must be present under its actual sidebar key");
+    });
+    preview_tx.send(second.clone()).unwrap();
+    view.update(cx, |root, cx| root.poll_owned_list(cx));
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.refresh.revision, 0);
+        assert!(root.refresh.owned_previews.contains_key(&ThreadKey::of(&first)));
+        assert!(root.refresh.owned_previews.contains_key(&ThreadKey::of(&second)));
+    });
+    view.update(cx, |root, _| root.select_key(&ThreadKey::of(&first)));
+    view.update(cx, |root, _| {
+        let selected = root.selected_key();
+        root.run_thread_menu_action(&ThreadKey::of(&second), "thread.pin").unwrap();
+        assert_eq!(root.selected_key(), selected, "acting on the second preview must not change selection");
+        assert!(root.sidebar.store.threads[&ThreadKey::of(&second)].pin.is_some());
+    });
+
+    view.update(cx, |root, cx| {
+        root.refresh_detail(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.list.selected_session().unwrap().id.0, id);
+        assert_eq!(root.list.selected_session().unwrap().title.as_deref(), Some(id));
+        assert_eq!(root.list.selected_detail().unwrap().turns[0].items.iter().find_map(|item|
+            match item { TurnItem::UserMessage { text, .. } => Some(text.as_str()), _ => None }),
+            Some("プレビューから開いた本文"));
+        assert!(root.refresh.owned_watcher.as_ref().unwrap().histories.lock().unwrap().entries.is_empty(),
+            "the detail must come from the normal refresh path while the watcher cache is empty");
+    });
+
+    *latest.lock().unwrap() = Some(OwnedUpdate {
+        list: SessionList::new(vec![first.clone(), second.clone()]), changed: BTreeSet::new(),
+    });
+    wake_tx.send(()).unwrap();
+    view.update(cx, |root, cx| root.poll_owned_list(cx));
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.refresh.revision, 1);
+        assert!(root.refresh.owned_previews.is_empty());
+        assert_eq!(root.list.sessions.iter().filter(|session| session.id.0 == id).count(), 1);
+        assert_eq!(root.list.sessions.iter().find(|session| session.id.0 == id).unwrap().title.as_deref(), Some(id));
+        assert_eq!(root.list.sessions.iter().find(|session| session.id.0 == second.id.0).unwrap().title.as_deref(), Some("2つ目の保存済みタイトル"));
+        assert_eq!(root.selected_key(), Some(ThreadKey::of(&first)));
+        assert!(root.list.selected_detail().is_some());
+    });
+}
+
 fn owned_event(id: &str, seq: u64, event: AgentEvent) -> ThreadEvent {
     ThreadEvent { thread_id: ThreadId(id.into()), seq, at_ms: seq, event }
 }
@@ -998,7 +1107,8 @@ fn check_merged_pr_auto_settle(cx: &mut gpui::TestAppContext, live_lags: bool) {
     let latest = Arc::new(Mutex::new(None));
     let (publish, wake) = mpsc::sync_channel(1);
     let mut watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
-    watcher.results = OwnedResults { latest: latest.clone(), wake };
+    let (_, previews) = mpsc::channel();
+    watcher.results = OwnedResults { latest: latest.clone(), wake, previews };
     let view = cx.new(|_| {
         let mut root = RootView::with_sessions(Vec::new());
         root.refresh.owned_watcher = Some(watcher);

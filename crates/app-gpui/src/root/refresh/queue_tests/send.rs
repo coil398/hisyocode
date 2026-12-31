@@ -585,8 +585,16 @@ fn auto_resume_reconnects_an_unselected_saved_thread_after_startup(cx: &mut gpui
         assert!(root.queue.auto_resume.contains_key(&key));
         assert!(root.queue.threads[&key].held);
 
-        root.list.push(session);
-        root.refresh.revision = 1;
+        let mut preview = session.clone();
+        preview.turns.clear();
+        root.refresh.owned_previews.insert(key.clone(), preview);
+        root.select_key(&key);
+        root.list.selected = None;
+        root.flush_queue_background(cx);
+        assert!(root.queue.auto_resume.contains_key(&key), "selecting the empty-turn preview must not consume the saved resume");
+        assert!(!root.refresh.queue_sending.contains_key(&key), "the saved prompt must wait for the confirmed history");
+
+        root.apply_owned_list(session_list::SessionList::new(vec![session]), BTreeSet::new(), cx);
         root.flush_queue_background(cx);
         assert!(root.selected_key().is_none());
         assert!(root.queue.auto_resume.is_empty());
@@ -599,6 +607,66 @@ fn auto_resume_reconnects_an_unselected_saved_thread_after_startup(cx: &mut gpui
     let saved = QueueStore::load(home.path()).unwrap();
     assert!(saved.auto_resume.is_empty());
     assert!(saved.list(&key).is_empty());
+}
+
+#[gpui::test]
+fn scheduled_preview_queue_waits_in_background_but_sends_on_explicit_now(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::queue::ScheduledPrompt;
+    use hisyocode_core::session::PermissionMode;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut script = FakeScript::new("native-fake-preview");
+    script.rules.push(FakeRule {
+        text: MESSAGE.into(),
+        events: vec![AgentEvent::TurnCompleted {
+            turn_id: "scheduled-preview".into(), outcome: TurnOutcome::Completed,
+        }],
+    });
+    let live = LivePanel::fake(script);
+    let id = live.client().start(&ProviderId("fake".into()), StartParams {
+        project: None, side_session: false, account_profile: None, cwd: home.path().to_owned(),
+        additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised,
+        initial_prompt: None, resume_native_id: None, service_tier: None, fork_from_native_id: None,
+        effort: None, location: Location::Native,
+    }).unwrap();
+    let mut preview = super::super::super::test_session(&id.0, "preview", TurnStatus::Completed);
+    preview.agent = AgentKind::Other("fake".into());
+    preview.cwd = Some(home.path().to_owned());
+    let key = ThreadKey::of(&preview);
+    let (sent, events) = mpsc::channel();
+    live.supervisor_handle().unwrap().subscribe(Arc::new(move |event| {
+        let _ = sent.send(event.event.clone());
+    }));
+    let mut root = RootView::with_sessions(Vec::new());
+    root.live = live;
+    root.desktop_services = true;
+    preview.turns.clear();
+    root.refresh.revision = 0;
+    root.refresh.owned_previews.insert(key.clone(), preview);
+    root.select_key(&key);
+    let item = root.queue.enqueue_scheduled(key.clone(), MESSAGE, 1, ScheduledPrompt {
+        provider: Some(ProviderId("fake".into())), model: None, permission: PermissionMode::Supervised,
+    }).unwrap();
+    let view = cx.new(|_| root);
+
+    view.update(cx, |root, cx| {
+        root.flush_queue_background(cx);
+        assert!(root.refresh.queue_sending.is_empty(), "background delivery must wait for the confirmed history");
+        assert_eq!(root.queue.list(&key), [item.clone()]);
+        assert_eq!(root.queue_skip_reason(&key), Some("session_missing"));
+
+        root.queue_selected = Some(item.id.clone());
+        root.dispatch("queue.sendNow").unwrap_or_else(|error| panic!(
+            "explicit send failed: {error}; queue skip reason: {:?}", root.queue_skip_reason(&key),
+        ));
+        assert_eq!(root.queue_send_now_item.get(&key), Some(&item.id));
+        let sending = root.refresh.queue_sending.get(&key).expect("explicit send did not start");
+        assert_eq!(sending.item.id, item.id, "manual send must start the queued item that was held in background");
+        wait_agent_jobs(root);
+        assert!(root.queue.list(&key).is_empty(),
+            "explicit send did not consume the item; last error: {:?}", root.last_error);
+    });
+    expect_prompt(&events);
 }
 
 #[gpui::test]

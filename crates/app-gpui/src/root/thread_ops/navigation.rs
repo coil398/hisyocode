@@ -207,6 +207,7 @@ impl RootView {
             self.select_remote(remote_id, thread_id);
             return;
         }
+        self.resolve_owned_preview_rows(std::slice::from_ref(key));
         if let Some(index) = self.list.index_of(key) {
             self.reopen_unread_item();
             self.leave_hermes();

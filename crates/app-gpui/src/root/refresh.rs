@@ -39,6 +39,7 @@ struct ThreadUsageDisplay {
 
 #[derive(Default)]
 pub(super) struct RefreshState {
+    pub(super) owned_previews: BTreeMap<ThreadKey, Session>,
     owned_watcher: Option<OwnedWatcher>,
     owned_start: Option<ThreadJob<Result<OwnedWatcher, SessionList>>>,
     first_list_paint: Option<std::time::Instant>,

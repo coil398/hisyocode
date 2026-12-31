@@ -181,7 +181,7 @@ impl RootView {
         let reveal_archive = self.reveal_sidebar_archive.replace(false);
         let mut item_index = 1 + before.len();
         let mut bottom_spacer_inserted = false;
-        let mut list_loading = self.initial_list_pending();
+        let mut list_loading = self.initial_list_loading_indicator();
         let now = cx.background_executor().now();
         let mut folds = self.sidebar_folds.borrow_mut();
         if folds.len() > section_list.len() {
@@ -744,12 +744,12 @@ impl RootView {
             .child(dispatch_icon_button(cx, "rail-import-terminal", Icon::Terminal,
                 terminal_history_ui::LABEL, terminal_history_ui::COMMAND, theme)
                 .size(crate::theme::CONTROL_H));
-        rail = rail.children(top_rail_plugins).when(self.initial_list_pending(), |rail| {
+        rail = rail.children(top_rail_plugins).when(self.initial_list_loading_indicator(), |rail| {
             rail.child(div().id("rail-loading").p_1().child(list_loading_dot(theme))
                 .tooltip(crate::theme::tooltip("読み込み中…")))
         });
         let reveal = self.reveal_sidebar_selection.replace(false);
-        let mut item_index = 2 + usize::from(self.initial_list_pending()) + top_rail_count;
+        let mut item_index = 2 + usize::from(self.initial_list_loading_indicator()) + top_rail_count;
         let (sections, parents, children) = index.view();
         for (name, _, keys) in sections {
             for (_, key, _, _, _) in self.section_rows(name, keys, parents, children, &index.statuses) {

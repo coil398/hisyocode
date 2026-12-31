@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use hisyocode_core::agent::ThreadInfo;
@@ -747,6 +748,17 @@ pub(in crate::root) fn project_sections(
 }
 
 impl RootView {
+    pub(in crate::root) fn owned_sidebar_sessions(&self) -> Cow<'_, [Session]> {
+        if self.refresh.owned_previews.is_empty() {
+            return Cow::Borrowed(&self.list.sessions);
+        }
+        let mut sessions = self.list.sessions.clone();
+        sessions.extend(self.refresh.owned_previews.iter()
+            .filter(|(key, _)| self.list.index_of(key).is_none())
+            .map(|(_, session)| session.clone()));
+        Cow::Owned(sessions)
+    }
+
     pub(in crate::root) fn apply_phone_sidebar_edits(&mut self) -> bool {
         use hisyocode_server::phone::phone_sidebar::Edit;
         let phone_sidebar = self.settings.phone_sidebar.clone();
@@ -794,6 +806,18 @@ impl RootView {
 
     fn phone_sidebar_snapshot(&self, index: &SidebarIndex) -> SidebarSnapshot {
         use hisyocode_core::terminal::ProjectDirectory;
+
+        let sessions: Vec<_> = self.list.sessions.iter().filter(|session| {
+            let key = ThreadKey::of(session);
+            !self.refresh.owned_previews.contains_key(&key)
+                && !self.list.is_opened_external(&key)
+                && !self.sidebar_filter.switch_hidden.contains(&key)
+        }).cloned().collect();
+        let preview_index = (!self.refresh.owned_previews.is_empty()).then(|| {
+            let request = SidebarRequest::capture(self);
+            SidebarIndex::build(&request, &sessions, &[], self.sidebar.now_ms)
+        });
+        let index = preview_index.as_ref().unwrap_or(index);
 
         let (sections, parents, _) = &index.layout;
         let unread = index.unread(&self.unread);
@@ -875,10 +899,6 @@ impl RootView {
                 threads,
             });
         }
-        let sessions: Vec<_> = self.list.sessions.iter().filter(|session| {
-            let key = ThreadKey::of(session);
-            !self.list.is_opened_external(&key) && !self.sidebar_filter.switch_hidden.contains(&key)
-        }).cloned().collect();
         let projects = &self.refresh.frame.projects;
         let mut seen = BTreeSet::new();
         let launch = sessions.iter().filter(|session| {
@@ -912,10 +932,18 @@ impl RootView {
             .flat_map(|(_, _, keys)| keys.iter().filter(|key| local(key)).cloned()).collect();
         let project_boards = self.agent_projects.entries.iter().filter_map(|project| {
             let board = self.agent_projects.board(&project.id)?;
-            let tasks = board.tasks.iter().map(|task| {
-                (task.id.clone(), (task.thread.clone(), self.project_task_activity(&project.id, task)))
+            let tasks = board.tasks.iter().filter_map(|task| {
+                let activity = self.project_task_activity(&project.id, task);
+                if activity.key.as_ref().is_some_and(|key| self.refresh.owned_previews.contains_key(key)) {
+                    return None;
+                }
+                Some((task.id.clone(), (task.thread.clone(), activity)))
             }).collect();
-            let coordinator = board.coordinator.clone().map(|saved| (saved, self.board_coordinator(board)));
+            let coordinator = board.coordinator.clone().map(|saved| {
+                let resolved = self.board_coordinator(board)
+                    .filter(|key| !self.refresh.owned_previews.contains_key(key));
+                (saved, resolved)
+            });
             Some((project.id.clone(), hisyocode_server::phone::phone_sidebar::ProjectBoardThreads { coordinator, tasks }))
         }).collect();
         SidebarSnapshot {
@@ -941,7 +969,9 @@ impl RootView {
         }) {
             return;
         }
-        if self.list.sessions.is_empty() && self.initial_list_pending() {
+        if self.initial_list_pending() && !self.list.sessions.iter().any(|session| {
+            !self.refresh.owned_previews.contains_key(&ThreadKey::of(session))
+        }) {
             return;
         }
         let _span = hisyocode_core::dlog::slow("phone.sidebar.publish");
@@ -962,7 +992,8 @@ impl RootView {
             .iter()
             .map(|remote| RemoteRows::capture(remote, self.fill.prefs.language))
             .collect::<Vec<_>>();
-        SidebarIndex::build(&request, &self.list.sessions, &remotes, self.sidebar.now_ms)
+        let sessions = self.owned_sidebar_sessions();
+        SidebarIndex::build(&request, &sessions, &remotes, self.sidebar.now_ms)
     }
 
     pub(in crate::root) fn request_sidebar_index(&mut self, cx: &mut Context<Self>) {
@@ -979,7 +1010,7 @@ impl RootView {
         }
         let request = Arc::new(request);
         self.sidebar_request = Some(request.clone());
-        let sessions = self.list.sessions.clone();
+        let sessions = self.owned_sidebar_sessions().into_owned();
         let remotes = self
             .remotes
             .iter()

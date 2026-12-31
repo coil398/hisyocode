@@ -224,6 +224,9 @@ impl RootView {
 
     pub(in crate::root) fn auto_placement_blocked(&self, session: &Session) -> bool {
         let key = ThreadKey::of(session);
+        if self.refresh.owned_previews.contains_key(&key) {
+            return true;
+        }
         let busy = |status| matches!(status,
             RowStatus::Running | RowStatus::Attention(session_list::AttentionReason::Pending { .. }));
         !self.is_thread_anchor(&key)

@@ -323,10 +323,21 @@ impl RootView {
         if self.marked.len() > 1 && self.marked.contains(key) { self.marked.clone() } else { vec![key.clone()] }
     }
 
+    pub(in crate::root) fn resolve_owned_preview_rows(&mut self, keys: &[ThreadKey]) {
+        for target in keys {
+            if self.list.index_of(target).is_none() {
+                if let Some(session) = self.refresh.owned_previews.get(target).cloned() {
+                    self.list.push(session);
+                }
+            }
+        }
+    }
+
     pub(in crate::root) fn run_thread_menu_action(&mut self, key: &ThreadKey, command: &'static str) -> Result<(), String> {
         self.thread_actions_open = false;
         self.sidebar_context = None;
         self.thread_submenu = None;
+        let targets = self.menu_keys(key);
         if matches!(command, "thread.markRead" | "thread.markUnread") {
             self.mark_thread_unread(key, command == "thread.markUnread");
             return Ok(());
@@ -340,6 +351,7 @@ impl RootView {
                 }
             });
         }
+        self.resolve_owned_preview_rows(&targets);
         if self.sidebar_session(key).is_none() && !key.0.starts_with('@') {
             return Err("スレッドが見つかりません".into());
         }

@@ -165,7 +165,7 @@ impl RootView {
             }
             return Ok(());
         }
-        let sessions = self.list.sessions.clone();
+        let sessions = self.owned_sidebar_sessions().into_owned();
         let sections = self.sidebar.sections(&sessions);
         let (section, mut list) = if sections.pinned.contains(source) && sections.pinned.contains(target) {
             self.sidebar.move_pin_relative(source, target, after);

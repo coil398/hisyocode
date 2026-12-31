@@ -3,6 +3,7 @@ use hisyocode_core::agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, TurnOu
 use hisyocode_core::event_replay::{self, MetaHint};
 use hisyocode_server::{backend::Backend, pairing::OsIssuer, phone::phone_sidebar::PhoneSidebar, ws::Server};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,6 +11,30 @@ use std::time::SystemTime;
 
 const CHAT: &str = "codex/h-main";
 const NOW: u64 = 1_800_000_000_000;
+
+#[test]
+fn phone_sidebar_ignores_owned_previews_while_showing_a_new_thread() {
+    let preview = super::super::tests::session("h-title-preview", "保存済みタイトル", TurnStatus::Completed);
+    let mut started = super::super::tests::session("h-new-thread", "新しい会話", TurnStatus::Running);
+    started.parent = Some(preview.id.clone());
+    let preview_key = ThreadKey::of(&preview);
+    let mut root = RootView::with_sessions(vec![started.clone()]);
+    root.refresh.owned_previews.insert(preview_key.clone(), preview);
+
+    let snapshot = root.phone_sidebar_snapshot(&root.compute_sidebar_index());
+    let expected = BTreeSet::from([started.id.0.clone()]);
+    assert_eq!(snapshot.sessions.iter().map(|session| session.id.0.clone()).collect::<BTreeSet<_>>(), expected);
+    let rows = snapshot.sections.iter().flat_map(|section| &section.threads).collect::<Vec<_>>();
+    assert_eq!(rows.iter().map(|thread| thread.thread_id.clone()).collect::<BTreeSet<_>>(), expected);
+    assert!(rows.iter().all(|thread| thread.depth == 0));
+
+    root.select_key(&preview_key);
+    let selected_preview = root.phone_sidebar_snapshot(&root.compute_sidebar_index());
+    assert_eq!(selected_preview.sessions.iter().map(|session| session.id.0.clone()).collect::<BTreeSet<_>>(), expected);
+    let rows = selected_preview.sections.iter().flat_map(|section| &section.threads).collect::<Vec<_>>();
+    assert_eq!(rows.iter().map(|thread| thread.thread_id.clone()).collect::<BTreeSet<_>>(), expected);
+    assert!(rows.iter().all(|thread| thread.depth == 0));
+}
 
 #[gpui::test]
 fn provider_switch_unread_and_phone_rows_belong_to_the_anchor(cx: &mut gpui::TestAppContext) {

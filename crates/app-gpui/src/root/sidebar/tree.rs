@@ -206,6 +206,7 @@ impl RootView {
 
     pub(crate) fn sidebar_session(&self, key: &ThreadKey) -> Option<&Session> {
         Self::session_for_key(&self.remotes, &self.list, key)
+            .or_else(|| self.refresh.owned_previews.get(key))
     }
 
 /// フォルダごとの見出し。名前・アイコン・ピン・アーカイブを反映する。

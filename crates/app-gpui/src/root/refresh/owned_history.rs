@@ -126,6 +126,10 @@ impl RootView {
             && (self.refresh.owned_watcher.is_some() || self.refresh.owned_start.is_some())
     }
 
+    pub(crate) fn initial_list_loading_indicator(&self) -> bool {
+        self.initial_list_pending() && self.refresh.owned_previews.is_empty()
+    }
+
     pub(in crate::root) fn trim_history_cache(&self) -> impl FnOnce() -> usize + Send + 'static {
         let histories = self.refresh.owned_watcher.as_ref().map(|watcher| watcher.histories.clone());
         move || histories.map_or(0, |histories| histories.lock().unwrap().trim(4))
@@ -148,17 +152,26 @@ impl RootView {
         }
     }
 
-    pub(in crate::root) fn log_first_list_paint(&mut self, window: &mut Window) {
-        if self.refresh.revision > 0 {
-            if let Some(started) = self.refresh.first_list_paint.take() {
-                let rows = self.list.sessions.len().to_string();
-                window.on_next_frame(move |_, _| {
-                    hisyocode_core::dlog::kv("app.owned.first-list-paint", &[
-                        ("n", &rows),
-                        ("ms", &started.elapsed().as_millis().to_string()),
-                    ]);
-                });
-            }
+    pub(in crate::root) fn log_first_list_paint(&mut self, window: &mut Window, layout: &SidebarIndex) {
+        let Some(started) = self.refresh.first_list_paint.take() else { return };
+        if layout.owned_revision != (self.refresh.revision, self.list.sidebar_revision) {
+            self.refresh.first_list_paint = Some(started);
+            return;
+        }
+        let local_rows = layout.view().0.iter()
+            .flat_map(|(_, _, keys)| keys)
+            .filter(|key| !key.0.starts_with('@'))
+            .count();
+        if local_rows > 0 || self.refresh.revision > 0 {
+            let rows = local_rows.to_string();
+            window.on_next_frame(move |_, _| {
+                hisyocode_core::dlog::kv("app.owned.first-list-paint", &[
+                    ("n", &rows),
+                    ("ms", &started.elapsed().as_millis().to_string()),
+                ]);
+            });
+        } else {
+            self.refresh.first_list_paint = Some(started);
         }
     }
 
@@ -184,23 +197,40 @@ impl RootView {
                 }
             }
         }
-        let Some(watcher) = self.refresh.owned_watcher.as_mut() else {
-            return;
-        };
-        let OwnedUpdate { list: next, changed } = match watcher.results.try_recv() {
-            Ok(update) => update,
-            Err(mpsc::TryRecvError::Empty) => return,
+        let Some(watcher) = self.refresh.owned_watcher.as_ref() else { return };
+        match watcher.results.try_recv() {
+            Ok(OwnedUpdate { list, changed }) => {
+                watcher.results.previews.try_iter().for_each(drop);
+                self.apply_owned_list(list, changed, cx);
+            }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.refresh.owned_watcher = None;
                 self.last_error = Some("一覧を読み直せません".into());
                 cx.notify();
-                return;
             }
-        };
-        self.apply_owned_list(next, changed, cx);
+            Err(mpsc::TryRecvError::Empty) if self.refresh.revision > 0 => {}
+            Err(mpsc::TryRecvError::Empty) => {
+                let mut preview_changed = false;
+                while let Ok(session) = watcher.results.previews.try_recv() {
+                    let mut session = session;
+                    let key = ThreadKey::of(&session);
+                    session.updated_at = self.unread.thread_observed(&key);
+                    if self.list.index_of(&key).is_none() {
+                        self.refresh.owned_previews.insert(key, session);
+                        preview_changed = true;
+                    }
+                }
+                if preview_changed {
+                    self.list.sidebar_revision += 1;
+                    self.notify_sidebar(cx);
+                }
+            }
+        }
     }
 
     pub(in crate::root) fn apply_owned_list(&mut self, next: SessionList, changed: BTreeSet<ThreadKey>, cx: &mut Context<Self>) {
+        let selected_preview = self.selected_key().is_some_and(|key| self.refresh.owned_previews.contains_key(&key));
+        self.refresh.owned_previews.clear();
         let first = self.refresh.revision == 0;
         let was_empty = self.list.sessions.is_empty();
         let selected = self.selected_key();
@@ -297,6 +327,10 @@ impl RootView {
         } else {
             cx.notify();
         }
+        if selected_preview {
+            self.refresh.last_connection_selection = None;
+            self.reconnect_selected_acp(cx);
+        }
     }
 
     pub(super) fn recheck_closed_pr_actions(&mut self) {
@@ -329,6 +363,9 @@ impl RootView {
                 && !self.displaying_web_plugin()
         });
         if self.refresh.last_connection_selection == key {
+            return;
+        }
+        if key.as_ref().is_some_and(|key| self.refresh.owned_previews.contains_key(key)) {
             return;
         }
         self.refresh.last_connection_selection = key.clone();
@@ -469,6 +506,7 @@ impl RootView {
                 if let Some(id) = cache.selected.take() {
                     cache.deselect(&id);
                 }
+                cache.selected_replay = None;
             }).detach();
         }
     }
@@ -701,6 +739,7 @@ impl RootView {
         self.refresh.history_selected = true;
         self.refresh.history_selection_revision += 1;
         let selection_revision = self.refresh.history_selection_revision;
+        let preview = self.refresh.owned_previews.contains_key(&key);
         let need_replay_usage = !is_agy
             && self.refresh.replay_usage.as_ref().is_none_or(|(loaded, rev, _)| loaded != &key || *rev != revision)
             && self.refresh.usage_loaded.as_ref() != Some(&(key.clone(), revision));
@@ -725,8 +764,13 @@ impl RootView {
                         if let Some(id) = cache.selected.replace(thread.clone()) {
                             cache.deselect(&id);
                         }
+                        cache.selected_replay = None;
                     }
-                    cache.shared_replay(&thread)?
+                    match cache.shared_replay(&thread) {
+                        Some(replay) => replay,
+                        None if preview => cache.selected_replay.get_or_insert_with(Default::default).clone(),
+                        None => return None,
+                    }
                 };
                 let mut replay = shared.lock().unwrap();
                 // Windows runs this task inside a WinRT callback that cannot unwind.

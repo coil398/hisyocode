@@ -560,7 +560,8 @@ fn periodic_refresh_keeps_scrolled_owned_history_rows_in_place(cx: &mut gpui::Te
     let key = ThreadKey::of(&sessions[0]);
     let latest = Arc::new(Mutex::new(None));
     let (publish, wake) = mpsc::sync_channel(1);
-    watcher.results = OwnedResults { latest: latest.clone(), wake };
+    let (_, previews) = mpsc::channel();
+    watcher.results = OwnedResults { latest: latest.clone(), wake, previews };
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(list.sessions);
         root.list.select(0);

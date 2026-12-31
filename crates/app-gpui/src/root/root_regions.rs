@@ -187,6 +187,7 @@ impl Render for WindowRegion {
                         spinner.clear_sidebar_shimmers();
                     }
                     let layout = root.cached_sidebar_layout();
+                    root.log_first_list_paint(window, layout.as_ref());
                     let rem = window.rem_size();
                     let line_height = |font: gpui::Rems| window.text_style().line_height
                         .to_pixels(font.to_pixels(rem).into(), rem);

@@ -23,6 +23,7 @@ pub(super) struct OwnedUpdate {
 pub(super) struct OwnedResults {
     pub(super) latest: Arc<Mutex<Option<OwnedUpdate>>>,
     pub(super) wake: mpsc::Receiver<()>,
+    pub(super) previews: mpsc::Receiver<Session>,
 }
 
 impl OwnedResults {
@@ -51,6 +52,7 @@ impl OwnedResults {
 pub(super) struct OwnedHistories {
     pub(super) entries: BTreeMap<String, OwnedEntry>,
     pub(super) selected: Option<String>,
+    pub(super) selected_replay: Option<Arc<Mutex<OwnedReplay>>>,
     pub(super) selection_revision: u64,
 }
 
@@ -257,6 +259,7 @@ impl OwnedWatcher {
     pub(super) fn start(home: PathBuf, supervisor: Option<hisyocode_core::agent::Supervisor>) -> std::io::Result<Self> {
         let (finished, wake) = mpsc::sync_channel(1);
         let latest: Arc<Mutex<Option<OwnedUpdate>>> = Arc::new(Mutex::new(None));
+        let (preview_tx, preview_rx) = mpsc::channel();
         let published = latest.clone();
         let histories = Arc::new(Mutex::new(OwnedHistories::default()));
         let watched = histories.clone();
@@ -289,6 +292,20 @@ impl OwnedWatcher {
                     .map(|(id, _)| id.clone()));
                 ids.into_iter().collect()
             };
+            if full && first {
+                for id in ids.iter().rev() {
+                    if let Some(meta) = hisyocode_core::event_replay::load_meta(&home, id) {
+                        let mut session = hisyocode_core::event_replay::session_from_events(id, Some(&meta), &[]);
+                        session.id.0 = id.clone();
+                        session.started_at = hisyocode_core::events::log_path(&home, id).ok()
+                            .and_then(|path| std::fs::metadata(path).ok())
+                            .and_then(|metadata| metadata.created().ok())
+                            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|elapsed| elapsed.as_millis() as u64);
+                        let _ = preview_tx.send(session);
+                    }
+                }
+            }
             let checked = ids.len();
             let stat_started = Instant::now();
             let stamps: Vec<_> = ids.into_iter().map(|id| {
@@ -358,6 +375,11 @@ impl OwnedWatcher {
                     if let Some(old) = cache.entries.get(&id) {
                         entry.used = entry.used.max(old.used);
                     }
+                    if cache.selected.as_deref() == Some(&id) {
+                        if let Some(replay) = cache.selected_replay.take() {
+                            entry.replay = replay;
+                        }
+                    }
                     replaced.extend(cache.entries.insert(id, entry));
                 }
                 cache.trim(OWNED_HISTORY_CACHE);
@@ -423,7 +445,7 @@ impl OwnedWatcher {
             supervisor.subscribe_history_changes(watcher.change_notifier())
                 .map(|subscription| (supervisor, subscription))
         });
-        Ok(Self { _watcher: watcher, resident_changes, results: OwnedResults { latest, wake }, histories })
+        Ok(Self { _watcher: watcher, resident_changes, results: OwnedResults { latest, wake, previews: preview_rx }, histories })
     }
 }
 

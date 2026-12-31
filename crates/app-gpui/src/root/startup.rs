@@ -794,6 +794,9 @@ pub(super) fn start_terminal_tick(root: &mut RootView, window: &mut Window, moni
             let next = match this.update(cx, |root, cx| {
                 ui_diagnostics::beat();
                 let _span = ui_diagnostics::span("terminal.tick");
+                if root.initial_list_pending() {
+                    root.poll_owned_list(cx);
+                }
                 root.drive_manual_jobs(cx);
                 root.sync_phone_settings(cx);
                 root.drive_local_jobs(cx);

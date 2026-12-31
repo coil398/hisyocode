@@ -201,6 +201,9 @@ impl RootView {
 
         let due: Vec<_> = self.queue.auto_resume.iter()
             .filter(|(key, entry)| {
+                if self.refresh.owned_previews.contains_key(*key) {
+                    return false;
+                }
                 now_ms >= entry.resume_at_ms()
                     // A successful later turn proves that the old limit reservation
                     // no longer describes this thread. Retire it before dispatching
@@ -364,6 +367,12 @@ impl RootView {
             && (!self.local_thread_accepts_send(key) || !self.local_thread_accepts_send(self.active_switch_key(key)))
         {
             return Err("external");
+        }
+        if self.refresh.owned_previews.contains_key(key)
+            && self.queue_send_now_item.get(key) != Some(&item.id)
+            && (item.scheduled.is_some() || self.auto_resume_queue_head.get(key) == Some(&item.id))
+        {
+            return Err("session_missing");
         }
         if self.thread_send_pending(key) {
             return Err("send_in_flight");

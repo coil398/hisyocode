@@ -39,7 +39,6 @@ impl Render for RootView {
         self.sync_thread_draft();
         self.sync_plan_panel();
         self.restore_failed_send_draft();
-        self.log_first_list_paint(window);
         self.drive_app_update(cx);
         self.drive_terminal_history(cx);
         crate::settings::agent_mcp_settings::sync(self, cx);

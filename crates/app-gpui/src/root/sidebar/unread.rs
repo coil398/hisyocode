@@ -148,6 +148,10 @@ impl Unread {
         self.unread_threads.contains(key)
     }
 
+    pub(in crate::root) fn thread_observed(&self, key: &ThreadKey) -> Option<u64> {
+        self.threads.0.get(key).and_then(|read| read.observed).map(|marker| marker.0)
+    }
+
     pub(in crate::root) fn phone_changed(&self) -> bool {
         self.phone_revision != ThreadReads::phone_revision()
     }
