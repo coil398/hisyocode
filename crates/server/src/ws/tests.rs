@@ -44,6 +44,55 @@ fn started_with<B: Backend + 'static>(backend: B) -> (Server<OsIssuer, B>, Arc<A
     (server, secs)
 }
 
+#[test]
+fn shutdown_releases_listener_when_wake_address_is_unreachable() {
+    let timeout = Duration::from_secs(3);
+    let (mut server, _) = started();
+    let addr = server.local_addr();
+
+    // The peer's EOF confirms that the server accepted the connection. Close the
+    // client write side first so the probe doesn't leave the server port in TIME_WAIT.
+    let mut probe = TcpStream::connect_timeout(&addr, timeout).expect("connect to listener");
+    probe
+        .set_read_timeout(Some(timeout))
+        .expect("set probe timeout");
+    probe
+        .shutdown(std::net::Shutdown::Write)
+        .expect("send probe EOF");
+    assert_eq!(probe.read(&mut [0]).expect("read server EOF"), 0);
+    drop(probe);
+
+    // Simulate losing the wake address while the actual listener stays bound.
+    let unreachable = SocketAddr::new(addr.ip(), 0);
+    assert!(TcpStream::connect_timeout(&unreachable, timeout).is_err());
+    server.listeners[0].0 = unreachable;
+
+    let (done, stopped) = mpsc::channel();
+    let shutdown = thread::spawn(move || {
+        server.shutdown();
+        drop(server);
+        done.send(()).expect("report shutdown completion");
+    });
+    let stopped_on_time = match stopped.recv_timeout(timeout) {
+        Ok(()) => true,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Release the old blocking accept before failing the test.
+            let wake = TcpStream::connect_timeout(&addr, timeout);
+            stopped.recv_timeout(timeout).unwrap_or_else(|err| {
+                panic!("shutdown stayed blocked after waking {addr} ({wake:?}): {err}")
+            });
+            false
+        }
+        Err(err) => panic!("shutdown thread exited without reporting completion: {err}"),
+    };
+    shutdown.join().expect("shutdown thread panicked");
+    assert!(
+        stopped_on_time,
+        "shutdown did not finish within {timeout:?} without a connection to {addr}"
+    );
+    TcpListener::bind(addr).expect("listener port should be available after shutdown");
+}
+
 fn ticket_for(server: &Server<OsIssuer, MemoryBackend>) -> Ticket {
     let code = server.issue_code(Duration::from_secs(120));
     match server.redeem(&code) {
