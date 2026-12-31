@@ -643,7 +643,14 @@ fn replace(
 fn restart(exe: &Path) -> io::Result<()> {
     let mut cmd = crate::sys::cmd(exe);
     cmd.args(std::env::args_os().skip(1));
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        // macOS が更新後のアプリを App Nap の制御対象として認識できるよう、別プロセスで起動する。
+        crate::sys::clear_signal_mask()?;
+        cmd.spawn()?;
+        std::process::exit(0);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::process::CommandExt;
         // worker のシグナルマスクは exec 後のアプリにも引き継がれる。

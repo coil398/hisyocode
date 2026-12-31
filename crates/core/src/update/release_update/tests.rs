@@ -293,6 +293,42 @@ with client.open(request, timeout=2) as response:
 
 #[cfg(target_os = "macos")]
 #[test]
+fn mac_restart_spawns_a_new_process_before_exiting_the_worker() {
+    const WORKER: &str = "HISYOCODE_TEST_MAC_RESTART_WORKER";
+    const HELPER: &str = "HISYOCODE_TEST_MAC_RESTART_HELPER";
+
+    if std::env::var_os(WORKER).is_some() {
+        restart(Path::new(&std::env::var_os(HELPER).expect("helper path"))).unwrap();
+        panic!("restart returned after spawning the replacement");
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("replacement");
+    fs::write(&helper, "#!/bin/sh\nprintf '\\nreplacement-pid=%s\\n' \"$$\"\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let worker = crate::sys::cmd(std::env::current_exe().unwrap())
+        .args(["--exact", "update::release_update::tests::mac_restart_spawns_a_new_process_before_exiting_the_worker"])
+        .env(WORKER, "1")
+        .env(HELPER, &helper)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start isolated restart worker");
+    let worker_pid = worker.id();
+    let output = worker.wait_with_output().expect("wait for restart worker");
+    assert!(output.status.success(), "restart worker failed: {}", output.status);
+    let output = String::from_utf8_lossy(&output.stdout);
+    let replacement_pid: u32 = output.lines()
+        .find_map(|line| line.strip_prefix("replacement-pid="))
+        .expect("replacement process reported its PID")
+        .parse()
+        .unwrap();
+    assert_ne!(replacement_pid, worker_pid);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn mac_update_restores_the_old_bundle_when_restart_fails() {
     let (_root, exe, bytes, sums) = mac_fixture("new executable");
     let error = apply(Platform::MacOs, &exe, bytes, &sums, |_| {}, |_| Err(io::Error::other("no exec"))).unwrap_err();
