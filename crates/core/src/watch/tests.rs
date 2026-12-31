@@ -468,15 +468,21 @@ fn owned_event_watcher_rechecks_only_after_requested_delay() {
     let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
     let home = TestHome::new();
     let (published, updates) = mpsc::channel();
-    let _watcher = start_owned_changes(home.0.clone(), move |changes| {
-        let next = if changes.full { Some(Duration::from_millis(20)) } else { None };
-        (published.send(changes).is_ok(), next)
+    let delay = Duration::from_millis(20);
+    let mut next = Some(delay);
+    let mut started = None;
+    let watcher = start_owned_changes(home.0.clone(), move |changes| {
+        let requested = started.get_or_insert_with(Instant::now);
+        // Only a scheduled recheck has an empty batch. FSEvents can request an extra full scan.
+        if changes == OwnedChanges::default() {
+            next = None;
+            return (published.send(requested.elapsed()).is_ok(), next);
+        }
+        (true, next)
     }).unwrap();
-    assert!(updates.recv_timeout(Duration::from_secs(5)).unwrap().full);
-    let periodic = updates.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(!periodic.full);
-    assert!(periodic.ids.is_empty());
-    assert!(updates.recv_timeout(Duration::from_millis(100)).is_err());
+    watcher.change_notifier()(OwnedChanges { full: true, ..Default::default() });
+    assert!(updates.recv_timeout(Duration::from_secs(5)).unwrap() >= delay);
+    assert_eq!(updates.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout));
 }
 
 #[test]
@@ -491,23 +497,18 @@ fn owned_event_watcher_rechecks_a_released_writer_without_an_event() {
     owner.lock().unwrap();
     let base = home.0.clone();
     let (published, updates) = mpsc::channel();
-    let (started, ready) = mpsc::channel();
+    let delay = Duration::from_millis(20);
     let _watcher = start_owned_changes(home.0.clone(), move |changes| {
+        if changes != OwnedChanges::default() {
+            return (true, Some(delay));
+        }
         let active = crate::agent::history_writer_active(
             &base, "writer-release", "codex", &crate::agent::location::Location::Native, "native-session",
         );
-        if changes.full { let _ = started.send(active); }
-        if !active {
-            let _ = published.send(changes);
-            (true, None)
-        } else {
-            (true, Some(Duration::from_millis(20)))
-        }
+        (published.send(active).is_ok(), active.then_some(delay))
     }).unwrap();
-    assert!(ready.recv_timeout(Duration::from_secs(5)).unwrap());
-    assert!(updates.try_recv().is_err());
+    assert!(updates.recv_timeout(Duration::from_secs(5)).unwrap());
     owner.unlock().unwrap();
-    let update = updates.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(!update.full);
-    assert!(update.ids.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while updates.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap() {}
 }
