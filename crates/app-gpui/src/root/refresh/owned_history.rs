@@ -850,7 +850,7 @@ impl RootView {
                 if let Some((agy, location, id)) = agy_source {
                     let id = id.or_else(|| hisyocode_core::event_replay::native_session_id(&home, &session.id.0));
                     let usage = id.and_then(|id| {
-                        let records = agy.lock().unwrap().read(&home, &location, &id);
+                        let records = agy.lock().unwrap().read(&home, &location, &id, None);
                         if records.is_empty() {
                             return None;
                         }

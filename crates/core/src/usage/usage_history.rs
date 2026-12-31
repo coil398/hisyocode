@@ -179,12 +179,33 @@ pub fn is_agy(provider: &str) -> bool {
 }
 
 const AGY_DISTRO_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// スレッドの記録が止まってから、Antigravity の記録が書き終わるまでの余裕。
+const AGY_SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
+/// スレッドの記録が変わらない会話を見直す間隔。アプリの外で続けた会話はこの間隔で反映する。
+const AGY_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+
+struct AgyEntry {
+    used: std::time::Instant,
+    reader: agy::Reader,
+    records: Vec<UsageRecord>,
+    /// 最後まで読めたときの時刻と、そのときのスレッドの記録。
+    checked: Option<(std::time::Instant, UsageFileStamp)>,
+}
+
+impl AgyEntry {
+    /// WSL 越しでは変化を確かめるだけでも 1 件に数十ミリ秒かかるので、変わりようのない会話は確かめない。
+    fn is_current(&self, log: Option<&UsageFileStamp>, now: std::time::Instant) -> bool {
+        self.checked.as_ref().is_some_and(|(at, checked)| {
+            log == Some(checked) && now.saturating_duration_since(*at) < AGY_RECHECK
+        })
+    }
+}
 
 /// 会話ごとの読み取り位置と使用量。集計は毎回すべての会話を順に読むので、件数で古い順に捨てると
 /// 上限を超えたときに全件を先頭から読み直すことになる。減らすのは `trim` を呼ぶ側が決める。
 #[derive(Default)]
 pub struct AgyCache {
-    readers: BTreeMap<(PathBuf, Option<String>, String), (std::time::Instant, agy::Reader)>,
+    readers: BTreeMap<(PathBuf, Option<String>, String), AgyEntry>,
     failed_distros: BTreeMap<(PathBuf, String), std::time::Instant>,
 }
 
@@ -192,7 +213,7 @@ impl AgyCache {
     pub fn trim(&mut self, limit: usize) -> usize {
         let excess = self.readers.len().saturating_sub(limit);
         if excess != 0 {
-            let mut oldest: Vec<_> = self.readers.iter().map(|(key, (used, _))| (*used, key.clone())).collect();
+            let mut oldest: Vec<_> = self.readers.iter().map(|(key, entry)| (entry.used, key.clone())).collect();
             oldest.sort_unstable_by_key(|(used, _)| *used);
             for (_, key) in oldest.into_iter().take(excess) {
                 self.readers.remove(&key);
@@ -201,11 +222,15 @@ impl AgyCache {
         excess
     }
 
-    pub fn read(&mut self, home: &Path, location: &Location, native_id: &str) -> Vec<UsageRecord> {
+    /// `log` はこの会話を持つスレッドの記録。渡すと、記録が変わらない間は前に読んだ値を返す。
+    pub fn read(
+        &mut self, home: &Path, location: &Location, native_id: &str, log: Option<&UsageFileStamp>,
+    ) -> Vec<UsageRecord> {
         self.read_with(
             home,
             location,
             native_id,
+            log,
             std::time::Instant::now(),
             agy::Reader::open_usage,
             |error| crate::dlog::err("agy.usage.open", &format!("conversation={native_id} {error}")),
@@ -217,6 +242,7 @@ impl AgyCache {
         home: &Path,
         location: &Location,
         native_id: &str,
+        log: Option<&UsageFileStamp>,
         now: std::time::Instant,
         open: impl FnOnce(&Path, &Location, &str) -> Result<agy::Reader, String>,
         on_error: impl FnOnce(&str),
@@ -226,7 +252,7 @@ impl AgyCache {
             Location::Native => None,
             Location::Wsl { distro } => Some(distro.to_ascii_lowercase()),
         };
-        let (used, reader) = match self.readers.entry((home.to_owned(), distro.clone(), native_id.to_owned())) {
+        let entry = match self.readers.entry((home.to_owned(), distro.clone(), native_id.to_owned())) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let distro_key = distro.map(|distro| (home.to_owned(), distro));
@@ -243,7 +269,7 @@ impl AgyCache {
                         if let Some(ref distro_key) = distro_key {
                             self.failed_distros.remove(distro_key);
                         }
-                        entry.insert((now, reader))
+                        entry.insert(AgyEntry { used: now, reader, records: Vec::new(), checked: None })
                     }
                     Err(error) => {
                         if let Some(distro_key) = distro_key {
@@ -260,9 +286,16 @@ impl AgyCache {
                 }
             }
         };
-        *used = now;
+        entry.used = now;
+        if entry.is_current(log, now) {
+            return entry.records.clone();
+        }
+        // 読み始める前に決める。読んでいる間に増えた分は次に読む。
+        let settled = log.filter(|log| {
+            std::time::SystemTime::now().duration_since(log.modified).is_ok_and(|age| age >= AGY_SETTLE)
+        });
         let mut records = Vec::new();
-        reader.read_usage(|step| records.push(UsageRecord {
+        let complete = entry.reader.read_usage(|step| records.push(UsageRecord {
             at_ms: step.at_ms,
             model: step.model.clone(),
             service_tier: None,
@@ -270,6 +303,8 @@ impl AgyCache {
             cost_basis: None,
             reported: None,
         }));
+        entry.checked = settled.filter(|_| complete).map(|log| (now, log.clone()));
+        entry.records.clone_from(&records);
         records
     }
 }
@@ -884,7 +919,7 @@ mod agy_cache_tests {
         for _ in 0..2 {
             for n in 0..200 {
                 cache.read_with(
-                    home.path(), &Location::Native, &format!("00000000-0000-0000-0000-{n:012}"),
+                    home.path(), &Location::Native, &format!("00000000-0000-0000-0000-{n:012}"), None,
                     std::time::Instant::now(),
                     |home, location, id| {
                         opens += 1;
@@ -896,6 +931,54 @@ mod agy_cache_tests {
         }
         assert_eq!(opens, 200);
         assert_eq!(cache.trim(4), 196);
+    }
+
+    #[test]
+    fn agy_cache_skips_conversations_whose_thread_log_is_unchanged() {
+        const ID: &str = "00000000-0000-0000-0000-000000000001";
+        let home = tempfile::tempdir().unwrap();
+        let logs = home.path().join(".gemini/antigravity-cli/brain").join(ID).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let step = |output: u32| format!(
+            "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T00:06:00Z\",\"model\":\"m\",\"output_tokens\":{output}}}\n"
+        );
+        let append = |output| {
+            use std::io::Write;
+            std::fs::OpenOptions::new().create(true).append(true).open(&transcript).unwrap()
+                .write_all(step(output).as_bytes()).unwrap();
+        };
+        let thread = home.path().join("thread.jsonl");
+        let stamp = |text: &str, age: std::time::Duration| {
+            std::fs::write(&thread, text).unwrap();
+            std::fs::File::options().write(true).open(&thread).unwrap()
+                .set_modified(std::time::SystemTime::now() - age).unwrap();
+            UsageFileStamp::read(&thread).unwrap()
+        };
+        let mut cache = AgyCache::default();
+        let t0 = std::time::Instant::now();
+        let mut count = |log: &UsageFileStamp, now| cache.read_with(
+            home.path(), &Location::Native, ID, Some(log), now, agy::Reader::open_usage, |error| panic!("{error}"),
+        ).len();
+
+        // 記録が止まった直後は、遅れて書かれる分があるので毎回確かめる。
+        let running = stamp("a", std::time::Duration::ZERO);
+        append(1);
+        assert_eq!(count(&running, t0), 1);
+        append(2);
+        assert_eq!(count(&running, t0), 2);
+
+        // 止まってから時間がたったスレッドは、間隔が来るまで確かめない。
+        let idle = stamp("ab", AGY_SETTLE * 2);
+        assert_eq!(count(&idle, t0), 2);
+        append(3);
+        assert_eq!(count(&idle, t0 + AGY_RECHECK / 2), 2);
+        assert_eq!(count(&idle, t0 + AGY_RECHECK), 3);
+
+        // スレッドの記録が変わったら、すぐ確かめる。
+        append(4);
+        let resumed = stamp("abc", AGY_SETTLE * 2);
+        assert_eq!(count(&resumed, t0 + AGY_RECHECK), 4);
     }
 
     #[test]
@@ -916,6 +999,7 @@ mod agy_cache_tests {
                 home.path(),
                 location,
                 id,
+                None,
                 t0,
                 |_, _, _| {
                     opens += 1;
@@ -931,6 +1015,7 @@ mod agy_cache_tests {
             home.path(),
             &debian,
             "not-a-uuid",
+            None,
             t0,
             |_, _, _| {
                 opens += 1;
@@ -943,6 +1028,7 @@ mod agy_cache_tests {
             home.path(),
             &debian,
             id_a,
+            None,
             t0,
             |_, _, _| {
                 opens += 1;
@@ -958,6 +1044,7 @@ mod agy_cache_tests {
             home.path(),
             &ubuntu,
             id_a,
+            None,
             t1,
             |home, _, id| {
                 opens += 1;

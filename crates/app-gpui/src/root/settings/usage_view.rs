@@ -190,14 +190,16 @@ struct Source {
     remote: Option<String>,
     account: Option<String>,
     usage: Arc<ThreadUsage>,
-    agy_id: Option<String>,
+    /// Antigravity の会話の ID と、このスレッドの記録。
+    agy: Option<(String, UsageFileStamp)>,
 }
 
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key && self.title == other.title && self.provider == other.provider
             && self.tier == other.tier && self.cwd == other.cwd && self.location == other.location
-            && self.remote == other.remote && self.account == other.account && self.agy_id == other.agy_id
+            && self.remote == other.remote && self.account == other.account
+            && self.agy.as_ref().map(|(id, _)| id) == other.agy.as_ref().map(|(id, _)| id)
             && (Arc::ptr_eq(&self.usage, &other.usage) || self.usage == other.usage)
     }
 }
@@ -214,7 +216,7 @@ impl Source {
             remote: None,
             account,
             usage,
-            agy_id: None,
+            agy: None,
         }
     }
 
@@ -327,8 +329,8 @@ impl LocalUsageCache {
                     let parent = meta.as_ref().and_then(|meta| meta.parent.as_deref())
                         .filter(|parent| *parent != id)
                         .and_then(|parent| events::log_path(home, parent).ok());
-                    let agy_id = (usage_history::is_agy(runtime_name(&session.agent)) && session.id.0 != *id)
-                        .then(|| session.id.0.clone());
+                    let agy = (usage_history::is_agy(runtime_name(&session.agent)) && session.id.0 != *id)
+                        .then(|| (session.id.0.clone(), stamp.log.clone()));
                     session.id.0.clone_from(id);
                     if session.title.is_none() {
                         session.title = hisyocode_core::session::titles::suggest(&session);
@@ -337,7 +339,7 @@ impl LocalUsageCache {
                         &session, ThreadKey::of(&session), stamped_usage.after_prefix(0),
                         meta.and_then(|meta| meta.account_profile),
                     );
-                    source.agy_id = agy_id;
+                    source.agy = agy;
                     self.threads.insert(id.clone(), CachedThreadUsage {
                         stamp: stamp.clone(), parent, parent_stamp: None, prefix, stamped_usage, source,
                     });
@@ -493,8 +495,8 @@ impl RootView {
                     let (mut local, reads) = local_cache.load(home.as_deref());
                     if let Some(home) = home.as_deref() {
                         for source in &mut local.threads {
-                            if let Some(native_id) = source.agy_id.as_deref() {
-                                let records = agy.lock().unwrap().read(home, &source.location, native_id);
+                            if let Some((native_id, log)) = &source.agy {
+                                let records = agy.lock().unwrap().read(home, &source.location, native_id, Some(log));
                                 if records != source.usage.records {
                                     source.usage = Arc::new(ThreadUsage {
                                         records,

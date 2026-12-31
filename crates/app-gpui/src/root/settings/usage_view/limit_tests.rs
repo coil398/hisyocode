@@ -373,7 +373,7 @@ fn local_history_does_not_restore_probed_providers() {
         Source {
             key: ThreadKey("k".into()), title: String::new(), provider: provider.into(), tier: None, cwd: None,
             location: Location::Native, remote: remote.map(str::to_owned), account: None,
-            usage: Arc::new(ThreadUsage { records: Vec::new(), limits: Some(known_limit(5, 10.)) }), agy_id: None,
+            usage: Arc::new(ThreadUsage { records: Vec::new(), limits: Some(known_limit(5, 10.)) }), agy: None,
         }
     };
     page.merge_history_limits(&[source("codex", None), source("antigravity", None), source("opencode", None), source("codex", Some("pc"))]);

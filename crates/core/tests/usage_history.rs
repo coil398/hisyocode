@@ -91,7 +91,7 @@ fn antigravity_parent_and_subagent_count_by_thread_day_and_model() {
     });
     let mut cache = AgyCache::default();
     let read = |cache: &mut AgyCache| ThreadUsage {
-        records: cache.read(home.path(), &Location::Native, PARENT),
+        records: cache.read(home.path(), &Location::Native, PARENT, None),
         limits: None,
     };
     let usage = read(&mut cache);

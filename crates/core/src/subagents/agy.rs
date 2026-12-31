@@ -439,7 +439,9 @@ impl Reader {
         Ok(children)
     }
 
-    pub(crate) fn read_usage(&mut self, mut record: impl FnMut(&UsageStep)) {
+    /// 親と子の使用量を渡す。読めない記録があれば `false` を返す。
+    pub(crate) fn read_usage(&mut self, mut record: impl FnMut(&UsageStep)) -> bool {
+        let mut complete = true;
         let mut pending = vec![self.parent_id];
         let mut visited = std::collections::BTreeSet::new();
         let mut cached = BTreeMap::new();
@@ -453,22 +455,30 @@ impl Reader {
                     cached.insert(id, entry);
                 }
                 Ok(None) => {}
-                Err(error) => crate::dlog::err("agy.usage.transcript", &format!("conversation={id} {error}")),
+                Err(error) => {
+                    complete = false;
+                    crate::dlog::err("agy.usage.transcript", &format!("conversation={id} {error}"));
+                }
             }
             match self.descriptors(id) {
                 Ok((children, skipped)) => {
                     pending.extend(children.into_iter().map(|(child, _)| child));
                     if skipped > 0 {
+                        complete = false;
                         crate::dlog::kv("agy.usage.descriptors_skipped", &[
                             ("conversation", &id.to_string()),
                             ("count", &skipped.to_string()),
                         ]);
                     }
                 }
-                Err(error) => crate::dlog::err("agy.usage.subagents", &format!("conversation={id} {error}")),
+                Err(error) => {
+                    complete = false;
+                    crate::dlog::err("agy.usage.subagents", &format!("conversation={id} {error}"));
+                }
             }
         }
         self.usage_transcripts = cached;
+        complete
     }
 
     fn read_usage_cached(&mut self, id: Uuid) -> io::Result<Option<CachedUsage>> {
