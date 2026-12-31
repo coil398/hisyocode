@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-const USAGE_RUN: &str = "使い方: hisyocode run --provider claude [--folder DIR] [--model M] [--effort E] [--account A] [--json] [--no-wait] [--timeout 秒] 依頼";
+const USAGE_RUN: &str = "使い方: hisyocode run --provider claude [--folder DIR] [--model M] [--effort E] [--account A] [--permission-mode MODE] [--json] [--no-wait] [--timeout 秒] 依頼\n承認方法: supervised（毎回確認）、auto_edits（編集は自動）、auto_review（自動審査・Codex 専用）、auto（自動判定）、full_access（確認なし）。省略時は既定の承認方法。";
 const USAGE_SAY: &str = "使い方: hisyocode say [--json] [--no-wait] [--timeout 秒] スレッドID 依頼";
 const USAGE_WAIT: &str = "使い方: hisyocode wait [--json] [--timeout 秒] スレッドID";
 const USAGE_HELP: &str = "使い方:
@@ -175,7 +175,16 @@ fn command(
             let options = Options::parse(rest, &[
                 ("--provider", "provider"), ("--folder", "folder"), ("--model", "model"),
                 ("--effort", "effort"), ("--timeout", "timeout"), ("--account", "account"),
+                ("--permission-mode", "permission_mode"),
             ]);
+            if options.rest.iter().any(|arg| arg == "--permission-mode") {
+                return Err("--permission-mode には承認方法を指定してください: supervised, auto_edits, auto_review, auto, full_access".into());
+            }
+            for (_, value) in options.values.iter().filter(|(key, _)| *key == "permission_mode") {
+                if !matches!(value.as_str(), "supervised" | "auto_edits" | "auto_review" | "auto" | "full_access") {
+                    return Err(format!("--permission-mode の値が正しくありません: {value}（supervised, auto_edits, auto_review, auto, full_access）"));
+                }
+            }
             let provider = options.get("provider").filter(|_| !options.rest.is_empty()).ok_or(USAGE_RUN)?;
             let timeout = options.timeout()?;
             let folder = std::path::absolute(options.get("folder").unwrap_or("."))
@@ -186,7 +195,7 @@ fn command(
                 "prompt": options.rest.join(" "),
                 "from": "端末のコマンド",
             });
-            for key in ["model", "effort", "account"] {
+            for key in ["model", "effort", "account", "permission_mode"] {
                 if let Some(value) = options.get(key) {
                     launch[key] = json!(value);
                 }
@@ -590,6 +599,43 @@ mod tests {
         assert!(launch.get("effort").is_none());
         assert_eq!(calls[1].0, "thread_wait");
         assert_eq!(calls[1].1["after_seq"], 0);
+    }
+
+    #[test]
+    fn run_passes_an_explicit_permission_mode_to_thread_launch() {
+        for mode in ["supervised", "auto_edits", "auto_review", "auto", "full_access"] {
+            let dir = tempfile::tempdir().unwrap();
+            let calls = server(dir.path(), finished);
+            let (code, _, err) = execute(
+                &["run", "--provider", "codex", "--no-wait", "--permission-mode", mode, "依頼"],
+                dir.path(),
+            );
+            assert_eq!(code, 0, "mode={mode}: {err}");
+            assert_eq!(calls.lock().unwrap()[0].1["permission_mode"], mode);
+        }
+    }
+
+    #[test]
+    fn run_omits_permission_mode_when_not_specified() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = server(dir.path(), finished);
+        let (code, _, err) = execute(&["run", "--provider", "codex", "--no-wait", "依頼"], dir.path());
+        assert_eq!(code, 0, "{err}");
+        assert!(calls.lock().unwrap()[0].1.get("permission_mode").is_none());
+    }
+
+    #[test]
+    fn run_rejects_unknown_or_missing_permission_mode_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        for (args, expected) in [
+            (&["run", "--provider", "codex", "--permission-mode", "unsafe", "依頼"][..], "値が正しくありません"),
+            (&["run", "--provider", "codex", "--permission-mode", "unsafe", "--permission-mode", "auto", "依頼"][..], "値が正しくありません"),
+            (&["run", "--provider", "codex", "--permission-mode"][..], "承認方法を指定してください"),
+        ] {
+            let (code, _, err) = execute(args, dir.path());
+            assert_eq!(code, 1);
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[test]
