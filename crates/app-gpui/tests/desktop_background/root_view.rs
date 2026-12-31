@@ -227,8 +227,10 @@ fn resident_threads_use_the_local_sidebar_composer_and_history(cx: &mut TestAppC
         cx.run_until_parked();
         view.update(cx, |root, cx| {
             root.live.refresh();
-            root.poll_agent_jobs();
+            root.poll_owned_list(cx);
+            root.refresh_detail(cx);
             root.flush_queue_background(cx);
+            root.drive_local_jobs(cx);
             root.queue.list(&key).is_empty()
         }) && has_user_message(&fixture.owner, &thread, "queued prompt")
     });
