@@ -348,6 +348,21 @@ mod reap_args_tests {
         assert!(read_identity(&owner.record).unwrap().is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn history_can_reopen_while_a_child_still_holds_the_inherited_descriptor() {
+        let home = tempfile::tempdir().unwrap();
+        let acquire = || ThreadWriterLease::acquire(home.path(), "h-thread");
+        let owner = acquire().unwrap();
+        let inherited = owner.file.try_clone().unwrap();
+        assert!(matches!(acquire(), Err(AgentError::Rejected { .. })));
+
+        drop(owner);
+        let _next_owner = acquire().unwrap();
+        drop(inherited);
+        assert!(matches!(acquire(), Err(AgentError::Rejected { .. })));
+    }
+
     #[test]
     fn wsl_codex_probe_matches_held_lease_from_supplied_home() {
         let home = tempfile::tempdir().unwrap();
@@ -642,7 +657,14 @@ fn latest_native_id(home: &Path, thread_id: &str) -> Result<Option<String>, Agen
 }
 
 pub(super) struct ThreadWriterLease {
-    _file: File,
+    file: File,
+}
+
+impl Drop for ThreadWriterLease {
+    fn drop(&mut self) {
+        // As with SessionLease, a concurrent fork can keep the file open until exec.
+        let _ = self.file.unlock();
+    }
 }
 
 impl ThreadWriterLease {
@@ -651,7 +673,7 @@ impl ThreadWriterLease {
         if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(io_error)?; }
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(io_error)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => Err(AgentError::Rejected { message: crate::agent::HISTORY_IN_USE.into() }),
             Err(TryLockError::Error(error)) => Err(io_error(error)),
         }
