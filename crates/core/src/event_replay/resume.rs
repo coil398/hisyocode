@@ -233,8 +233,9 @@ pub(super) fn scan_owned_resume_info(base: &Path, thread_id: &str) -> Result<Own
     let mut buf = Vec::new();
     let mut has_events = false;
     let mut max_seq = 0u64;
-    let mut state_events: Vec<(u64, usize, Option<String>, Option<String>)> = Vec::new();
+    let mut state_events: Vec<(usize, u64, usize, Option<String>, Option<String>)> = Vec::new();
     let mut line_index = 0usize;
+    let mut process = events::ProcessGeneration::default();
 
     loop {
         buf.clear();
@@ -248,13 +249,20 @@ pub(super) fn scan_owned_resume_info(base: &Path, thread_id: &str) -> Result<Own
             continue;
         }
         let bytes = trimmed.as_bytes();
-        if contains_subslice(bytes, b"\"started\"") || contains_subslice(bytes, b"\"turn_reverted\"") {
+        if contains_subslice(bytes, b"\"started\"")
+            || contains_subslice(bytes, b"\"turn_reverted\"")
+            || contains_subslice(bytes, b"\"exited\"")
+            || contains_subslice(bytes, b"\"title\"")
+        {
             if let Ok(ev) = serde_json::from_str::<ThreadEvent>(trimmed) {
                 has_events = true;
                 max_seq = max_seq.max(ev.seq);
+                process.observe(&ev);
+                let generation = process.generation();
                 match ev.event {
                     AgentEvent::Started { native_session_id, model } => {
                         state_events.push((
+                            generation,
                             ev.seq,
                             line_index,
                             (!native_session_id.is_empty()).then_some(native_session_id),
@@ -262,24 +270,27 @@ pub(super) fn scan_owned_resume_info(base: &Path, thread_id: &str) -> Result<Own
                         ));
                     }
                     AgentEvent::TurnReverted { native_session_id: Some(id), .. } => {
-                        state_events.push((ev.seq, line_index, Some(id), None));
+                        state_events.push((generation, ev.seq, line_index, Some(id), None));
                     }
                     _ => {}
                 }
+            } else {
+                process.interrupt();
             }
         } else if let Some(seq) = extract_seq_fast(bytes)
             .or_else(|| serde_json::from_str::<SeqLine>(trimmed).ok().map(|line| line.seq))
         {
             has_events = true;
             max_seq = max_seq.max(seq);
+            process.observe_other(seq);
         }
         line_index += 1;
     }
 
-    state_events.sort_by_key(|(seq, order, _, _)| (*seq, *order));
+    state_events.sort_by_key(|(generation, seq, order, _, _)| (*generation, *seq, *order));
     let mut native_id = None;
     let mut model = None;
-    for (_, _, next_native, next_model) in state_events {
+    for (_, _, _, next_native, next_model) in state_events {
         if next_native.is_some() {
             native_id = next_native;
         }

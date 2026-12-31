@@ -109,6 +109,42 @@ fn next_turn_number_matches_replay_with_legacy_turns_and_rewinds() {
 }
 
 #[test]
+fn owned_resume_uses_latest_started_generation_but_keeps_max_seq() {
+    let base = tempfile::tempdir().unwrap();
+    let id = "h-owned-generation";
+    save_meta(base.path(), &ThreadMeta {
+        side_session: false,
+        account_profile: None,
+        thread_id: id.into(),
+        agent: "codex".into(),
+        cwd: Some("/repo/app".into()),
+        location: None,
+        title: None,
+        native_session_id: Some("native-meta".into()),
+        model: Some("model-meta".into()),
+        parent: None,
+    }).unwrap();
+    for (seq, event) in [
+        (10, AgentEvent::Started { native_session_id: "native-old".into(), model: "model-old".into() }),
+        (11, AgentEvent::Exited { code: Some(0) }),
+        (12, AgentEvent::Title { title: "finished name".into() }),
+        (2, AgentEvent::Started { native_session_id: "native-new".into(), model: "model-new".into() }),
+        (3, AgentEvent::TurnStarted { turn_id: "new-turn".into() }),
+        (4, AgentEvent::Exited { code: Some(0) }),
+        (4, AgentEvent::Started { native_session_id: "native-latest".into(), model: "model-latest".into() }),
+    ] {
+        events::append(base.path(), &ThreadEvent {
+            thread_id: ThreadId(id.into()), seq, at_ms: seq, event,
+        }).unwrap();
+    }
+
+    let info = super::resume::scan_owned_resume_info(base.path(), id).unwrap();
+    assert_eq!(info.max_seq, 12);
+    assert_eq!(info.native_id.as_deref(), Some("native-latest"));
+    assert_eq!(info.model.as_deref(), Some("model-latest"));
+}
+
+#[test]
 fn next_turn_number_propagates_journal_read_errors() {
     let base = tempfile::tempdir().unwrap();
     let thread_id = "h-next-turn-unreadable";

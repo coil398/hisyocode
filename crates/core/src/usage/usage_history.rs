@@ -516,7 +516,10 @@ impl UsageLog {
             }
             line.clear();
         }
-        events.sort_by_key(|(event, _)| event.seq);
+        crate::events::order_generations(
+            &mut events,
+            |(event, _)| event,
+        );
         events.dedup_by(|(a, a_prefix), (b, b_prefix)| a.seq == b.seq && a_prefix.digest == b_prefix.digest);
         let (events, prefix): (Vec<_>, Vec<_>) = events.into_iter().unzip();
         Ok(Self { events, prefix: ForkPrefix(prefix.into()) })

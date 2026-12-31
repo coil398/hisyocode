@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn replay_keeps_a_finished_process_before_a_restarted_process_with_seq_rollback() {
+    let base = tempfile::tempdir().unwrap();
+    let id = "h-seq-rollback";
+    let mut old_start = ev(
+        4,
+        AgentEvent::TurnStarted {
+            turn_id: "old-turn".into(),
+        },
+    );
+    old_start.thread_id = ThreadId(id.into());
+    events::append(base.path(), &old_start).unwrap();
+    let mut history = History::new(base.path(), id);
+    history.refresh().unwrap();
+    assert_eq!(history.summary_raw().0.turns.len(), 1);
+
+    for mut record in [
+        ev(
+            5,
+            AgentEvent::TurnCompleted {
+                turn_id: "old-turn".into(),
+                outcome: TurnOutcome::Completed,
+            },
+        ),
+        ev(6, AgentEvent::Exited { code: Some(0) }),
+        ev(7, AgentEvent::Title { title: "finished name".into() }),
+        ev(
+            2,
+            AgentEvent::Started {
+                native_session_id: "native-new".into(),
+                model: "gpt-new".into(),
+            },
+        ),
+        ev(
+            3,
+            AgentEvent::TurnStarted {
+                turn_id: "new-turn".into(),
+            },
+        ),
+        ev(
+            4,
+            AgentEvent::Usage {
+                usage: crate::session::TokenUsage {
+                    input: 8,
+                    ..Default::default()
+                },
+            },
+        ),
+    ] {
+        record.thread_id = ThreadId(id.into());
+        events::append(base.path(), &record).unwrap();
+    }
+    history.refresh().unwrap();
+
+    let records = events::load(base.path(), id).unwrap();
+    let replayed = session_from_events(id, None, &records);
+    assert_eq!(replayed.turns.len(), 2);
+    assert_eq!(replayed.turns[0].status, TurnStatus::Completed);
+    assert_eq!(replayed.turns[1].status, TurnStatus::Running);
+    assert_eq!(replayed.model.model.as_deref(), Some("gpt-new"));
+    assert_eq!(replayed.turns[1].usage.as_ref().unwrap().input, 8);
+
+    let warmed = history.snapshot_raw().0;
+    assert_eq!(warmed.turns.len(), 2);
+    assert_eq!(warmed.turns[0].status, TurnStatus::Completed);
+    assert_eq!(warmed.turns[1].status, TurnStatus::Running);
+    assert_eq!(warmed.turns[1].usage.as_ref().unwrap().input, 8);
+}
+
+#[test]
 fn real_agy_log_replays_progress_and_preserves_reasoning_after_completion() {
     let base = tempfile::tempdir().unwrap();
     let id = "h-22f4cab700000001";

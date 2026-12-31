@@ -148,7 +148,7 @@ impl History {
         let mut sample = |start, end| -> Result<Vec<ThreadEvent>, String> {
             let mut events = read_records(&mut file, start, end).map_err(|error| format!("{id}: {error}"))?
                 .events.into_iter().map(|(event, _)| event).collect::<Vec<_>>();
-            events.sort_by_key(|event| event.seq);
+            events::order_generations(&mut events, |event| event);
             events.dedup_by(|a, b| a.seq == b.seq && a.event == b.event);
             Ok(events)
         };
@@ -343,7 +343,7 @@ impl History {
             self.hooks.clear();
             self.stubs.clear();
             self.resident.clear();
-            events.sort_by_key(|(event, _)| event.seq);
+            events::order_generations(&mut events, |(event, _)| event);
             events.dedup_by(|(a, _), (b, _)| a.seq == b.seq && a.event == b.event);
         } else if let Some(seed) = seed {
             self.replay.rebase_meta(seed);

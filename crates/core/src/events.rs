@@ -515,9 +515,71 @@ pub(crate) fn has_records(base: &Path, thread_id: &str) -> Result<bool, &'static
 
 fn read_log(path: &Path) -> Result<Vec<ThreadEvent>, &'static str> {
     let mut out = log_records(path)?.collect::<Result<Vec<_>, _>>()?;
-    out.sort_by_key(|event| event.seq);
+    order_generations(&mut out, |event| event);
     out.dedup_by(|a, b| a.seq == b.seq && a.event == b.event);
     Ok(out)
+}
+
+/// Sort each process generation independently, preserving append order across a
+/// definite Exited -> Started boundary with a rolled back or repeated sequence.
+#[derive(Default)]
+pub(crate) struct ProcessGeneration {
+    generation: usize,
+    max_seq: u64,
+    previous_exited: bool,
+}
+
+impl ProcessGeneration {
+    pub(crate) fn observe(&mut self, event: &ThreadEvent) -> bool {
+        self.observe_kind(
+            event.seq,
+            matches!(&event.event, AgentEvent::Exited { .. }),
+            matches!(&event.event, AgentEvent::Started { .. }),
+            matches!(&event.event, AgentEvent::Title { .. }),
+        )
+    }
+
+    pub(crate) fn observe_other(&mut self, seq: u64) {
+        self.observe_kind(seq, false, false, false);
+    }
+
+    pub(crate) fn interrupt(&mut self) {
+        self.previous_exited = false;
+    }
+
+    pub(crate) fn generation(&self) -> usize {
+        self.generation
+    }
+
+    fn observe_kind(&mut self, seq: u64, exited: bool, started: bool, title: bool) -> bool {
+        let boundary = self.previous_exited && started && seq <= self.max_seq;
+        if boundary {
+            self.generation += 1;
+            self.max_seq = seq;
+        } else {
+            self.max_seq = self.max_seq.max(seq);
+        }
+        if !title {
+            self.previous_exited = exited;
+        }
+        boundary
+    }
+}
+
+pub(crate) fn order_generations<T>(
+    events: &mut [T],
+    event: impl for<'a> Fn(&'a T) -> &'a ThreadEvent,
+) {
+    let mut start = 0;
+    let mut process = ProcessGeneration::default();
+    for index in 0..events.len() {
+        let boundary = process.observe(event(&events[index]));
+        if boundary {
+            events[start..index].sort_by_key(|item| event(item).seq);
+            start = index;
+        }
+    }
+    events[start..].sort_by_key(|item| event(item).seq);
 }
 
 fn prune_file(path: &Path, cutoff: Timestamp) -> Result<u32, &'static str> {
