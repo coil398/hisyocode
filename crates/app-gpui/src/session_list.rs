@@ -105,11 +105,19 @@ pub(crate) fn load_owned_thread(home: &Path, id: &str, supervisor: Option<&hisyo
     Some(finish_owned_thread(home, id, session))
 }
 
-pub(super) fn finish_owned_thread(home: &Path, id: &str, mut session: Session) -> (Session, bool) {
+pub(super) fn finish_owned_thread(home: &Path, id: &str, session: Session) -> (Session, bool) {
+    finish_owned_summary_impl(home, id, session, true)
+}
+
+pub(super) fn finish_owned_summary_thread(home: &Path, id: &str, session: Session) -> (Session, bool) {
+    finish_owned_summary_impl(home, id, session, false)
+}
+
+fn finish_owned_summary_impl(home: &Path, id: &str, mut session: Session, complete_usage: bool) -> (Session, bool) {
     if session.title.is_none() {
         session.title = hisyocode_core::session::titles::suggest(&session);
     }
-    if session.agent == AgentKind::OpenCode && session.id.0 != id
+    if complete_usage && session.agent == AgentKind::OpenCode && session.id.0 != id
         && session.turns.iter().any(|turn| turn.usage.is_none())
     {
         if let Err(error) = hisyocode_core::scan::complete_opencode_usage(home, &mut session) {

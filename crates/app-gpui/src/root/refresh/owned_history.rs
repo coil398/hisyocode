@@ -1,5 +1,54 @@
 use super::*;
 
+#[test]
+fn provider_enrichment_copies_across_unrelated_lists_and_rejects_stale_results() {
+    let source = crate::root::tests::session("thread", "seed", TurnStatus::Completed);
+    let mut enriched = source.clone();
+    enriched.title = Some("provider title".into());
+    enriched.title_from_provider = true;
+    enriched.model.model = Some("provider-model".into());
+
+    let hidden = crate::root::tests::session("hidden", "hidden title", TurnStatus::Completed);
+    let mut root = RootView::with_sessions(vec![source.clone(), hidden]);
+    let key = ThreadKey::of(&source);
+    let hidden_key = ThreadKey::of(root.list.sessions.iter().find(|session| session.id.0 == "hidden").unwrap());
+    let mut unchecked = BTreeSet::from([key.clone(), hidden_key.clone()]);
+    let mut pending = BTreeSet::from([key.clone()]);
+    assert!(super::background::apply_provider_result(&mut root.list, &mut unchecked, &mut pending, &key, &enriched));
+    let visible = root.list.index_of(&key).unwrap();
+    assert_eq!(root.list.sessions[visible].title.as_deref(), Some("provider title"));
+    assert_eq!(root.list.sessions[visible].model.model.as_deref(), Some("provider-model"));
+    let hidden_index = root.list.index_of(&hidden_key).unwrap();
+    assert_eq!(root.list.sessions[hidden_index].title.as_deref(), Some("hidden title"));
+    assert!(!unchecked.contains(&key));
+    assert!(!pending.contains(&key));
+
+    let mut old_provider = source.clone();
+    old_provider.title = Some("stale provider title".into());
+    old_provider.title_from_provider = true;
+    assert!(super::background::apply_provider_enrichment(&mut old_provider, &enriched));
+    assert_eq!(old_provider.title.as_deref(), Some("provider title"));
+
+    let mut old_claude = source.clone();
+    old_claude.title = None;
+    let mut repaired_claude = source.clone();
+    repaired_claude.agent = AgentKind::Claude;
+    repaired_claude.title = Some("first prompt title".into());
+    assert!(super::background::apply_provider_enrichment(&mut old_claude, &repaired_claude));
+    assert_eq!(old_claude.title.as_deref(), Some("first prompt title"));
+    assert!(!old_claude.title_from_provider);
+
+    let stale_key = ThreadKey::of(&source);
+    let mut changed = source.clone();
+    changed.updated_at = Some(11);
+    let mut changed_list = RootView::with_sessions(vec![changed]);
+    let mut unchecked = BTreeSet::from([stale_key.clone()]);
+    let mut pending = BTreeSet::from([stale_key.clone()]);
+    assert!(!super::background::apply_provider_result(&mut changed_list.list, &mut unchecked, &mut pending, &stale_key, &enriched));
+    assert_eq!(changed_list.list.sessions[0].title.as_deref(), Some("seed"));
+    assert!(!changed_list.list.sessions[0].title_from_provider);
+}
+
 /// Include the visible recent turns: the next turn pushes the oldest of them out of the recent tail.
 fn history_viewport_window(
     requested: Range<usize>, previous: &Range<usize>, end: usize, follow_tail: bool,
@@ -177,6 +226,17 @@ impl RootView {
         let mut old = std::mem::replace(&mut self.list, next);
         self.list.carry_opened_external(&mut old);
         self.refresh.revision += 1;
+        for key in &changed {
+            self.refresh.initial_provider_pending.remove(key);
+            self.refresh.initial_provider_unchecked.remove(key);
+        }
+        for previous in &old.sessions {
+            let key = ThreadKey::of(previous);
+            if changed.contains(&key) { continue; }
+            if let Some(index) = self.list.index_of(&key) {
+                super::background::apply_provider_enrichment(&mut self.list.sessions[index], previous);
+            }
+        }
         if self.palette.open && self.palette.argument.is_none() {
             self.palette.invalidate_search();
         }
@@ -200,6 +260,7 @@ impl RootView {
         self.reconcile_background_prompts();
         self.refresh_find();
         if first {
+            self.refresh.initial_provider_unchecked = self.list.sessions.iter().map(ThreadKey::of).collect();
             self.resume_interrupted_work(cx);
             let lost: Vec<_> = self.list.sessions.iter()
                 .filter(|session| acp_lost_turn(session))

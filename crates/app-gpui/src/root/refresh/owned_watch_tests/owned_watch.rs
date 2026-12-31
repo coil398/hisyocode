@@ -701,6 +701,37 @@ fn resident_snapshot_changes_wake_owned_history_without_a_file_write() {
     assert_eq!(std::fs::read(log).unwrap(), initial_bytes);
 }
 
+#[test]
+fn initial_interrupted_claude_skips_history_state_when_resident_snapshot_is_empty() {
+    use hisyocode_core::agent::{supervisor_rpc::SupervisorCall, FakeAdapter, FakeScript, Supervisor};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let home = tempfile::tempdir().unwrap();
+    let id = "h-interrupted-claude";
+    event_replay::persist(home.path(), &owned_event(id, 1, AgentEvent::TurnStarted {
+        turn_id: "interrupted".into(),
+    }), Some(&MetaHint { agent: "claude".into(), ..Default::default() })).unwrap();
+
+    let owner = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("runtime")))]);
+    let target = owner.handle();
+    let history_state_calls = Arc::new(AtomicUsize::new(0));
+    let observed_calls = history_state_calls.clone();
+    let resident = Supervisor::resident(move |call, _| {
+        if matches!(call, SupervisorCall::HistoryState { .. }) {
+            observed_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        call.apply(&target).map_err(|error| hisyocode_core::agent::AgentError::Io {
+            message: error.to_string(),
+        })
+    }).unwrap();
+
+    let watcher = OwnedWatcher::start(home.path().into(), Some(resident.handle())).unwrap();
+    let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(list.sessions.len(), 1);
+    assert_eq!(list.sessions[0].turns[0].status, TurnStatus::Interrupted);
+    assert_eq!(history_state_calls.load(Ordering::SeqCst), 0);
+}
+
 #[gpui::test]
 fn owned_updates_repaint_only_sidebar_until_the_selected_thread_changes(cx: &mut gpui::TestAppContext) {
     use crate::ui_diagnostics::measure_frame;

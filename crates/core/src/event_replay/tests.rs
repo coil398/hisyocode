@@ -3,6 +3,50 @@ mod providers;
 
 use providers::ev;
 
+#[test]
+fn finish_provider_summary_restores_the_owned_id_after_native_lookup() {
+    let home = tempfile::tempdir().unwrap();
+    let thread_id = "h-provider-summary";
+    let meta = ThreadMeta {
+        side_session: false, account_profile: None, thread_id: thread_id.into(), agent: "codex".into(),
+        cwd: None, location: None, title: None, native_session_id: Some("native-provider-summary".into()),
+        model: None, parent: None,
+    };
+    save_meta(home.path(), &meta).unwrap();
+    let mut summary = session_from_events(thread_id, Some(&meta), &[]);
+    summary.id = SessionId(thread_id.into());
+    finish_provider_summary(home.path(), thread_id, &mut summary);
+    assert_eq!(summary.id.0, thread_id);
+}
+
+#[test]
+fn resumed_claude_started_after_the_tail_keeps_its_open_turn_running() {
+    let home = tempfile::tempdir().unwrap();
+    let thread_id = "h-resumed-tail";
+    let meta = ThreadMeta {
+        side_session: false, account_profile: None, thread_id: thread_id.into(), agent: "claude".into(),
+        cwd: None, location: None, title: Some("first prompt".into()), native_session_id: Some("native".into()),
+        model: None, parent: None,
+    };
+    save_meta(home.path(), &meta).unwrap();
+    for (seq, event) in [
+        (1, AgentEvent::Started { native_session_id: "native".into(), model: String::new() }),
+        (2, AgentEvent::TurnStarted { turn_id: "old".into() }),
+        (3, AgentEvent::TurnCompleted { turn_id: "old".into(), outcome: TurnOutcome::Interrupted }),
+        (4, AgentEvent::Started { native_session_id: "native".into(), model: String::new() }),
+        (5, AgentEvent::TurnStarted { turn_id: "resumed".into() }),
+    ] {
+        append(home.path(), &ThreadEvent {
+            thread_id: ThreadId(thread_id.into()), seq, at_ms: seq, event,
+        }).unwrap();
+    }
+    assert_eq!(latest_started_after(home.path(), thread_id, 3), Some(4));
+    let tail = [ev(5, AgentEvent::TurnStarted { turn_id: "resumed".into() })];
+    let mut session = session_from_events(thread_id, Some(&meta), &tail);
+    finish_status(|| Ok(Some((Default::default(), Some(3)))), &mut session, Some(4));
+    assert_eq!(session.turns.last().unwrap().status, TurnStatus::Running);
+}
+
 fn empty_thread_events() -> Vec<AgentEvent> {
     vec![
         AgentEvent::Item {

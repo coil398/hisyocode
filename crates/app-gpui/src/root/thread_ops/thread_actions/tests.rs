@@ -413,6 +413,65 @@ fn rollback_conversation_only_preserves_worktree_files() {
 }
 
 #[test]
+fn rollback_from_partial_list_keeps_checkpoints_before_hidden_legacy_turns() {
+    use hisyocode_core::{agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, TurnOutcome}, event_replay};
+    use std::io::Write;
+    let (repo, home, mut root) = rollback_fixture("codex");
+    let listed = root.list.selected_session().unwrap().clone();
+    let thread = listed.id.0.clone();
+    let mut events = hisyocode_core::events::load(home.path(), &thread).unwrap();
+    let started = events.iter().position(|event| matches!(event.event, AgentEvent::Started { .. })).unwrap();
+    let legacy = vec![
+        AgentEvent::Item {
+            turn_id: "legacy".into(), item_id: "legacy-prompt".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage, text: "legacy turn".into(), exit_code: None, outcome: None,
+        },
+        AgentEvent::TurnCompleted { turn_id: "legacy".into(), outcome: TurnOutcome::Completed },
+    ].into_iter().map(|event| ThreadEvent {
+        thread_id: hisyocode_core::agent::ThreadId(thread.clone()), seq: 0, at_ms: 0, event,
+    }).collect::<Vec<_>>();
+    events.splice(started + 1..started + 1, legacy);
+    let path = hisyocode_core::events::log_path(home.path(), &thread).unwrap();
+    let mut file = std::fs::File::create(path).unwrap();
+    for (seq, mut event) in events.into_iter().enumerate() {
+        event.seq = seq as u64 + 1;
+        event.at_ms = event.seq;
+        serde_json::to_writer(&mut file, &event).unwrap();
+        writeln!(file).unwrap();
+    }
+
+    let supervisor = root.live.supervisor_handle();
+    let original_prior_ref = (listed.turns[2].index, listed.turns[2].started_at.unwrap());
+    let complete = crate::session_list::load_thread(home.path(), &thread, supervisor.as_ref()).unwrap();
+    assert_eq!(complete.turns.len(), 4);
+    assert_eq!(event_replay::visible_turn_ids(&hisyocode_core::events::load(home.path(), &thread).unwrap(), false), ["one", "two", "three"]);
+    let latest = hisyocode_core::git::checkpoint::save_safety(&repo.path().join("linked"), &complete.id).unwrap();
+    hisyocode_core::git::checkpoint::save_turn_end(
+        &repo.path().join("linked"), &complete.id, 3, complete.turns[3].started_at.unwrap(), &latest,
+    ).unwrap();
+    let checkpoint = |turn| hisyocode_core::git::checkpoint::ref_name(&complete.id, turn);
+    let refs_before = std::process::Command::new("git").current_dir(repo.path().join("linked"))
+        .args(["for-each-ref", "--format=%(refname)", "refs/hisyocode/checkpoints"]).output().unwrap();
+    assert!(refs_before.status.success());
+    let refs_before = String::from_utf8(refs_before.stdout).unwrap();
+    assert!(refs_before.contains(&format!("{}-phone-{}", checkpoint(original_prior_ref.0), original_prior_ref.1)));
+    assert!(refs_before.contains(&format!("{}-phone-{}", checkpoint(3), complete.turns[3].started_at.unwrap())));
+    let mut partial = complete.clone();
+    partial.turns = vec![complete.turns.last().unwrap().clone()];
+    partial.turns[0].index = 0;
+    root.list.sessions[0] = partial.clone();
+    root.rollback_local_session(partial, "codex".into(), None, Some(RollbackScope::ConversationOnly),
+        "会話を戻しました", None, None).unwrap();
+
+    let refs = std::process::Command::new("git").current_dir(repo.path().join("linked"))
+        .args(["for-each-ref", "--format=%(refname)", "refs/hisyocode/checkpoints"]).output().unwrap();
+    assert!(refs.status.success());
+    let refs = String::from_utf8(refs.stdout).unwrap();
+    assert!(refs.contains(&format!("{}-phone-{}", checkpoint(original_prior_ref.0), original_prior_ref.1)));
+    assert!(!refs.contains(&format!("{}-phone-{}", checkpoint(3), complete.turns[3].started_at.unwrap())));
+}
+
+#[test]
 fn rollback_keeps_conversation_when_an_extra_repo_fails_and_can_retry() {
     use hisyocode_core::{git::checkpoint, event_replay, project::workspaces::Workspace};
     let (repo, home, mut root) = rollback_fixture("codex");

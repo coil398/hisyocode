@@ -201,23 +201,47 @@ impl PendingOwnedReplay {
     ) -> Option<(String, OwnedEntry, Vec<crate::fill::TurnEvent>)> {
         let Self { id, stamp, replay: shared } = self;
         let mut replay = shared.lock().unwrap();
-        let read = replay.refresh(home, &id)
-            .map(|history| (history.summary_raw(), history.activity(), history.title_input().clone(), history.meta().cloned()));
+        let initial = notice_since.is_none() && replay.history.is_none();
+        let preview = if initial { History::initial_summary(home, &id) } else { Ok(None) };
+        let read = preview.and_then(|preview| {
+            if let Some(initial) = preview {
+                replay.last_event = initial.marker;
+                replay.notified_event = initial.marker;
+                return Ok((initial.summary, initial.process_started_seq, initial.activity, initial.title_input, initial.meta));
+            }
+            replay.refresh(home, &id).map(|history| {
+                let (summary, process_started_seq) = history.summary_raw();
+                (summary, process_started_seq, history.activity(), history.title_input().clone(), history.meta().cloned())
+            })
+        });
         let notices = if read.is_ok() { replay.take_notices(notice_since) } else { Vec::new() };
         release_replay(histories, &id, replay);
-        let ((mut summary, process_started_seq), activity, title_input, meta) = match read {
+        let (mut summary, process_started_seq, activity, title_input, meta) = match read {
             Ok(read) => read,
             Err(error) => {
                 hisyocode_core::dlog::err("app.owned.read", &error);
                 return None;
             }
         };
-        if summary.agent == hisyocode_core::session::AgentKind::Claude {
+        if notice_since.is_none() {
+            let supervisor = if initial && matches!(&stamp.pending, Ok(None))
+                && stamp.execution.as_ref().is_none_or(|(status, _)| status.is_exited())
+            {
+                None
+            } else {
+                supervisor
+            };
+            hisyocode_core::event_replay::finish_initial_summary(home, &id, supervisor, &mut summary, process_started_seq);
+        } else if summary.agent == hisyocode_core::session::AgentKind::Claude {
             hisyocode_core::event_replay::finish_summary(home, &id, meta.as_ref(), supervisor, &mut summary, process_started_seq);
         } else {
             hisyocode_core::event_replay::finish_summary_pending(home, &id, meta.as_ref(), &stamp.pending, &mut summary);
         }
-        let (mut summary, reconnectable) = session_list::finish_owned_thread(home, &id, summary);
+        let (mut summary, reconnectable) = if notice_since.is_none() {
+            session_list::finish_owned_summary_thread(home, &id, summary)
+        } else {
+            session_list::finish_owned_thread(home, &id, summary)
+        };
         let key = ThreadKey::of(&summary);
         let notices = notices.into_iter().map(|(marker, notice)| (key.clone(), marker, notice)).collect();
         if summary.turns.len() > 1 {

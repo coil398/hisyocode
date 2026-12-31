@@ -69,6 +69,59 @@ fn title_provider_location(session: &Session) -> (String, Option<String>) {
 }
 
 impl RootView {
+    pub(super) fn start_initial_provider_job(&mut self) {
+        if self.refresh.initial_provider_job.is_some() { return; }
+        let batch = self.refresh.initial_provider_pending.iter().filter(|key| self.refresh.initial_provider_unchecked.contains(*key))
+            .filter_map(|key| self.list.index_of(&key).and_then(|index| self.list.sessions.get(index))
+                .map(|session| (key.clone(), session.clone())))
+            .collect::<Vec<_>>();
+        if batch.is_empty() { return; }
+        let Some(home) = self.term_base.clone() else { return };
+        match ThreadJob::spawn("owned.provider-meta", move || {
+            let started = std::time::Instant::now();
+            let count = batch.len();
+            let results = batch.into_iter().map(|(key, mut session)| {
+                let id = session.id.0.clone();
+                hisyocode_core::event_replay::finish_provider_summary(&home, &id, &mut session);
+                (key, session)
+            }).collect();
+            hisyocode_core::dlog::kv("owned.provider-meta", &[
+                ("n", &count.to_string()),
+                ("ms", &started.elapsed().as_millis().to_string()),
+            ]);
+            Ok(results)
+        }) {
+            Ok(job) => self.refresh.initial_provider_job = Some(job),
+            Err(error) => {
+                hisyocode_core::dlog::err("owned.provider-meta.spawn", &error);
+            }
+        }
+    }
+
+    fn poll_initial_provider_job(&mut self, cx: &mut Context<Self>) {
+        let Some(result) = self.refresh.initial_provider_job.as_ref().and_then(ThreadJob::poll) else { return };
+        self.refresh.initial_provider_job = None;
+        match result {
+            Ok(results) => {
+                let mut changed = false;
+                for (key, enriched) in results {
+                    changed |= apply_provider_result(
+                        &mut self.list, &mut self.refresh.initial_provider_unchecked,
+                        &mut self.refresh.initial_provider_pending, &key, &enriched,
+                    );
+                }
+                if changed {
+                    self.list.sidebar_revision += 1;
+                    self.palette.invalidate_search();
+                    self.notify_sidebar(cx);
+                }
+            }
+            Err(error) => {
+                hisyocode_core::dlog::err("owned.provider-meta", &error);
+            }
+        }
+    }
+
     pub(in crate::root) fn refresh_live(&mut self, cx: &mut Context<Self>) {
         if self.refresh.live_busy {
             return;
@@ -382,6 +435,38 @@ impl RootView {
     }
 }
 
+pub(super) fn apply_provider_result(
+    list: &mut SessionList,
+    unchecked: &mut BTreeSet<ThreadKey>,
+    pending: &mut BTreeSet<ThreadKey>,
+    key: &ThreadKey,
+    enriched: &Session,
+) -> bool {
+    if !unchecked.remove(key) { return false; }
+    pending.remove(key);
+    let Some(index) = list.index_of(key) else { return false };
+    apply_provider_enrichment(&mut list.sessions[index], enriched)
+}
+
+pub(super) fn apply_provider_enrichment(current: &mut Session, enriched: &Session) -> bool {
+    if current.updated_at != enriched.updated_at { return false; }
+    let mut changed = false;
+    if enriched.title_from_provider && (!current.title_from_provider || current.title != enriched.title) {
+        current.title = enriched.title.clone();
+        current.title_from_provider = true;
+        changed = true;
+    } else if current.title.is_none() && enriched.title.is_some() {
+        current.title = enriched.title.clone();
+        current.title_from_provider = enriched.title_from_provider;
+        changed = true;
+    }
+    if enriched.model.model.is_some() && current.model.model != enriched.model.model {
+        current.model.model = enriched.model.model.clone();
+        changed = true;
+    }
+    changed
+}
+
 pub(in crate::root) fn git_status(cwd: &Path) -> GitStatusView {
     let ctx = hisyocode_core::git::checkpoint::git_context(cwd);
     GitStatusView {
@@ -541,6 +626,7 @@ impl RootView {
     pub(super) fn title_candidates(&self) -> impl Iterator<Item = (&Session, ThreadKey)> {
         self.list.sessions.iter().filter(|session| !session.title_from_provider).filter_map(|session| {
             let key = ThreadKey::of(session);
+            if self.refresh.initial_provider_unchecked.contains(&key) { return None; }
             let input = self.list.title_inputs.get(&key)?;
             titles::next_stage(session, input, self.sidebar.store.threads.get(&key))?;
             Some((session, key))
@@ -548,6 +634,13 @@ impl RootView {
     }
 
     pub(in crate::root) fn drive_thread_titles(&mut self, cx: &mut Context<Self>) {
+        self.poll_initial_provider_job(cx);
+        for key in self.selected_key().into_iter().chain(self.refresh.title_requests.iter().cloned()) {
+            if self.refresh.initial_provider_unchecked.contains(&key) {
+                self.refresh.initial_provider_pending.insert(key);
+            }
+        }
+        self.start_initial_provider_job();
         let now = cx.background_executor().now();
         self.refresh.title_retry.retain(|_, until| now < *until);
         self.drive_branch_renames(cx);
@@ -580,6 +673,10 @@ impl RootView {
 
         let Some(home) = self.term_base.clone() else { return };
         let explicit_key = self.refresh.title_requests.pop_first();
+        if let Some(key) = explicit_key.as_ref().filter(|key| self.refresh.initial_provider_unchecked.contains(*key)) {
+            self.refresh.title_requests.insert(key.clone());
+            return;
+        }
         let key = explicit_key.clone().or_else(|| {
             let selected = self.selected_key();
             self.title_candidates()

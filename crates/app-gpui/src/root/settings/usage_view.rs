@@ -289,6 +289,7 @@ struct CachedThreadUsage {
     prefix: ForkPrefix,
     stamped_usage: StampedUsage,
     source: Source,
+    opencode: Option<(ThreadKey, TokenUsage, ModelSelection)>,
 }
 
 #[derive(Default)]
@@ -298,6 +299,12 @@ struct LocalUsageCache {
 }
 
 impl LocalUsageCache {
+    fn opencode_usage(&self) -> BTreeMap<ThreadKey, (TokenUsage, ModelSelection)> {
+        self.threads.values().filter_map(|cached| cached.opencode.as_ref().map(|(key, usage, model)| {
+            (key.clone(), (usage.clone(), model.clone()))
+        })).collect()
+    }
+
     fn load(&mut self, home: Option<&Path>) -> (LocalUsage, usize) {
         if self.home.as_deref() != home {
             self.threads.clear();
@@ -325,23 +332,22 @@ impl LocalUsageCache {
                     let log = UsageLog::load(&path, meta.as_ref().is_some_and(|meta| meta.title.is_some()))
                         .map_err(|error| error.to_string())?;
                     let prefix = log.prefix.clone();
-                    let (mut session, stamped_usage) = log.replay(id, meta.as_ref());
+                    let (session, stamped_usage) = log.replay(id, meta.as_ref());
                     let parent = meta.as_ref().and_then(|meta| meta.parent.as_deref())
                         .filter(|parent| *parent != id)
                         .and_then(|parent| events::log_path(home, parent).ok());
                     let agy = (usage_history::is_agy(runtime_name(&session.agent)) && session.id.0 != *id)
                         .then(|| (session.id.0.clone(), stamp.log.clone()));
-                    session.id.0.clone_from(id);
-                    if session.title.is_none() {
-                        session.title = hisyocode_core::session::titles::suggest(&session);
-                    }
+                    let (session, _) = crate::session_list::finish_owned_thread(home, id, session);
+                    let opencode = (session.agent == AgentKind::OpenCode && session.usage != TokenUsage::default())
+                        .then(|| (ThreadKey::of(&session), session.usage.clone(), session.model.clone()));
                     let mut source = Source::from_session(
                         &session, ThreadKey::of(&session), stamped_usage.after_prefix(0),
                         meta.and_then(|meta| meta.account_profile),
                     );
                     source.agy = agy;
                     self.threads.insert(id.clone(), CachedThreadUsage {
-                        stamp: stamp.clone(), parent, parent_stamp: None, prefix, stamped_usage, source,
+                        stamp: stamp.clone(), parent, parent_stamp: None, prefix, stamped_usage, source, opencode,
                     });
                 }
                 Ok(())
@@ -453,10 +459,6 @@ impl RootView {
         let agy = page.agy.clone();
         let now = self.sidebar.now_ms;
         let workspaces = self.workspaces.clone();
-        let opencode_usage: BTreeMap<_, _> = self.list.sessions.iter()
-            .filter(|session| session.agent == AgentKind::OpenCode && session.usage != TokenUsage::default())
-            .map(|session| (ThreadKey::of(session), (session.usage.clone(), session.model.clone())))
-            .collect();
         let remote: Vec<_> = self
             .remotes
             .iter()
@@ -493,6 +495,7 @@ impl RootView {
                 .spawn(async move {
                     let started = Instant::now();
                     let (mut local, reads) = local_cache.load(home.as_deref());
+                    let opencode_usage = local_cache.opencode_usage();
                     if let Some(home) = home.as_deref() {
                         for source in &mut local.threads {
                             if let Some((native_id, log)) = &source.agy {

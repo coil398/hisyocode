@@ -193,6 +193,77 @@ impl SharedThread {
 }
 
 #[test]
+fn sampled_initial_summary_replays_details_and_only_notifies_new_events() {
+    use hisyocode_core::agent::TurnOutcome;
+    use hisyocode_core::desktop::announce::{TurnNotice, TurnNoticeKind};
+    let thread = SharedThread::new("sampled-large-thread");
+    thread.append(2, AgentEvent::TurnStarted { turn_id: "first".into() });
+    let item_texts: Vec<_> = (0..40).map(|index| format!("{index:02}:{}", "x".repeat(15 * 1024 - 3))).collect();
+    for (index, text) in item_texts.iter().enumerate() {
+        thread.append(3 + index as u64, AgentEvent::Item {
+            turn_id: "first".into(), item_id: format!("large-{index}"), phase: ItemPhase::Completed,
+            kind: ItemKind::Reasoning, text: text.clone(), exit_code: None, outcome: None,
+        });
+    }
+    thread.append(43, AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed });
+    let log_path = hisyocode_core::events::log_path(thread.home.path(), &thread.id.0).unwrap();
+    assert!(std::fs::metadata(log_path).unwrap().len() > 512 * 1024);
+    assert!(thread.watch(None).is_empty());
+    assert_eq!(thread.summary().turns.last().unwrap().status, TurnStatus::Completed);
+    assert!(thread.shared().lock().unwrap().history.is_none());
+    let shared = thread.shared();
+    {
+        let mut replay = shared.lock().unwrap();
+        let history = replay.refresh(thread.home.path(), &thread.id.0).unwrap();
+        history.set_window(0..1).unwrap();
+        let (session, _, _) = history.snapshot_raw();
+        let restored: Vec<_> = session.turns[0].items.iter().filter_map(|item| match item {
+            TurnItem::Reasoning { text } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(restored.len(), item_texts.len());
+        assert!(item_texts.iter().all(|expected| restored.iter().any(|actual| *actual == expected)));
+    }
+
+    thread.append(44, AgentEvent::TurnStarted { turn_id: "second".into() });
+    thread.append(45, AgentEvent::TurnCompleted { turn_id: "second".into(), outcome: TurnOutcome::Completed });
+    let notices = thread.watch(Some(0));
+    let key = ThreadKey::of(&thread.summary());
+    assert_eq!(notices, vec![
+        (key.clone(), (44, 44), TurnNotice::new(TurnNoticeKind::Started, Some("second".into()))),
+        (key, (45, 45), TurnNotice::new(TurnNoticeKind::Completed, Some("second".into()))),
+    ]);
+    assert_eq!(thread.summary().turns.last().unwrap().status, TurnStatus::Completed);
+    assert!(thread.shared().lock().unwrap().history.is_some());
+}
+
+#[test]
+fn reverted_tail_uses_full_history_cache_on_initial_list_load() {
+    let thread = SharedThread::new("sampled-reverted-thread");
+    thread.append(2, AgentEvent::TurnStarted { turn_id: "first".into() });
+    for index in 0..40 {
+        thread.append(3 + index, AgentEvent::Item {
+            turn_id: "first".into(), item_id: format!("large-{index}"), phase: ItemPhase::Completed,
+            kind: ItemKind::Reasoning, text: format!("{index:02}:{}", "x".repeat(15 * 1024 - 3)),
+            exit_code: None, outcome: None,
+        });
+    }
+    thread.append(43, AgentEvent::TurnCompleted {
+        turn_id: "first".into(), outcome: hisyocode_core::agent::TurnOutcome::Completed,
+    });
+    thread.append(44, AgentEvent::TurnReverted { before_turn_id: "first".into(), native_session_id: None });
+    let log_path = hisyocode_core::events::log_path(thread.home.path(), &thread.id.0).unwrap();
+    assert!(std::fs::metadata(log_path).unwrap().len() > 512 * 1024);
+
+    assert!(thread.watch(None).is_empty());
+    let replay = thread.shared();
+    let replay = replay.lock().unwrap();
+    assert!(replay.history.is_some());
+    drop(replay);
+    assert!(thread.summary().turns.is_empty());
+}
+
+#[test]
 fn readers_share_one_history_while_detail_is_reading() {
     use hisyocode_core::agent::TurnOutcome;
     let thread = SharedThread::new("h-shared-read");

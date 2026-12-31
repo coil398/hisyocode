@@ -719,6 +719,36 @@ fn usage_cache_reloads_only_changed_logs_and_updates_both_forks() {
 }
 
 #[test]
+fn local_usage_cache_keeps_completed_opencode_usage_and_model_for_report_inputs() {
+    use hisyocode_core::agent::{AgentEvent, ThreadId, TurnOutcome};
+    let home = tempfile::tempdir().unwrap();
+    event_replay::save_meta(home.path(), &ThreadMeta {
+        thread_id: "opencode-local".into(), agent: "opencode".into(), title: Some("OpenCode".into()),
+        side_session: false, account_profile: None, cwd: None, location: Some(Location::Native),
+        native_session_id: Some("native-opencode-id".into()), model: None, parent: None,
+    }).unwrap();
+    for (seq, event) in [
+        (1, AgentEvent::Started { native_session_id: "native-opencode-id".into(), model: "openai/gpt-4.1".into() }),
+        (2, AgentEvent::TurnStarted { turn_id: "turn-1".into() }),
+        (3, AgentEvent::Usage { usage: TokenUsage { input: 987, ..TokenUsage::default() } }),
+        (4, AgentEvent::TurnCompleted { turn_id: "turn-1".into(), outcome: TurnOutcome::Completed }),
+    ] {
+        event_replay::append(home.path(), &ThreadEvent {
+            thread_id: ThreadId("opencode-local".into()), seq, at_ms: seq * 100, event,
+        }).unwrap();
+    }
+
+    let mut cache = LocalUsageCache::default();
+    let (local, reads) = cache.load(Some(home.path()));
+    assert_eq!(reads, 1);
+    let source = &local.threads[0];
+    let (usage, model) = cache.opencode_usage().remove(&source.key).unwrap();
+    assert_eq!(usage.input, 987);
+    assert_eq!(model.model.as_deref(), Some("openai/gpt-4.1"));
+    assert_eq!(cache.load(Some(home.path())).1, 0);
+}
+
+#[test]
 fn usage_report_is_reused_until_the_day_or_report_inputs_change() {
     let inputs = |day, at_ms| ReportInputs {
         workspaces: Workspaces::default(),

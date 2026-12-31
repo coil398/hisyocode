@@ -8,6 +8,17 @@ use std::time::SystemTime;
 
 pub const RECENT_TURNS: usize = 4;
 const SELECTED_RECENT_ITEM_BUDGET: usize = 512;
+const INITIAL_HEAD_BYTES: u64 = 256 * 1024;
+const INITIAL_TAIL_BYTES: u64 = 256 * 1024;
+
+pub struct InitialSummary {
+    pub summary: Session,
+    pub process_started_seq: Option<u64>,
+    pub activity: Option<crate::desktop::notify::Activity>,
+    pub title_input: crate::session::titles::Input,
+    pub meta: Option<ThreadMeta>,
+    pub marker: Option<(u64, u64)>,
+}
 
 /// Hook items of evicted turns, by turn position.
 pub type ArchivedHooks = BTreeMap<usize, Arc<[TurnItem]>>;
@@ -125,6 +136,86 @@ pub fn unread_events(supervisor: Option<&crate::agent::Supervisor>, thread_id: &
 }
 
 impl History {
+    /// Build the fields needed for the first list paint without retaining a partial History.
+    /// Long logs replay a small head for the original title and a tail for current state.
+    pub fn initial_summary(base: &Path, id: &str) -> Result<Option<InitialSummary>, String> {
+        let path = log_path(base, id).map_err(str::to_owned)?;
+        let mut file = File::open(path).map_err(|error| format!("{id}: {error}"))?;
+        let version = LogVersion::read(&file).map_err(|error| format!("{id}: {error}"))?;
+        if version.len <= INITIAL_HEAD_BYTES + INITIAL_TAIL_BYTES { return Ok(None); }
+        let meta = load_meta(base, id);
+
+        let mut sample = |start, end| -> Result<Vec<ThreadEvent>, String> {
+            let mut events = read_records(&mut file, start, end).map_err(|error| format!("{id}: {error}"))?
+                .events.into_iter().map(|(event, _)| event).collect::<Vec<_>>();
+            events.sort_by_key(|event| event.seq);
+            events.dedup_by(|a, b| a.seq == b.seq && a.event == b.event);
+            Ok(events)
+        };
+        let head = sample(0, INITIAL_HEAD_BYTES.min(version.len))?;
+        let mut head_state = ReplayState::new(id, meta.as_ref());
+        for event in &head { head_state.apply(event, None, None); }
+        let tail_start = version.len.saturating_sub(INITIAL_TAIL_BYTES);
+        let mut tail = sample(tail_start, version.len)?;
+        let mut tail_state = ReplayState::new(id, meta.as_ref());
+        for event in &tail { tail_state.apply(event, None, None); }
+        // Keep cold list reads bounded; detail reads replay the full log.
+        if tail.iter().any(|event| matches!(event.event, AgentEvent::TurnReverted { .. })) {
+            return Ok(None);
+        }
+        if tail_state.session.turns.is_empty() {
+            let start = version.len.saturating_sub(16 * 1024 * 1024);
+            tail = sample(start, version.len)?;
+            if tail.iter().any(|event| matches!(event.event, AgentEvent::TurnReverted { .. })) {
+                return Ok(None);
+            }
+            tail_state = ReplayState::new(id, meta.as_ref());
+            for event in &tail { tail_state.apply(event, None, None); }
+        }
+        let mut activity = None;
+        for event in &tail {
+            if let Some(next) = crate::desktop::notify::Activity::from_event(event) {
+                if activity.is_none_or(|previous: crate::desktop::notify::Activity| next.marker() > previous.marker()) { activity = Some(next); }
+            }
+        }
+        let head_prompt_title = head_state.prompt_title.clone();
+        let head_title_from_event = head_state.title_from_event;
+        let head_session = head_state.into_session();
+        let process_started_seq = tail_state.process_started_seq;
+        let tail_title_from_provider = tail_state.header().title_from_provider;
+        let (title, title_from_provider) = if let Some(title) = meta.as_ref().and_then(|meta| meta.title.clone()) {
+            let provider = if tail_state.title_from_event && tail_state.session.title.as_ref() == Some(&title) {
+                tail_title_from_provider
+            } else if head_title_from_event && head_session.title.as_ref() == Some(&title) {
+                head_session.title_from_provider
+            } else {
+                head_prompt_title.as_ref().is_some_and(|prompt| prompt != &title)
+            };
+            (Some(title), provider)
+        } else if tail_state.title_from_event {
+            (tail_state.session.title.clone(), tail_title_from_provider)
+        } else {
+            (head_session.title.clone(), head_session.title_from_provider)
+        };
+        let mut history = Self::new(base, id);
+        history.activity = activity;
+        history.replay = tail_state;
+        if history.replay.session.id.0 == id && head_session.id.0 != id {
+            history.replay.session.id = head_session.id.clone();
+        }
+        if history.replay.session.model.model.is_none() {
+            history.replay.session.model = head_session.model.clone();
+        }
+        history.replay.session.title = title;
+        history.replay.session.started_at = head_session.started_at.or(history.replay.session.started_at);
+        let (mut summary, _) = history.summary_raw();
+        summary.title_from_provider = title_from_provider;
+        let mut title_input = crate::session::titles::Input::default();
+        title_input.observe(&head_session.turns);
+        let marker = tail.iter().map(|event| (event.at_ms, event.seq)).max();
+        Ok(Some(InitialSummary { summary, process_started_seq, activity, title_input, meta, marker }))
+    }
+
     pub fn new(base: &Path, id: &str) -> Self {
         Self {
             base: base.to_owned(),

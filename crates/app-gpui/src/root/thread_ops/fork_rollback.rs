@@ -443,9 +443,19 @@ impl RootView {
                 } else if let Err(error) = client.revert(&thread_id, &ids[pos]) {
                     return conversation_error(error);
                 }
-                let from = turn.filter(|_| removed == pos).or_else(|| session.turns.iter().rev().find(|entry|
-                    hisyocode_core::text::edit::provider_turn(&session, entry.index, &events).as_ref() == Some(&ids[removed]))
-                    .map(|entry| entry.index)).unwrap_or(removed as u32);
+                let from = turn.filter(|_| removed == pos).or_else(|| {
+                    let complete;
+                    let index_session = if turn.is_none() {
+                        let meta = hisyocode_core::event_replay::load_meta(&home, &session_id);
+                        complete = hisyocode_core::event_replay::session_from_events(&session_id, meta.as_ref(), &events);
+                        &complete
+                    } else {
+                        &session
+                    };
+                    index_session.turns.iter().rev().find(|entry|
+                        hisyocode_core::text::edit::provider_turn(index_session, entry.index, &events).as_ref() == Some(&ids[removed]))
+                        .map(|entry| entry.index)
+                }).unwrap_or(removed as u32);
                 if let Err(error) = checkpoint::discard_turn_checkpoints_in(&home, &session, &repos, from) {
                     hisyocode_core::dlog::err("checkpoint.rollback.discard", &format!("thread={} turn={from} {error}", session.id.0));
                     let failure = format!("ファイルの記録を削除できませんでした（{error}）");

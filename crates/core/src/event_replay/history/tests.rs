@@ -22,6 +22,129 @@ fn append(path: &Path, records: &[ThreadEvent]) {
     }
 }
 
+#[test]
+fn initial_summary_requests_full_replay_when_a_revert_is_in_the_sample() {
+    let (_home, path, mut full) = fixture();
+    let event = |seq, at_ms, event| ThreadEvent { thread_id: crate::agent::ThreadId(ID.into()), seq, at_ms, event };
+    let mut records = vec![event(1, 10, AgentEvent::Started { native_session_id: "native".into(), model: "model".into() })];
+    records.push(event(2, 11, AgentEvent::TurnStarted { turn_id: "first".into() }));
+    records.push(event(3, 12, AgentEvent::Item {
+        turn_id: "first".into(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::UserMessage, text: "original title".into(), exit_code: None, outcome: None,
+    }));
+    records.push(event(4, 13, AgentEvent::Item {
+        turn_id: "first".into(), item_id: "large".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::Reasoning, text: "x".repeat(600_000), exit_code: None, outcome: None,
+    }));
+    records.push(event(5, 14, AgentEvent::Title { title: "provider title".into() }));
+    records.push(event(6, 15, AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed }));
+    records.push(event(7, 16, AgentEvent::TurnStarted { turn_id: "second".into() }));
+    records.push(event(8, 17, AgentEvent::Item {
+        turn_id: "second".into(), item_id: "large-tail".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::Reasoning, text: "y".repeat(600_000), exit_code: None, outcome: None,
+    }));
+    records.push(event(9, 18, AgentEvent::Exited { code: Some(15) }));
+    records.push(event(10, 20, AgentEvent::TurnStarted { turn_id: "turn-a".into() }));
+    records.push(event(11, 21, AgentEvent::TurnCompleted { turn_id: "turn-a".into(), outcome: TurnOutcome::Completed }));
+    records.push(event(12, 22, AgentEvent::TurnStarted { turn_id: "turn-b".into() }));
+    records.push(event(13, 23, AgentEvent::TurnCompleted { turn_id: "turn-b".into(), outcome: TurnOutcome::Completed }));
+    records.push(event(14, 24, AgentEvent::Item {
+        turn_id: "turn-b".into(), item_id: "large-rewind".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::Reasoning, text: "z".repeat(600_000), exit_code: None, outcome: None,
+    }));
+    records.push(event(15, 25, AgentEvent::TurnReverted { before_turn_id: "turn-b".into(), native_session_id: Some("rewound".into()) }));
+    records.push(event(16, 26, AgentEvent::TurnStarted { turn_id: "current".into() }));
+    append(&path, &records);
+    save_meta(_home.path(), &ThreadMeta {
+        side_session: false, account_profile: None, thread_id: ID.into(), agent: "codex".into(),
+        cwd: None, location: None, title: Some("stale metadata title".into()), native_session_id: None,
+        model: None, parent: None,
+    }).unwrap();
+    serde_json::to_writer(&mut fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        &event(17, 27, AgentEvent::TurnCompleted { turn_id: "unwritten".into(), outcome: TurnOutcome::Completed })).unwrap();
+    let mut observed = Vec::new();
+    full.refresh_observing(|event| observed.push(event.seq)).unwrap();
+    let (expected, _) = full.summary_raw();
+    assert!(History::initial_summary(_home.path(), ID).unwrap().is_none());
+    assert_eq!(expected.turns.last().unwrap().status, TurnStatus::Running);
+    assert_eq!(expected.title.as_deref(), Some("provider title"));
+    assert_eq!(full.activity().unwrap().marker(), (23, 13));
+    assert_eq!(observed, (1..=16).collect::<Vec<_>>());
+}
+
+#[test]
+fn initial_summary_keeps_head_native_model_and_provider_title() {
+    let (home, path, mut full) = fixture();
+    let event = |seq, event| ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq, event };
+    let records = [
+        event(1, AgentEvent::Started { native_session_id: "native-head".into(), model: "head-model".into() }),
+        event(2, AgentEvent::TurnStarted { turn_id: "first".into() }),
+        event(3, AgentEvent::Item {
+            turn_id: "first".into(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage, text: "first request".into(), exit_code: None, outcome: None,
+        }),
+        event(4, AgentEvent::Title { title: "provider title".into() }),
+        event(5, AgentEvent::Item {
+            turn_id: "first".into(), item_id: "large".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::Reasoning, text: "x".repeat(600_000), exit_code: None, outcome: None,
+        }),
+        event(6, AgentEvent::TurnStarted { turn_id: "second".into() }),
+        event(7, AgentEvent::TurnCompleted { turn_id: "second".into(), outcome: TurnOutcome::Completed }),
+    ];
+    append(&path, &records);
+    save_meta(home.path(), &ThreadMeta {
+        side_session: false, account_profile: None, thread_id: ID.into(), agent: "codex".into(),
+        cwd: None, location: None, title: Some("provider title".into()), native_session_id: None,
+        model: None, parent: None,
+    }).unwrap();
+    full.refresh().unwrap();
+    let (expected, _) = full.summary_raw();
+    let sampled = History::initial_summary(home.path(), ID).unwrap().unwrap().summary;
+    assert_eq!(sampled.id, expected.id);
+    assert_eq!(sampled.model, expected.model);
+    assert_eq!(sampled.title, expected.title);
+    assert_eq!(sampled.title_from_provider, expected.title_from_provider);
+}
+
+#[test]
+fn initial_summary_marks_a_persisted_mid_log_title_as_provider_named() {
+    let (home, path, mut full) = fixture();
+    let event = |seq, event| ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq, event };
+    let mut records = vec![
+        event(1, AgentEvent::Started { native_session_id: "native-middle".into(), model: "model".into() }),
+        event(2, AgentEvent::TurnStarted { turn_id: "first".into() }),
+        event(3, AgentEvent::Item {
+            turn_id: "first".into(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage, text: "first prompt".into(), exit_code: None, outcome: None,
+        }),
+        event(4, AgentEvent::Item {
+            turn_id: "first".into(), item_id: "before-title".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::Reasoning, text: "a".repeat(600_000), exit_code: None, outcome: None,
+        }),
+        event(5, AgentEvent::Title { title: "provider renamed".into() }),
+    ];
+    records.push(event(6, AgentEvent::Item {
+        turn_id: "first".into(), item_id: "after-title-one".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::Reasoning, text: "b".repeat(600_000), exit_code: None, outcome: None,
+    }));
+    records.push(event(7, AgentEvent::Item {
+        turn_id: "first".into(), item_id: "after-title-two".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::Reasoning, text: "c".repeat(600_000), exit_code: None, outcome: None,
+    }));
+    records.push(event(8, AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed }));
+    append(&path, &records);
+    save_meta(home.path(), &ThreadMeta {
+        side_session: false, account_profile: None, thread_id: ID.into(), agent: "codex".into(),
+        cwd: None, location: None, title: Some("provider renamed".into()), native_session_id: None,
+        model: None, parent: None,
+    }).unwrap();
+    full.refresh().unwrap();
+    let (expected, _) = full.summary_raw();
+    let sampled = History::initial_summary(home.path(), ID).unwrap().unwrap().summary;
+    assert_eq!(sampled.title, expected.title);
+    assert_eq!(sampled.title_from_provider, expected.title_from_provider);
+}
+
 fn events() -> Vec<ThreadEvent> {
     let item = |id: &str, kind: ItemKind, text: &str| AgentEvent::Item {
         turn_id: "native".into(),

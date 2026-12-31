@@ -440,6 +440,22 @@ pub fn finish_summary(
     apply_native_title(base, thread_id, session);
 }
 
+/// Restore provider-side title and fields for a bounded list summary without settling live turns.
+pub fn finish_provider_summary(base: &Path, thread_id: &str, session: &mut Session) {
+    let meta = load_meta(base, thread_id);
+    let local_id = session.id.clone();
+    if session.id.0 == thread_id {
+        if let Some(native) = meta.as_ref().and_then(meta_native_session_id)
+            .or_else(|| started_native(base, thread_id))
+        {
+            session.id = SessionId(native);
+        }
+    }
+    let _ = finish_replay(base, thread_id, meta.as_ref(), session, 0, |_| false);
+    apply_native_title(base, thread_id, session);
+    session.id = local_id;
+}
+
 pub fn finish_summary_pending(
     base: &Path, thread_id: &str, meta: Option<&ThreadMeta>,
     pending: &Result<Option<std::collections::BTreeSet<String>>, crate::agent::AgentError>,
@@ -448,6 +464,30 @@ pub fn finish_summary_pending(
     let _ = finish_replay(base, thread_id, meta, session, 0, |_| false);
     finish_status(|| pending.clone().map(|ids| ids.map(|ids| (ids, None))), session, None);
     apply_native_title(base, thread_id, session);
+}
+
+/// Complete a bounded initial summary without scanning native provider history.
+pub fn finish_initial_summary(
+    base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
+    session: &mut Session, process_started_seq: Option<u64>,
+) {
+    #[cfg(windows)]
+    restore_legacy_codex_location_from_roots(base, thread_id, session);
+    if session.agent == AgentKind::Claude && process_started_seq.is_none() {
+        finish_status(|| {
+            let live = supervisor.map_or(Ok(None), |supervisor| {
+                supervisor.history_state(&crate::agent::ThreadId(thread_id.into()))
+            });
+            if let Ok(Some((pending, Some(resumed_after)))) = &live {
+                if latest_started_after(base, thread_id, *resumed_after).is_some() {
+                    return Ok(Some((pending.clone(), None)));
+                }
+            }
+            live
+        }, session, process_started_seq);
+    } else {
+        finish_live(supervisor, thread_id, session, process_started_seq);
+    }
 }
 
 /// Settle open turns and approvals against the running process. This can wait for the resident supervisor.
@@ -464,6 +504,15 @@ pub fn finish_live(
             supervisor.pending_ids(&thread).map(|pending| pending.map(|pending| (pending, None)))
         }
     }), session, process_started_seq);
+}
+
+fn latest_started_after(base: &Path, thread_id: &str, resumed_after: u64) -> Option<u64> {
+    let file = fs::File::open(log_path(base, thread_id).ok()?).ok()?;
+    events::find_from_log_end(file, |line| {
+        let event = serde_json::from_slice::<ThreadEvent>(line).ok()?;
+        if event.seq <= resumed_after { return Some(None); }
+        matches!(event.event, AgentEvent::Started { .. }).then_some(Some(event.seq))
+    }).ok().flatten().flatten()
 }
 
 fn finish_replay(
@@ -491,14 +540,7 @@ fn finish_replay(
         }
     }
     #[cfg(windows)]
-    if needs_legacy_codex_location(session, thread_id) {
-        let roots = crate::scan::roots(base).into_iter().filter_map(|root| {
-            if root.runtime != "codex" { return None; }
-            let (distro, _) = location::unc_linux(&root.path.to_string_lossy())?;
-            Some((Location::Wsl { distro }, root.path))
-        });
-        restore_legacy_codex_location(session, roots);
-    }
+    restore_legacy_codex_location_from_roots(base, thread_id, session);
     if session.agent == AgentKind::Codex && session.id.0 != thread_id {
         let profile = meta.and_then(|meta| meta.account_profile.as_deref());
         if let Some(path) = crate::agent::codex::native_transcript(
@@ -512,6 +554,17 @@ fn finish_replay(
         }
     }
     None
+}
+
+#[cfg(windows)]
+fn restore_legacy_codex_location_from_roots(base: &Path, thread_id: &str, session: &mut Session) {
+    if !needs_legacy_codex_location(session, thread_id) { return; }
+    let roots = crate::scan::roots(base).into_iter().filter_map(|root| {
+        if root.runtime != "codex" { return None; }
+        let (distro, _) = location::unc_linux(&root.path.to_string_lossy())?;
+        Some((Location::Wsl { distro }, root.path))
+    });
+    restore_legacy_codex_location(session, roots);
 }
 
 fn restore_codex_images(session: &mut Session, path: &Path, index: &mut crate::scan::CodexImages) {
@@ -653,9 +706,12 @@ pub fn thread_id_for(base: &Path, session_id: &str) -> Option<String> {
 }
 
 pub fn native_session_id(base: &Path, thread_id: &str) -> Option<String> {
-    load_meta(base, thread_id).and_then(|meta| meta.native_session_id)
-        .filter(|id| !id.is_empty())
+    load_meta(base, thread_id).as_ref().and_then(meta_native_session_id)
         .or_else(|| started_native(base, thread_id))
+}
+
+fn meta_native_session_id(meta: &ThreadMeta) -> Option<String> {
+    meta.native_session_id.clone().filter(|id| !id.is_empty())
 }
 
 fn started_native(base: &Path, thread_id: &str) -> Option<String> {

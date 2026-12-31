@@ -329,6 +329,9 @@ impl RootView {
                     } else { portion };
                     list = list.child(Self::visible_sidebar_row(
                         cx, row_height, portion, moving || row_entrance, move |root, cx| {
+                            if root.refresh.initial_provider_unchecked.contains(&spec.key) {
+                                root.refresh.initial_provider_pending.insert(spec.key.clone());
+                            }
                             root.render_sidebar_thread(&spec, has_subtitle, theme, row_height, portion, cx)
                         },
                     ).ml(indent));
@@ -389,7 +392,7 @@ impl RootView {
         height: gpui::Pixels,
         portion: f32,
         moving: bool,
-        render: impl FnOnce(&Self, &mut Context<Self>) -> gpui::AnyElement + 'static,
+        render: impl FnOnce(&mut Self, &mut Context<Self>) -> gpui::AnyElement + 'static,
     ) -> impl IntoElement + Styled {
         let root = cx.weak_entity();
         gpui::canvas(move |bounds, window, cx| {
@@ -759,6 +762,9 @@ impl RootView {
                 let tone = index.statuses.get(key).tone();
                 let key = key.clone();
                 rail = rail.child(Self::visible_sidebar_row(cx, crate::theme::SP_8, 1., false, move |root, cx| {
+                    if root.refresh.initial_provider_unchecked.contains(&key) {
+                        root.refresh.initial_provider_pending.insert(key.clone());
+                    }
                     let initial = root.sidebar_session(&key).map(|session| root.presented_title(session)).unwrap_or_else(|| {
                         key.0.rsplit(':').next().unwrap_or(&key.0)
                     }).chars().take(1).collect::<String>();
