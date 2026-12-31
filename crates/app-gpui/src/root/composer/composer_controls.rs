@@ -80,6 +80,7 @@ pub(in crate::root) struct FreshFollowup {
     text: String,
     images: Vec<PathBuf>,
     at_ms: u64,
+    send_now: bool,
 }
 
 #[derive(Clone)]

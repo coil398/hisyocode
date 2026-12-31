@@ -35,10 +35,14 @@ pub(in crate::root) struct AppUpdate {
     error: Option<String>,
     busy: bool,
     installed_source: bool,
+    updatable: bool,
+    managed: Option<&'static str>,
 }
 
 impl Default for AppUpdate {
     fn default() -> Self {
+        let managed = release_update::managed();
+        let updatable = release_update::supported() || source_update_possible();
         Self {
             prefs: release_update::load_prefs(&hisyocode_core::sys::home_dir()),
             checked: None,
@@ -49,6 +53,8 @@ impl Default for AppUpdate {
             error: None,
             busy: false,
             installed_source: false,
+            updatable,
+            managed,
         }
     }
 }
@@ -73,11 +79,6 @@ impl AppUpdate {
 /// 開発ビルドはソースから更新する。macOS はこの経路を使わない。
 fn source_update_possible() -> bool {
     !cfg!(target_os = "macos") && release_update::development()
-}
-
-/// アプリ内で配布版かソースのどちらかに更新できるか。
-fn updatable() -> bool {
-    release_update::supported() || source_update_possible()
 }
 
 impl RootView {
@@ -148,7 +149,7 @@ impl RootView {
         let install = match state.requested.take() {
             Some(install) => install,
             None if self.desktop_services
-                && updatable()
+                && state.updatable
                 && state
                     .checked
                     .is_none_or(|at| at.elapsed() >= release_update::INTERVAL) =>
@@ -260,8 +261,8 @@ impl RootView {
             Some(Available::Release(release)) => Some(release.html_url.clone()),
             _ => None,
         };
-        let managed = release_update::managed().map(|name| format!("{name} で更新"));
-        let status = state.progress.map(str::to_owned).or(if !updatable() {
+        let managed = state.managed.map(|name| format!("{name} で更新"));
+        let status = state.progress.map(str::to_owned).or(if !state.updatable {
             Some(managed.unwrap_or_else(|| release_update::UNSUPPORTED.to_owned()))
         } else if state.error.is_some() {
             Some("確認できません".to_owned())
@@ -315,7 +316,7 @@ impl RootView {
                     },
                 ))
             })
-            .when(state.available.is_none() && updatable(), |row| {
+            .when(state.available.is_none() && state.updatable, |row| {
                 row.child(
                     crate::ui::compact_button(
                         "update-check",

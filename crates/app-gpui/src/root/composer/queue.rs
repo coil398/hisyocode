@@ -4,6 +4,7 @@ impl QueueSendAction {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Send => "今すぐ送る",
+            Self::SendWhenReady => "今すぐ送る",
             Self::Wait => "送信を予約",
             Self::Steer => "作業中に送る",
             Self::Interrupt => "中断して送る",
@@ -13,6 +14,7 @@ impl QueueSendAction {
     pub(crate) fn description(self) -> &'static str {
         match self {
             Self::Send => "この文をすぐ送ります",
+            Self::SendWhenReady => "開始または接続後すぐ送ります",
             Self::Wait => "送れるようになったら、ほかのキューより先にこの文を送ります",
             Self::Steer => "作業を止めずに、進行中のターンへこの文を足します",
             Self::Interrupt => "進行中の作業を止めてから、この文を送ります",
@@ -43,7 +45,7 @@ pub(in crate::root) fn force_queued_prompt(
     let action = match action {
         QueueSendAction::Steer => QueuedTurnAction::SendWhileBusy,
         QueueSendAction::Interrupt => QueuedTurnAction::Interrupt,
-        QueueSendAction::Send | QueueSendAction::Wait => return Ok(QueueDelivery::Ready),
+        QueueSendAction::Send | QueueSendAction::SendWhenReady | QueueSendAction::Wait => return Ok(QueueDelivery::Ready),
     };
     let parts = LivePanel::prompt_parts(&item.text, &item.images);
     match supervisor.act_on_queued_turn(thread, action, &parts).map_err(|error| error.to_string())? {
@@ -131,13 +133,9 @@ impl RootView {
         let external_writer = self.external_writer_active_for(&key);
         let now = self.sidebar.now_ms;
         let text = text.to_owned();
-        let item = self.enqueue_queue_prompt(key.clone(), &text, images, now)?;
+        let item = self.enqueue_queue_prompt_with_front(key.clone(), &text, images, now, front)?;
         if external_writer {
             self.external_resume_queue_head.entry(key).or_insert_with(|| item.id.clone());
-        }
-        if front {
-            let id = item.id.clone();
-            self.update_queue(move |queue| queue.send_next(&id))?;
         }
         self.composer.take_sent()?;
         self.queue_selected = Some(item.id);
@@ -151,6 +149,17 @@ impl RootView {
         images: Vec<std::path::PathBuf>,
         now: u64,
     ) -> Result<QueueItem, &'static str> {
+        self.enqueue_queue_prompt_with_front(key, text, images, now, false)
+    }
+
+    pub(crate) fn enqueue_queue_prompt_with_front(
+        &mut self,
+        key: ThreadKey,
+        text: &str,
+        images: Vec<std::path::PathBuf>,
+        now: u64,
+        front: bool,
+    ) -> Result<QueueItem, &'static str> {
         let _span = ui_diagnostics::span("queue.save");
         if let Some(writer) = &self.state_writer {
             if !writer.can_write_queue() {
@@ -158,7 +167,12 @@ impl RootView {
                 return Err("キューを保存できません");
             }
         }
-        let item = self.queue.enqueue_prompt(key, text, images, now)?;
+        let mut item = self.queue.enqueue_prompt(key.clone(), text, images, now)?;
+        if front {
+            self.queue.send_next(&item.id)?;
+            item.front = true;
+            self.queue_explicit_front.insert((key.clone(), item.id.clone()));
+        }
         if let Some(writer) = &self.state_writer {
             let persisted = item.clone();
             if let Err(error) = writer.persist_queue_async(
@@ -253,16 +267,20 @@ impl RootView {
 
     pub(in crate::root) fn queue_hold(&mut self, held: bool) -> Result<(), String> {
         let key = self.queue_key().ok_or_else(|| "未選択".to_string())?;
-        self.queue_send_now_item.remove(&key);
-        self.queue_interrupt_item.remove(&key);
+        let queue_key = key.clone();
         self.update_queue(move |queue| {
             if held {
-                queue.hold(&key);
+                queue.hold(&queue_key);
             } else {
-                queue.resume(&key);
+                queue.resume(&queue_key);
             }
             Ok(())
         })?;
+        self.queue_send_now_item.remove(&key);
+        self.queue_interrupt_item.remove(&key);
+        if held {
+            self.queue_explicit_front.retain(|(thread, _)| thread != &key);
+        }
         if !held && !self.desktop_services {
             self.flush_queue();
         }
@@ -290,6 +308,7 @@ impl RootView {
         if self.queue_send_now_item.get(&item.thread).is_some_and(|selected| selected == id) {
             self.queue_send_now_item.remove(&item.thread);
         }
+        self.queue_explicit_front.remove(&(item.thread.clone(), id.to_owned()));
         if self.queue_interrupt_item.get(&item.thread).is_some_and(|selected| selected == id) {
             self.queue_interrupt_item.remove(&item.thread);
         }
@@ -386,6 +405,11 @@ impl RootView {
             return Ok((if idle { QueueSendAction::Send } else { QueueSendAction::Wait }, None));
         }
         let waiting = self.conversation_queue_waiting(key);
+        if item.scheduled.is_none() && parse_slash(&item.text).is_none()
+            && self.conversation_queue_send_when_ready(key)
+        {
+            return Ok((QueueSendAction::SendWhenReady, None));
+        }
         if waiting {
             return Ok((QueueSendAction::Wait, None));
         }
@@ -399,7 +423,7 @@ impl RootView {
             return Ok((QueueSendAction::Wait, None));
         }
         let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できません")?;
-        if item.text.starts_with('/') {
+        if parse_slash(&item.text).is_some() {
             return Err("作業中はこの操作をすぐ送れません");
         }
         let supervisor = self.conversation_supervisor().ok_or("このスレッドはアプリから操作できません")?;
@@ -413,7 +437,9 @@ impl RootView {
         let mut plan = self.queue_send_plan(selected);
         if let Some(shown) = shown {
             let (action, _) = plan.as_ref().map_err(|error| *error)?;
-            if action.acts_on_running_turn() && *action != shown {
+            let newly_available_steer = shown == QueueSendAction::SendWhenReady && *action == QueueSendAction::Steer;
+            let ready_interrupt = shown == QueueSendAction::SendWhenReady && *action == QueueSendAction::Interrupt;
+            if action.acts_on_running_turn() && *action != shown && !newly_available_steer && !ready_interrupt {
                 return Err("作業の状態が変わった。もう一度押して".into());
             }
         }
@@ -426,6 +452,7 @@ impl RootView {
         let (id, key) = (selected.id.clone(), selected.thread.clone());
         let queue_id = id.clone();
         self.update_queue(move |queue| queue.send_now(&queue_id))?;
+        self.queue_explicit_front.insert((key.clone(), id.clone()));
         self.queue_interrupt_item.remove(&key);
         self.queue_selected = Some(id.clone());
         let result = (|| {
@@ -467,6 +494,10 @@ impl RootView {
                 }
                 return Ok(());
             }
+            if action == QueueSendAction::SendWhenReady {
+                self.queue_send_now_item.insert(key.clone(), id.clone());
+                return Ok(());
+            }
             if action == QueueSendAction::Wait {
                 self.defer_queue_send(&id)?;
                 if self.queue_is_held() {
@@ -478,6 +509,7 @@ impl RootView {
             self.send_queued_prompt(item)
         })();
         if result.is_err() {
+            self.queue_explicit_front.remove(&(key.clone(), id.clone()));
             if self.queue_send_now_item.get(&key) == Some(&id) {
                 self.queue_send_now_item.remove(&key);
             }
@@ -496,7 +528,7 @@ impl RootView {
         let selected = self.selected_queue_item()?;
         let (id, key) = (selected.id.clone(), selected.thread.clone());
         let (action, thread) = self.queue_send_plan(selected)?;
-        if matches!(action, QueueSendAction::Send | QueueSendAction::Wait) {
+        if matches!(action, QueueSendAction::Send | QueueSendAction::SendWhenReady | QueueSendAction::Wait) {
             return self.queue_send_now(None);
         }
         let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
@@ -553,11 +585,19 @@ impl RootView {
         }
         let queue = self.queue.threads.get(key)?;
         let editing = self.queue_editing.as_ref().filter(|edit| &edit.key == key);
+        if let Some(item) = self.auto_resume_queue_head.get(key)
+            .filter(|id| self.queue_explicit_front.contains(&(key.clone(), (*id).clone())))
+            .and_then(|id| queue.items.iter().find(|item| &item.id == id)) {
+            return (editing.is_none_or(|edit| edit.id != item.id)
+                && (state == ThreadState::Idle || (item.front && parse_slash(&item.text).is_none())))
+                .then(|| item.clone());
+        }
         if queue.held || editing.is_some() {
-            let item = queue.items.first()?;
-            return (self.queue_send_now_item.get(key) == Some(&item.id)
-                && editing.is_none_or(|edit| edit.id != item.id)
-                && (state == ThreadState::Idle || (item.front && !item.text.starts_with('/'))))
+            let item = self.queue_send_now_item.get(key)
+                .and_then(|id| queue.items.iter().find(|item| &item.id == id))
+                .or_else(|| queue.items.iter().find(|item| self.queue_explicit_front.contains(&(key.clone(), item.id.clone()))))?;
+            return (editing.is_none_or(|edit| edit.id != item.id)
+                && (state == ThreadState::Idle || (item.front && parse_slash(&item.text).is_none())))
                 .then(|| item.clone());
         }
         self.queue.next_to_send(key, state)
@@ -627,6 +667,7 @@ impl RootView {
             Err(_) => "failed",
         });
         if !matches!(result, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready | QueueDelivery::Deferred)) {
+            self.queue_explicit_front.remove(&(item.thread.clone(), item.id.clone()));
             if self.queue_send_now_item.get(&item.thread) == Some(&item.id) {
                 self.queue_send_now_item.remove(&item.thread);
             }
@@ -660,6 +701,7 @@ impl RootView {
     }
 
     fn save_queue_delivery(&mut self, item: QueueItem, sent: bool) {
+        self.queue_explicit_front.remove(&(item.thread.clone(), item.id.clone()));
         self.queue.finish_delivery(item.clone(), sent);
         if let Some(writer) = &self.state_writer {
             if let Err(error) = writer.finish_queue_delivery_async(item, sent, self.refresh.agent_job_wakeup()) {
@@ -669,6 +711,7 @@ impl RootView {
     }
 
     fn save_queue_delivery_sync(&mut self, item: QueueItem, sent: bool) {
+        self.queue_explicit_front.remove(&(item.thread.clone(), item.id.clone()));
         if let Some(writer) = &self.state_writer {
             match writer.finish_queue_delivery(item.clone(), sent) {
                 Ok(queue) => {

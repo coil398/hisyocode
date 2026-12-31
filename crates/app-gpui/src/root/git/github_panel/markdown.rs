@@ -270,9 +270,9 @@ fn render_markdown_line(
             .map(|(_, url)| url)
             .collect::<Vec<_>>();
         InteractiveText::new(gpui::SharedString::from(id), text)
-            .on_click(ranges, move |clicked, _, _| {
+            .on_click(ranges, move |clicked, _, cx| {
                 if let Some(url) = urls.get(clicked) {
-                    let _ = hisyocode_core::sys::open_url(url);
+                    cx.open_url(url);
                 }
             })
             .into_any_element()

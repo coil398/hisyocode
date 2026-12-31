@@ -5,7 +5,7 @@ use gpui::{div, px, AnyElement, ClickEvent, Context, SharedString};
 use hisyocode_core::secretary::notion::{
     self, Error, PageBatch, RecentPage, Task, TaskDatabase, TaskProperty,
 };
-use hisyocode_core::{dlog, oauth, sys};
+use hisyocode_core::{dlog, oauth};
 
 use super::super::{disclosure_icon, input_field, InputField, RootView, Theme};
 use super::super::sidebar_reorder::{reorder_handle, SidebarItem};
@@ -818,7 +818,7 @@ fn render_setup(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> gp
                     .underline(),
                 )
                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    root.last_error = sys::open_url(INTEGRATIONS_URL).err();
+                    root.open_external_url(INTEGRATIONS_URL.to_owned());
                     cx.notify();
                 })),
         )
@@ -932,7 +932,7 @@ fn render_page(
     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
         #[cfg(not(test))]
         {
-            root.last_error = sys::open_url(&url).err();
+            root.open_external_url(url.clone());
         }
         #[cfg(test)]
         {

@@ -215,6 +215,7 @@ impl RootView {
             queue_editing: None,
             queue_collapsed: BTreeSet::new(),
             queue_send_now_item: BTreeMap::new(),
+            queue_explicit_front: BTreeSet::new(),
             queue_interrupt_item: BTreeMap::new(),
             last_copied: None,
             state_writer: None,

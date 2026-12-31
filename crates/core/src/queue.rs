@@ -183,7 +183,13 @@ impl QueueStore {
         if self.threads.get(&item.thread).is_some_and(|queue| queue.items.len() >= MAX_ITEMS) {
             return Err("キューは50件まで");
         }
-        self.threads.entry(item.thread.clone()).or_default().items.push(item);
+        let items = &mut self.threads.entry(item.thread.clone()).or_default().items;
+        let index = if item.front {
+            items.iter().take_while(|queued| queued.front).count()
+        } else {
+            items.len()
+        };
+        items.insert(index, item);
         Ok(())
     }
 
@@ -290,7 +296,7 @@ impl QueueStore {
         match state {
             ThreadState::Idle => Some(first.clone()),
             ThreadState::Busy => {
-                if first.front && !first.text.starts_with('/') {
+                if first.front && crate::agent::parse_slash(&first.text).is_none() {
                     Some(first.clone())
                 } else {
                     None

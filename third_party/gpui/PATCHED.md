@@ -15,6 +15,9 @@ consecutive clears at low usage. Layout bounds and computed-layout buffers can s
 `Window::dispatch_scroll_wheel` sends synthetic wheel input through the normal event dispatcher
 for the scroll benchmark.
 
+Foreground tasks spawned through `App`, `AsyncApp`, and `AsyncWindowContext` wait to poll while the
+application cell is borrowed and resume when that borrow is released.
+
 Shaped and wrapped lines keep two decoration runs inline instead of thirty-two, so each shaped line is a few hundred bytes instead of about 3 KB.
 
 Div style composition merges only the text properties explicitly set by each refinement, preserving the other text properties from the base style during hover, focus, active, and drag state changes.

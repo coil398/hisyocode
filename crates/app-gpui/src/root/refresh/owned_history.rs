@@ -401,11 +401,12 @@ impl RootView {
         let (Some(index), Some(supervisor), Some(home)) = (
             self.list.index_of(key), self.live.supervisor_handle(), self.refresh.home.clone(),
         ) else { return };
-        let session = self.list.sessions[index].clone();
+        let session = &self.list.sessions[index];
         let id = ThreadId(session.id.0.clone());
         // アプリを起動し直しても、スレッドに保存した設定で再開する。
-        let permission = self.session_permission(&session);
+        let permission = self.session_permission(session);
         let options = self.thread_turn_options(key);
+        let session = session_list::session_metadata(session);
         let job = ThreadJob::spawn_notifying("agent.acp.reconnect", self.refresh.agent_job_wakeup(), move || {
             let started = std::time::Instant::now();
             let provider = ProviderId(session_list::runtime_name(&session.agent).into());
@@ -718,6 +719,9 @@ impl RootView {
         if self.list.selected_detail().is_none() {
             if let Some(history) = self.refresh.recent_details.iter().find(|entry| entry.key == key).cloned() {
                 self.list.set_detail(history.source.clone());
+                if self.refresh.recent_message_preview.as_ref().is_some_and(|(preview_key, _)| *preview_key == key) {
+                    self.refresh.recent_message_preview = None;
+                }
                 self.refresh.history = Some(history);
                 self.show_prepared_rows(cx);
                 self.refresh.window = 0..0;
@@ -727,7 +731,13 @@ impl RootView {
                 self.refresh_find();
             }
         }
-        let session = self.list.selected_session().unwrap();
+        if self.list.selected_detail().is_none() {
+            let session = self.list.selected_session().unwrap();
+            if let Some(home) = self.owned_history_target(session).map(Path::to_owned) {
+                let thread = session.id.0.clone();
+                self.load_recent_message_preview(home, thread, key.clone(), cx);
+            }
+        }
         let need_hooks = matches!(self.panel_tab(), Some(PanelTab::Hooks | PanelTab::Prompts));
         let detail_loaded = self.refresh.detail.as_ref() == Some(&(key.clone(), revision))
             && (!need_hooks || self.refresh.hooks.as_ref().is_some_and(|(loaded, _)| *loaded == key));
@@ -736,6 +746,7 @@ impl RootView {
             if let Some(watcher) = &self.refresh.owned_watcher {
                 if (!detail_loaded || self.list.selected_detail().is_none()) && !detail_failed {
                     let histories = watcher.histories.clone();
+                    let session = self.list.selected_session().unwrap();
                     let thread = session.id.0.clone();
                     let provider = session_list::runtime_name(&session.agent);
                     let is_agy = hisyocode_core::usage::usage_history::is_agy(provider);
@@ -746,6 +757,38 @@ impl RootView {
             }
         }
         self.refresh_detail_usage(cx);
+    }
+
+    fn load_recent_message_preview(
+        &mut self, home: PathBuf, thread: String, key: ThreadKey, cx: &mut Context<Self>,
+    ) {
+        if self.refresh.recent_message_preview.as_ref().is_some_and(|(loaded, _)| loaded == &key) {
+            return;
+        }
+        self.refresh.recent_message_preview = Some((key.clone(), None));
+        cx.spawn(async move |this, cx| {
+            let messages = cx.background_executor().spawn(async move {
+                History::recent_messages(&home, &thread)
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                if root.refresh.recent_message_preview.as_ref().is_some_and(|(loaded, _)| loaded == &key) {
+                    if root.selected_key().as_ref() == Some(&key) && root.list.selected_detail().is_none() {
+                        match messages {
+                            Ok(messages) => {
+                                root.refresh.recent_message_preview = Some((key, Some(messages)));
+                            }
+                            Err(error) => {
+                                root.refresh.recent_message_preview = Some((key, Some(Vec::new())));
+                                hisyocode_core::dlog::err("app.owned.recent-messages", &error);
+                            }
+                        }
+                    } else {
+                        root.refresh.recent_message_preview = None;
+                    }
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     fn load_owned_detail(
@@ -860,6 +903,9 @@ impl RootView {
                         let history = Arc::new(history);
                         let old_detail = root.list.selected_detail().cloned();
                         root.list.set_detail(history.source.clone());
+                        if root.refresh.recent_message_preview.as_ref().is_some_and(|(preview_key, _)| *preview_key == key) {
+                            root.refresh.recent_message_preview = None;
+                        }
                         let recent = &mut root.refresh.recent_details;
                         let mut dropped_histories = Vec::new();
                         let mut i = 0;

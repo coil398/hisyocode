@@ -1,4 +1,5 @@
 use super::*;
+use std::{cell::{Cell, RefCell}, rc::Rc, task::Waker};
 
 #[test]
 fn pairing_matches_the_registered_token_before_issuing_a_new_link() {
@@ -596,6 +597,97 @@ fn refresh_tick_continues_after_app_is_temporarily_borrowed(cx: &mut gpui::TestA
     clock.advance_clock(Duration::from_millis(REFRESH_TICK_MS));
     cx.run_until_parked();
     assert_eq!(cx.window_title().as_deref(), Some("hisyocode — 作業中 · 作業"));
+}
+
+#[gpui::test]
+fn foreground_spawn_resumes_once_after_app_borrow_is_released(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(vec![]));
+    cx.deactivate_window();
+
+    let app_cell = cx.app.clone();
+    assert_foreground_spawn_resumes_once(cx, view.clone(), move |view, started, updates, ready, waiting_waker| {
+        app_cell.borrow().spawn(async move |app| {
+            resume_foreground_update(app, view, started, updates, ready, waiting_waker).await;
+        })
+    });
+
+    let app = cx.app.borrow().to_async();
+    assert_foreground_spawn_resumes_once(cx, view.clone(), move |view, started, updates, ready, waiting_waker| {
+        app.spawn(async move |app| {
+            resume_foreground_update(app, view, started, updates, ready, waiting_waker).await;
+        })
+    });
+
+    let window = cx.update(|window, app| window.to_async(app));
+    assert_foreground_spawn_resumes_once(cx, view.clone(), move |view, started, updates, ready, waiting_waker| {
+        window.spawn(async move |window| {
+            resume_foreground_update(window, view, started, updates, ready, waiting_waker).await;
+        })
+    });
+
+    let updates = Rc::new(Cell::new(0));
+    let mut direct_app = cx.app.borrow().to_async();
+    let guard = cx.app.borrow_mut();
+    assert!(direct_app.update_entity(&view, |_, _| updates.set(updates.get() + 1)).is_err());
+    assert_eq!(updates.get(), 0);
+    drop(guard);
+}
+
+fn assert_foreground_spawn_resumes_once(
+    cx: &mut gpui::VisualTestContext,
+    view: gpui::Entity<RootView>,
+    spawn: impl FnOnce(
+        gpui::Entity<RootView>,
+        Rc<Cell<usize>>,
+        Rc<Cell<usize>>,
+        Rc<Cell<bool>>,
+        Rc<RefCell<Option<Waker>>>,
+    ) -> gpui::Task<()>,
+) {
+    let started = Rc::new(Cell::new(0));
+    let updates = Rc::new(Cell::new(0));
+    let ready = Rc::new(Cell::new(false));
+    let waiting_waker = Rc::new(RefCell::new(None));
+    let _task = spawn(view, started.clone(), updates.clone(), ready.clone(), waiting_waker.clone());
+
+    cx.run_until_parked();
+    assert_eq!(started.get(), 1, "the task advances to its suspension point");
+    assert_eq!(updates.get(), 0);
+
+    let guard = cx.app.borrow_mut();
+    ready.set(true);
+    let wake = waiting_waker.borrow_mut().take().expect("the task is waiting");
+    wake.wake();
+    cx.run_until_parked();
+    assert_eq!(started.get(), 1, "a busy app does not repoll the user future");
+    assert_eq!(updates.get(), 0, "the update waits for the app borrow");
+    drop(guard);
+
+    cx.run_until_parked();
+    assert_eq!(started.get(), 1);
+    assert_eq!(updates.get(), 1, "the resumed task applies its update exactly once");
+}
+
+async fn resume_foreground_update(
+    app: &mut gpui::AsyncApp,
+    view: gpui::Entity<RootView>,
+    started: Rc<Cell<usize>>,
+    updates: Rc<Cell<usize>>,
+    ready: Rc<Cell<bool>>,
+    waiting_waker: Rc<RefCell<Option<Waker>>>,
+) {
+    started.set(started.get() + 1);
+    let wait = ready.clone();
+    let wake = waiting_waker.clone();
+    std::future::poll_fn(move |cx| {
+        if wait.get() {
+            std::task::Poll::Ready(())
+        } else {
+            wake.replace(Some(cx.waker().clone()));
+            std::task::Poll::Pending
+        }
+    }).await;
+    let _ = app.update_entity(&view, |_, _| updates.set(updates.get() + 1));
 }
 
 #[gpui::test]

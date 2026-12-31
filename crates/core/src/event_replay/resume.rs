@@ -153,6 +153,73 @@ pub(super) struct OwnedResumeInfo {
     pub(super) model: Option<String>,
 }
 
+pub(super) fn scan_owned_resume_info(
+    base: &Path,
+    thread_id: &str,
+    meta: Option<&ThreadMeta>,
+) -> Result<OwnedResumeInfo, &'static str> {
+    const TAIL_EVENTS: usize = 32;
+    let path = log_path(base, thread_id)?;
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(OwnedResumeInfo::default()),
+        Err(_) => return Err("会話の履歴を読めません"),
+    };
+    let metadata_has_native = meta.and_then(|meta| meta.native_session_id.as_deref())
+        .is_some_and(|id| !id.is_empty() && id != thread_id);
+    let metadata_has_model = meta.and_then(|meta| meta.model.as_deref())
+        .is_some_and(|value| !value.is_empty());
+    let mut has_events = false;
+    let mut max_seq = 0u64;
+    let mut last_seq = None;
+    let mut reversed = false;
+    let mut valid_events = 0usize;
+    let mut native_id: Option<(u64, String)> = None;
+    let mut model: Option<(u64, String)> = None;
+    let mut inspect = |line: &[u8]| {
+        let Ok(event) = serde_json::from_slice::<ThreadEvent>(line) else {
+            return None;
+        };
+        has_events = true;
+        max_seq = max_seq.max(event.seq);
+        if last_seq.is_some_and(|later| event.seq > later) {
+            reversed = true;
+            return Some(());
+        }
+        last_seq = Some(event.seq);
+        valid_events += 1;
+        match event.event {
+            AgentEvent::Started { native_session_id, model: next_model } => {
+                if !native_session_id.is_empty()
+                    && native_id.as_ref().is_none_or(|(seq, _)| event.seq > *seq)
+                {
+                    native_id = Some((event.seq, native_session_id));
+                }
+                if !next_model.is_empty()
+                    && model.as_ref().is_none_or(|(seq, _)| event.seq > *seq)
+                {
+                    model = Some((event.seq, next_model));
+                }
+            }
+            AgentEvent::TurnReverted { native_session_id: Some(id), .. }
+                if native_id.as_ref().is_none_or(|(seq, _)| event.seq > *seq) =>
+            {
+                native_id = Some((event.seq, id));
+            }
+            _ => {}
+        }
+        (valid_events >= TAIL_EVENTS
+            && (native_id.is_some() || metadata_has_native)
+            && (model.is_some() || metadata_has_model))
+            .then_some(())
+    };
+    events::find_from_log_end(file, &mut inspect).map_err(|_| "会話の履歴を読めません")?;
+    if reversed {
+        return scan_owned_resume_info_forward(base, thread_id);
+    }
+    Ok(OwnedResumeInfo { has_events, max_seq, native_id: native_id.map(|(_, value)| value), model: model.map(|(_, value)| value) })
+}
+
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
@@ -215,7 +282,7 @@ fn extract_seq_fast(bytes: &[u8]) -> Option<u64> {
     None
 }
 
-pub(super) fn scan_owned_resume_info(base: &Path, thread_id: &str) -> Result<OwnedResumeInfo, &'static str> {
+fn scan_owned_resume_info_forward(base: &Path, thread_id: &str) -> Result<OwnedResumeInfo, &'static str> {
     use std::io::BufRead;
 
     #[derive(Deserialize)]
@@ -243,7 +310,11 @@ pub(super) fn scan_owned_resume_info(base: &Path, thread_id: &str) -> Result<Own
         if read == 0 {
             break;
         }
-        let text = std::str::from_utf8(&buf).map_err(|_| "会話の履歴を読めません")?;
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            process.interrupt();
+            line_index += 1;
+            continue;
+        };
         let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
@@ -305,8 +376,8 @@ fn owned_params(
     base: &Path, thread: &crate::agent::ThreadId, session: &Session,
     permission: crate::session::PermissionMode, options: &crate::agent::TurnOptions,
 ) -> Result<(crate::agent::StartParams, u64, Option<String>), String> {
-    let info = scan_owned_resume_info(base, &thread.0).map_err(|_| "会話の履歴を読めません")?;
     let meta = load_meta(base, &thread.0);
+    let info = scan_owned_resume_info(base, &thread.0, meta.as_ref()).map_err(|_| "会話の履歴を読めません")?;
     if !info.has_events && meta.is_none() {
         return Err("会話の履歴を読めません".into());
     }

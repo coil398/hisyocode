@@ -17,6 +17,18 @@ impl PartialEq for RemoteAgent {
 
 impl Eq for RemoteAgent {}
 
+pub(super) fn supervisor_call_waits_until_closed(call: &hisyocode_core::agent::supervisor_rpc::SupervisorCall) -> bool {
+    use hisyocode_core::agent::{QueuedTurnAction, supervisor_rpc::SupervisorCall};
+    matches!(call,
+        SupervisorCall::Steer { .. }
+            | SupervisorCall::SteerPrompt { .. }
+            | SupervisorCall::Send { .. }
+            | SupervisorCall::SendPrompt { .. }
+            | SupervisorCall::SendPromptResumingDelegated { .. }
+            | SupervisorCall::ActOnQueuedTurn { action: QueuedTurnAction::SendWhileBusy, .. }
+    )
+}
+
 #[derive(Debug)]
 pub(crate) enum RemoteStartError {
     Rejected(String),
@@ -408,6 +420,18 @@ impl RemoteAgent {
         response_limit: Option<u64>,
         connect_error: impl FnOnce(String) -> RemoteStartError,
     ) -> Result<T, RemoteStartError> {
+        self.rpc_with_response_wait(method, args, timeout, response_limit, false, connect_error)
+    }
+
+    fn rpc_with_response_wait<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        args: Value,
+        timeout: Duration,
+        response_limit: Option<u64>,
+        wait_until_closed: bool,
+        connect_error: impl FnOnce(String) -> RemoteStartError,
+    ) -> Result<T, RemoteStartError> {
         let body = serde_json::to_vec(&hisyocode_server::RpcRequest { id: "1".into(), method: method.into(), body: args })
             .map_err(|error| RemoteStartError::Rejected(error.to_string()))?;
         let authorization = if self.uses_signed_auth() {
@@ -419,6 +443,9 @@ impl RemoteAgent {
         let (authority, mut stream) = self.connect(timeout).map_err(connect_error)?;
         write!(stream, "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
             .and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
+        if wait_until_closed {
+            stream.tcp().set_read_timeout(None).map_err(|error| error.to_string())?;
+        }
         let payload = read_response(stream.as_mut(), response_limit).map_err(|error| {
             let rejected = matches!(error, HttpResponseError::Status(401 | 403));
             let message = error.message("接続先が要求を受け付けません");
@@ -438,11 +465,12 @@ impl RemoteAgent {
         &self, call: hisyocode_core::agent::supervisor_rpc::SupervisorCall, timeout: Duration,
     ) -> Result<Value, hisyocode_core::agent::AgentError> {
         use hisyocode_core::agent::AgentError;
+        let wait_until_closed = supervisor_call_waits_until_closed(&call);
         let body = RemoteStartError::serialize(call).map_err(|error| AgentError::Rejected {
             message: error.into_message(),
         })?;
         let mut connect_failed = false;
-        self.rpc(hisyocode_core::agent::supervisor_rpc::METHOD, body, timeout, None, |error| {
+        self.rpc_with_response_wait(hisyocode_core::agent::supervisor_rpc::METHOD, body, timeout, None, wait_until_closed, |error| {
             connect_failed = true;
             RemoteStartError::Rejected(error)
         }).map_err(|error| match error {

@@ -79,6 +79,7 @@ pub(in crate::root) enum QueueDelivery {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueueSendAction {
     Send,
+    SendWhenReady,
     Wait,
     Steer,
     Interrupt,
@@ -223,9 +224,10 @@ impl RootView {
         if waiting || ((switching || self.composer.send_mode == "queue") && busy) {
             // 「すぐ送る」の文は、前の送信が届いたら作業中でもすぐ送る。
             let front = waiting && !switching && !is_slash && self.composer.send_mode != "queue"
-                && self.selected_owned_thread().zip(self.live.supervisor_handle())
+                && (self.selected_key().as_ref().is_some_and(|key| self.fresh_codex_starting(key) || self.local_reconnecting(key))
+                    || self.selected_owned_thread().zip(self.live.supervisor_handle())
                     .and_then(|(thread, supervisor)| supervisor.thread_capabilities(&thread))
-                    .is_some_and(|caps| caps.steer || caps.mid_turn_prompt);
+                    .is_some_and(|caps| caps.steer || caps.mid_turn_prompt));
             if !self.enqueue_draft_at(&text, images, front)? {
                 return Ok(());
             }
@@ -343,8 +345,11 @@ impl RootView {
         };
         self.composer.take_sent()?;
         let pending = self.show_pending_prompt(&key, &text, &images, false);
+        if let Some(id) = pending {
+            self.watch_pending_receipt(key.clone(), id);
+        }
         let error_key = key.clone();
-        let complete = move |root: &mut Self, result: Result<bool, String>| -> Result<(), String> {
+        let complete = move |root: &mut Self, result: Result<bool, hisyocode_core::agent::AgentError>| -> Result<(), String> {
             let selected = root.displayed_key().as_ref() == Some(&key);
             match result {
                 Ok(true) => {
@@ -365,9 +370,7 @@ impl RootView {
                     if selected { root.queue_selected = Some(item.id.clone()); }
                 }
                 Err(error) => {
-                    root.remove_pending_prompt(&key, pending);
-                    root.recover_failed_send(key, draft, error.clone());
-                    return Err(error);
+                    return root.finish_steer_error(key, pending, draft, error);
                 }
             }
             if selected && open_new && root.composer.draft.is_empty() && root.composer.attachments.is_empty() {
@@ -380,7 +383,7 @@ impl RootView {
                 let result = match supervisor.steer_prompt(&thread, &parts) {
                     Ok(()) => Ok(true),
                     Err(hisyocode_core::agent::AgentError::Unsupported { op }) if op == "steer" => Ok(false),
-                    Err(error) => Err(error.to_string()),
+                    Err(error) => Err(error),
                 };
                 Ok(Box::new(move |root| {
                     complete(root, result).or_else(|error| root.thread_failed(Some(error_key), error))
@@ -392,10 +395,30 @@ impl RootView {
             let result = match supervisor.steer_prompt(&thread, &parts) {
                 Ok(()) => Ok(true),
                 Err(hisyocode_core::agent::AgentError::Unsupported { op }) if op == "steer" => Ok(false),
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(error),
             };
             complete(self, result)
         }
+    }
+
+    pub(in crate::root) fn finish_steer_error(
+        &mut self,
+        key: ThreadKey,
+        pending: Option<usize>,
+        draft: PromptStash,
+        error: hisyocode_core::agent::AgentError,
+    ) -> Result<(), String> {
+        let message = error.to_string();
+        if matches!(error, hisyocode_core::agent::AgentError::SupervisorOutcomeUnknown { .. }) {
+            if let Some(id) = pending {
+                self.mark_receipt_unconfirmed(&key, id);
+            }
+            hisyocode_core::dlog::err("composer.steer", &format!("thread={} {message}", key.0));
+            return Ok(());
+        }
+        self.remove_pending_prompt(&key, pending);
+        self.recover_failed_send(key, draft, message.clone());
+        Err(message)
     }
 
     fn spawn_composer_send(

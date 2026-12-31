@@ -9,9 +9,10 @@ impl RootView {
             let images = self.composer_images()?;
             let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
             let text = if parse_slash(&draft.draft).is_some() { draft.draft.clone() } else { self.composer.prompt_text() };
+            let send_now = self.composer.send_mode == "now" && parse_slash(&draft.draft).is_none();
             self.composer.take_sent()?;
             self.fresh_reservations.get_mut(&self.selection_revision).unwrap()
-                .push(FreshFollowup { draft, text, images, at_ms: self.sidebar.now_ms });
+                .push(FreshFollowup { draft, text, images, at_ms: self.sidebar.now_ms, send_now });
             return Ok(());
         }
         // 前の送信でスレッドを開始している途中。下書きは残し、エラーにはしない。
@@ -181,11 +182,15 @@ impl RootView {
                     }
                     root.finish_fresh_thread();
                 }
+                let codex = provider.0 == "codex";
                 let request = FreshLaunchRequest { provider, params, worktree, checkpoint_folders, started: false };
                 root.submit_local_fresh(key.clone(), supervisor, request, text, images, open_new, batch, draft, select)?;
                 let mut queue_error = None;
                 for followup in followups {
-                    if let Err(error) = root.enqueue_queue_prompt(key.clone(), &followup.text, followup.images, followup.at_ms) {
+                    let queued = root.enqueue_queue_prompt_with_front(
+                        key.clone(), &followup.text, followup.images, followup.at_ms, codex && followup.send_now,
+                    );
+                    if let Err(error) = queued {
                         let current = root.conversation_draft(&key);
                         root.save_conversation_draft(&key, super::super::pending_prompt::merge_recovered_draft(followup.draft, current));
                         queue_error = Some(error);
@@ -253,6 +258,8 @@ impl RootView {
         };
         let client = self.live.client();
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let account_home = self.refresh_home();
+        let remember_native_launch = self.desktop_services;
         let job = move || -> Result<RemoteCompletion, String> {
             let result = (|| {
                 if let Some(worktree) = request.worktree.clone() {
@@ -284,6 +291,14 @@ impl RootView {
                 );
                 LivePanel::send_input_with_options(client.as_ref(), &id, &text, &images, &options).map_err(|error| (error, None))
             })();
+            if result.is_ok() && remember_native_launch && request.params.location == Location::Native {
+                hisyocode_core::providers::account_profiles::remember_launch(
+                    &account_home,
+                    &request.provider.0,
+                    &request.params.location,
+                    request.params.account_profile.as_deref(),
+                );
+            }
             hisyocode_core::dlog::kv("agent.fresh.launch", &[
                 ("thread", &id.0), ("provider", &request.provider.0),
                 ("result", if result.is_ok() { "sent" } else { "failed" }),
@@ -311,19 +326,28 @@ impl RootView {
                 }
                 launch.state = FreshLaunchState::Sent;
                 let workspace = launch.workspace;
-                if root.desktop_services && request.params.location == Location::Native {
-                    hisyocode_core::providers::account_profiles::remember_launch(
-                        &root.refresh_home(),
-                        &request.provider.0,
-                        &request.params.location,
-                        request.params.account_profile.as_deref(),
-                    );
-                }
-                let workspace_result = root.record_local_fresh_launch(&id, key, request.provider, request.params, workspace);
+                let codex = request.provider.0 == "codex";
+                let workspace_result = root.record_local_fresh_launch(&id, key.clone(), request.provider, request.params, workspace);
                 if !root.desktop_services {
                     root.live.refresh();
                 }
                 root.refresh_provisional_owned();
+                let running = root.live.supervisor_handle().and_then(|supervisor| supervisor.status(&id))
+                    .is_some_and(|status| matches!(status,
+                        hisyocode_core::agent::SessionStatus::Running | hisyocode_core::agent::SessionStatus::WaitingApproval));
+                if root.queue.threads.get(&key).and_then(|queue| queue.items.iter().find(|item| {
+                    root.queue_explicit_front.contains(&(key.clone(), item.id.clone()))
+                }))
+                    .is_some_and(|item| codex && running && item.front && item.scheduled.is_none()
+                        && hisyocode_core::agent::parse_slash(&item.text).is_none())
+                {
+                    if let Err(error) = root.try_start_queue_send(&key) {
+                        hisyocode_core::dlog::kv("queue.flush", &[
+                            ("thread", &key.0), ("reason", "fresh_launch_send_now"), ("result", "failed"),
+                        ]);
+                        hisyocode_core::dlog::err("queue.flush", &error);
+                    }
+                }
                 if let Some(batch) = batch {
                     root.complete_diff_prompt_send(batch)?;
                     return workspace_result;
@@ -352,6 +376,18 @@ impl RootView {
             }
             FreshLaunchState::Sent => false,
         })
+    }
+
+    pub(in crate::root) fn fresh_codex_starting(&self, key: &ThreadKey) -> bool {
+        self.fresh_launches.get(key).is_some_and(|launch| {
+            matches!(launch.state, FreshLaunchState::Starting)
+                && session_list::runtime_name(&launch.preview.agent) == "codex"
+        })
+    }
+
+    pub(in crate::root) fn local_reconnecting(&self, key: &ThreadKey) -> bool {
+        self.desktop_services && self.refresh.reconnecting.contains_key(key)
+            && self.list.index_of(key).is_some()
     }
 
     pub(in crate::root) fn fresh_launch_failed(&self, key: &ThreadKey) -> bool {

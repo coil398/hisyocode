@@ -507,6 +507,7 @@ pub struct RootView {
     queue_editing: Option<QueueEdit>,
     queue_collapsed: BTreeSet<ThreadKey>,
     queue_send_now_item: BTreeMap<ThreadKey, String>,
+    queue_explicit_front: BTreeSet<(ThreadKey, String)>,
     queue_interrupt_item: BTreeMap<ThreadKey, String>,
     pub last_copied: Option<String>,
     state_writer: Option<refresh::StateWriter>,

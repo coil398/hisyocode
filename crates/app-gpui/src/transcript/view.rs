@@ -103,7 +103,8 @@ impl<'a> MarkdownView<'a> {
                             if root.open_pull_link(url, cx) {
                                 Ok(())
                             } else {
-                                hisyocode_core::sys::open_url(url)
+                                root.open_external_url(url.to_owned());
+                                Ok(())
                             }
                         }
                         Target::File { path, line } => root.open_transcript_file(
@@ -139,9 +140,9 @@ impl<'a> MarkdownView<'a> {
             find_query: None,
             thread: hisyocode_core::threads::ThreadKey(String::new()),
             entity: cx.entity().downgrade(),
-            open: Rc::new(|target, _, _| {
+            open: Rc::new(|target, _, cx| {
                 if let Target::Web(url) = target {
-                    let _ = hisyocode_core::sys::open_url(url);
+                    cx.open_url(url);
                 }
             }),
             cwd: None,

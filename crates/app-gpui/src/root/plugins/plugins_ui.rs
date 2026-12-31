@@ -517,17 +517,18 @@ impl RootView {
         Ok(())
     }
 
-    pub(in crate::root) fn open_plugin_url(&self, raw: &str) -> Result<(), String> {
+    pub(in crate::root) fn open_plugin_url(&mut self, raw: &str) -> Result<(), String> {
         let url = sidebar_plugins::validate_web_url(raw)?;
-        hisyocode_core::sys::open_url(&url)
+        self.open_external_url(url);
+        Ok(())
     }
 
-    pub(in crate::root) fn open_plugin_default_url(&self, id: &str) -> Result<(), String> {
+    pub(in crate::root) fn open_plugin_default_url(&mut self, id: &str) -> Result<(), String> {
         let url = self.plugin_url(id).ok_or("URL がありません")?;
         self.open_plugin_url(&url)
     }
 
-    pub(in crate::root) fn open_plugin_current_url(&self, id: &str) -> Result<(), String> {
+    pub(in crate::root) fn open_plugin_current_url(&mut self, id: &str) -> Result<(), String> {
         let url = if self.plugins.selected.as_deref() == Some(id) {
             sidebar_plugins::validate_web_url(&self.plugins.page_url_draft)
                 .ok()

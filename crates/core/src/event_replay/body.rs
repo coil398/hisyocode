@@ -103,7 +103,7 @@ impl Index {
             }
             return Ok(turn);
         }
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(128 * 1024, file);
         let mut offset = None;
         let mut bytes = Vec::new();
         for Run {
@@ -113,7 +113,16 @@ impl Index {
         } in &edits.runs
         {
             if offset != Some(source.offset) {
-                reader.seek(SeekFrom::Start(source.offset))?;
+                let buffered_gap = offset
+                    .filter(|&previous_end| source.offset >= previous_end)
+                    .map(|previous_end| source.offset - previous_end)
+                    .filter(|&gap| gap <= reader.buffer().len() as u64)
+                    .map(|gap| gap as usize);
+                if let Some(gap) = buffered_gap {
+                    reader.consume(gap);
+                } else {
+                    reader.seek(SeekFrom::Start(source.offset))?;
+                }
             }
             let mut range = (&mut reader).take(source.len as u64);
             for order in source.order..source.order + count {

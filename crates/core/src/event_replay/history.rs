@@ -112,6 +112,7 @@ pub struct History {
     replay: ReplayState,
     title_input: crate::session::titles::Input,
     usage_stamps: Vec<Option<UsageStamp>>,
+    usage_limits: Option<crate::agent::UsageState>,
     body: BodyIndex,
     codex_images: Mutex<crate::scan::CodexImages>,
     codex_image_scan: Option<(PathBuf, async_channel::Receiver<Option<crate::scan::CodexImages>>)>,
@@ -230,6 +231,7 @@ impl History {
             replay: ReplayState::new(id, None),
             title_input: Default::default(),
             usage_stamps: Vec::new(),
+            usage_limits: None,
             body: BodyIndex::default(),
             codex_images: Mutex::default(),
             codex_image_scan: None,
@@ -249,6 +251,10 @@ impl History {
 
     pub fn is_loaded(&self) -> bool {
         self.version.is_some()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.version.as_ref().is_some_and(|version| self.offset == version.len)
     }
 
     /// Read complete JSONL records since the previous cursor. A writer can have
@@ -283,6 +289,7 @@ impl History {
         let mut rebuild = seed.as_ref().is_some_and(|seed| {
             (seed.session.agent == AgentKind::Claude)
                 != (self.replay.session.agent == AgentKind::Claude)
+                || self.meta.as_ref().and_then(|meta| meta.model.as_ref()) != seed.session.model.model.as_ref()
                 || (self.replay.native_seed_used
                     && self
                         .meta
@@ -338,6 +345,7 @@ impl History {
             self.title_input = Default::default();
             self.activity = None;
             self.usage_stamps.clear();
+            self.usage_limits = None;
             self.body = BodyIndex::default();
             self.search = None;
             self.hooks.clear();
@@ -349,6 +357,7 @@ impl History {
             self.replay.rebase_meta(seed);
         }
         for (event, source) in &events {
+            crate::usage::usage_history::observe_limits(&mut self.usage_limits, event);
             if let Some(activity) = crate::desktop::notify::Activity::from_event(event) {
                 if self.activity.is_none_or(|previous| activity.marker() > previous.marker()) {
                     self.activity = Some(activity);
@@ -835,7 +844,9 @@ impl History {
     }
 
     pub fn thread_usage(&self) -> crate::usage::usage_history::ThreadUsage {
-        crate::usage::usage_history::ThreadUsage::from_stamps(&self.replay.session, &self.usage_stamps, 0)
+        let mut usage = crate::usage::usage_history::ThreadUsage::from_stamps(&self.replay.session, &self.usage_stamps, 0);
+        usage.limits.clone_from(&self.usage_limits);
+        usage
     }
 
     pub fn snapshot(
@@ -929,6 +940,107 @@ impl History {
     /// Returns the turn total and the sequence that `finish_live` needs.
     pub fn snapshot_page(&self, before: Option<u64>, limit: usize) -> Result<(Session, usize, Option<u64>), String> {
         self.page_of(&self.replay, &self.stubs.keys().copied().collect(), before, limit)
+    }
+
+    /// 短い履歴は詳細表示に任せ、長い履歴だけ末尾から読む。
+    pub fn recent_messages(base: &Path, id: &str) -> Result<Vec<TurnItem>, String> {
+        const MIN_LOG_BYTES: u64 = 256 * 1024;
+        // Command-list rows do not consume the 1 MiB conversation budget; physical tail reads stop at 16 MiB.
+        const CONTENT_BYTES: u64 = 1024 * 1024;
+        const MAX_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+        let path = log_path(base, id).map_err(str::to_owned)?;
+        let mut file = File::open(path).map_err(|error| error.to_string())?;
+        let len = file.metadata().map_err(|error| error.to_string())?.len();
+        if len <= MIN_LOG_BYTES {
+            return Ok(Vec::new());
+        }
+        let start = len.saturating_sub(MAX_SCAN_BYTES);
+        let skip_oldest_fragment = if start == 0 {
+            false
+        } else {
+            file.seek(SeekFrom::Start(start - 1)).map_err(|error| error.to_string())?;
+            let mut previous = [0; 1];
+            file.read_exact(&mut previous).map_err(|error| error.to_string())?;
+            previous[0] != b'\n'
+        };
+        let mut scanned = Vec::new();
+        let mut scanned_bytes = 0u64;
+        let window_bytes = len - start;
+        let mut content_bytes = 0u64;
+        let mut complete_messages = std::collections::BTreeSet::new();
+        let mut saw_rewind = false;
+        let mut latest_text_turn = None;
+        let mut latest_complete = false;
+        let meta = load_meta(base, id);
+        crate::events::find_from_log_end_since(&mut file, len, start, |line| {
+            scanned_bytes = scanned_bytes.saturating_add(line.len() as u64 + 1);
+            if skip_oldest_fragment && scanned_bytes > window_bytes {
+                return Some(());
+            }
+            let event = serde_json::from_slice::<ThreadEvent>(line).ok()?;
+            if matches!(&event.event, AgentEvent::AvailableCommands { .. }) {
+                return None;
+            }
+            content_bytes = content_bytes.saturating_add(line.len() as u64 + 1);
+            if content_bytes > CONTENT_BYTES {
+                return Some(());
+            }
+            match &event.event {
+                AgentEvent::TurnReverted { .. } => saw_rewind = true,
+                AgentEvent::Item { turn_id, item_id, phase: ItemPhase::Completed,
+                    kind: ItemKind::AgentMessage | ItemKind::UserMessage, text, .. }
+                    if !text.trim().is_empty()
+                        && (!matches!(&event.event, AgentEvent::Item { kind: ItemKind::UserMessage, .. })
+                            || crate::scan::injected_user_turn(text).is_none()) => {
+                    if latest_text_turn.is_none() {
+                        latest_complete = true;
+                    }
+                    complete_messages.insert((turn_id.clone(), item_id.clone()));
+                    latest_text_turn.get_or_insert_with(|| turn_id.clone());
+                }
+                AgentEvent::Delta { turn_id, stream: DeltaStream::Message | DeltaStream::UserMessage, text, .. }
+                    if !text.trim().is_empty() && crate::scan::injected_user_turn(text).is_none() => {
+                    latest_text_turn.get_or_insert_with(|| turn_id.clone());
+                }
+                _ => {}
+            }
+            let reached_latest_turn_start = matches!(
+                &event.event,
+                AgentEvent::TurnStarted { turn_id } if latest_text_turn.as_deref() == Some(turn_id.as_str())
+            );
+            scanned.push(event);
+            if !saw_rewind && (complete_messages.len() >= 4 || reached_latest_turn_start
+                || (latest_complete && content_bytes >= 16 * 1024))
+            {
+                return Some(());
+            }
+            None
+        }).map_err(|error| error.to_string())?;
+        let mut events = scanned;
+        events.reverse();
+        events::order_generations(&mut events, |event| event);
+        events.dedup_by(|left, right| left.seq == right.seq && left.event == right.event);
+        let mut replay = ReplayState::new(id, meta.as_ref());
+        for event in &events {
+            if let AgentEvent::TurnReverted { before_turn_id, .. } = &event.event {
+                if !replay.revert_index.contains_key(before_turn_id) {
+                    replay = ReplayState::new(id, meta.as_ref());
+                }
+            }
+            replay.apply(event, None, None);
+        }
+        let session = replay.session;
+        let mut messages: Vec<_> = session.turns.iter().flat_map(|turn| turn.items.iter()).filter_map(|item| {
+            match item {
+                TurnItem::UserMessage { text }
+                    if !text.trim().is_empty() && crate::scan::injected_user_turn(text).is_none() => Some(item.clone()),
+                TurnItem::AssistantMessage { text } if !text.trim().is_empty() => Some(item.clone()),
+                _ => None,
+            }
+        }).collect();
+        let first = messages.len().saturating_sub(4);
+        messages.drain(..first);
+        Ok(messages)
     }
 
     /// The last journal event this index has read.

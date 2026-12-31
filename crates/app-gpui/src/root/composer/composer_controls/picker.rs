@@ -271,6 +271,16 @@ fn search_score(row: &ModelRow, query: &str) -> Option<i32> {
         row.model.id.to_lowercase(),
     ]);
     fields.extend(row.model.resolved_id.as_deref().map(str::to_lowercase));
+    if provider == "codex" {
+        for tier in &row.model.service_tiers {
+            fields.push(tier.label().to_lowercase());
+            if *tier == CodexSpeed::Priority {
+                fields.push("fast".to_owned());
+            } else if *tier == CodexSpeed::Ultrafast {
+                fields.push("ultrafast".to_owned());
+            }
+        }
+    }
     let mut total = 1;
     for word in query.split_whitespace() {
         let score = fields

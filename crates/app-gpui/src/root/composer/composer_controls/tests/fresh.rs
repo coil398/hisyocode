@@ -696,6 +696,198 @@ fn fresh_launch_keeps_the_selected_permission_while_starting(cx: &mut gpui::Test
 }
 
 #[gpui::test]
+fn codex_queue_send_now_is_available_while_fresh_launch_is_starting(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::agent::{FakeAdapter, FakeScript};
+    use std::sync::Arc;
+
+    let home = tempfile::tempdir().unwrap();
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut script = FakeScript::new("fresh-launch-queue-send-now");
+        script.provider_id = Some("codex".into());
+        let mut root = RootView::with_sessions(Vec::new());
+        root.live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![
+            Arc::new(FakeAdapter::new(script)),
+        ])));
+        root.term_base = Some(home.path().to_owned());
+        root.refresh.home = Some(home.path().to_owned());
+        root.open_new_thread().unwrap();
+        root.set_fresh_folder(home.path().display().to_string());
+        root.composer.set_draft("最初の質問");
+        root.desktop_services = true;
+        root
+    });
+    view.update(cx, |root, _| {
+        root.dispatch("composer.send").unwrap();
+        let claude = ProviderId("claude".into());
+        let provider_info = root.live.providers[0].clone();
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+            id: claude.clone(),
+            ..provider_info
+        });
+        root.new_thread.provider = Some(claude.clone());
+        root.composer.set_model(None);
+        assert_eq!(root.composer_provider(), Some(claude));
+        root.composer.send_mode = "now".into();
+        root.composer.set_draft("続きの質問");
+        root.dispatch("composer.send").unwrap();
+        assert!(root.fresh_reservations[&root.selection_revision][0].send_now);
+        complete_fresh_reservation(root);
+        let key = root.displayed_key().unwrap();
+        assert!(root.fresh_codex_starting(&key));
+        let item = root.queue.threads[&key].items[0].clone();
+        assert_eq!(item.text, "続きの質問");
+        assert!(item.front);
+        root.queue_selected = Some(item.id.clone());
+        let (action, _) = root.queue_send_plan(&item).unwrap();
+        assert_eq!(action.label(), "今すぐ送る");
+        root.dispatch_with_queue_action("queue.sendNow", Some(action)).unwrap();
+        assert_eq!(root.queue.threads[&key].items[0].id, item.id);
+        assert!(root.queue.threads[&key].items[0].front);
+        assert_eq!(root.queue_skip_reason(&key), Some("starting"));
+    });
+}
+
+#[gpui::test]
+fn fresh_launch_send_now_survives_completion_and_steers_once(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::agent::{AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule, FakeScript, SessionStatus, TurnOutcome};
+    use hisyocode_core::session::TurnStatus;
+    use std::sync::{Arc, mpsc};
+
+    let home = tempfile::tempdir().unwrap();
+    let other = super::super::super::test_session("h-other", "別の会話", TurnStatus::Completed);
+    let other_key = ThreadKey::of(&other);
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut script = FakeScript::new("fresh-launch-send-now-race");
+        script.provider_id = Some("codex".into());
+        script.rules.push(FakeRule {
+            text: "最初の質問".into(),
+            events: vec![
+                AgentEvent::TurnStarted { turn_id: "initial".into() },
+                AgentEvent::Approval { request: ApprovalRequest {
+                    id: "hold-initial".into(), turn_id: "initial".into(), item_id: None,
+                    kind: ApprovalKind::Other { summary: "keep first turn open".into() },
+                    detail: None, reason: None, diff: None,
+                } },
+            ],
+        });
+        let mut root = RootView::with_sessions(vec![other]);
+        root.live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![
+            Arc::new(FakeAdapter::new(script)),
+        ])));
+        root.term_base = Some(home.path().to_owned());
+        root.refresh.home = Some(home.path().to_owned());
+        root.open_new_thread().unwrap();
+        root.set_fresh_folder(home.path().display().to_string());
+        root.composer.set_draft("最初の質問");
+        root.desktop_services = true;
+        root
+    });
+    let (key, initial_id, other_key) = view.update(cx, |root, _| {
+        root.dispatch("composer.send").unwrap();
+        root.composer.send_mode = "queue".into();
+        root.composer.set_draft("今すぐ送る指示");
+        root.dispatch("composer.send").unwrap();
+        complete_fresh_reservation(root);
+        let key = root.displayed_key().unwrap();
+        let urgent = root.queue.threads[&key].items[0].clone();
+        assert!(!urgent.front);
+        let ordinary = root.queue.enqueue(key.clone(), "通常キュー", 2).unwrap();
+        root.queue_selected = Some(urgent.id.clone());
+        let (action, _) = root.queue_send_plan(&urgent).unwrap();
+        assert_eq!(action.label(), "今すぐ送る");
+        root.dispatch_with_queue_action("queue.sendNow", Some(action)).unwrap();
+        assert!(root.queue.threads[&key].items[0].front);
+        assert_eq!(root.queue_skip_reason(&key), Some("starting"));
+        let initial_id = ThreadId(root.fresh_launches[&key].preview.id.0.clone());
+        root.select_key(&other_key);
+        assert_eq!(root.displayed_key().as_ref(), Some(&other_key));
+        root.composer.set_draft("移動後の下書き");
+        assert_eq!(root.queue.threads[&key].items[1].id, ordinary.id);
+        (key, initial_id, other_key.clone())
+    });
+
+    let (event_tx, event_rx) = mpsc::channel();
+    let (start, supervisor) = view.update(cx, |root, _| {
+        let supervisor = root.live.supervisor_handle().unwrap();
+        supervisor.subscribe(Arc::new(move |record| {
+            if matches!(record.event, AgentEvent::Approval { .. } | AgentEvent::Item { .. } | AgentEvent::Warning { .. } | AgentEvent::TurnCompleted { .. }) {
+                let _ = event_tx.send(record.event.clone());
+            }
+        }));
+        let job = root.local_jobs.pop().unwrap().1;
+        (job, supervisor)
+    });
+    let finish = start().unwrap();
+    view.update(cx, |root, _| finish(root).unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "initial turn did not reach its approval");
+        if matches!(event_rx.recv_timeout(Duration::from_millis(50)), Ok(AgentEvent::Approval { .. })) { break; }
+    }
+    view.update(cx, |root, cx| {
+        assert!(root.fresh_launches[&key].sent());
+        root.live.refresh();
+        assert_eq!(root.displayed_key().as_ref(), Some(&other_key));
+        assert_eq!(root.composer.draft, "移動後の下書き");
+        cx.notify();
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut steered = 0;
+    while steered == 0 {
+        assert!(std::time::Instant::now() < deadline, "send-now prompt was not steered");
+        match event_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(AgentEvent::Warning { message }) if message == "今すぐ送る指示" => steered += 1,
+            Ok(AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }) => panic!("send now interrupted the first turn"),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => panic!("fake event stream closed: {error}"),
+        }
+    }
+    assert!(supervisor.status(&initial_id).is_some_and(|status| matches!(status, SessionStatus::WaitingApproval | SessionStatus::Running)));
+    view.update(cx, |root, _| super::super::refresh::wait_agent_jobs(root));
+    for event in event_rx.try_iter() {
+        match event {
+            AgentEvent::Warning { message } if message == "今すぐ送る指示" => steered += 1,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. } => panic!("send now interrupted the first turn"),
+            _ => {}
+        }
+    }
+    assert_eq!(steered, 1, "send-now prompt must be steered exactly once");
+    view.update(cx, |root, _| {
+        assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["通常キュー"]);
+        assert!(root.fresh_launches[&key].sent());
+    });
+}
+
+#[gpui::test]
+fn codex_send_now_during_reconnect_keeps_the_queue_item_first(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::session::TurnStatus;
+    use std::sync::mpsc;
+
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut session = super::super::super::test_session("h-codex-reconnect", "再開中", TurnStatus::Completed);
+        session.agent = hisyocode_core::session::AgentKind::Codex;
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.list.select(0);
+        root.live = fake_live();
+        root.desktop_services = true;
+        let (_done, reconnecting) = mpsc::channel();
+        root.refresh.reconnecting.insert(key, crate::root::refresh::ThreadJob(reconnecting));
+        root
+    });
+    view.update(cx, |root, _| {
+        let key = root.selected_key().unwrap();
+        root.composer.send_mode = "now".into();
+        root.composer.set_draft("再開後に先に送る");
+        root.dispatch("composer.send").unwrap();
+        let items = &root.queue.threads[&key].items;
+        assert_eq!(items.len(), 1);
+        assert!(items[0].front);
+        assert_eq!(root.queue_send_plan(&items[0]).unwrap().0.label(), "今すぐ送る");
+    });
+}
+
+#[gpui::test]
 fn fresh_launch_permission_changes_reach_start_and_live(cx: &mut gpui::TestAppContext) {
     use hisyocode_core::agent::{Adapter, AgentError, AgentEvent, Availability, Capabilities, FakeAdapter, FakeScript, Live, PromptPart};
     use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}, mpsc};

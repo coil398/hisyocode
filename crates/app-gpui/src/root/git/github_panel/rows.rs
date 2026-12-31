@@ -666,7 +666,7 @@ pub(super) fn render_pull_side(
                     });
                 let url = check.url.clone();
                 row.id(("github-check", index)).when(url.is_some(), |row| row.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2]))))
-                    .on_click(move |_, _, _| { if let Some(url) = url.as_deref().and_then(hisyocode_core::session::thread_details::browser_url) { let _ = hisyocode_core::sys::open_url(&url); } })
+                    .on_click(move |_, _, cx| { if let Some(url) = url.as_deref().and_then(hisyocode_core::session::thread_details::browser_url) { cx.open_url(&url); } })
             })).into_any_element()
     };
     let section_title = |title: &'static str| {
@@ -1021,11 +1021,11 @@ pub(in crate::root) fn browser(item: LinkItem, theme: Theme, cx: &mut Context<Ro
         theme,
     )
     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-        root.last_error = if let Some(url) = hisyocode_core::session::thread_details::browser_url(&url) {
-            hisyocode_core::sys::open_url(&url).err()
+        if let Some(url) = hisyocode_core::session::thread_details::browser_url(&url) {
+            root.open_external_url(url);
         } else {
-            Some("GitHub の URL がありません".into())
-        };
+            root.last_error = Some("GitHub の URL がありません".into());
+        }
         cx.notify();
     }));
     with_link_actions(button, item, false, cx)

@@ -177,11 +177,13 @@ fn queue_flush_sends_a_composer_draft_queued_during_reconnect(cx: &mut gpui::Tes
     let view = cx.new(|_| root);
     view.update(cx, |root, cx| {
         root.reconnect_selected_acp(cx);
+        root.composer.send_mode = "queue".into();
         root.composer.set_draft(MESSAGE);
         root.dispatch("composer.send").unwrap();
         root.flush_queue_background(cx);
         assert!(root.refresh.queue_sending.is_empty());
         assert_eq!(root.queue.list(&key)[0].text, MESSAGE);
+        assert!(!root.queue.list(&key)[0].front);
         assert_eq!(root.refresh.queue_flush_skips[&key].1, "reconnecting");
 
         wait_agent_jobs(root);
@@ -207,6 +209,7 @@ fn failed_reconnect_releases_the_original_thread_after_switching(cx: &mut gpui::
     view.update(cx, |root, cx| {
         root.reconnect_selected_acp(cx);
         assert!(root.refresh.reconnecting.contains_key(&key));
+        root.composer.send_mode = "queue".into();
         root.composer.set_draft(MESSAGE);
         root.dispatch("composer.send").unwrap();
         root.list.select(1);
@@ -221,6 +224,250 @@ fn failed_reconnect_releases_the_original_thread_after_switching(cx: &mut gpui::
     });
     expect_prompt(&events);
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[gpui::test]
+fn reconnect_failure_sends_only_an_explicit_front_item_on_the_saved_thread(cx: &mut gpui::TestAppContext) {
+    let _ = cx;
+    for mode in ["queue", "now"] {
+        let home = super::super::super::tests::temp_home("queue-reconnect-send-now");
+        std::fs::create_dir_all(&home).unwrap();
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        event_replay::persist(&home, &ThreadEvent {
+            thread_id: ThreadId(THREAD.into()),
+            seq: 1,
+            at_ms: 1,
+            event: AgentEvent::Started { native_session_id: "native-agy".into(), model: "fake".into() },
+        }, Some(&MetaHint {
+            agent: "agy".into(),
+            cwd: Some(home.display().to_string()),
+            ..Default::default()
+        })).unwrap();
+        root.refresh.home = Some(home.clone());
+        root.term_base = Some(home.clone());
+        root.list.sessions.push(super::super::super::test_session("other", "other", TurnStatus::Completed));
+        let (done, reconnecting) = mpsc::channel();
+        root.refresh.reconnecting.insert(key.clone(), ThreadJob(reconnecting));
+        root.composer.send_mode = mode.into();
+        root.composer.set_draft(MESSAGE);
+        root.dispatch("composer.send").unwrap();
+        let item = root.queue.threads[&key].items[0].clone();
+        assert_eq!(root.queue_send_plan(&item).unwrap().0.label(), "今すぐ送る");
+        if mode == "queue" {
+            assert!(!item.front);
+            let (action, _) = root.queue_send_plan(&item).unwrap();
+            root.dispatch_with_queue_action("queue.sendNow", Some(action)).unwrap();
+            assert!(root.queue.threads[&key].items[0].front);
+        } else {
+            assert!(item.front);
+        }
+        root.list.select(1);
+        done.send(Err("reconnect failed".into())).unwrap();
+        assert!(root.poll_agent_jobs());
+        assert_eq!(root.auto_resume_queue_head.get(&key), Some(&item.id));
+        assert!(root.refresh.queue_sending.contains_key(&key));
+        wait_agent_jobs(&mut root);
+        expect_prompt(&events);
+        assert!(root.queue.list(&key).is_empty());
+        assert!(!root.auto_resume_queue_head.contains_key(&key));
+        assert!(!events.try_iter().any(|event| matches!(event,
+            AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == MESSAGE)));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[gpui::test]
+fn held_reconnect_failure_sends_explicit_text_before_reserved_slash_item(cx: &mut gpui::TestAppContext) {
+    let _ = cx;
+    let home = super::super::super::tests::temp_home("queue-reconnect-held-mixed");
+    std::fs::create_dir_all(&home).unwrap();
+    let (mut root, key, events) = queued_root(TurnStatus::Completed);
+    event_replay::persist(&home, &ThreadEvent {
+        thread_id: ThreadId(THREAD.into()),
+        seq: 1,
+        at_ms: 1,
+        event: AgentEvent::Started { native_session_id: "native-agy".into(), model: "fake".into() },
+    }, Some(&MetaHint {
+        agent: "agy".into(), cwd: Some(home.display().to_string()), ..Default::default()
+    })).unwrap();
+    root.refresh.home = Some(home.clone());
+    root.term_base = Some(home.clone());
+    let old_front = root.queue.enqueue(key.clone(), "old front", 1).unwrap();
+    root.queue.send_next(&old_front.id).unwrap();
+    root.queue.hold(&key);
+    let reserved = root.queue.enqueue(key.clone(), "/compact", 2).unwrap();
+    root.queue_send_now_item.insert(key.clone(), reserved.id.clone());
+    root.list.sessions.push(super::super::super::test_session("other", "other", TurnStatus::Completed));
+    let (done, reconnecting) = mpsc::channel();
+    root.refresh.reconnecting.insert(key.clone(), ThreadJob(reconnecting));
+    root.composer.send_mode = "now".into();
+    root.composer.set_draft(MESSAGE);
+    root.dispatch("composer.send").unwrap();
+    let explicit = root.queue.threads[&key].items.iter().find(|item| item.text == MESSAGE).unwrap().clone();
+    root.list.select(1);
+    done.send(Err("reconnect failed".into())).unwrap();
+    assert!(root.poll_agent_jobs());
+    assert_eq!(root.auto_resume_queue_head.get(&key), Some(&explicit.id));
+    wait_agent_jobs(&mut root);
+
+    expect_prompt(&events);
+    assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+        ["old front", "/compact"]);
+    assert!(root.queue.threads[&key].held);
+    assert_eq!(root.queue_send_now_item.get(&key), Some(&reserved.id));
+    assert!(!root.auto_resume_queue_head.contains_key(&key));
+    assert!(!events.try_iter().any(|event| matches!(event,
+        AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == "old front" || text == "/compact")));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[gpui::test]
+fn held_reconnect_keeps_old_front_held_and_sends_new_explicit_fronts_in_order(cx: &mut gpui::TestAppContext) {
+    let _ = cx;
+    let (mut root, key, _) = queued_root(TurnStatus::Completed);
+    let old = root.queue.enqueue(key.clone(), "old front", 1).unwrap();
+    root.queue.send_next(&old.id).unwrap();
+    root.queue.hold(&key);
+    let (_done, reconnecting) = mpsc::channel();
+    root.refresh.reconnecting.insert(key.clone(), ThreadJob(reconnecting));
+
+    root.composer.send_mode = "now".into();
+    for text in ["first explicit", "second explicit"] {
+        root.composer.set_draft(text);
+        root.dispatch("composer.send").unwrap();
+    }
+    let items = root.queue.list(&key);
+    assert_eq!(items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+        ["old front", "first explicit", "second explicit"]);
+    assert_eq!(root.next_queued_prompt(&key, ThreadState::Idle).unwrap().text, "first explicit");
+
+    let first_id = items[1].id.clone();
+    let second_id = items[2].id.clone();
+    root.remove_queue_item(&first_id).unwrap();
+    assert_eq!(root.next_queued_prompt(&key, ThreadState::Idle).unwrap().id, second_id);
+    root.queue_hold(true).unwrap();
+    assert!(root.next_queued_prompt(&key, ThreadState::Idle).is_none());
+}
+
+#[gpui::test]
+fn reconnect_explicit_front_treats_a_path_leading_prompt_as_plain_text(cx: &mut gpui::TestAppContext) {
+    let _ = cx;
+    let (mut root, key, events) = queued_root(TurnStatus::Completed);
+    let home = super::super::super::tests::temp_home("queue-reconnect-path-prompt");
+    std::fs::create_dir_all(&home).unwrap();
+    event_replay::persist(&home, &ThreadEvent {
+        thread_id: ThreadId(THREAD.into()),
+        seq: 1,
+        at_ms: 1,
+        event: AgentEvent::Started { native_session_id: "native-agy".into(), model: "fake".into() },
+    }, Some(&MetaHint {
+        agent: "agy".into(), cwd: Some(home.display().to_string()), ..Default::default()
+    })).unwrap();
+    root.refresh.home = Some(home.clone());
+    root.term_base = Some(home.clone());
+    root.list.sessions.push(super::super::super::test_session("other", "other", TurnStatus::Completed));
+    let (done, reconnecting) = mpsc::channel();
+    root.refresh.reconnecting.insert(key.clone(), ThreadJob(reconnecting));
+    let prompt = "/home/foo を調べて";
+    root.composer.send_mode = "now".into();
+    root.composer.set_draft(prompt);
+    root.dispatch("composer.send").unwrap();
+    let item = root.queue.threads[&key].items[0].clone();
+    assert!(parse_slash(&item.text).is_none());
+    assert_eq!(root.queue_send_plan(&item).unwrap().0.label(), "今すぐ送る");
+
+    root.list.select(1);
+    done.send(Err("reconnect failed".into())).unwrap();
+    assert!(root.poll_agent_jobs());
+    wait_agent_jobs(&mut root);
+    expect_event(&events, |event| matches!(event,
+        AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == prompt));
+    assert!(root.queue.list(&key).is_empty());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn unknown_local_steer_keeps_pending_until_late_history_confirms_it() {
+    use hisyocode_core::agent::AgentError;
+    use hisyocode_core::session::TurnItem;
+
+    let mut row = super::super::super::test_session("uncertain-steer", "Steer", TurnStatus::Completed);
+    let key = ThreadKey::of(&row);
+    let mut root = RootView::with_sessions(vec![row.clone()]);
+    root.list.select(0);
+    let text = "follow-up sent";
+    let pending = root.show_pending_prompt(&key, text, &[], false).unwrap();
+    root.composer.set_draft("later input");
+
+    assert!(root.finish_steer_error(key.clone(), Some(pending), PromptStash {
+        draft: text.into(), attachments: Vec::new(),
+    }, AgentError::SupervisorOutcomeUnknown { message: "timed out".into() }).is_ok());
+    assert!(root.pending_prompts[&key][0].receipt_unconfirmed);
+    assert_eq!(root.composer.draft, "later input");
+    assert!(!root.failed_send_drafts.contains_key(&key));
+    assert!(!root.thread_errors.contains_key(&key));
+
+    row.turns.last_mut().unwrap().items.push(TurnItem::UserMessage { text: text.into() });
+    let prompts = root.pending_prompts.get_mut(&key).unwrap();
+    let mut rows = crate::session_list::transcript_rows(&row, hisyocode_core::ui_prefs::TranscriptDetail::Replies, None, None);
+    crate::root::composer::pending_prompt::reconcile_prompts(&row, prompts, &mut rows, |_, _| {});
+    assert!(prompts.is_empty());
+    assert_eq!(rows.iter().filter(|row| matches!(row, crate::session_list::TranscriptRow::Pending(_))).count(), 0);
+    let turn = row.turns.len() - 1;
+    let item = row.turns[turn].items.len() - 1;
+    assert!(rows.contains(&crate::session_list::TranscriptRow::Item(turn, item)));
+}
+
+#[test]
+fn history_confirmed_unknown_steer_does_not_restore_or_clear_other_errors() {
+    use hisyocode_core::agent::AgentError;
+    use hisyocode_core::session::TurnItem;
+
+    let mut row = super::super::super::test_session("confirmed-steer", "Steer", TurnStatus::Completed);
+    let key = ThreadKey::of(&row);
+    let mut root = RootView::with_sessions(vec![row.clone()]);
+    root.list.select(0);
+    let text = "already in history";
+    let pending = root.show_pending_prompt(&key, text, &[], false).unwrap();
+    let prompts = root.pending_prompts.get_mut(&key).unwrap();
+    row.turns.last_mut().unwrap().items.push(TurnItem::UserMessage { text: text.into() });
+    let mut rows = crate::session_list::transcript_rows(&row, hisyocode_core::ui_prefs::TranscriptDetail::Replies, None, None);
+    crate::root::composer::pending_prompt::reconcile_prompts(&row, prompts, &mut rows, |_, _| {});
+    assert!(prompts.is_empty());
+    root.composer.set_draft("later input");
+    root.thread_errors.insert(key.clone(), "unrelated error".into());
+
+    assert!(root.finish_steer_error(key.clone(), Some(pending), PromptStash {
+        draft: text.into(), attachments: Vec::new(),
+    }, AgentError::SupervisorOutcomeUnknown { message: "late timeout".into() }).is_ok());
+    assert_eq!(root.composer.draft, "later input");
+    assert_eq!(root.thread_errors.get(&key).map(String::as_str), Some("unrelated error"));
+    assert!(!root.failed_send_drafts.contains_key(&key));
+}
+
+#[test]
+fn definite_local_steer_failures_keep_draft_recovery() {
+    use hisyocode_core::agent::AgentError;
+
+    for error in [
+        AgentError::Rejected { message: "rejected".into() },
+        AgentError::SupervisorUnavailable { message: "connection failed before dispatch".into() },
+    ] {
+        let row = super::super::super::test_session("failed-steer", "Steer", TurnStatus::Completed);
+        let key = ThreadKey::of(&row);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        let text = "send this";
+        let pending = root.show_pending_prompt(&key, text, &[], false).unwrap();
+        root.composer.set_draft("later input");
+
+        assert!(root.finish_steer_error(key.clone(), Some(pending), PromptStash {
+            draft: text.into(), attachments: Vec::new(),
+        }, error.clone()).is_err());
+        assert!(root.pending_prompts.get(&key).is_none());
+        assert_eq!(root.composer.draft, "send this\n\nlater input");
+        assert!(!root.failed_send_drafts.contains_key(&key));
+    }
 }
 
 #[test]

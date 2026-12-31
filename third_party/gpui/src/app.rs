@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{Arc, atomic::Ordering::SeqCst},
+    task::Waker,
     time::{Duration, Instant},
 };
 
@@ -60,6 +61,7 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 #[doc(hidden)]
 pub struct AppCell {
     app: RefCell<App>,
+    deferred_wakers: RefCell<Vec<Waker>>,
 }
 
 impl AppCell {
@@ -70,7 +72,7 @@ impl AppCell {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
         }
-        AppRef(self.app.borrow())
+        AppRef { app: self.app.borrow(), _wake: WakeDeferred(self) }
     }
 
     #[doc(hidden)]
@@ -80,7 +82,7 @@ impl AppCell {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
         }
-        AppRefMut(self.app.borrow_mut())
+        AppRefMut { app: self.app.borrow_mut(), _wake: WakeDeferred(self) }
     }
 
     #[doc(hidden)]
@@ -90,13 +92,45 @@ impl AppCell {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
         }
-        Ok(AppRefMut(self.app.try_borrow_mut()?))
+        Ok(AppRefMut { app: self.app.try_borrow_mut()?, _wake: WakeDeferred(self) })
+    }
+
+    pub(crate) fn defer_foreground_waker(&self, waker: &Waker) {
+        let mut deferred = self.deferred_wakers.borrow_mut();
+        if !deferred.iter().any(|queued| queued.will_wake(waker)) {
+            deferred.push(waker.clone());
+        }
+    }
+
+    fn wake_deferred_foreground(&self) {
+        let deferred = {
+            let mut waiters = self.deferred_wakers.borrow_mut();
+            if waiters.is_empty() {
+                return;
+            }
+            mem::take(&mut *waiters)
+        };
+        for waker in deferred {
+            waker.wake();
+        }
+    }
+}
+
+struct WakeDeferred<'a>(&'a AppCell);
+
+impl Drop for WakeDeferred<'_> {
+    fn drop(&mut self) {
+        self.0.wake_deferred_foreground();
     }
 }
 
 #[doc(hidden)]
-#[derive(Deref, DerefMut)]
-pub struct AppRef<'a>(Ref<'a, App>);
+#[derive(Deref)]
+pub struct AppRef<'a> {
+    #[deref]
+    app: Ref<'a, App>,
+    _wake: WakeDeferred<'a>,
+}
 
 impl Drop for AppRef<'_> {
     fn drop(&mut self) {
@@ -109,7 +143,12 @@ impl Drop for AppRef<'_> {
 
 #[doc(hidden)]
 #[derive(Deref, DerefMut)]
-pub struct AppRefMut<'a>(RefMut<'a, App>);
+pub struct AppRefMut<'a> {
+    #[deref]
+    #[deref_mut]
+    app: RefMut<'a, App>,
+    _wake: WakeDeferred<'a>,
+}
 
 impl Drop for AppRefMut<'_> {
     fn drop(&mut self) {
@@ -664,6 +703,7 @@ impl App {
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
             }),
+            deferred_wakers: RefCell::new(Vec::new()),
         });
 
         init_app_menus(platform.as_ref(), &app.borrow());
@@ -1425,8 +1465,9 @@ impl App {
 
         let mut cx = self.to_async();
 
-        self.foreground_executor
-            .spawn(async move { f(&mut cx).await })
+        async_context::spawn_with_app_cell(self.this.clone(), &self.foreground_executor, async move {
+            f(&mut cx).await
+        })
     }
 
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities

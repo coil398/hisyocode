@@ -286,8 +286,8 @@ struct CachedThreadUsage {
     stamp: ThreadStamp,
     parent: Option<PathBuf>,
     parent_stamp: Option<ThreadStamp>,
-    reader: UsageReader,
-    stamped_usage: StampedUsage,
+    reader: Option<UsageReader>,
+    stamped_usage: Option<StampedUsage>,
     source: Source,
     opencode: Option<(ThreadKey, TokenUsage, ModelSelection)>,
 }
@@ -305,7 +305,7 @@ impl LocalUsageCache {
         })).collect()
     }
 
-    fn load(&mut self, home: Option<&Path>) -> (LocalUsage, usize) {
+    fn load(&mut self, home: Option<&Path>, mut warm: impl FnMut(&Path, &str) -> Option<(Session, ThreadUsage)>) -> (LocalUsage, usize) {
         if self.home.as_deref() != home {
             self.threads.clear();
             self.home = home.map(Path::to_owned);
@@ -327,29 +327,40 @@ impl LocalUsageCache {
                 let meta = UsageFileStamp::read(&path.with_extension("meta.json")).ok();
                 let stamp = ThreadStamp { log, meta };
                 if self.threads.get(id).is_none_or(|cached| cached.stamp != stamp) {
-                    reads += 1;
                     let meta = event_replay::load_meta(home, id);
-                    let (mut reader, resume) = self.threads.get_mut(id).map_or_else(Default::default, |cached| {
-                        (std::mem::take(&mut cached.reader), cached.stamp.meta == stamp.meta)
-                    });
-                    let read = reader.read(&path, id, meta.as_ref(), resume);
-                    let (session, stamped_usage) = match read {
-                        Ok(read) => read,
-                        Err(error) => {
-                            if let Some(cached) = self.threads.get_mut(id) { cached.reader = reader; }
-                            return Err(error.to_string());
-                        }
+                    let parent_id = meta.as_ref().and_then(|meta| meta.parent.as_deref()).filter(|parent| *parent != id);
+                    let parent = parent_id.and_then(|parent| events::log_path(home, parent).ok());
+                    let warm_result = parent_id.is_none().then(|| warm(home, id)).flatten()
+                        .filter(|(session, _)| session.title.is_some());
+                    let (reader, session, usage, stamped_usage) = if let Some((session, usage)) = warm_result {
+                        // Warm history has current usage; any cached reader belongs to an older stamp.
+                        (None, session, Arc::new(usage), None)
+                    } else {
+                        let (reader, resume) = self.threads.get_mut(id).map_or_else(|| (None, false), |cached| {
+                            (cached.reader.take(), cached.stamp.meta == stamp.meta)
+                        });
+                        let had_reader = reader.is_some();
+                        let mut reader = reader.unwrap_or_default();
+                        reads += 1;
+                        let (session, stamped_usage) = match reader.read(&path, id, meta.as_ref(), resume) {
+                            Ok(read) => read,
+                            Err(error) => {
+                                if had_reader {
+                                    if let Some(cached) = self.threads.get_mut(id) { cached.reader = Some(reader); }
+                                }
+                                return Err(error.to_string());
+                            }
+                        };
+                        let usage = stamped_usage.after_prefix(0);
+                        (Some(reader), session, usage, Some(stamped_usage))
                     };
-                    let parent = meta.as_ref().and_then(|meta| meta.parent.as_deref())
-                        .filter(|parent| *parent != id)
-                        .and_then(|parent| events::log_path(home, parent).ok());
                     let agy = (usage_history::is_agy(runtime_name(&session.agent)) && session.id.0 != *id)
                         .then(|| (session.id.0.clone(), stamp.log.clone()));
                     let (session, _) = crate::session_list::finish_owned_thread(home, id, session);
                     let opencode = (session.agent == AgentKind::OpenCode && session.usage != TokenUsage::default())
                         .then(|| (ThreadKey::of(&session), session.usage.clone(), session.model.clone()));
                     let mut source = Source::from_session(
-                        &session, ThreadKey::of(&session), stamped_usage.after_prefix(0),
+                        &session, ThreadKey::of(&session), usage,
                         meta.and_then(|meta| meta.account_profile),
                     );
                     source.agy = agy;
@@ -365,18 +376,41 @@ impl LocalUsageCache {
             // 読めなかった会話は、前に読めた分で集計を続ける。
             match self.threads.get(id) {
                 Some(cached) => {
-                    prefixes.insert(path, (cached.stamp.clone(), cached.reader.prefix.clone()));
+                    if let Some(reader) = &cached.reader {
+                        prefixes.insert(path, (cached.stamp.clone(), reader.prefix.clone()));
+                    }
                 }
                 None => local.skipped += 1,
             }
+        }
+        let referenced_parents: BTreeSet<_> = self.threads.values().filter_map(|cached| cached.parent.clone()).collect();
+        for id in &ids {
+            let Some(path) = events::log_path(home, id).ok() else { continue };
+            let Some(cached) = self.threads.get_mut(id) else { continue };
+            if !referenced_parents.contains(&path) || cached.reader.is_some() { continue; }
+            let meta = event_replay::load_meta(home, id);
+            let mut reader = UsageReader::default();
+            match reader.read(&path, id, meta.as_ref(), false) {
+                Ok(_) => {}
+                Err(error) => {
+                    dlog::err("app.usage.history", &format!("thread={id} {error}"));
+                    continue;
+                }
+            }
+            prefixes.insert(path, (cached.stamp.clone(), reader.prefix.clone()));
+            cached.reader = Some(reader);
+            reads += 1;
         }
         for id in &ids {
             let Some(cached) = self.threads.get_mut(id) else { continue };
             let parent = cached.parent.as_ref().and_then(|path| prefixes.get(path));
             let parent_stamp = parent.map(|(stamp, _)| stamp);
             if cached.parent_stamp.as_ref() != parent_stamp {
-                let inherited = parent.map_or(0, |(_, prefix)| cached.reader.prefix.inherited_from(prefix));
-                cached.source.usage = cached.stamped_usage.after_prefix(inherited);
+                let inherited = parent.zip(cached.reader.as_ref())
+                    .map_or(0, |((_, prefix), own)| own.prefix.inherited_from(prefix));
+                if let Some(stamped_usage) = &cached.stamped_usage {
+                    cached.source.usage = stamped_usage.after_prefix(inherited);
+                }
                 cached.parent_stamp = parent_stamp.cloned();
             }
             local.threads.push(cached.source.clone());
@@ -460,6 +494,7 @@ impl RootView {
         let page = &mut self.usage_page;
         let Some(job) = page.start_report(cx.background_executor().now()) else { return };
         let revision = self.refresh.revision;
+        let warm_reader = self.refresh.usage_reader();
         let mut local_cache = std::mem::take(&mut page.local_usage_cache);
         let previous_local = page.data.as_ref().map(|data| data.local.clone());
         let previous_inputs = page.data.as_ref().and_then(|data| data.inputs.clone());
@@ -501,7 +536,7 @@ impl RootView {
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let (mut local, reads) = local_cache.load(home.as_deref());
+                    let (mut local, reads) = local_cache.load(home.as_deref(), warm_reader);
                     let opencode_usage = local_cache.opencode_usage();
                     if let Some(home) = home.as_deref() {
                         for source in &mut local.threads {

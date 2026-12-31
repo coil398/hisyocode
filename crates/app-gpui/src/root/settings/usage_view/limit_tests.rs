@@ -88,7 +88,7 @@ fn limits_tab_renders_one_card_for_each_claude_account(cx: &mut gpui::TestAppCon
         }, None).unwrap();
         event_replay::save_meta(&home, &meta).unwrap();
     }
-    let (local, _) = LocalUsageCache::default().load(Some(&home));
+    let (local, _) = LocalUsageCache::default().load(Some(&home), |_, _| None);
     let (_, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::new();
         root.usage_page.open = true;
@@ -634,14 +634,14 @@ fn an_unreadable_log_keeps_the_usage_already_read() {
         event: AgentEvent::Usage { usage: TokenUsage { input: 10, ..TokenUsage::default() } },
     }).unwrap();
     let mut cache = LocalUsageCache::default();
-    let (before, _) = cache.load(Some(home.path()));
+    let (before, _) = cache.load(Some(home.path()), |_, _| None);
     assert_eq!(before.threads.len(), 1);
     let path = events::log_path(home.path(), "one").unwrap();
     let mut log = std::fs::read(&path).unwrap();
     log.push(b'\n');
     std::fs::write(&path, log).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let (after, reads) = cache.load(Some(home.path()));
+    let (after, reads) = cache.load(Some(home.path()), |_, _| None);
     assert_eq!(reads, 1);
     assert!(after == before);
 }
@@ -670,17 +670,17 @@ fn usage_cache_reloads_only_changed_logs_and_updates_both_forks() {
         }
     }
     let mut cache = LocalUsageCache::default();
-    let (first, reads) = cache.load(Some(home.path()));
+    let (first, reads) = cache.load(Some(home.path()), |_, _| None);
     assert_eq!(reads, 4);
     let tokens = |local: &LocalUsage, title: &str| {
         local.threads.iter().find(|source| source.title == title).unwrap().usage.tokens().input
     };
     assert_eq!(tokens(&first, "child-a"), 0);
     assert_eq!(tokens(&first, "child-b"), 0);
-    assert_eq!(cache.load(Some(home.path())).1, 0);
+    assert_eq!(cache.load(Some(home.path()), |_, _| None).1, 0);
 
     event_replay::append(home.path(), &history("child-a", 3, usage(15))).unwrap();
-    let (updated, reads) = cache.load(Some(home.path()));
+    let (updated, reads) = cache.load(Some(home.path()), |_, _| None);
     assert_eq!(reads, 1);
     assert_eq!(tokens(&updated, "child-a"), 15);
     assert_eq!(tokens(&updated, "child-b"), 0);
@@ -689,7 +689,7 @@ fn usage_cache_reloads_only_changed_logs_and_updates_both_forks() {
     let mut meta = event_replay::load_meta(home.path(), "unchanged").unwrap();
     meta.title = Some("new title".into());
     event_replay::save_meta(home.path(), &meta).unwrap();
-    let (updated, reads) = cache.load(Some(home.path()));
+    let (updated, reads) = cache.load(Some(home.path()), |_, _| None);
     assert_eq!(reads, 1);
     assert_eq!(tokens(&updated, "new title"), 10);
 
@@ -702,7 +702,7 @@ fn usage_cache_reloads_only_changed_logs_and_updates_both_forks() {
     std::fs::write(&replacement, changed).unwrap();
     std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
     std::fs::rename(replacement, parent_log).unwrap();
-    let (updated, reads) = cache.load(Some(home.path()));
+    let (updated, reads) = cache.load(Some(home.path()), |_, _| None);
     assert_eq!(reads, 1);
     assert_eq!(tokens(&updated, "child-a"), 15);
     assert_eq!(tokens(&updated, "child-b"), 10);
@@ -710,7 +710,7 @@ fn usage_cache_reloads_only_changed_logs_and_updates_both_forks() {
     std::fs::remove_file(events::log_path(home.path(), "unchanged").unwrap()).unwrap();
     std::fs::remove_file(events::log_path(home.path(), "parent").unwrap()).unwrap();
     event_replay::append(home.path(), &history("new", 1, delta("new"))).unwrap();
-    let (updated, reads) = cache.load(Some(home.path()));
+    let (updated, reads) = cache.load(Some(home.path()), |_, _| None);
     assert_eq!(reads, 1);
     assert!(!cache.threads.contains_key("unchanged"));
     assert!(!cache.threads.contains_key("parent"));
@@ -739,13 +739,67 @@ fn local_usage_cache_keeps_completed_opencode_usage_and_model_for_report_inputs(
     }
 
     let mut cache = LocalUsageCache::default();
-    let (local, reads) = cache.load(Some(home.path()));
+    let (local, reads) = cache.load(Some(home.path()), |_, _| None);
     assert_eq!(reads, 1);
     let source = &local.threads[0];
     let (usage, model) = cache.opencode_usage().remove(&source.key).unwrap();
     assert_eq!(usage.input, 987);
     assert_eq!(model.model.as_deref(), Some("openai/gpt-4.1"));
-    assert_eq!(cache.load(Some(home.path())).1, 0);
+    assert_eq!(cache.load(Some(home.path()), |_, _| None).1, 0);
+}
+
+#[test]
+fn newly_added_child_forces_a_warm_parent_to_rebuild_its_prefix() {
+    use hisyocode_core::agent::{AgentEvent, DeltaStream, ThreadEvent, ThreadId};
+    let home = tempfile::tempdir().unwrap();
+    let parent = "h-warm-parent";
+    let child = "h-warm-child";
+    let record = |id: &str, seq, event| ThreadEvent { thread_id: ThreadId(id.into()), seq, at_ms: seq * 100, event };
+    let delta = AgentEvent::Delta {
+        turn_id: "parent-turn".into(), item_id: "cmd".into(), stream: DeltaStream::CommandOutput,
+        text: "copied".into(),
+    };
+    let usage = AgentEvent::Usage { usage: TokenUsage { input: 10, ..TokenUsage::default() } };
+    event_replay::save_meta(home.path(), &ThreadMeta {
+        thread_id: parent.into(), agent: "codex".into(), title: Some("parent".into()),
+        side_session: false, account_profile: None, cwd: None, location: None,
+        native_session_id: None, model: None, parent: None,
+    }).unwrap();
+    for (seq, event) in [(1, delta.clone()), (2, usage.clone())] {
+        event_replay::append(home.path(), &record(parent, seq, event)).unwrap();
+    }
+    let mut root = RootView::new();
+    root.load_phone_test_home(home.path().to_owned());
+    let warm_reader = root.refresh.usage_reader();
+    let mut cache = LocalUsageCache::default();
+    let (warm, reads) = cache.load(Some(home.path()), &warm_reader);
+    assert_eq!(reads, 0);
+    assert_eq!(warm.threads[0].usage.tokens().input, 10);
+
+    event_replay::append(home.path(), &record(parent, 3, usage.clone())).unwrap();
+    let mut parent_meta = event_replay::load_meta(home.path(), parent).unwrap();
+    parent_meta.title = Some("renamed parent".into());
+    event_replay::save_meta(home.path(), &parent_meta).unwrap();
+    let (cold, cold_reads) = LocalUsageCache::default().load(Some(home.path()), |_, _| None);
+    let (incremental, reads) = cache.load(Some(home.path()), &warm_reader);
+    assert_eq!(cold_reads, 1);
+    assert_eq!(reads, 0);
+    assert!(incremental == cold);
+
+    event_replay::save_meta(home.path(), &ThreadMeta {
+        thread_id: child.into(), agent: "codex".into(), title: Some("child".into()),
+        side_session: false, account_profile: None, cwd: None, location: None,
+        native_session_id: None, model: None, parent: Some(parent.into()),
+    }).unwrap();
+    for (seq, event) in [(1, delta), (2, usage.clone()), (3, usage)] {
+        event_replay::append(home.path(), &record(child, seq, event)).unwrap();
+    }
+    let (cold, cold_reads) = LocalUsageCache::default().load(Some(home.path()), |_, _| None);
+    let (updated, reads) = cache.load(Some(home.path()), &warm_reader);
+    assert_eq!(reads, 2);
+    assert_eq!(cold_reads, 2);
+    assert!(updated == cold);
+    assert_eq!(updated.threads.iter().find(|thread| thread.title == "child").unwrap().usage.tokens().input, 0);
 }
 
 #[test]

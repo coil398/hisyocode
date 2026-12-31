@@ -911,6 +911,48 @@ fn queue_send_now_interrupts_a_busy_provider_without_steer() {
 }
 
 #[test]
+fn stale_send_action_does_not_become_steer_when_the_thread_starts_running() {
+    use hisyocode_core::agent::{ApprovalKind, ApprovalRequest};
+    use std::sync::{Arc, mpsc};
+
+    let mut row = super::super::super::test_session(THREAD, "queue", TurnStatus::Completed);
+    row.agent = AgentKind::Other("agy".into());
+    let key = ThreadKey::of(&row);
+    let mut script = FakeScript::new("stale-send-action");
+    script.provider_id = Some("agy".into());
+    script.capabilities.steer = true;
+    script.rules.push(FakeRule {
+        text: "working".into(),
+        events: vec![
+            AgentEvent::TurnStarted { turn_id: "working".into() },
+            AgentEvent::Approval { request: ApprovalRequest {
+                id: "hold".into(), turn_id: "working".into(), item_id: None,
+                kind: ApprovalKind::Other { summary: "hold turn".into() },
+                detail: None, reason: None, diff: None,
+            } },
+        ],
+    });
+    let mut root = RootView::with_sessions(vec![row]);
+    root.live = LivePanel::fake(script);
+    root.list.select(0);
+    root.desktop_services = true;
+    let thread = resume(&root);
+    let supervisor = root.live.supervisor_handle().unwrap();
+    let (tx, events) = mpsc::channel();
+    supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+
+    let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+    root.queue_selected = Some(item.id.clone());
+    let (shown, _) = root.queue_send_plan(&item).unwrap();
+    assert_eq!(shown.label(), "今すぐ送る");
+    supervisor.send(&thread, "working").unwrap();
+    expect_event(&events, |event| matches!(event, AgentEvent::Approval { .. }));
+    assert_eq!(root.queue_send_plan(&item).unwrap().0.label(), "作業中に送る");
+    assert!(root.dispatch_with_queue_action("queue.sendNow", Some(shown)).is_err());
+    assert_eq!(root.queue.list(&key), [item]);
+}
+
+#[test]
 fn queue_send_now_sends_mid_turn_without_interrupting_when_the_provider_takes_prompts() {
     let (mut root, key, events) = queued_root_with(TurnStatus::Running, true);
     let thread = resume(&root);

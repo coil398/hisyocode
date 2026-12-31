@@ -240,7 +240,8 @@ impl RootView {
             LinkKind::Web { url } => {
                 let url = hisyocode_core::session::thread_details::browser_url(url)
                     .ok_or_else(|| "URL がありません".to_string())?;
-                hisyocode_core::sys::open_url(&url)
+                self.open_external_url(url);
+                Ok(())
             }
             LinkKind::File {
                 path,

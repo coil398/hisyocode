@@ -204,13 +204,15 @@ impl RootView {
         }
     }
 
-    fn open_browser_address(&self) -> Result<(), String> {
+    fn open_browser_address(&mut self) -> Result<(), String> {
         if self.is_open_html_url(&self.right_panel.address) {
-            return hisyocode_core::sys::open_url(&self.right_panel.address);
+            self.open_external_url(self.right_panel.address.clone());
+            return Ok(());
         }
         let url = thread_details::browser_url(&self.right_panel.address)
             .ok_or("http または https の URL を入力")?;
-        hisyocode_core::sys::open_url(&url)
+        self.open_external_url(url);
+        Ok(())
     }
 
     pub(in crate::root) fn browser_address_key(&mut self, stroke: &str) -> Option<Result<(), String>> {
@@ -518,7 +520,7 @@ fn browser_link(
             ui::compact_button("browser-open", "開く", ButtonVariant::Secondary, false, true, theme)
                 .tooltip(theme::tooltip("システムブラウザで開く")).on_click(
                 cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.last_error = hisyocode_core::sys::open_url(&open).err();
+                    root.open_external_url(open.clone());
                     cx.notify();
                 }),
             ),

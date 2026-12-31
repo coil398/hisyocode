@@ -203,7 +203,7 @@ impl RootView {
             options.send_id = selected.as_ref().and_then(|key| self.track_pending_send(key, pending));
         }
         if let Some((key, id)) = selected.as_ref().zip(pending) {
-            self.watch_remote_receipt(key.clone(), id);
+            self.watch_pending_receipt(key.clone(), id);
         }
         let waits_for_history = pending.is_some();
 
@@ -236,13 +236,13 @@ impl RootView {
         })
     }
 
-    fn watch_remote_receipt(&self, key: ThreadKey, id: usize) {
+    pub(in crate::root) fn watch_pending_receipt(&self, key: ThreadKey, id: usize) {
         let Some((root, cx)) = &self.send_job_context else { return };
         let root = root.clone();
         cx.spawn(async move |cx| {
             cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
             let _ = root.update(cx, |root, cx| {
-                if root.mark_remote_receipt_unconfirmed(&key, id) {
+                if root.mark_receipt_unconfirmed(&key, id) {
                     cx.notify();
                 }
             });

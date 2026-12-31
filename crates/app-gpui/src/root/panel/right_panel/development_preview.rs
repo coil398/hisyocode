@@ -404,8 +404,11 @@ impl RootView {
                 row = row.child(
                     preview_button(("browser-screenshot", index), self.label("スクリーンショットを開く"), true, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            root.last_error = hisyocode_core::sys::open_path(&path).err()
-                                .map(|_| "スクリーンショットを開けませんでした".into());
+                            let path = path.clone();
+                            root.open_external("sys.open_path", move || {
+                                hisyocode_core::sys::open_path(&path)
+                                    .map_err(|_| "スクリーンショットを開けませんでした".into())
+                            });
                             cx.notify();
                         })),
                 );

@@ -354,7 +354,10 @@ impl RootView {
     /// 端末に出た URL はブラウザ、パスはプレビューで開く。
     pub(super) fn open_terminal_link(&mut self, link: TerminalLink) {
         let result = match link {
-            TerminalLink::Url(url) => hisyocode_core::sys::open_url(&url),
+            TerminalLink::Url(url) => {
+                self.open_external_url(url);
+                Ok(())
+            }
             TerminalLink::Path { path, line } => {
                 let (cwd, location) = match self.terminal_tab_project() {
                     Ok(Some(ProjectTarget::Local(project))) => (Some(project.cwd), project.location),

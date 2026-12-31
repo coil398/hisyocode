@@ -729,6 +729,92 @@ fn picker_search_ranks_exact_names_matches_provider_slug_and_all_tokens() {
 }
 
 #[test]
+fn picker_search_finds_codex_ultrafast_models_by_english_and_japanese_tier_name() {
+    let rows = [
+        ModelRow {
+            provider: ProviderId("codex".into()),
+            model: Model { service_tiers: vec![CodexSpeed::Priority, CodexSpeed::Ultrafast], ..model("gpt-6.2-astra", "GPT 6.2 Astra", true) },
+            favorite: false, recent_rank: None, recent_order_rank: None,
+        },
+        ModelRow {
+            provider: ProviderId("codex".into()),
+            model: Model { service_tiers: vec![CodexSpeed::Priority], ..model("gpt-6.3-astra", "GPT 6.3 Astra", false) },
+            favorite: false, recent_rank: None, recent_order_rank: None,
+        },
+        ModelRow {
+            provider: ProviderId("claude".into()),
+            model: model("claude-x", "Claude X", false),
+            favorite: false, recent_rank: None, recent_order_rank: None,
+        },
+    ];
+    for query in ["codex ultrafast", "超高速"] {
+        let matches = ranked_models(rows.to_vec(), query);
+        assert_eq!(matches.iter().map(|row| row.model.id.as_str()).collect::<Vec<_>>(), ["gpt-6.2-astra"]);
+    }
+    for query in ["fast", "高速"] {
+        let matches = ranked_models(rows.to_vec(), query);
+        assert_eq!(matches.iter().map(|row| row.model.id.as_str()).collect::<Vec<_>>(), ["gpt-6.2-astra", "gpt-6.3-astra"]);
+    }
+}
+
+#[gpui::test]
+fn unsupported_codex_ultrafast_is_visible_but_cannot_be_selected(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.open_new_thread().unwrap();
+        catalog(&mut root, "codex", Location::Native, vec![Model {
+            efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map(str::to_owned).to_vec(),
+            service_tiers: vec![CodexSpeed::Priority],
+            ..model("gpt-6.3-astra", "GPT 6.3 Astra", true)
+        }]);
+        root.open_model_picker();
+        root.picker.tab = Some(ProviderId("codex".into()));
+        root
+    });
+    cx.simulate_resize(gpui::size(px(1024.), px(720.)));
+    view.update(cx, |root, cx| { complete_model_picker_fixture(root, ModelPrefs::default()); cx.notify(); });
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let initial_speed = view.read_with(cx, |root, _| root.chosen_speed());
+    let effort_viewport = view.read_with(cx, |root, _| root.picker.effort_scroll.bounds());
+    let ultrafast_bounds = cx.debug_bounds("codex-speed-2").expect("非対応の超高速行");
+    assert!(ultrafast_bounds.top() >= effort_viewport.top());
+    assert!(ultrafast_bounds.bottom() <= effort_viewport.bottom());
+    let ultrafast = ultrafast_bounds.center();
+    cx.simulate_click(ultrafast, gpui::Modifiers::default());
+    view.read_with(cx, |root, _| assert_eq!(root.chosen_speed(), initial_speed));
+}
+
+#[gpui::test]
+fn supported_codex_ultrafast_can_be_selected_from_the_picker(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.open_new_thread().unwrap();
+        catalog(&mut root, "codex", Location::Native, vec![Model {
+            efforts: ["minimal", "low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec(),
+            service_tiers: vec![CodexSpeed::Priority, CodexSpeed::Ultrafast],
+            ..model("gpt-6.2-astra", "GPT 6.2 Astra", true)
+        }]);
+        root.open_model_picker();
+        root.picker.tab = Some(ProviderId("codex".into()));
+        root
+    });
+    cx.simulate_resize(gpui::size(px(1024.), px(720.)));
+    view.update(cx, |root, cx| { complete_model_picker_fixture(root, ModelPrefs::default()); cx.notify(); });
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let effort_viewport = view.read_with(cx, |root, _| root.picker.effort_scroll.bounds());
+    for selector in ["codex-speed-0", "codex-speed-1", "codex-speed-2"] {
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} が表示されています"));
+        assert!(bounds.top() >= effort_viewport.top(), "{selector} の上端が表示領域内です");
+        assert!(bounds.bottom() <= effort_viewport.bottom(), "{selector} の下端が表示領域内です");
+    }
+    let ultrafast = cx.debug_bounds("codex-speed-2").expect("超高速行").center();
+    cx.simulate_click(ultrafast, gpui::Modifiers::default());
+    view.read_with(cx, |root, _| assert_eq!(root.chosen_speed(), Some(CodexSpeed::Ultrafast)));
+}
+
+#[test]
 fn picker_provider_shortcuts_skip_disabled_and_model_keys_skip_group_headings() {
     let codex = ProviderId("codex".into());
     let opencode = ProviderId("opencode".into());
@@ -1135,6 +1221,7 @@ fn fast_toggle_sets_and_rejects_unsupported_tiers() {
     root.composer.set_model(Some("gpt".into()));
     root.toggle_or_set_fast_speed("").unwrap();
     assert_eq!(root.composer.service_tier, Some(CodexSpeed::Priority));
+    assert_eq!(root.fill.status.as_deref(), Some("速度を高速にしました"));
     root.toggle_or_set_fast_speed("off").unwrap();
     assert_eq!(root.composer.service_tier, Some(CodexSpeed::Normal));
     root.toggle_or_set_fast_speed("fast").unwrap();
@@ -1143,6 +1230,7 @@ fn fast_toggle_sets_and_rejects_unsupported_tiers() {
     assert_eq!(root.composer.service_tier, Some(CodexSpeed::Ultrafast));
     root.dispatch_inner("composer.toggleFast").unwrap();
     assert_eq!(root.composer.service_tier, Some(CodexSpeed::Normal));
+
     let mut unsupported = RootView::with_sessions(vec![]);
     unsupported.live = fake_live();
     unsupported.open_new_thread().unwrap();
@@ -1158,7 +1246,7 @@ fn provider_switch_routes_composer_options_to_the_active_segment() {
     use hisyocode_core::providers::provider_switch::{SwitchChain, SwitchSegment};
 
     let home = tempfile::tempdir().unwrap();
-    let anchor = super::super::super::tests::session("anchor", "会話", TurnStatus::Completed);
+    let anchor = super::super::super::tests::session("anchor", "会話", TurnStatus::Running);
     let key = ThreadKey::of(&anchor);
     let mut root = RootView::with_sessions(vec![anchor.clone()]);
     root.term_base = Some(home.path().into());
@@ -1199,12 +1287,14 @@ fn provider_switch_routes_composer_options_to_the_active_segment() {
 
     root.composer.set_draft("/fast fast");
     root.send_composer().unwrap();
+    assert_eq!(root.fill.status.as_deref(), Some("次のターンの速度を高速にしました"));
     assert_eq!(root.thread_turn_options(&key).service_tier, Some(CodexSpeed::Priority));
     let row = ModelRow {
         provider: ProviderId("codex".into()), model: fast_model, favorite: false,
         recent_rank: None, recent_order_rank: None,
     };
     root.pick_speed(0, &row, CodexSpeed::Ultrafast);
+    assert_eq!(root.fill.status.as_deref(), Some("次のターンの速度を超高速にしました"));
     assert_eq!(root.chosen_speed(), Some(CodexSpeed::Ultrafast));
     assert_eq!(root.thread_turn_options(&key).service_tier, Some(CodexSpeed::Ultrafast));
     assert_eq!(root.sidebar.store.threads[&codex_key].service_tier, Some(CodexSpeed::Ultrafast));

@@ -38,9 +38,15 @@ impl RootView {
         let unread = shown.is_none();
         let rows = shown.unwrap_or_default();
         let empty = rows.is_empty();
-        let effort_column = self.picker_effort_model(&rows)
+        let effort_model = self.picker_effort_model(&rows);
+        let effort_column = effort_model
             .filter(|(_, row)| !row.model.efforts.is_empty() || !row.model.service_tiers.is_empty() || !row.model.options.is_empty())
             .map(|(index, row)| self.render_effort_column(index, row, rows.clone(), theme, cx));
+        let picker_max_h = effort_model
+            .filter(|(_, row)| row.provider.as_str() == "codex" && !row.model.service_tiers.is_empty())
+            .map_or(px(346.), |(_, row)| {
+                px(430. + row.model.efforts.len().saturating_sub(6) as f32 * 32.)
+            });
         let searching = !self.picker.query.trim().is_empty();
         let tab = self.picker.tab.clone().or_else(|| self.composer_provider());
         let location = self.composer_location();
@@ -108,7 +114,7 @@ impl RootView {
             .child(
                 div()
                     .flex()
-                    .max_h(px(346.))
+                    .max_h(picker_max_h)
                     .min_h_0()
                     .min_w_0()
                     .when(!searching, |pane| {
@@ -554,15 +560,20 @@ impl RootView {
             .children(option_rows)
             .when(row.provider.as_str() == "codex" && !row.model.service_tiers.is_empty(), |column| {
                 let selected = self.chosen_speed().filter(|tier| row.model.service_tiers.contains(tier)).unwrap_or(CodexSpeed::Normal);
+                let supports_ultrafast = row.model.service_tiers.contains(&CodexSpeed::Ultrafast);
                 column.child(subdued("速度", theme)).children(
                     std::iter::once(CodexSpeed::Normal).chain(row.model.service_tiers.iter().copied())
+                        .chain((!supports_ultrafast).then_some(CodexSpeed::Ultrafast))
                         .enumerate().map(|(index, speed)| {
                             let row = row.clone();
                             let rows = current_rows.clone();
-                            menu_row(("codex-speed", index), can_edit, theme)
+                            let supported = speed == CodexSpeed::Normal || row.model.service_tiers.contains(&speed);
+                            menu_row(("codex-speed", index), can_edit && supported, theme)
+                                .debug_selector(move || format!("codex-speed-{index}"))
                                 .child(div().flex_1().child(speed.label()))
+                                .when(!supported, |item| item.child(subdued("非対応", theme)))
                                 .when(selected == speed, |button| button.child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
-                                .when(can_edit, |button| button.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                .when(can_edit && supported, |button| button.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                     if root.model_rows_displayed(&rows) {
                                         root.pick_speed(row_index, &row, speed);
                                         cx.notify();

@@ -145,6 +145,270 @@ fn initial_summary_marks_a_persisted_mid_log_title_as_provider_named() {
     assert_eq!(sampled.title_from_provider, expected.title_from_provider);
 }
 
+#[test]
+fn incremental_history_keeps_rate_limits_in_thread_usage() {
+    let (_home, path, mut history) = fixture();
+    append(&path, &[ThreadEvent {
+        thread_id: crate::agent::ThreadId(ID.into()),
+        seq: 1,
+        at_ms: 10,
+        event: AgentEvent::RateLimits { snapshot: crate::agent::RateLimitSnapshot {
+            windows: vec![crate::agent::RateWindow {
+                label: "primary".into(), used_percent: 40.0, window_minutes: Some(60), resets_at_ms: None,
+            }],
+            plan: Some("test".into()),
+        } },
+    }]);
+    history.refresh().unwrap();
+    assert!(matches!(history.thread_usage().limits, Some(crate::agent::UsageState::Known { at_ms: 10, .. })));
+    append(&path, &[ThreadEvent {
+        thread_id: crate::agent::ThreadId(ID.into()),
+        seq: 2,
+        at_ms: 20,
+        event: AgentEvent::RateLimits { snapshot: crate::agent::RateLimitSnapshot {
+            windows: vec![crate::agent::RateWindow {
+                label: "primary".into(), used_percent: 60.0, window_minutes: Some(60), resets_at_ms: None,
+            }],
+            plan: Some("test".into()),
+        } },
+    }]);
+    history.refresh().unwrap();
+    assert!(matches!(history.thread_usage().limits, Some(crate::agent::UsageState::Known { at_ms: 20, .. })));
+    std::fs::write(&path, b"").unwrap();
+    append(&path, &[ThreadEvent {
+        thread_id: crate::agent::ThreadId(ID.into()),
+        seq: 1,
+        at_ms: 5,
+        event: AgentEvent::RateLimits { snapshot: crate::agent::RateLimitSnapshot {
+            windows: vec![crate::agent::RateWindow {
+                label: "primary".into(), used_percent: 10.0, window_minutes: Some(60), resets_at_ms: None,
+            }],
+            plan: Some("test".into()),
+        } },
+    }]);
+    history.refresh().unwrap();
+    assert!(matches!(history.thread_usage().limits, Some(crate::agent::UsageState::Known { at_ms: 5, .. })));
+}
+
+#[test]
+fn metadata_model_change_rebuilds_historical_usage_stamps() {
+    let (home, path, mut history) = fixture();
+    let mut meta = ThreadMeta {
+        side_session: false, account_profile: None, thread_id: ID.into(), agent: "codex".into(),
+        cwd: None, location: None, title: Some("history".into()), native_session_id: None,
+        model: None, parent: None,
+    };
+    save_meta(home.path(), &meta).unwrap();
+    append(&path, &[
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 1, at_ms: 10,
+            event: AgentEvent::TurnStarted { turn_id: "turn".into() } },
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 2, at_ms: 20,
+            event: AgentEvent::Usage { usage: crate::session::TokenUsage { input: 12, ..Default::default() } } },
+    ]);
+    history.refresh().unwrap();
+    assert_eq!(history.thread_usage().records.len(), 1);
+
+    meta.model = Some("model-added-later".into());
+    save_meta(home.path(), &meta).unwrap();
+    history.refresh().unwrap();
+    let records = crate::events::load(home.path(), ID).unwrap();
+    let meta = load_meta(home.path(), ID);
+    let (_, cold) = crate::usage::usage_history::from_events(ID, meta.as_ref(), &records, 0);
+    assert!(history.thread_usage() == cold);
+}
+
+#[test]
+fn incomplete_final_line_is_marked_for_cold_usage_projection() {
+    let (_home, path, mut history) = fixture();
+    append(&path, &[ThreadEvent {
+        thread_id: ThreadId(ID.into()), seq: 1, at_ms: 10,
+        event: AgentEvent::TurnStarted { turn_id: "turn".into() },
+    }]);
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    serde_json::to_writer(&mut file, &ThreadEvent {
+        thread_id: ThreadId(ID.into()), seq: 2, at_ms: 20,
+        event: AgentEvent::Usage { usage: crate::session::TokenUsage { input: 12, ..Default::default() } },
+    }).unwrap();
+    history.refresh().unwrap();
+    assert!(!history.is_complete());
+    let (_, cold) = crate::usage::usage_history::UsageReader::default().read(&path, ID, None, false).unwrap();
+    assert_eq!(cold.after_prefix(0).records.len(), 1);
+    assert!(history.thread_usage().records.is_empty());
+}
+
+#[test]
+fn recent_messages_uses_a_bounded_tail_and_applies_rewinds() {
+    let (home, path, _) = fixture();
+    let mut seq = 0;
+    let mut add = |event| {
+        seq += 1;
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq * 100, event }
+    };
+    let item = |turn: &str, id: &str, kind, text: &str| AgentEvent::Item {
+        turn_id: turn.into(), item_id: id.into(), phase: ItemPhase::Completed, kind,
+        text: text.into(), exit_code: None, outcome: None,
+    };
+    let records = [
+        add(AgentEvent::GuardianWarning { message: "large-old-event".repeat(80_000) }),
+        add(AgentEvent::TurnStarted { turn_id: "removed".into() }),
+        add(item("removed", "old-user", ItemKind::UserMessage, "撤回された質問")),
+        add(item("removed", "old-assistant", ItemKind::AgentMessage, "撤回された回答")),
+        add(AgentEvent::TurnCompleted { turn_id: "removed".into(), outcome: crate::agent::TurnOutcome::Completed }),
+        add(AgentEvent::TurnStarted { turn_id: "also-removed".into() }),
+        add(item("also-removed", "middle-user", ItemKind::UserMessage, "巻き戻し対象")),
+        add(AgentEvent::TurnReverted { before_turn_id: "removed".into(), native_session_id: None }),
+        add(AgentEvent::TurnStarted { turn_id: "uncertain".into() }),
+        add(item("uncertain", "uncertain-user", ItemKind::UserMessage, "対象を識別できない巻き戻しより前")),
+        add(AgentEvent::TurnReverted { before_turn_id: "outside-tail".into(), native_session_id: None }),
+        add(AgentEvent::TurnStarted { turn_id: "current".into() }),
+        add(item("current", "system-reminder", ItemKind::UserMessage, "<system-reminder>非表示にする内部指示</system-reminder>")),
+        add(item("current", "current-user", ItemKind::UserMessage, "現在の質問")),
+        add(item("current", "current-assistant", ItemKind::AgentMessage, "現在の回答")),
+    ];
+    append(&path, &records);
+
+    let messages = History::recent_messages(home.path(), ID).unwrap();
+    assert_eq!(messages, [
+        TurnItem::UserMessage { text: "現在の質問".into() },
+        TurnItem::AssistantMessage { text: "現在の回答".into() },
+    ]);
+}
+
+#[test]
+fn recent_messages_leaves_short_logs_to_the_detail_reader() {
+    let (home, path, _) = fixture();
+    append(&path, &[
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 1, at_ms: 10,
+            event: AgentEvent::TurnStarted { turn_id: "short".into() } },
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 2, at_ms: 20,
+            event: AgentEvent::Item {
+                turn_id: "short".into(), item_id: "user".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage, text: "短い履歴の発言".into(), exit_code: None, outcome: None,
+            } },
+    ]);
+    assert!(History::recent_messages(home.path(), ID).unwrap().is_empty());
+}
+
+#[test]
+fn recent_messages_scans_past_a_large_tool_result_for_older_text() {
+    let (home, path, _) = fixture();
+    append(&path, &[
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 1, at_ms: 10,
+            event: AgentEvent::TurnStarted { turn_id: "turn".into() } },
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 2, at_ms: 20,
+            event: AgentEvent::Item {
+                turn_id: "turn".into(), item_id: "user".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage, text: "本文より前の質問".into(), exit_code: None, outcome: None,
+            } },
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 3, at_ms: 30,
+            event: AgentEvent::Item {
+                turn_id: "turn".into(), item_id: "tool".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::Command, text: "x".repeat(320 * 1024), exit_code: Some(0), outcome: None,
+            } },
+    ]);
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert!(len > 256 * 1024 && len < 512 * 1024);
+    let messages = History::recent_messages(home.path(), ID).unwrap();
+    assert_eq!(messages, [TurnItem::UserMessage { text: "本文より前の質問".into() }]);
+}
+
+#[test]
+fn recent_messages_reassembles_deltas_behind_large_tool_output() {
+    let (home, path, _) = fixture();
+    append(&path, &[
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 1, at_ms: 10,
+            event: AgentEvent::TurnStarted { turn_id: "turn".into() } },
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 2, at_ms: 20,
+            event: AgentEvent::Delta {
+                turn_id: "turn".into(), item_id: "answer".into(), stream: DeltaStream::Message,
+                text: "回答の前半。".into(),
+            } },
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 3, at_ms: 30,
+            event: AgentEvent::Delta {
+                turn_id: "turn".into(), item_id: "answer".into(), stream: DeltaStream::Message,
+                text: "後半。".into(),
+            } },
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 4, at_ms: 40,
+            event: AgentEvent::Item {
+                turn_id: "turn".into(), item_id: "tool".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::Command, text: "x".repeat(320 * 1024), exit_code: Some(0), outcome: None,
+            } },
+    ]);
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert!(len > 256 * 1024 && len < 512 * 1024);
+    let messages = History::recent_messages(home.path(), ID).unwrap();
+    assert_eq!(messages, [TurnItem::AssistantMessage { text: "回答の前半。後半。".into() }]);
+}
+
+#[test]
+fn recent_messages_skips_large_available_commands_events() {
+    let (home, path, _) = fixture();
+    let mut records = vec![
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 1, at_ms: 10,
+            event: AgentEvent::TurnStarted { turn_id: "turn".into() } },
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 2, at_ms: 20,
+            event: AgentEvent::Item {
+                turn_id: "turn".into(), item_id: "user".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage, text: "一覧の前の質問".into(), exit_code: None, outcome: None,
+            } },
+        ThreadEvent { thread_id: ThreadId(ID.into()), seq: 3, at_ms: 30,
+            event: AgentEvent::Item {
+                turn_id: "turn".into(), item_id: "assistant".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage, text: "一覧の前の回答".into(), exit_code: None, outcome: None,
+            } },
+    ];
+    for index in 0..14 {
+        records.push(ThreadEvent {
+            thread_id: ThreadId(ID.into()), seq: index + 4, at_ms: (index + 4) * 100,
+            event: AgentEvent::AvailableCommands { commands: vec![crate::agent::SlashCommand {
+                name: format!("command-{index}"), description: "x".repeat(95_000),
+            }] },
+        });
+    }
+    append(&path, &records);
+    assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
+    let messages = History::recent_messages(home.path(), ID).unwrap();
+    assert_eq!(messages, [
+        TurnItem::UserMessage { text: "一覧の前の質問".into() },
+        TurnItem::AssistantMessage { text: "一覧の前の回答".into() },
+    ]);
+}
+
+#[test]
+fn recent_messages_keeps_append_order_across_rolled_back_process_sequences() {
+    let (home, path, _) = fixture();
+    let event = |seq, event| ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq, event };
+    let item = |turn: &str, id: &str, kind, text: &str| AgentEvent::Item {
+        turn_id: turn.into(), item_id: id.into(), phase: ItemPhase::Completed, kind,
+        text: text.into(), exit_code: None, outcome: None,
+    };
+    let records = vec![
+        event(1, AgentEvent::Started { native_session_id: "old-native".into(), model: "model".into() }),
+        event(2, AgentEvent::TurnStarted { turn_id: "old".into() }),
+        event(3, item("old", "old-user", ItemKind::UserMessage, "前の質問")),
+        event(4, item("old", "old-answer", ItemKind::AgentMessage, "前の回答")),
+        event(5, AgentEvent::TurnCompleted { turn_id: "old".into(), outcome: crate::agent::TurnOutcome::Completed }),
+        event(6, AgentEvent::Exited { code: Some(0) }),
+        event(1, AgentEvent::Started { native_session_id: "new-native".into(), model: "model".into() }),
+        event(2, AgentEvent::TurnStarted { turn_id: "new".into() }),
+        event(3, item("new", "new-user", ItemKind::UserMessage, "新しい質問")),
+        event(4, item("new", "new-answer", ItemKind::AgentMessage, "新しい回答")),
+        event(5, AgentEvent::TurnCompleted { turn_id: "new".into(), outcome: crate::agent::TurnOutcome::Completed }),
+        event(6, AgentEvent::TurnReverted { before_turn_id: "new".into(), native_session_id: None }),
+        event(7, AgentEvent::AvailableCommands { commands: vec![crate::agent::SlashCommand {
+            name: "large-command-list".into(), description: "x".repeat(300 * 1024),
+        }] }),
+    ];
+    append(&path, &records);
+    assert!(std::fs::metadata(&path).unwrap().len() > 256 * 1024);
+
+    let messages = History::recent_messages(home.path(), ID).unwrap();
+    assert_eq!(messages, [
+        TurnItem::UserMessage { text: "前の質問".into() },
+        TurnItem::AssistantMessage { text: "前の回答".into() },
+    ]);
+}
+
 fn events() -> Vec<ThreadEvent> {
     let item = |id: &str, kind: ItemKind, text: &str| AgentEvent::Item {
         turn_id: "native".into(),

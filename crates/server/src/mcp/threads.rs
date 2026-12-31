@@ -259,8 +259,7 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
     live.sort_by_key(|info| std::cmp::Reverse(info.started_at_ms));
     let mut rows = Vec::new();
     let limit = args.limit.unwrap_or(50).clamp(1, 200);
-    let mut append = |meta: ThreadMeta, status: SessionStatus, last_error: Option<String>| {
-        let state = state_with_error(status, last_error.is_some());
+    let mut append = |meta: ThreadMeta, info: Option<&ThreadInfo>| {
         let mut key = event_replay::session_from_events(&meta.thread_id, Some(&meta), &[]);
         let thread_key = ThreadKey::with_id(&key, &meta.thread_id);
         let saved = store.threads.get(&thread_key);
@@ -281,11 +280,15 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
                 None,
             )
             .map(|ws| ws.id);
-        if !archived || args.include_archived {
-            if (args.workspace_folder.is_none() || workspace.is_some())
-                && args.workspace.is_none_or(|id| Some(id) == workspace)
-                && args.state.is_none_or(|s| s == state)
-            {
+        if (!archived || args.include_archived)
+            && (args.workspace_folder.is_none() || workspace.is_some())
+            && args.workspace.is_none_or(|id| Some(id) == workspace)
+        {
+            let resolved = resolved_thread_state(home, &meta.thread_id, info, Some(&meta));
+            let status = resolved.status;
+            let last_error = resolved.last_error;
+            let state = state_with_error(status, last_error.is_some());
+            if args.state.is_none_or(|s| s == state) {
                 let title = event_replay::presented_title(home, &meta.thread_id, &mut key, saved)
                     .or(meta.title.clone());
                 let settings = thread_settings(supervisor, home, &meta, saved);
@@ -318,8 +321,7 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
             event_replay::load_meta(home, &id).map(|meta| (meta, None))
         }))
     {
-        let state = resolved_thread_state(home, &meta.thread_id, info, Some(&meta));
-        if append(meta, state.status, state.last_error) {
+        if append(meta, info) {
             break;
         }
     }

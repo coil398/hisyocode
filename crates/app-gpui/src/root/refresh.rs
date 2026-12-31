@@ -21,6 +21,24 @@ use background::deliver_pr_events;
 pub(super) use background::{WatchedPull, git_status};
 use owned_history::WindowedHistory;
 use owned_watch::{release_replay, OWNED_HISTORY_CACHE, OwnedHistories, OwnedUpdate, OwnedWatcher};
+
+fn warm_usage_projection(
+    histories: &Arc<Mutex<OwnedHistories>>,
+    home: &Path,
+    id: &str,
+) -> Option<(Session, ThreadUsage)> {
+    let replay = histories.lock().unwrap().entries.get(id)?.replay.clone();
+    let mut replay_guard = replay.lock().unwrap();
+    let result = if replay_guard.history.as_ref().is_some_and(History::is_loaded) {
+        replay_guard.refresh(home, id).ok()
+            .filter(|history| history.is_complete())
+            .map(|history| (history.summary_raw().0, history.thread_usage()))
+    } else {
+        None
+    };
+    release_replay(histories, id, replay_guard);
+    result
+}
 #[cfg(test)]
 use owned_watch::{owned_load_logged, HistoryStamp, OwnedReplay, OwnedResults, PendingOwnedReplay};
 pub(super) use send_jobs::{PendingQueueSend, ThreadJob};
@@ -49,6 +67,7 @@ pub(super) struct RefreshState {
     pub(super) home: Option<PathBuf>,
     pub(super) detail_busy: bool,
     pub(super) detail: Option<(ThreadKey, u64)>,
+    pub(super) recent_message_preview: Option<(ThreadKey, Option<Vec<hisyocode_core::session::TurnItem>>)>,
     detail_source_revision: u64,
     detail_failed: Option<(ThreadKey, u64)>,
     usage_busy: bool,
@@ -115,6 +134,11 @@ impl Drop for AgentJobWakeup {
 }
 
 impl RefreshState {
+    pub(super) fn usage_reader(&self) -> impl Fn(&Path, &str) -> Option<(Session, ThreadUsage)> + 'static {
+        let histories = self.owned_watcher.as_ref().map(|watcher| watcher.histories.clone());
+        move |home, id| histories.as_ref().and_then(|histories| warm_usage_projection(histories, home, id))
+    }
+
     pub(super) fn agent_job_wakeup(&self) -> Option<Arc<super::terminal_worker::Wakeup>> {
         self.agent_job_wakeup.as_ref().map(AgentJobWakeup::handle)
     }

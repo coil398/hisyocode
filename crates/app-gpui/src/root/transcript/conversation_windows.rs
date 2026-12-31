@@ -46,6 +46,7 @@ pub(in crate::root) struct Companion {
     approval_key: Option<(ThreadKey, String, usize)>,
     supervisor: Option<hisyocode_core::agent::Supervisor>,
     queue_waiting: bool,
+    queue_send_when_ready: bool,
     inputs: Vec<ConversationInput>,
 }
 
@@ -649,6 +650,7 @@ impl RootView {
                 approval_key: None,
                 supervisor: None,
                 queue_waiting: false,
+                queue_send_when_ready: false,
                 inputs: Vec::new(),
             });
             let request = pane.sync_conversation(self);
@@ -857,6 +859,14 @@ impl RootView {
             || self.thread_send_pending(key) || self.refresh.reconnecting.contains_key(key)
                 || self.fresh_launch_waiting(key),
             |pane| pane.queue_waiting,
+        )
+    }
+
+    pub(in crate::root) fn conversation_queue_send_when_ready(&self, key: &ThreadKey) -> bool {
+        self.companion.as_ref().map_or_else(
+            || !self.project_git.switching && self.pending_provider_switch_for(key).is_none()
+                && (self.fresh_codex_starting(key) || self.local_reconnecting(key)),
+            |pane| pane.queue_send_when_ready,
         )
     }
 

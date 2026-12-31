@@ -381,6 +381,27 @@ fn companion_queue_actions_match_the_owners_running_thread(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn companion_syncs_send_when_ready_during_owner_reconnect(cx: &mut TestAppContext) {
+    let row = session("reconnecting", "Reconnect", TurnStatus::Completed);
+    let key = ThreadKey::of(&row);
+    let root = cx.new(|_| {
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.desktop_services = true;
+        root.queue.enqueue(key.clone(), "send after reconnect", 1).unwrap();
+        let (_done, reconnecting) = std::sync::mpsc::channel();
+        root.refresh.reconnecting.insert(key.clone(), crate::root::refresh::ThreadJob(reconnecting));
+        root
+    });
+    root.update(cx, |root, cx| {
+        assert_eq!(root.queue_send_plan(&root.queue_items()[0]).unwrap().0.label(), "今すぐ送る");
+        let pane = root.new_companion(key.clone(), false, cx);
+        let pane = pane.read(cx);
+        assert_eq!(pane.queue_send_plan(&pane.queue_items()[0]).unwrap().0.label(), "今すぐ送る");
+    });
+}
+
+#[gpui::test]
 fn owned_update_refreshes_a_split_while_the_main_selection_stays_the_same(cx: &mut TestAppContext) {
     let main = session("main", "Main", TurnStatus::Completed);
     let mut secondary = session("secondary", "Secondary", TurnStatus::Completed);

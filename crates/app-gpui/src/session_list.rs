@@ -34,7 +34,7 @@ use render::{usage_limit_message, UsageLimitMessageKind};
 pub use render::{item_text, shows_in_detail};
 pub(crate) use render::{
     AttachmentContext, PreparedAttachment, append_text_attachments, display_math, is_short_message,
-    markdown_visible_text, prose_line, render_rows, stacked_text, text_highlights,
+    markdown_visible_text, prose_line, render_recent_message_preview, render_rows, stacked_text, text_highlights,
     user_message_attachments,
 };
 pub(super) use render::{file_change_text, joined_assistant_text, usage_limit_completed_at};

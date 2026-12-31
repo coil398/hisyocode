@@ -105,7 +105,7 @@ fn transcript_scroll_reaches_the_end_in_real_replay(cx: &mut gpui::TestAppContex
     assert!(latest.items.iter().any(|item| {
         matches!(item, TurnItem::UserMessage { text } if text == "やっぱりこの先が見えない")
     }));
-    check_transcript_scroll_end(cx, row, size(px(3440.), px(1369.)));
+    check_virtual_transcript_scroll_end(cx, row, size(px(3440.), px(1369.)));
 }
 
 fn check_transcript_scroll_end(
@@ -177,27 +177,33 @@ fn virtual_transcript_reaches_the_end_after_long_markdown_on_wide_window(cx: &mu
         ],
         ..row.turns[0].clone()
     });
+    let (view, cx) = check_virtual_transcript_scroll_end(cx, row, size(px(3440.), px(900.)));
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    let before_expand = view.read_with(cx, |root, _| root.detail_list.item_count());
+    let work = cx.debug_bounds("work-log").unwrap();
+    cx.simulate_click(work.center(), gpui::Modifiers::default());
+    draw(cx);
+    assert!(view.read_with(cx, |root, _| root.detail_list.item_count() > before_expand));
+}
+
+fn check_virtual_transcript_scroll_end<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    row: Session,
+    window_size: gpui::Size<gpui::Pixels>,
+) -> (gpui::Entity<RootView>, &'a mut gpui::VisualTestContext) {
     let (view, cx) = cx.add_window_view(|_, _| {
         let mut root = RootView::with_sessions(vec![row]);
         root.list.select(0);
         root
     });
     let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
-    cx.simulate_resize(size(px(3440.), px(900.)));
+    cx.simulate_resize(window_size);
     draw(cx);
-    assert!(view.read_with(cx, |root, _| root.detail_list_key.is_some()));
+    assert!(view.read_with(cx, |root, _| root.detail_list_key.is_some()), "actual transcript uses a virtual list");
     assert!(cx.debug_bounds("transcript-latest").is_none());
-
     let detail = cx.debug_bounds("detail").unwrap();
-    let check_end = |cx: &mut gpui::VisualTestContext| {
-        let work = cx.debug_bounds("work-log").unwrap();
-        assert!(work.top() >= detail.top() && work.bottom() <= detail.bottom(),
-            "work-log ends at {:?}, viewport ends at {:?}", work.bottom(), detail.bottom());
-        view.read_with(cx, |root, _| {
-            assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
-        });
-    };
-    check_end(cx);
+    check_virtual_transcript_end(&view, cx, detail);
 
     let wheel = |cx: &mut gpui::VisualTestContext, delta| {
         cx.simulate_event(gpui::ScrollWheelEvent {
@@ -213,21 +219,29 @@ fn virtual_transcript_reaches_the_end_after_long_markdown_on_wide_window(cx: &mu
         root.detail_list.logical_scroll_top().item_ix < root.detail_list.item_count()
             && root.detail_list.scroll_px_offset_for_scrollbar().y
                 > -root.detail_list.max_offset_for_scrollbar().height
-    }));
+    }), "manual scrolling leaves the end of the transcript");
     wheel(cx, -240.);
-    check_end(cx);
+    check_virtual_transcript_end(&view, cx, detail);
 
     wheel(cx, 240.);
     let latest = cx.debug_bounds("transcript-latest").unwrap().center();
     cx.simulate_click(latest, gpui::Modifiers::default());
     draw(cx);
-    check_end(cx);
+    check_virtual_transcript_end(&view, cx, detail);
+    (view, cx)
+}
 
-    let before_expand = view.read_with(cx, |root, _| root.detail_list.item_count());
+fn check_virtual_transcript_end(
+    view: &gpui::Entity<RootView>,
+    cx: &mut gpui::VisualTestContext,
+    detail: gpui::Bounds<gpui::Pixels>,
+) {
     let work = cx.debug_bounds("work-log").unwrap();
-    cx.simulate_click(work.center(), gpui::Modifiers::default());
-    draw(cx);
-    assert!(view.read_with(cx, |root, _| root.detail_list.item_count() > before_expand));
+    assert!(work.top() >= detail.top() && work.bottom() <= detail.bottom(),
+        "work-log bounds={work:?}, viewport={detail:?}");
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
+    });
 }
 
 #[gpui::test]

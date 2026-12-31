@@ -1,4 +1,128 @@
 use super::*;
+use std::time::Instant;
+
+#[gpui::test]
+fn recent_message_preview_follows_selection_and_yields_to_loaded_detail(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let threads = [
+        ("h-preview-a", "latest preview A"),
+        ("h-preview-b", "latest preview B"),
+    ];
+    let user_text: Vec<_> = threads.iter().map(|(_, label)| format!("{label}{}", format!(" {label}").repeat(600))).collect();
+    let assistant_text: Vec<_> = threads.iter().map(|(_, label)| {
+        format!("BEGIN {label}\n{}\nLATEST TAIL VISIBLE", format!("reply to {label} with a wrapped line\n").repeat(120))
+    }).collect();
+    for (index, (id, _)) in threads.iter().enumerate() {
+        let thread_id = ThreadId((*id).into());
+        for (seq, event) in [
+            AgentEvent::GuardianWarning { message: "history-padding".repeat(50_000) },
+            AgentEvent::TurnStarted { turn_id: "turn".into() },
+            AgentEvent::Item {
+                turn_id: "turn".into(), item_id: "user".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage, text: user_text[index].clone(), exit_code: None, outcome: None,
+            },
+            AgentEvent::Item {
+                turn_id: "turn".into(), item_id: "assistant".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage, text: assistant_text[index].clone(), exit_code: None, outcome: None,
+            },
+            AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: hisyocode_core::agent::TurnOutcome::Completed },
+        ].into_iter().enumerate() {
+            event_replay::append(home.path(), &ThreadEvent {
+                thread_id: thread_id.clone(), seq: seq as u64 + 1, at_ms: seq as u64 + 1, event,
+            }).unwrap();
+        }
+    }
+    let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+    let list = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
+    let sessions = list.sessions;
+    let first = sessions.iter().find(|session| session.id.0 == threads[0].0).unwrap();
+    let first_key = ThreadKey::of(first);
+    let second = sessions.iter().find(|session| session.id.0 == threads[1].0).unwrap();
+    let second_key = ThreadKey::of(second);
+    let second_index = sessions.iter().position(|session| ThreadKey::of(session) == second_key).unwrap();
+    let recent_first = History::recent_messages(home.path(), &first.id.0).unwrap();
+    let recent_second = History::recent_messages(home.path(), &second.id.0).unwrap();
+    let mut first_history = History::new(home.path(), &first.id.0);
+    first_history.refresh().unwrap();
+    let first_summary = first_history.summary_raw().0;
+    assert_eq!(first_summary.turns.last().unwrap().items, [TurnItem::UserMessage { text: String::new() }]);
+    assert_eq!(recent_first, [
+        TurnItem::UserMessage { text: user_text[0].clone() },
+        TurnItem::AssistantMessage { text: assistant_text[0].clone() },
+    ]);
+    assert_eq!(recent_second, [
+        TurnItem::UserMessage { text: user_text[1].clone() },
+        TurnItem::AssistantMessage { text: assistant_text[1].clone() },
+    ]);
+    let formal_second = Arc::new(session_list::load_thread(home.path(), &second.id.0, None).unwrap());
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(sessions);
+        root.list.select(root.list.index_of(&second_key).unwrap());
+        root.desktop_services = true;
+        root.refresh.home = Some(home.path().to_owned());
+        root.refresh.owned_watcher = Some(watcher);
+        root.refresh.detail_busy = true;
+        root
+    });
+    cx.simulate_resize(gpui::size(px(960.), px(260.)));
+    let load_selected_preview = |view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext| {
+        view.update(cx, |root, cx| root.refresh_detail(cx));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let loaded = view.read_with(cx, |root, _| {
+                root.refresh.recent_message_preview.as_ref().is_some_and(|(key, messages)| {
+                    key == &ThreadKey::of(root.list.selected_session().unwrap()) && messages.as_ref().is_some_and(|messages| !messages.is_empty())
+                })
+            });
+            if loaded { break; }
+            assert!(Instant::now() < deadline, "recent message preview did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+    };
+    let ((first_pending_key, first_pending_messages), (pending_key, pending_messages)) = view.update(cx, |root, cx| {
+        root.list.select(root.list.index_of(&first_key).unwrap());
+        root.refresh_detail(cx);
+        let first_pending = root.refresh.recent_message_preview.clone().expect("thread A preview is pending");
+        root.list.select(second_index);
+        root.refresh_detail(cx);
+        cx.notify();
+        (first_pending, root.refresh.recent_message_preview.clone().expect("thread B preview starts immediately"))
+    });
+    assert_eq!(first_pending_key, first_key);
+    assert!(first_pending_messages.is_none());
+    assert_eq!(pending_key, second_key);
+    assert!(pending_messages.is_none());
+
+    load_selected_preview(&view, cx);
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let preview_bounds = cx.debug_bounds("recent-message-preview").expect("preview content is drawn");
+    let latest_message_bounds = cx.debug_bounds("recent-message-1").expect("latest message is drawn");
+    assert!(cx.debug_bounds("recent-message-0").is_none(), "older preview messages are skipped");
+    let detail_bounds = cx.debug_bounds("detail").expect("detail viewport is drawn");
+    let (offset, max_offset, scroll_bounds) = view.read_with(cx, |root, _| (
+        root.detail_scroll.offset().y,
+        root.detail_scroll.max_offset().height,
+        root.detail_scroll.bounds(),
+    ));
+    assert!(max_offset > px(0.), "preview scroll content exceeds its viewport: detail={detail_bounds:?}, scroll={scroll_bounds:?}, preview={preview_bounds:?}, max_offset={max_offset:?}");
+    assert!((offset + max_offset).abs() <= px(1.), "latest message is visible at the bottom: {offset:?} / {max_offset:?}");
+    assert!(latest_message_bounds.bottom() <= scroll_bounds.bottom() && latest_message_bounds.bottom() > scroll_bounds.top(),
+        "the latest multi-line message is visible in the first frame: message={latest_message_bounds:?}, scroll={scroll_bounds:?}");
+
+    let (shown_key, shown) = view.read_with(cx, |root, _| root.refresh.recent_message_preview.clone().unwrap());
+    assert_eq!(shown_key, second_key);
+    assert_eq!(shown, Some(recent_second));
+    view.update(cx, |root, cx| {
+        root.list.set_detail(formal_second);
+        root.refresh.detail_busy = false;
+        cx.notify();
+    });
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    assert!(cx.debug_bounds("recent-message-preview").is_none());
+    assert!(cx.debug_bounds("transcript-rows").is_some());
+}
 
 #[gpui::test]
 fn composer_send_to_first_bubble(cx: &mut gpui::TestAppContext) {

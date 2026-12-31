@@ -1224,7 +1224,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
                 .child(
                     control_button("settings-open-logs", ui_label(lang, "開く"), false, theme).on_click(
                         cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                            root.last_error = hisyocode_core::sys::open_path(&path).err();
+                            root.open_external_path(path.clone());
                             cx.notify();
                         }),
                     ),

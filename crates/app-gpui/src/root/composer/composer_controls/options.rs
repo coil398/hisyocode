@@ -372,6 +372,12 @@ impl RootView {
         }
     }
 
+    fn speed_change_note(&self, speed: CodexSpeed) -> String {
+        let next_turn = !self.new_composer() && (self.is_selected_busy()
+            || self.displayed_key().is_some_and(|key| self.refresh.reconnecting.contains_key(&key)));
+        format!("{}速度を{}にしました", if next_turn { "次のターンの" } else { "" }, speed.label())
+    }
+
     pub(in crate::root) fn toggle_or_set_fast_speed(&mut self, args: &str) -> Result<(), String> {
         let model = self.current_model().ok_or("モデルを選んでください")?;
         if model.service_tiers.is_empty() { return Err("このモデルは速度の切り替えに対応していません".into()); }
@@ -393,7 +399,8 @@ impl RootView {
             self.save_thread_speed(self.active_switch_key(&key).clone(), next);
         }
         if self.new_composer() { self.remember_fresh_choice(); }
-        self.fill.note(match next { CodexSpeed::Normal => "速度を通常にしました", CodexSpeed::Ultrafast => "速度を超高速にしました", _ => "速度を高速にしました" });
+        let note = self.speed_change_note(next);
+        self.fill.note(note);
         Ok(())
     }
 
@@ -424,6 +431,8 @@ impl RootView {
             } else if let Some(key) = self.displayed_key() {
                 self.save_thread_speed(self.active_switch_key(&key).clone(), speed);
             }
+            let note = self.speed_change_note(speed);
+            self.fill.note(note);
         }
     }
 

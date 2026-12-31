@@ -532,6 +532,29 @@ fn message_bubble(
         .child(footer)
 }
 
+pub(crate) fn render_recent_message_preview(items: &[TurnItem], content_width: gpui::Pixels) -> gpui::Div {
+    let theme = crate::theme::Theme::current();
+    const PREVIEW_TAIL_CHARS: usize = 1_200;
+    let Some((index, mine, text)) = items.iter().enumerate().rev().find_map(|(index, item)| match item {
+        TurnItem::UserMessage { text } => Some((index, true, text.as_str())),
+        TurnItem::AssistantMessage { text } => Some((index, false, text.as_str())),
+        _ => None,
+    }) else {
+        return div().debug_selector(|| "recent-message-preview".into());
+    };
+    let tail_start = text.char_indices().rev().take(PREVIEW_TAIL_CHARS).last().map_or(0, |(start, _)| start);
+    let (tail, omitted) = (&text[tail_start..], tail_start > 0);
+    let preview_text = if omitted {
+        format!("（前の内容を省略）\n{tail}")
+    } else {
+        tail.to_owned()
+    };
+    let content = div().w_full().min_w(px(0.)).whitespace_normal().child(preview_text.clone());
+    div().debug_selector(|| "recent-message-preview".into()).flex().flex_col().flex_shrink_0().w(content_width).min_w(px(0.))
+        .child(message_bubble(mine, is_short_message(&preview_text), format!("recent-message-{index}"), div(), content, theme, false)
+            .debug_selector(move || format!("recent-message-{index}")))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TimelineSegment {
     Item(usize),

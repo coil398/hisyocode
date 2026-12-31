@@ -8,6 +8,7 @@ impl RootView {
         let key = pane.key.clone();
         pane.supervisor = owner.conversation_supervisor();
         pane.queue_waiting = owner.conversation_queue_waiting(&key);
+        pane.queue_send_when_ready = owner.conversation_queue_send_when_ready(&key);
         self.fill.prefs = owner.fill.prefs.clone();
         self.app_control.controller = owner.app_control.controller.clone();
         self.thread_errors = owner

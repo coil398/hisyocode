@@ -597,3 +597,28 @@ fn insert_item_preserves_id_advances_next_id_and_handles_external_collision() {
     };
     assert_eq!(full.insert_item(overflow).unwrap_err(), "キューは50件まで");
 }
+
+#[test]
+fn insert_item_keeps_front_items_in_send_next_fifo_order() {
+    let thread = ThreadKey("codex/front-fifo".into());
+    let mut store = QueueStore::default();
+    let old = store.enqueue(thread.clone(), "old front", 1).unwrap();
+    store.send_next(&old.id).unwrap();
+
+    for (id, text, created_at) in [("q20", "first now", 2), ("q21", "second now", 3)] {
+        store.insert_item(QueueItem {
+            id: id.into(),
+            thread: thread.clone(),
+            text: text.into(),
+            images: Vec::new(),
+            created_at,
+            front: true,
+            scheduled: None,
+        }).unwrap();
+    }
+
+    let items = store.list(&thread);
+    assert_eq!(items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+        ["old front", "first now", "second now"]);
+    assert!(items.iter().all(|item| item.front));
+}

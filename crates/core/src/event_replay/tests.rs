@@ -138,7 +138,8 @@ fn owned_resume_uses_latest_started_generation_but_keeps_max_seq() {
         }).unwrap();
     }
 
-    let info = super::resume::scan_owned_resume_info(base.path(), id).unwrap();
+    let meta = load_meta(base.path(), id);
+    let info = super::resume::scan_owned_resume_info(base.path(), id, meta.as_ref()).unwrap();
     assert_eq!(info.max_seq, 12);
     assert_eq!(info.native_id.as_deref(), Some("native-latest"));
     assert_eq!(info.model.as_deref(), Some("model-latest"));
@@ -1326,6 +1327,113 @@ fn owned_start_params_matches_full_replay_across_deltas_started_reverts_and_corr
     assert_eq!(params.model.as_deref(), Some("model-2"));
     assert_eq!(params.cwd, PathBuf::from("/repo/app"));
     assert_eq!(params.account_profile.as_deref(), Some("work"));
+}
+
+#[test]
+fn owned_resume_reads_valid_tail_and_backtracks_for_missing_metadata_or_unordered_sequences() {
+    let base = tempfile::tempdir().unwrap();
+    let thread_id = "h-owned-resume-tail";
+    let path = events::log_path(base.path(), thread_id).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut raw = vec![0xff; 32 * 1024];
+    raw.push(b'\n');
+    for (seq, event) in [
+        (1, AgentEvent::Started { native_session_id: "native-latest".into(), model: "model-latest".into() }),
+        (2, AgentEvent::TurnReverted { before_turn_id: "t".into(), native_session_id: Some("native-reverted".into()) }),
+    ] {
+        raw.extend(serde_json::to_vec(&ThreadEvent {
+            thread_id: ThreadId(thread_id.into()), seq, at_ms: seq, event,
+        }).unwrap());
+        raw.push(b'\n');
+    }
+    std::fs::write(&path, raw).unwrap();
+    let stale_meta = ThreadMeta {
+        side_session: false, account_profile: None, thread_id: thread_id.into(), agent: "agy".into(),
+        cwd: None, location: None, title: None, native_session_id: Some("native-stale".into()),
+        model: Some("model-stale".into()), parent: None,
+    };
+    let info = super::resume::scan_owned_resume_info(base.path(), thread_id, Some(&stale_meta)).unwrap();
+    assert_eq!(info.max_seq, 2);
+    assert_eq!(info.native_id.as_deref(), Some("native-reverted"));
+    assert_eq!(info.model.as_deref(), Some("model-latest"));
+
+    let long_id = "h-owned-resume-backtrack";
+    let mut long = vec![ThreadEvent {
+        thread_id: ThreadId(long_id.into()), seq: 1, at_ms: 1,
+        event: AgentEvent::Started { native_session_id: "native-old".into(), model: "model-old".into() },
+    }];
+    long.extend((2..400).map(|seq| ThreadEvent {
+        thread_id: ThreadId(long_id.into()), seq, at_ms: seq,
+        event: AgentEvent::Title { title: "a sufficiently long title to push the start outside the tail window".into() },
+    }));
+    let long_path = events::log_path(base.path(), long_id).unwrap();
+    let bytes = long.iter().flat_map(|event| {
+        let mut line = serde_json::to_vec(event).unwrap();
+        line.push(b'\n');
+        line
+    }).collect::<Vec<_>>();
+    std::fs::write(long_path, bytes).unwrap();
+    let info = super::resume::scan_owned_resume_info(base.path(), long_id, None).unwrap();
+    assert_eq!(info.max_seq, 399);
+    assert_eq!(info.native_id.as_deref(), Some("native-old"));
+    assert_eq!(info.model.as_deref(), Some("model-old"));
+
+    let current_meta = ThreadMeta {
+        side_session: false, account_profile: None, thread_id: long_id.into(), agent: "agy".into(),
+        cwd: None, location: None, title: None, native_session_id: Some("native-current".into()),
+        model: Some("model-current".into()), parent: None,
+    };
+    let info = super::resume::scan_owned_resume_info(base.path(), long_id, Some(&current_meta)).unwrap();
+    assert_eq!(info.max_seq, 399);
+    assert_eq!(info.native_id, None);
+    assert_eq!(info.model, None);
+
+    let large_id = "h-owned-resume-large-tail";
+    for seq in 1..31 {
+        append(base.path(), &ThreadEvent {
+            thread_id: ThreadId(large_id.into()), seq, at_ms: seq,
+            event: AgentEvent::Title { title: "older row".into() },
+        }).unwrap();
+    }
+    for (seq, title) in [
+        (100, "first row with highest sequence"),
+        (98, "long row between the inversions"),
+        (99, "latest physical row"),
+    ] {
+        append(base.path(), &ThreadEvent {
+            thread_id: ThreadId(large_id.into()), seq, at_ms: seq,
+            event: AgentEvent::Title { title: format!("{title} {}", "x".repeat(17 * 1024)) },
+        }).unwrap();
+    }
+    let large_path = events::log_path(base.path(), large_id).unwrap();
+    let mut raw = std::fs::read(&large_path).unwrap();
+    raw.extend(vec![0xff; 20 * 1024]);
+    raw.push(b'\n');
+    std::fs::write(large_path, raw).unwrap();
+    let large_meta = ThreadMeta {
+        side_session: false, account_profile: None, thread_id: large_id.into(), agent: "agy".into(),
+        cwd: None, location: None, title: None, native_session_id: Some("native-current".into()),
+        model: Some("model-current".into()), parent: None,
+    };
+    let info = super::resume::scan_owned_resume_info(base.path(), large_id, Some(&large_meta)).unwrap();
+    assert_eq!(info.max_seq, 100);
+
+    let unordered_id = "h-owned-resume-unordered";
+    for (seq, event) in [
+        (1, AgentEvent::Started { native_session_id: "native-first".into(), model: "model-first".into() }),
+        (9, AgentEvent::Title { title: "higher sequence".into() }),
+        (4, AgentEvent::Started { native_session_id: "native-by-seq".into(), model: "model-by-seq".into() }),
+        (4, AgentEvent::Started { native_session_id: "native-later-tie".into(), model: "model-later-tie".into() }),
+    ] {
+        append(base.path(), &ThreadEvent {
+            thread_id: ThreadId(unordered_id.into()), seq, at_ms: seq,
+            event,
+        }).unwrap();
+    }
+    let info = super::resume::scan_owned_resume_info(base.path(), unordered_id, None).unwrap();
+    assert_eq!(info.max_seq, 9);
+    assert_eq!(info.native_id.as_deref(), Some("native-later-tie"));
+    assert_eq!(info.model.as_deref(), Some("model-later-tie"));
 }
 
 #[test]

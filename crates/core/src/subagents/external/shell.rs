@@ -338,6 +338,7 @@ fn invocation<'a>(
                     .position(|word| !word.starts_with('-'))
                     .map_or(&[], |index| &words[index..]);
             }
+            "timeout" => words = after_timeout(words)?,
             python if python == "python" || python.starts_with("python3") => {
                 let (script, args) = words.split_first()?;
                 let name = basename(script);
@@ -347,6 +348,30 @@ fn invocation<'a>(
         }
     }
     None
+}
+
+fn after_timeout(words: &[String]) -> Option<&[String]> {
+    let mut args = words;
+    while let Some((word, rest)) = args.split_first() {
+        if word == "--" {
+            args = rest;
+            break;
+        }
+        args = match word.as_str() {
+            "--foreground" | "-f" | "--preserve-status" | "--verbose" | "-v" => rest,
+            "-k" | "--kill-after" | "-s" | "--signal" => {
+                let (_, rest) = rest.split_first()?;
+                rest
+            }
+            value if value.starts_with("--kill-after=") || value.starts_with("--signal=") => {
+                rest
+            }
+            value if value.starts_with('-') => return None,
+            _ => return Some(rest), // duration
+        };
+    }
+    let (_, command) = args.split_first()?; // duration after `--`
+    Some(command)
 }
 
 fn is_runner(program: &str) -> bool {

@@ -284,10 +284,8 @@ impl RootView {
                                 bar.child(ui::compact_button(
                                     "login-terminal-open-url", self.label("ブラウザで開く"), ButtonVariant::Primary, false, true, theme,
                                 ).on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                    if let Err(error) = hisyocode_core::sys::open_url(&browser_url) {
-                                        root.last_error = Some(error);
-                                        cx.notify();
-                                    }
+                                    root.open_external_url(browser_url.clone());
+                                    cx.notify();
                                 })))
                                 .child(ui::compact_button(
                                     "login-terminal-copy-url", copy_label, ButtonVariant::Secondary, false, true, theme,

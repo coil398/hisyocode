@@ -95,6 +95,89 @@ fn desktop_replaces_server_missing_supervisor_even_with_idle_shutdown() {
 }
 
 #[test]
+fn local_send_supervisor_calls_wait_for_a_delayed_single_reply() {
+    use hisyocode_core::agent::supervisor_rpc::SupervisorCall;
+    use hisyocode_server::http;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let agent = RemoteAgent::new(format!("http://{}", listener.local_addr().unwrap()), "test");
+    let (checked, check) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let request = http::read_request(&mut stream).unwrap();
+        let rpc: hisyocode_server::RpcRequest = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(rpc.method, "supervisor.call");
+        assert_eq!(rpc.body["op"], "steerPrompt");
+        std::thread::sleep(Duration::from_millis(180));
+        let body = json!({"id": rpc.id, "body": {"ok": true}}).to_string();
+        http::write_response(&mut stream, 200, "OK", "application/json", body.as_bytes()).unwrap();
+        check.recv_timeout(Duration::from_secs(2)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    });
+    let result = agent.supervisor_call(
+        SupervisorCall::SteerPrompt {
+            thread: ThreadId("local".into()),
+            parts: vec![PromptPart::Text("continue".into())],
+        },
+        Duration::from_millis(60),
+    );
+    assert_eq!(result.unwrap(), json!({"ok": true}));
+    checked.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn local_send_supervisor_call_disconnect_is_uncertain_without_retry() {
+    use hisyocode_core::agent::supervisor_rpc::SupervisorCall;
+    use hisyocode_server::http;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let agent = RemoteAgent::new(format!("http://{}", listener.local_addr().unwrap()), "test");
+    let (checked, check) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let request = http::read_request(&mut stream).unwrap();
+        let rpc: hisyocode_server::RpcRequest = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(rpc.method, "supervisor.call");
+        assert_eq!(rpc.body["op"], "send");
+        drop(stream);
+        check.recv_timeout(Duration::from_secs(2)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    });
+    let result = agent.supervisor_call(
+        SupervisorCall::Send { thread: ThreadId("local".into()), text: "once".into() },
+        Duration::from_millis(60),
+    );
+    assert!(matches!(result, Err(hisyocode_core::agent::AgentError::SupervisorOutcomeUnknown { .. })));
+    checked.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn only_local_prompt_delivery_calls_wait_until_the_connection_closes() {
+    use hisyocode_core::agent::{QueuedTurnAction, supervisor_rpc::SupervisorCall};
+
+    let thread = ThreadId("local".into());
+    let calls = [
+        SupervisorCall::Steer { thread: thread.clone(), text: String::new() },
+        SupervisorCall::SteerPrompt { thread: thread.clone(), parts: Vec::new() },
+        SupervisorCall::ActOnQueuedTurn { thread: thread.clone(), action: QueuedTurnAction::SendWhileBusy, parts: Vec::new() },
+        SupervisorCall::Send { thread: thread.clone(), text: String::new() },
+        SupervisorCall::SendPrompt { thread: thread.clone(), parts: Vec::new(), options: Default::default() },
+        SupervisorCall::SendPromptResumingDelegated { thread: thread.clone(), parts: Vec::new(), options: Default::default() },
+    ];
+    assert!(calls.iter().all(super::agent::supervisor_call_waits_until_closed));
+    assert!(!super::agent::supervisor_call_waits_until_closed(&SupervisorCall::ActOnQueuedTurn {
+        thread: thread.clone(), action: QueuedTurnAction::Wait, parts: Vec::new(),
+    }));
+    assert!(!super::agent::supervisor_call_waits_until_closed(&SupervisorCall::List));
+}
+
+#[test]
 fn remote_cache_compaction_with_truncated_history_still_sends_the_prompt() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let agent = RemoteAgent::new(format!("http://{}", listener.local_addr().unwrap()), "test");

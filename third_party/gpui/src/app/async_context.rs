@@ -5,10 +5,36 @@ use crate::{
 };
 use anyhow::{Context as _, anyhow};
 use derive_more::{Deref, DerefMut};
-use futures::channel::oneshot;
-use std::{future::Future, rc::Weak};
+use futures::{channel::oneshot, future::poll_fn};
+use std::{future::Future, rc::Weak, task::Poll};
 
 use super::{Context, WeakEntity};
+
+pub(crate) fn spawn_with_app_cell<R>(
+    app: Weak<AppCell>,
+    executor: &ForegroundExecutor,
+    future: impl Future<Output = R> + 'static,
+) -> Task<R>
+where
+    R: 'static,
+{
+    let mut future = Box::pin(future);
+    executor.spawn(poll_fn(move |cx| {
+        let Some(app) = app.upgrade() else {
+            return future.as_mut().poll(cx);
+        };
+        match app.try_borrow_mut() {
+            Ok(guard) => {
+                drop(guard);
+                future.as_mut().poll(cx)
+            }
+            Err(_) => {
+                app.defer_foreground_waker(cx.waker());
+                Poll::Pending
+            }
+        }
+    }))
+}
 
 /// An async-friendly version of [App] with a static lifetime so it can be held across `await` points in async code.
 /// You're provided with an instance when calling [App::spawn], and you can also create one with [App::to_async].
@@ -54,7 +80,7 @@ impl AppContext for AsyncApp {
         update: impl FnOnce(&mut T, &mut Context<T>) -> R,
     ) -> Self::Result<R> {
         let app = self.app.upgrade().context("app was released")?;
-        let mut app = app.borrow_mut();
+        let mut app = app.try_borrow_mut()?;
         Ok(app.update_entity(handle, update))
     }
 
@@ -184,8 +210,9 @@ impl AsyncApp {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor
-            .spawn(async move { f(&mut cx).await })
+        spawn_with_app_cell(self.app.clone(), &self.foreground_executor, async move {
+            f(&mut cx).await
+        })
     }
 
     /// Determine whether global state of the specified type has been assigned.
@@ -333,8 +360,9 @@ impl AsyncWindowContext {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor
-            .spawn(async move { f(&mut cx).await })
+        spawn_with_app_cell(self.app.app.clone(), &self.app.foreground_executor, async move {
+            f(&mut cx).await
+        })
     }
 
     /// Present a platform dialog.

@@ -6,8 +6,10 @@ use crate::session::thread_details::EnvEdit;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const PROVIDERS: [&str; 2] = ["codex", "claude"];
+static LAUNCH_WRITE: Mutex<()> = Mutex::new(());
 pub(crate) const CODEX_FILE_AUTH: &str = r#"cli_auth_credentials_store="file""#;
 /// What a Claude account folder links from the normal Claude folder, so every
 /// account runs with the same settings, instructions, hooks, skills and
@@ -521,6 +523,7 @@ pub fn remember_launch(home: &Path, provider: &str, location: &Location, account
     if provider == "claude" || *location != Location::Native || !supported(provider) {
         return;
     }
+    let _guard = LAUNCH_WRITE.lock().unwrap_or_else(|error| error.into_inner());
     let mut launches = last_launches(home);
     launches.insert(format!("{provider}@native"), account.unwrap_or_default().to_owned());
     let dir = home.join(".hisyocode");

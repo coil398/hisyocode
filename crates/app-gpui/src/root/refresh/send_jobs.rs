@@ -147,8 +147,19 @@ impl RootView {
             let Some(result) = job.poll() else { return true };
             match result {
                 Ok(_) => { hibernated.remove(key); }
-                Err(error) if selected.as_ref() == Some(key) => { self.thread_errors.insert(key.clone(), error); }
-                Err(_) => {}
+                Err(error) => {
+                    if selected.as_ref() == Some(key) {
+                        self.thread_errors.insert(key.clone(), error);
+                    }
+                    if let Some(item) = self.queue.threads.get(key).and_then(|queue| queue.items.iter().find(|item| {
+                        item.front && item.scheduled.is_none()
+                            && parse_slash(&item.text).is_none()
+                            && self.queue_explicit_front.contains(&(key.clone(), item.id.clone()))
+                    }))
+                    {
+                        self.auto_resume_queue_head.insert(key.clone(), item.id.clone());
+                    }
+                }
             }
             changed = true;
             false

@@ -182,6 +182,27 @@ fn plain_launches_claim_distinct_nearest_children_by_tool_time_and_cwd() {
 }
 
 #[test]
+fn timeout_wrapped_agent_launch_uses_the_cd_working_directory() {
+    let home = Path::new("/home/tester");
+    let command = concat!(
+        "zsh -lc 'set -eu; cd \"$HOME/ghq/example/duckdb-zig\"; ",
+        "timeout 11400 agy --new-project --model gemini-4-neon-high ",
+        "--mode auto --output-format stream-json --print fixture'",
+    );
+    let launches = super::shell::launches(command, None, home, Some(START.into()));
+    let [launch] = launches.as_slice() else { panic!("expected one agent launch") };
+    assert_eq!(launch.provider, "agy");
+    assert_eq!(launch.cwd.as_deref(), Some(Path::new("/home/tester/ghq/example/duckdb-zig")));
+    assert_eq!(launch.model.as_deref(), Some("gemini-4-neon-high"));
+    for command in [
+        "timeout --help 11400 agy --print fixture",
+        "timeout --version 11400 agy --print fixture",
+    ] {
+        assert!(super::shell::launches(command, None, home, Some(START.into())).is_empty());
+    }
+}
+
+#[test]
 fn unmatched_or_nonexecuted_prompt_and_heredoc_commands_do_not_create_rows() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
