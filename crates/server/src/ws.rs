@@ -39,6 +39,7 @@ const TICKET_TTL: Duration = Duration::from_secs(30);
 const PHONE_INVITE_TTL: Duration = Duration::from_secs(120);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_WAIT: Duration = Duration::from_millis(200);
+const ACCEPT_POLL: Duration = Duration::from_millis(25);
 const PHONE_LIST_WAIT: Duration = Duration::from_millis(250);
 const PHONE_READ_WAIT: Duration = Duration::from_secs(8);
 const PHONE_WRITE_WAIT: Duration = Duration::from_secs(8);
@@ -272,8 +273,8 @@ impl<I, B> Server<I, B> {
 
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        for (addr, handle) in self.listeners.drain(..) {
-            let _ = TcpStream::connect_timeout(&addr, ACCEPT_WAIT);
+        for (_, handle) in self.listeners.drain(..) {
+            handle.thread().unpark();
             let _ = handle.join();
         }
         let handles = lock(&self.conns).drain(..).collect::<Vec<_>>();
@@ -383,22 +384,28 @@ where
             worker: Some(worker),
             phone_invite,
         };
-        server.listen(listener, local_addr);
+        if server.listen(listener, local_addr).is_err() {
+            server.shutdown();
+            return Err(BIND_FAILED);
+        }
         Ok(server)
     }
 
-    fn listen(&mut self, listener: TcpListener, addr: SocketAddr) {
+    fn listen(&mut self, listener: TcpListener, addr: SocketAddr) -> std::io::Result<()> {
+        listener.set_nonblocking(true)?;
         let stop = self.stop.clone();
         let shared = self.shared.clone();
         let conns = self.conns.clone();
         let accept = thread::spawn(move || accept_loop(listener, stop, shared, conns));
         self.listeners.push((addr, accept));
+        Ok(())
     }
 
     pub(crate) fn listen_on_loopback(&mut self) -> std::io::Result<()> {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.local_addr.port()));
         if self.local_addr != addr {
-            self.listen(TcpListener::bind(addr)?, addr);
+            let listener = TcpListener::bind(addr)?;
+            self.listen(listener, addr)?;
         }
         Ok(())
     }
@@ -521,6 +528,9 @@ fn accept_loop<I, B>(
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 if stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
                     || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
                 {
@@ -535,7 +545,10 @@ fn accept_loop<I, B>(
                 running.push(handle);
             }
             Err(err) => match err.kind() {
-                ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut => continue,
+                ErrorKind::Interrupted | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
+                    continue
+                }
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => thread::park_timeout(ACCEPT_POLL),
                 _ => break,
             },
         }
