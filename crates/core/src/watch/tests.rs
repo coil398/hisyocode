@@ -184,13 +184,17 @@ fn owned_event_watcher_publishes_only_the_appended_thread_id() {
     std::fs::write(&log, "{}\n").unwrap();
 
     let (published, updates) = mpsc::channel();
-    let _watcher = start_owned_changes(home.0.clone(), move |changes| published.send(changes).is_ok()).unwrap();
+    let _watcher = start_owned_changes(home.0.clone(), move |changes| (published.send(changes).is_ok(), None)).unwrap();
     let timeout = Duration::from_secs(5);
     assert_eq!(updates.recv_timeout(Duration::from_secs(30)).unwrap(), OwnedChanges { full: true, ids: BTreeSet::new() });
     // macOS は監視を始める直前に作ったファイルの通知を遅れて届ける。
     while updates.recv_timeout(Duration::from_secs(1)).is_ok() {}
 
-    std::fs::OpenOptions::new().append(true).open(log).unwrap().write_all(b"{}\n").unwrap();
+    std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"{}\n").unwrap();
+    assert_eq!(updates.recv_timeout(timeout).unwrap(), OwnedChanges {
+        full: false, ids: BTreeSet::from(["sub/dir/changed".into()]),
+    });
+    std::fs::write(log.with_extension("lease"), b"").unwrap();
     assert_eq!(updates.recv_timeout(timeout).unwrap(), OwnedChanges {
         full: false, ids: BTreeSet::from(["sub/dir/changed".into()]),
     });
@@ -205,7 +209,7 @@ fn owned_event_watcher_publishes_metadata_changes() {
     let watcher = start_owned_changes(home.0.clone(), move |_| {
         let title = crate::event_replay::load_meta(&base, "owned-meta-thread")
             .and_then(|meta| meta.title);
-        published.send(title).is_ok()
+        (published.send(title).is_ok(), None)
     }).unwrap();
     let events = crate::events::events_dir(&home.0);
     assert_eq!(watcher.root(), events);
@@ -457,4 +461,53 @@ fn fallback_waits_sixty_seconds_after_scan_finishes() {
     fallback.scanned(finished);
     assert!(!fallback.is_due(finished + Duration::from_millis(59_999)));
     assert!(fallback.is_due(finished + Duration::from_secs(60)));
+}
+
+#[test]
+fn owned_event_watcher_rechecks_only_after_requested_delay() {
+    let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
+    let home = TestHome::new();
+    let (published, updates) = mpsc::channel();
+    let _watcher = start_owned_changes(home.0.clone(), move |changes| {
+        let next = if changes.full { Some(Duration::from_millis(20)) } else { None };
+        (published.send(changes).is_ok(), next)
+    }).unwrap();
+    assert!(updates.recv_timeout(Duration::from_secs(5)).unwrap().full);
+    let periodic = updates.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!periodic.full);
+    assert!(periodic.ids.is_empty());
+    assert!(updates.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+#[test]
+fn owned_event_watcher_rechecks_a_released_writer_without_an_event() {
+    let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
+    let home = TestHome::new();
+    let path = crate::events::log_path(&home.0, "writer-release").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::File::create(&path).unwrap();
+    let lease_path = path.with_extension("lease");
+    let owner = std::fs::File::create(&lease_path).unwrap();
+    owner.lock().unwrap();
+    let base = home.0.clone();
+    let (published, updates) = mpsc::channel();
+    let (started, ready) = mpsc::channel();
+    let _watcher = start_owned_changes(home.0.clone(), move |changes| {
+        let active = crate::agent::history_writer_active(
+            &base, "writer-release", "codex", &crate::agent::location::Location::Native, "native-session",
+        );
+        if changes.full { let _ = started.send(active); }
+        if !active {
+            let _ = published.send(changes);
+            (true, None)
+        } else {
+            (true, Some(Duration::from_millis(20)))
+        }
+    }).unwrap();
+    assert!(ready.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert!(updates.try_recv().is_err());
+    owner.unlock().unwrap();
+    let update = updates.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!update.full);
+    assert!(update.ids.is_empty());
 }

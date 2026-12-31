@@ -128,9 +128,13 @@ impl RootView {
             ]);
             return Ok(false);
         }
+        let external_writer = self.external_writer_active_for(&key);
         let now = self.sidebar.now_ms;
         let text = text.to_owned();
-        let item = self.enqueue_queue_prompt(key, &text, images, now)?;
+        let item = self.enqueue_queue_prompt(key.clone(), &text, images, now)?;
+        if external_writer {
+            self.external_resume_queue_head.entry(key).or_insert_with(|| item.id.clone());
+        }
         if front {
             let id = item.id.clone();
             self.update_queue(move |queue| queue.send_next(&id))?;
@@ -291,6 +295,9 @@ impl RootView {
         }
         if self.auto_resume_queue_head.get(&item.thread).is_some_and(|head| head == id) {
             self.auto_resume_queue_head.remove(&item.thread);
+        }
+        if self.external_resume_queue_head.get(&item.thread).is_some_and(|head| head == id) {
+            self.external_resume_queue_head.remove(&item.thread);
         }
         if self.queue_editing.as_ref().is_some_and(|edit| edit.id == id) {
             self.cancel_queue_edit();
@@ -597,6 +604,17 @@ impl RootView {
     pub(in crate::root) fn finish_queue_delivery_for(
         &mut self, item: QueueItem, result: Result<QueueDelivery, String>, error_key: Option<ThreadKey>,
     ) {
+        if matches!(&result, Err(error) if error == hisyocode_core::agent::HISTORY_IN_USE)
+            && self.recheck_owned_writer(&item.thread)
+        {
+            let active_key = self.active_switch_key(&item.thread).clone();
+            self.list.external_writers.insert(item.thread.clone());
+            self.list.external_writers.insert(active_key.clone());
+            hisyocode_core::dlog::kv("queue.delivery", &[
+                ("thread", &item.thread.0), ("item", &item.id), ("result", "waiting_for_writer"),
+            ]);
+            return;
+        }
         if self.queue_interrupt_item.get(&item.thread) == Some(&item.id) {
             self.queue_interrupt_item.remove(&item.thread);
         }
@@ -614,6 +632,9 @@ impl RootView {
             }
             if self.auto_resume_queue_head.get(&item.thread) == Some(&item.id) {
                 self.auto_resume_queue_head.remove(&item.thread);
+            }
+            if self.external_resume_queue_head.get(&item.thread) == Some(&item.id) {
+                self.external_resume_queue_head.remove(&item.thread);
             }
         }
         match result {

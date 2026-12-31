@@ -1506,3 +1506,145 @@ fn opening_a_long_thread_at_the_tail_loads_only_visible_turns(cx: &mut gpui::Tes
         assert!(loaded_tail, "the visible tail turns should be loaded; window={window:?}");
     });
 }
+
+#[gpui::test]
+fn external_writer_enter_waits_for_release_then_sends_once(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, TurnOutcome};
+
+    let home = tempfile::tempdir().unwrap();
+    let id = "h-external-enter";
+    let native_id = "01990000-0000-7000-8000-000000000021";
+    let prompt = "待機後に送る";
+    let event = |seq, event| ThreadEvent { thread_id: ThreadId(id.into()), seq, at_ms: seq, event };
+    event_replay::persist(home.path(), &event(1, AgentEvent::Started {
+        native_session_id: native_id.into(), model: "model".into(),
+    }), Some(&MetaHint { agent: "codex".into(), cwd: Some(home.path().to_string_lossy().into_owned()), ..Default::default() })).unwrap();
+    event_replay::append(home.path(), &event(2, AgentEvent::TurnStarted { turn_id: "turn".into() })).unwrap();
+    event_replay::append(home.path(), &event(3, AgentEvent::Item {
+        turn_id: "turn".into(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::UserMessage, text: "existing prompt".into(), exit_code: None, outcome: None,
+    })).unwrap();
+    let other_id = "h-other-chat";
+    let other_event = |seq, event| ThreadEvent { thread_id: ThreadId(other_id.into()), seq, at_ms: seq, event };
+    event_replay::persist(home.path(), &other_event(1, AgentEvent::Started {
+        native_session_id: "01990000-0000-7000-8000-000000000022".into(), model: "model".into(),
+    }), Some(&MetaHint { agent: "codex".into(), cwd: Some(home.path().to_string_lossy().into_owned()), title: Some("other".into()), ..Default::default() })).unwrap();
+    event_replay::append(home.path(), &other_event(2, AgentEvent::TurnStarted { turn_id: "done".into() })).unwrap();
+    event_replay::append(home.path(), &other_event(3, AgentEvent::TurnCompleted {
+        turn_id: "done".into(), outcome: TurnOutcome::Completed,
+    })).unwrap();
+
+    let mut script = FakeScript::new(native_id);
+    script.provider_id = Some("codex".into());
+    script.rules.push(FakeRule { text: prompt.into(), events: vec![AgentEvent::TurnCompleted {
+        turn_id: "resume".into(), outcome: TurnOutcome::Completed,
+    }] });
+    let mut root = RootView::new();
+    root.live = crate::live::LivePanel::fake(script);
+    let supervisor = root.live.supervisor_handle().unwrap();
+    event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+
+    let log = hisyocode_core::events::log_path(home.path(), id).unwrap();
+    let owner = std::fs::OpenOptions::new().read(true).write(true).create(true).open(log.with_extension("lease")).unwrap();
+    owner.lock().unwrap();
+    let watcher = OwnedWatcher::start(home.path().to_owned(), Some(supervisor.handle())).unwrap();
+    let initial = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+    let session = initial.sessions.iter().find(|session| session.id.0 == id).unwrap();
+    assert_eq!(session.id.0, id);
+    assert_ne!(session.id.0, native_id);
+    assert_eq!(session.turns.last().unwrap().status, hisyocode_core::session::TurnStatus::Running);
+    let key = ThreadKey::of(session);
+    assert!(initial.external_writers.contains(&key));
+
+    root.list = initial;
+    root.desktop_services = true;
+    root.refresh.revision = 1;
+    root.refresh.home = Some(home.path().to_owned());
+    root.term_base = Some(home.path().to_owned());
+    root.refresh.owned_watcher = Some(watcher);
+    let other_key = ThreadKey::of(root.list.sessions.iter().find(|session| session.id.0 == other_id).unwrap());
+    root.list.select(root.list.index_of(&key).unwrap());
+    root.composer.set_draft(prompt);
+    let (view, cx) = cx.add_window_view(|_, _| root);
+    view.read_with(cx, |root, _| {
+        assert!(root.progress_turn().is_some());
+        assert!(root.external_writer_active_for(&key));
+    });
+    view.update(cx, |root, _| root.handle_key("enter").unwrap());
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), [prompt]);
+        assert!(root.refresh.queue_sending.is_empty());
+        assert!(root.sending_threads.is_empty());
+        assert!(!root.queue_send_now_item.contains_key(&key));
+        assert!(root.composer.draft.is_empty());
+    });
+    view.update(cx, |root, _| {
+        let item = root.queue.list(&key).into_iter().next().unwrap();
+        root.finish_queue_delivery(item, Err(hisyocode_core::agent::HISTORY_IN_USE.into()));
+        assert_eq!(root.queue.list(&key).len(), 1);
+        assert!(!root.queue.threads[&key].held);
+        assert!(root.external_writer_active_for(&key));
+    });
+
+    event_replay::append(home.path(), &event(4, AgentEvent::TurnCompleted {
+        turn_id: "turn".into(), outcome: TurnOutcome::Completed,
+    })).unwrap();
+    let idle_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let idle = view.update(cx, |root, cx| {
+            root.poll_owned_list(cx);
+            root.refresh_detail(cx);
+            root.poll_agent_jobs();
+            let status = |session: &hisyocode_core::session::Session| session.turns.last().map(|turn| turn.status.clone());
+            let summary = root.list.index_of(&key).and_then(|i| status(&root.list.sessions[i]));
+            let detail = root.list.selected_detail()
+                .filter(|session| ThreadKey::of(session) == key).and_then(|session| status(session));
+            assert!(Instant::now() < idle_deadline,
+                "external completion: revision={} detail_source={} selected={:?} summary={summary:?} detail={detail:?} busy={} skip={:?}",
+                root.refresh.revision, root.refresh.detail_source_revision, root.selected_key(),
+                root.refresh.detail_busy, root.refresh.queue_flush_skips.get(&key));
+            summary == Some(hisyocode_core::session::TurnStatus::Completed) && detail == summary
+        });
+        if idle { break; }
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    view.read_with(cx, |root, _| {
+        assert!(root.list.external_writers.contains(&key));
+        assert_eq!(root.queue.list(&key).len(), 1);
+        assert!(root.refresh.queue_sending.is_empty());
+        assert!(root.sending_threads.is_empty());
+    });
+    view.update(cx, |root, _| root.list.select(root.list.index_of(&other_key).unwrap()));
+
+    owner.unlock().unwrap();
+    let sent_prompt_count = || hisyocode_core::events::load(home.path(), id).unwrap().into_iter().filter(|event|
+        matches!(&event.event, AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == prompt)
+    ).count();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let queue_empty = view.update(cx, |root, cx| {
+            root.poll_owned_list(cx);
+            root.poll_agent_jobs();
+            root.queue.list(&key).is_empty()
+        });
+        let matching = sent_prompt_count();
+        assert!(matching <= 1, "queued prompt was sent more than once");
+        if queue_empty && matching == 1 { break; }
+        if Instant::now() >= deadline {
+            view.read_with(cx, |root, _| panic!(
+                "queued prompt: empty={queue_empty} persisted={matching} selected={:?} external={} skip={:?} error={:?}",
+                root.selected_key(), root.external_writer_active_for(&key), root.refresh.queue_flush_skips.get(&key),
+                root.thread_errors.get(&key),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    supervisor.shutdown();
+    assert_eq!(sent_prompt_count(), 1);
+    view.read_with(cx, |root, _| {
+        assert!(!root.list.external_writers.contains(&key));
+        assert_eq!(root.selected_key().as_ref(), Some(&other_key));
+        assert!(root.queued_local_sends.get(&key).is_none_or(VecDeque::is_empty));
+    });
+}

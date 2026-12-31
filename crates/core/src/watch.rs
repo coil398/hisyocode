@@ -123,7 +123,7 @@ pub struct OwnedChanges {
 /// Publish a full refresh first, then batch changes to owned thread logs and metadata.
 pub fn start_owned_changes(
     home: PathBuf,
-    mut publish: impl FnMut(OwnedChanges) -> bool + Send + 'static,
+    mut publish: impl FnMut(OwnedChanges) -> (bool, Option<Duration>) + Send + 'static,
 ) -> std::io::Result<OwnedEventWatcher> {
     let root = crate::events::events_dir(&home);
     std::fs::create_dir_all(&root)?;
@@ -150,24 +150,41 @@ pub fn start_owned_changes(
         const OWNED_THROTTLE: Duration = Duration::from_millis(200);
         const OWNED_LEADING_COALESCE: Duration = Duration::from_millis(10);
         let _watcher = watcher;
-        if !publish(OwnedChanges { full: true, ..OwnedChanges::default() }) {
-            return;
-        }
+        let (keep_running, first_recheck) = publish(OwnedChanges { full: true, ..OwnedChanges::default() });
+        if !keep_running { return; }
+        let mut recheck_at = first_recheck.map(|delay| Instant::now() + delay);
         let mut last_published: Option<Instant> = None;
         while !worker_stopped.load(Ordering::Acquire) {
-            if rx.recv().is_err() || worker_stopped.load(Ordering::Acquire) {
-                return;
+            if recheck_at.is_some_and(|deadline| Instant::now() >= deadline) {
+                let (keep_running, delay) = publish(OwnedChanges::default());
+                if !keep_running { return; }
+                recheck_at = delay.map(|delay| Instant::now() + delay);
+                continue;
             }
+            let received = match recheck_at {
+                None => rx.recv().map(|_| ()),
+                Some(deadline) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(()) => Ok(()),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+            };
+            if received.is_err() || worker_stopped.load(Ordering::Acquire) { return; }
             let wait = last_published.map_or(OWNED_LEADING_COALESCE, |at| {
                 OWNED_THROTTLE.saturating_sub(at.elapsed()).max(OWNED_LEADING_COALESCE)
             });
-            // A nonempty batch already has a wakeup. Only stopping can wake us again here.
+            // The channel contains one wakeup per nonempty batch; timeout marks the end of coalescing.
             if rx.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
                 return;
             }
             let changes = std::mem::take(&mut *worker_pending.lock().unwrap());
-            if worker_stopped.load(Ordering::Acquire) || !publish(changes) {
-                return;
+            if worker_stopped.load(Ordering::Acquire) { return; }
+            let (keep_running, delay) = publish(changes);
+            if !keep_running { return; }
+            if delay.is_none() {
+                recheck_at = None;
+            } else if recheck_at.is_none() {
+                recheck_at = delay.map(|delay| Instant::now() + delay);
             }
             last_published = Some(Instant::now());
         }
@@ -221,7 +238,9 @@ fn is_owned_event_temp_file(root: &Path, path: &Path) -> bool {
 
 fn owned_thread_id_from_path(root: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?.to_string_lossy();
-    let id = relative.strip_suffix(".jsonl").or_else(|| relative.strip_suffix(".meta.json"))?;
+    let id = relative.strip_suffix(".jsonl")
+        .or_else(|| relative.strip_suffix(".meta.json"))
+        .or_else(|| relative.strip_suffix(".lease"))?;
     (!id.is_empty()).then(|| id.replace('\\', "/"))
 }
 

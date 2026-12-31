@@ -121,6 +121,12 @@ pub(super) struct WindowedHistory {
 }
 
 impl RootView {
+    pub(in crate::root) fn recheck_owned_writer(&self, key: &ThreadKey) -> bool {
+        let active_key = self.active_switch_key(key);
+        let (Some(watcher), Some(index)) = (&self.refresh.owned_watcher, self.list.index_of(active_key)) else { return false };
+        watcher.recheck_thread(self.list.sessions[index].id.0.clone())
+    }
+
     pub(crate) fn initial_list_pending(&self) -> bool {
         self.refresh.revision == 0
             && (self.refresh.owned_watcher.is_some() || self.refresh.owned_start.is_some())
@@ -253,7 +259,9 @@ impl RootView {
         let provisional_before = self.provisional_owned.len();
         let fresh_launches_before = self.fresh_launches.len();
         let pending_prompts_before = self.pending_prompts.values().map(Vec::len).sum::<usize>();
+        let old_external_writers = self.list.external_writers.clone();
         let mut old = std::mem::replace(&mut self.list, next);
+        let released_external_writers = old_external_writers.difference(&self.list.external_writers).cloned().collect::<Vec<_>>();
         self.list.carry_opened_external(&mut old);
         self.refresh.revision += 1;
         for key in &changed {
@@ -281,6 +289,17 @@ impl RootView {
                 }
             }
         }
+        for released in released_external_writers {
+            let anchor = self.provider_switch.store.resolve_anchor(&released);
+            for key in BTreeSet::from([released, anchor]) {
+                if self.queued_local_sends.contains_key(&key) {
+                    self.start_next_queued_local_send(&key);
+                }
+                if !self.queue.list(&key).is_empty() {
+                    let _ = self.try_start_queue_send(&key);
+                }
+            }
+        }
         let companions_changed = self.open_conversations_changed(&old, &changed);
         cx.background_executor().spawn(async move { drop(old); }).detach();
         let activity = std::mem::take(&mut self.list.unread_activity);
@@ -293,7 +312,7 @@ impl RootView {
             self.refresh.initial_provider_unchecked = self.list.sessions.iter().map(ThreadKey::of).collect();
             self.resume_interrupted_work(cx);
             let lost: Vec<_> = self.list.sessions.iter()
-                .filter(|session| acp_lost_turn(session))
+                .filter(|session| acp_lost_turn(session) && !self.external_writer_active_for(&ThreadKey::of(session)))
                 .map(ThreadKey::of)
                 .filter(|key| !self.refresh.reconnecting.contains_key(key))
                 .collect();

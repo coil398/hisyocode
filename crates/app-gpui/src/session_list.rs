@@ -135,6 +135,7 @@ pub struct SessionList {
     pub selected: Option<usize>,
     indices: HashMap<ThreadKey, usize>,
     pub(crate) reconnectable: BTreeSet<ThreadKey>,
+    pub(crate) external_writers: BTreeSet<ThreadKey>,
     opened_external: BTreeSet<ThreadKey>,
     pub(super) title_inputs: BTreeMap<ThreadKey, hisyocode_core::session::titles::Input>,
     detail: Option<(usize, Arc<Session>)>,
@@ -155,7 +156,7 @@ impl SessionList {
             }
             indices.entry(key).or_insert(index);
         }
-        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), opened_external: BTreeSet::new(), title_inputs, detail: None, detail_revision: 0, sidebar_revision: 0, turn_notices: Vec::new(), unread_activity: Vec::new() }
+        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), external_writers: BTreeSet::new(), opened_external: BTreeSet::new(), title_inputs, detail: None, detail_revision: 0, sidebar_revision: 0, turn_notices: Vec::new(), unread_activity: Vec::new() }
     }
 
     pub fn select(&mut self, index: usize) {

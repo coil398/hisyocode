@@ -216,6 +216,7 @@ impl RootView {
             let key = ThreadKey::of(&session);
             if hisyocode_core::threads::is_deleted(self.sidebar.store.threads.get(&key))
                 || self.refresh.reconnecting.contains_key(&key)
+                || self.external_writer_active_for(&key)
                 || self.local_thread_state(Some(&session)).is_some_and(|(_, status)| !status.is_exited())
             {
                 continue;

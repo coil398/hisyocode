@@ -157,6 +157,14 @@ pub(super) struct OwnedEntry {
     pub(super) activity: Option<hisyocode_core::desktop::notify::Activity>,
     pub(super) title_input: hisyocode_core::session::titles::Input,
     pub(super) used: Instant,
+    pub(super) external_writer: Option<ExternalWriter>,
+}
+
+#[derive(Clone)]
+pub(super) struct ExternalWriter {
+    pub(super) provider: String,
+    pub(super) location: hisyocode_core::agent::location::Location,
+    pub(super) native_id: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -225,10 +233,15 @@ impl PendingOwnedReplay {
                 return None;
             }
         };
+        let provider = summary.agent.runtime_name().to_owned();
+        let location = summary.location.clone().unwrap_or_default();
+        let native_id = summary.id.0.clone();
+        let supervisor_owns = stamp.execution.is_some_and(|(status, _)| !status.is_exited());
+        let external_writer = (!supervisor_owns && hisyocode_core::agent::history_writer_active(
+            home, &id, &provider, &location, &native_id,
+        )).then_some(ExternalWriter { provider, location, native_id });
         if notice_since.is_none() {
-            let supervisor = if initial && matches!(&stamp.pending, Ok(None))
-                && stamp.execution.as_ref().is_none_or(|(status, _)| status.is_exited())
-            {
+            let supervisor = if initial && matches!(&stamp.pending, Ok(None)) && !supervisor_owns {
                 None
             } else {
                 supervisor
@@ -250,12 +263,34 @@ impl PendingOwnedReplay {
             summary.turns = summary.turns.pop().into_iter().collect();
         }
         Some((id, OwnedEntry {
-            replay: shared, stamp, summary, reconnectable, activity, title_input, used: started,
+            replay: shared, stamp, summary, reconnectable, activity, title_input, used: started, external_writer,
         }, notices))
     }
 }
 
+fn external_writer_recheck_after(histories: &Mutex<OwnedHistories>) -> Option<Duration> {
+    histories.lock().unwrap().entries.values().any(|entry| entry.external_writer.is_some())
+        .then_some(Duration::from_millis(750))
+}
+
 impl OwnedWatcher {
+    pub(in crate::root) fn recheck_thread(&self, id: String) -> bool {
+        let known = {
+            let mut histories = self.histories.lock().unwrap();
+            if let Some(entry) = histories.entries.get_mut(&id) {
+                entry.stamp.log = None;
+                true
+            } else {
+                false
+            }
+        };
+        if known {
+            let notify = self._watcher.change_notifier();
+            notify(hisyocode_core::watch::OwnedChanges { ids: BTreeSet::from([id]), full: false });
+        }
+        known
+    }
+
     pub(super) fn start(home: PathBuf, supervisor: Option<hisyocode_core::agent::Supervisor>) -> std::io::Result<Self> {
         let (finished, wake) = mpsc::sync_channel(1);
         let latest: Arc<Mutex<Option<OwnedUpdate>>> = Arc::new(Mutex::new(None));
@@ -269,8 +304,24 @@ impl OwnedWatcher {
         let watcher = hisyocode_core::watch::start_owned_changes(home.clone(), move |changes| {
             let started = Instant::now();
             let mut changed = BTreeSet::new();
+            let mut force_recheck = BTreeSet::new();
+            let timer_recheck = !changes.full && changes.ids.is_empty();
+            if timer_recheck {
+                let writers = watched.lock().unwrap().entries.iter()
+                    .filter_map(|(id, entry)| entry.external_writer.as_ref().map(|writer| (
+                        id.clone(), writer.provider.clone(), writer.location.clone(), writer.native_id.clone(),
+                    )))
+                    .collect::<Vec<_>>();
+                for (id, provider, location, native_id) in writers {
+                    if !hisyocode_core::agent::history_writer_active(&home, &id, &provider, &location, &native_id) {
+                        force_recheck.insert(id);
+                    }
+                }
+            }
             let full = changes.full;
-            let ids = if full {
+            let ids = if timer_recheck {
+                Vec::new()
+            } else if full {
                 let ids = hisyocode_core::event_replay::list_thread_ids(&home);
                 watched.lock().unwrap().entries.retain(|id, entry| {
                     let keep = ids.binary_search(id).is_ok();
@@ -306,6 +357,8 @@ impl OwnedWatcher {
                     }
                 }
             }
+            let mut ids = ids;
+            ids.extend(force_recheck.iter().cloned());
             let checked = ids.len();
             let stat_started = Instant::now();
             let stamps: Vec<_> = ids.into_iter().map(|id| {
@@ -320,7 +373,7 @@ impl OwnedWatcher {
                         if let Some(entry) = cache.entries.remove(&id) {
                             changed.insert(ThreadKey::of(&entry.summary));
                         }
-                    } else if cache.entries.get(&id).is_none_or(|entry| entry.stamp != stamp) {
+                    } else if force_recheck.contains(&id) || cache.entries.get(&id).is_none_or(|entry| entry.stamp != stamp) {
                         pending.push((id, stamp));
                     }
                 }
@@ -330,7 +383,7 @@ impl OwnedWatcher {
             let replay_started = Instant::now();
             let first_pass = std::mem::take(&mut first);
             if pending.is_empty() && !first_pass && deleted == 0 {
-                return true;
+                return (true, external_writer_recheck_after(&watched));
             }
 
             let pending_count = pending.len();
@@ -387,7 +440,7 @@ impl OwnedWatcher {
                 drop(replaced);
             }
             if !first_pass && replayed == 0 && deleted == 0 {
-                return true;
+                return (true, external_writer_recheck_after(&watched));
             }
             let replay_time = replay_started.elapsed();
             let build_started = Instant::now();
@@ -404,6 +457,9 @@ impl OwnedWatcher {
                 ));
                 if titles::supported(&entry.summary.agent) && entry.title_input.available() {
                     list.title_inputs.insert(ThreadKey::of(&entry.summary), entry.title_input.clone());
+                }
+                if entry.external_writer.is_some() {
+                    list.external_writers.insert(ThreadKey::of(&entry.summary));
                 }
                 list.push(entry.summary.clone());
             }
@@ -438,7 +494,10 @@ impl OwnedWatcher {
                 latest.replace(OwnedUpdate { list, changed })
             };
             drop(replaced);
-            !matches!(finished.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))
+            (
+                !matches!(finished.try_send(()), Err(mpsc::TrySendError::Disconnected(_))),
+                external_writer_recheck_after(&watched),
+            )
         })?;
         hisyocode_core::dlog::kv("app.owned.watch", &[("root", &watcher.root().to_string_lossy())]);
         let resident_changes = subscription_owner.and_then(|supervisor| {
@@ -479,6 +538,7 @@ mod trim_tests {
             activity: None,
             title_input: Default::default(),
             used,
+            external_writer: None,
         }
     }
 

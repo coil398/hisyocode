@@ -502,6 +502,7 @@ pub struct RootView {
     started_at_ms: u64,
     auto_resume_finished: BTreeSet<(ThreadKey, u64)>,
     auto_resume_queue_head: BTreeMap<ThreadKey, String>,
+    external_resume_queue_head: BTreeMap<ThreadKey, String>,
     pub queue_selected: Option<String>,
     queue_editing: Option<QueueEdit>,
     queue_collapsed: BTreeSet<ThreadKey>,

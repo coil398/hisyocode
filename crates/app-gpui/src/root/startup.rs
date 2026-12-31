@@ -210,6 +210,7 @@ impl RootView {
             started_at_ms: hisyocode_core::sys::now_ms(),
             auto_resume_finished: BTreeSet::new(),
             auto_resume_queue_head: BTreeMap::new(),
+            external_resume_queue_head: BTreeMap::new(),
             queue_selected: None,
             queue_editing: None,
             queue_collapsed: BTreeSet::new(),

@@ -184,7 +184,9 @@ impl RootView {
         let theme = Theme::current();
         let has_prompt = self.composer_has_prompt();
         let app_slash = self.app_slash_route().is_some();
-        let pending = !app_slash && self.queue_key().is_some_and(|key| self.thread_send_pending(&key));
+        let pending = !app_slash && self.queue_key().is_some_and(|key| {
+            !self.external_writer_active_for(&key) && self.thread_send_pending(&key)
+        });
         let ready = app_slash || has_prompt
             && (!self.new_composer()
                 || (!self.fresh_starting
@@ -540,7 +542,8 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let interrupt = !ready && !self.new_composer() && self.progress_turn().is_some();
+        let external_writer = self.queue_key().is_some_and(|key| self.external_writer_active_for(&key));
+        let interrupt = !external_writer && !ready && !self.new_composer() && self.progress_turn().is_some();
         let (glyph, tooltip, command) = if interrupt {
             (Icon::Square, "止める", "thread.interrupt")
         } else if pending {

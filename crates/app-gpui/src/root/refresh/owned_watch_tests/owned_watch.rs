@@ -71,10 +71,15 @@ fn owned_title_previews_open_detail_before_the_initial_list_is_ready(cx: &mut gp
         assert!(root.refresh.owned_previews.contains_key(&ThreadKey::of(&first)));
         assert!(root.refresh.owned_previews.contains_key(&ThreadKey::of(&second)));
     });
+    let log = hisyocode_core::events::log_path(home.path(), id).unwrap();
+    let owner = std::fs::OpenOptions::new().read(true).write(true).create(true).open(log.with_extension("lease")).unwrap();
+    owner.lock().unwrap();
     view.update(cx, |root, _| root.select_key(&ThreadKey::of(&first)));
     view.update(cx, |root, _| {
         let selected = root.selected_key();
+        assert!(root.external_writer_active_for(&ThreadKey::of(&first)));
         root.run_thread_menu_action(&ThreadKey::of(&second), "thread.pin").unwrap();
+        assert!(!root.external_writer_active_for(&ThreadKey::of(&second)));
         assert_eq!(root.selected_key(), selected, "acting on the second preview must not change selection");
         assert!(root.sidebar.store.threads[&ThreadKey::of(&second)].pin.is_some());
     });
@@ -93,6 +98,7 @@ fn owned_title_previews_open_detail_before_the_initial_list_is_ready(cx: &mut gp
             "the detail must come from the normal refresh path while the watcher cache is empty");
     });
 
+    drop(owner);
     *latest.lock().unwrap() = Some(OwnedUpdate {
         list: SessionList::new(vec![first.clone(), second.clone()]), changed: BTreeSet::new(),
     });
@@ -101,6 +107,7 @@ fn owned_title_previews_open_detail_before_the_initial_list_is_ready(cx: &mut gp
     view.read_with(cx, |root, _| {
         assert_eq!(root.refresh.revision, 1);
         assert!(root.refresh.owned_previews.is_empty());
+        assert!(!root.external_writer_active_for(&ThreadKey::of(&first)));
         assert_eq!(root.list.sessions.iter().filter(|session| session.id.0 == id).count(), 1);
         assert_eq!(root.list.sessions.iter().find(|session| session.id.0 == id).unwrap().title.as_deref(), Some(id));
         assert_eq!(root.list.sessions.iter().find(|session| session.id.0 == second.id.0).unwrap().title.as_deref(), Some("2つ目の保存済みタイトル"));
@@ -1286,4 +1293,39 @@ fn auto_compact_uses_each_project_and_reopens_at_the_same_position(cx: &mut gpui
     ]);
     let off = session_list::load_thread(home.path(), &disabled.0, None).unwrap();
     assert!(matches!(&off.turns[0].items[..], [TurnItem::AssistantMessage { .. }]));
+}
+
+#[test]
+fn owned_watcher_marks_and_clears_external_writer_after_session_key_replacement() {
+    let home = tempfile::tempdir().unwrap();
+    let id = "external-owner";
+    let native_id = "01990000-0000-7000-8000-000000000009";
+    event_replay::persist(home.path(), &owned_event(id, 1, AgentEvent::Started {
+        native_session_id: native_id.into(), model: "model".into(),
+    }), Some(&MetaHint { agent: "codex".into(), ..Default::default() })).unwrap();
+    event_replay::append(home.path(), &owned_event(id, 2, AgentEvent::TurnStarted { turn_id: "turn".into() })).unwrap();
+    event_replay::append(home.path(), &owned_event(id, 3, AgentEvent::Item {
+        turn_id: "turn".into(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::UserMessage, text: "active session".into(), exit_code: None, outcome: None,
+    })).unwrap();
+    let log = hisyocode_core::events::log_path(home.path(), id).unwrap();
+    let owner = std::fs::OpenOptions::new().read(true).write(true).create(true).open(log.with_extension("lease")).unwrap();
+    owner.lock().unwrap();
+
+    let observer = hisyocode_core::agent::Supervisor::new(vec![]);
+    let watcher = OwnedWatcher::start(home.path().to_owned(), Some(observer)).unwrap();
+    let active = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+    let session = active.sessions.first().unwrap();
+    assert_eq!(session.id.0, id);
+    assert_ne!(session.id.0, native_id);
+    assert_eq!(session.turns.last().unwrap().status, hisyocode_core::session::TurnStatus::Running);
+    let key = ThreadKey::of(session);
+    assert!(active.external_writers.contains(&key));
+
+    owner.unlock().unwrap();
+    let released = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+    let session = released.sessions.first().unwrap();
+    assert_eq!(session.id.0, id);
+    assert_eq!(session.turns.last().unwrap().status, hisyocode_core::session::TurnStatus::Interrupted);
+    assert!(!released.external_writers.contains(&key));
 }

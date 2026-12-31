@@ -431,7 +431,12 @@ impl RootView {
             return Err("ブランチを切り替え中".into());
         }
         let key = self.selected_key().ok_or("未選択")?;
-        let target = self.local_send_target(&text, false)?;
+        let external_writer = self.external_writer_active_for(&key);
+        let target = if external_writer {
+            None
+        } else {
+            Some(self.local_send_target(&text, false)?)
+        };
         let mut options = self.composer_turn_options();
         let draft = if diff_prompt.is_none() {
             let draft = PromptStash {
@@ -444,12 +449,15 @@ impl RootView {
             None
         };
         let pending = self.show_pending_prompt(&key, &text, &images, false);
-        if self.thread_send_pending(&key) {
-            self.queued_local_sends.entry(key).or_default().push_back(QueuedLocalSend {
-                text, images, open_new, diff_prompt, draft, pending, options, resend: false,
-            });
-            return Ok(());
-        }
+        let target = match target {
+            Some(target) if !self.thread_send_pending(&key) => target,
+            _ => {
+                self.queued_local_sends.entry(key).or_default().push_back(QueuedLocalSend {
+                    text, images, open_new, diff_prompt, draft, pending, options, resend: false,
+                });
+                return Ok(());
+            }
+        };
         let session = self.list.selected_session().map(|session| self.active_switch_session(session));
         let mut cutoff = self.cache_compact_cutoff(session, &text);
         if cutoff.is_some() && draft.is_some() && self.composer.send_mode == "now"
@@ -503,7 +511,7 @@ impl RootView {
     }
 
     pub(crate) fn start_next_queued_local_send(&mut self, key: &ThreadKey) {
-        while !self.sending_threads.contains_key(key) && !self.refresh.queue_sending.contains_key(key) {
+        while !self.sending_threads.contains_key(key) && !self.refresh.queue_sending.contains_key(key) && !self.external_writer_active_for(key) {
             let Some(mut queued) = self.queued_local_sends.get_mut(key).and_then(VecDeque::pop_front) else {
                 self.queued_local_sends.remove(key);
                 return;

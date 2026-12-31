@@ -327,6 +327,18 @@ impl RootView {
         for target in keys {
             if self.list.index_of(target).is_none() {
                 if let Some(session) = self.refresh.owned_previews.get(target).cloned() {
+                    // The watcher has published the title but has not sent its writer set yet.
+                    let local = self.local_thread_state(Some(&session)).is_some_and(|(_, status)| !status.is_exited());
+                    if let Some(home) = self.owned_history_home().filter(|_| !local) {
+                        let id = &session.id.0;
+                        let native = hisyocode_core::event_replay::native_session_id(home, id);
+                        if hisyocode_core::agent::history_writer_active(
+                            home, id, session.agent.runtime_name(), &session.location.clone().unwrap_or_default(),
+                            native.as_deref().unwrap_or(id),
+                        ) {
+                            self.list.external_writers.insert(target.clone());
+                        }
+                    }
                     self.list.push(session);
                 }
             }

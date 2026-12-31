@@ -88,10 +88,16 @@ impl RootView {
         Err("キューを保存できません".into())
     }
 
+    pub(in crate::root) fn external_writer_active_for(&self, key: &ThreadKey) -> bool {
+        self.list.external_writers.contains(key)
+            || self.list.external_writers.contains(self.active_switch_key(key))
+    }
+
     pub(in crate::root) fn thread_send_pending(&self, key: &ThreadKey) -> bool {
         self.sending_threads.contains_key(key)
             || self.refresh.queue_sending.contains_key(key)
             || self.queued_local_sends.contains_key(key)
+            || self.external_writer_active_for(key)
     }
 
     pub(in crate::root) fn poll_thread_send(&mut self, key: &ThreadKey) -> Option<bool> {
@@ -406,7 +412,8 @@ impl RootView {
             Some((id, SessionStatus::Idle)) => QueueTarget::Idle(Some(id)),
             None if selected && self.is_selected_busy() => return Err("history_busy"),
             None | Some((_, SessionStatus::Exited { .. })) if item.scheduled.is_some()
-                || self.auto_resume_queue_head.get(key) == Some(&item.id) => {
+                || self.auto_resume_queue_head.get(key) == Some(&item.id)
+                || self.external_resume_queue_head.get(key) == Some(&item.id) => {
                 let active = self.active_switch_session(session);
                 if item.scheduled.is_some() && ThreadKey::of(active) != *self.active_switch_key(key) {
                     return Err("session_missing");
@@ -423,10 +430,10 @@ impl RootView {
     }
 
     pub(in crate::root) fn try_start_queue_send(&mut self, key: &ThreadKey) -> Result<bool, String> {
-        if self.refresh.queue_sending.contains_key(key) {
+        if self.external_writer_active_for(key) || self.refresh.queue_sending.contains_key(key) {
             return Ok(false);
         }
-        let Some(item) = self.next_queued_prompt(key, ThreadState::Idle) else {
+        let Some(mut item) = self.next_queued_prompt(key, ThreadState::Idle) else {
             self.refresh.queue_flush_skips.remove(key);
             return Ok(false);
         };
@@ -460,6 +467,26 @@ impl RootView {
                 .is_some_and(|caps| caps.steer || caps.mid_turn_prompt)
             {
                 return Ok(false);
+            }
+        }
+
+        if self.external_resume_queue_head.get(key) == Some(&item.id) {
+            if let Some(writer) = &self.state_writer {
+                let check_key = key.clone();
+                let check_id = item.id.clone();
+                let expected_id = check_id.clone();
+                let (latest, still_queued) = writer.update_queue(move |queue| Ok(
+                    queue.next_to_send(&check_key, ThreadState::Idle).filter(|saved| saved.id == expected_id)
+                )).map_err(str::to_owned)?;
+                self.queue = latest;
+                let Some(saved) = still_queued else {
+                    self.external_resume_queue_head.remove(key);
+                    if self.queue_selected.as_ref() == Some(&check_id) {
+                        self.queue_selected = None;
+                    }
+                    return Ok(false);
+                };
+                item = saved;
             }
         }
 
