@@ -26,6 +26,9 @@ pub(super) fn supervisor_call_waits_until_closed(call: &hisyocode_core::agent::s
             | SupervisorCall::SendPrompt { .. }
             | SupervisorCall::SendPromptResumingDelegated { .. }
             | SupervisorCall::ActOnQueuedTurn { action: QueuedTurnAction::SendWhileBusy, .. }
+            // The catalog has its own worker. Retrying a slow WSL scan leaves the
+            // previous scan running on the desktop server.
+            | SupervisorCall::Snapshot { probe_providers: true }
     )
 }
 

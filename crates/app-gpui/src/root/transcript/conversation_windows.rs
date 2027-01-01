@@ -856,7 +856,7 @@ impl RootView {
 
     pub(in crate::root) fn conversation_queue_waiting(&self, key: &ThreadKey) -> bool {
         self.companion.as_ref().map_or_else(
-            || self.thread_send_pending(key) || self.refresh.reconnecting.contains_key(key)
+            || self.thread_send_pending(key) || self.refresh.reconnecting(key)
                 || self.fresh_launch_waiting(key),
             |pane| pane.queue_waiting,
         )

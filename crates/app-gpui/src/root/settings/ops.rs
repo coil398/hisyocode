@@ -240,7 +240,7 @@ impl RootView {
                     let _ = failed_send.send(thread);
                     return Err(error);
                 }
-                Ok(thread)
+                Ok(crate::live::ResumeAttempt::Connected(thread))
             });
             if let Ok(job) = job {
                 resuming.insert(key.clone());

@@ -42,34 +42,43 @@ impl LocalSendTarget {
     pub(in crate::root) fn send(
         self, client: &dyn AgentClient, text: &str, images: &[std::path::PathBuf], options: TurnOptions,
         idle_cutoff_ms: Option<u64>, reason: &str, scheduled: bool,
-    ) -> Result<(ThreadId, Option<String>), String> {
+    ) -> Result<ResumeAttempt<(ThreadId, Option<String>)>, String> {
         let (thread, home, options, folders) = match self {
             Self::SwitchProvider { anchor, pending, prepare_handoff, failed_anchor, params, finished } =>
                 return provider_switch_ui::send_provider_switch(
                     client, anchor, *pending, &prepare_handoff(), failed_anchor, *params, finished, text, images, options,
-                ),
+                ).map(ResumeAttempt::Connected),
             Self::Active { thread, home, folders } => (thread, home, options, folders),
             Self::Saved { home, session, permission, folders } => {
-                let result = LivePanel::resume_session_in(client, &home, &session, &options, permission);
+                let result = LivePanel::try_resume_session(client, &home, &session, &options, permission);
+                let error = match &result {
+                    Ok(ResumeAttempt::Connected(_)) => None,
+                    Ok(ResumeAttempt::WslTimeout { error, .. }) | Err(error) => Some(error.as_str()),
+                };
                 hisyocode_core::dlog::kv("agent.resume", &[
                     ("thread", &session.id.0), ("provider", session_list::runtime_name(&session.agent)),
-                    ("reason", reason), ("result", if result.is_ok() { "connected" } else { "failed" }),
-                    ("error", result.as_ref().err().map_or("", String::as_str)),
+                    ("reason", reason), ("result", if error.is_none() { "connected" } else { "failed" }),
+                    ("error", error.unwrap_or("")),
                 ]);
-                (result?, home, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, plan_mode: options.plan_mode, permission_mode: options.plan_mode.and(options.permission_mode), ..TurnOptions::default() }, folders)
+                let thread = match result? {
+                    ResumeAttempt::Connected(thread) => thread,
+                    ResumeAttempt::WslTimeout { distro, error } => return Ok(ResumeAttempt::WslTimeout { distro, error }),
+                };
+                (thread, home, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, plan_mode: options.plan_mode, permission_mode: options.plan_mode.and(options.permission_mode), ..TurnOptions::default() }, folders)
             }
         };
         if scheduled {
             client.send_prompt_with_options(&thread, &LivePanel::prompt_parts(text, images), &options)?;
-            return Ok((thread, None));
+            return Ok(ResumeAttempt::Connected((thread, None)));
         }
         let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms, Some((&home, &folders)))?;
-        Ok((thread, compact_error))
+        Ok(ResumeAttempt::Connected((thread, compact_error)))
     }
 }
 
 pub(in crate::root) enum QueueDelivery {
     Sent(Option<String>),
+    WaitingForWsl(String),
     Steered,
     Interrupted,
     Ready,
@@ -204,7 +213,7 @@ impl RootView {
         let text = if is_slash { draft } else { self.composer.prompt_text() };
         // 開始・再接続中・送信中に送った文はキューで預かる。
         let waiting = self.selected_key().is_some_and(|key| {
-            if self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key) {
+            if self.refresh.reconnecting(&key) || self.fresh_launch_waiting(&key) {
                 return true;
             }
             if !self.thread_send_pending(&key) {
@@ -294,7 +303,7 @@ impl RootView {
             return self.send_goal_action(action, false, None);
         }
         let waiting = self.selected_key().is_some_and(|key| {
-            self.refresh.reconnecting.contains_key(&key)
+            self.refresh.reconnecting(&key)
                 || self.fresh_launch_waiting(&key)
                 || self.thread_send_pending(&key)
         });
@@ -433,7 +442,8 @@ impl RootView {
         let send_key = key.clone();
         refresh::ThreadJob::spawn_notifying("supervisor.send", self.refresh.agent_job_wakeup(), move || {
             let started = Instant::now();
-            let result = target.send(client.as_ref(), &text, &images, options, cutoff, "composer_send", false);
+            let result = target.send(client.as_ref(), &text, &images, options, cutoff, "composer_send", false)
+                .and_then(ResumeAttempt::connected);
             let accepted_at = Instant::now();
             hisyocode_core::dlog::kv("operation.done", &[
                 ("span", "supervisor.send"), ("ms", &(accepted_at - started).as_millis().to_string()),
@@ -665,6 +675,7 @@ impl RootView {
         let pending = key.as_ref().and_then(|key| self.show_pending_prompt(key, text, images, reveal));
         options.send_id = key.as_ref().and_then(|key| self.track_pending_send(key, pending));
         let (thread, compact_error) = target.send(self.live.client().as_ref(), text, images, options, cutoff, reason, scheduled.is_some())
+            .and_then(ResumeAttempt::connected)
             .inspect_err(|_| {
                 if let Some(key) = key.as_ref() {
                     self.remove_pending_prompt(key, pending);

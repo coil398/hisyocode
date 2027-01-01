@@ -206,10 +206,14 @@ impl RootView {
         let Some(watcher) = self.refresh.owned_watcher.as_ref() else { return };
         let recent = watcher._watcher.take_recent_ids();
         let result = watcher.results.try_recv();
-        // New replies need not wait for unrelated histories in the same list update.
+        // A first read already includes events reported before it starts. Only invalidate
+        // a loaded or in-flight read while the list is processing other histories.
         if !recent.is_empty() && self.local_detail_session().is_some_and(|session| {
-            recent.contains(&session.id.0)
-                && !result.as_ref().is_ok_and(|update| update.changed.contains(&ThreadKey::of(session)))
+            if !recent.contains(&session.id.0) { return false; }
+            let key = ThreadKey::of(session);
+            (self.refresh.detail_busy || self.refresh.detail.as_ref().or(self.refresh.detail_failed.as_ref())
+                .is_some_and(|(loaded, _)| loaded == &key))
+                && !result.as_ref().is_ok_and(|update| update.changed.contains(&key))
         }) {
             self.refresh.detail_source_revision += 1;
         }
@@ -376,7 +380,7 @@ impl RootView {
 
     fn can_request_acp_reconnect(&self, key: &ThreadKey) -> bool {
         (self.list.reconnectable.contains(key) || self.ops.hibernated.contains(key))
-            && !self.refresh.reconnecting.contains_key(key)
+            && !self.refresh.reconnecting(key)
             && !self.thread_send_pending(key)
             && !threads::is_deleted(self.sidebar.store.threads.get(key))
     }
@@ -424,14 +428,15 @@ impl RootView {
         let job = ThreadJob::spawn_notifying("agent.acp.reconnect", self.refresh.agent_job_wakeup(), move || {
             let started = std::time::Instant::now();
             let provider = ProviderId(session_list::runtime_name(&session.agent).into());
-            let result = supervisor.reconnect_owned_if_needed(&home, id.clone(), &session, permission, &options).map_err(|error| error.to_string());
+            let result = supervisor.reconnect_owned_if_needed(&home, id.clone(), &session, permission, &options);
+            let error = result.as_ref().err().map(ToString::to_string);
             hisyocode_core::dlog::kv("agent.resume", &[
                 ("thread", &id.0), ("provider", &provider.0), ("reason", reason),
                 ("result", if result.is_ok() { "connected" } else { "failed" }),
-                ("error", result.as_ref().err().map_or("", String::as_str)),
+                ("error", error.as_deref().unwrap_or("")),
                 ("elapsed_ms", &started.elapsed().as_millis().to_string()),
             ]);
-            result
+            ResumeAttempt::from_result(result, session.location.as_ref())
         });
         match job {
             Ok(job) => { self.refresh.reconnecting.insert(key.clone(), job); }

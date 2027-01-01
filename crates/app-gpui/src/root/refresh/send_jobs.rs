@@ -46,6 +46,10 @@ enum QueueTarget {
 }
 
 impl RefreshState {
+    pub(in crate::root) fn reconnecting(&self, key: &ThreadKey) -> bool {
+        self.reconnecting.contains_key(key) || self.waiting_for_wsl.contains_key(key)
+    }
+
     pub(in crate::root) fn queue_item_sending(&self, id: &str) -> bool {
         self.queue_sending.values().any(|send| send.item.id == id)
     }
@@ -132,7 +136,7 @@ impl RootView {
     }
 
     // The receiver reports completion even if a worker panics before sending a result.
-    fn collect_agent_jobs(&mut self) -> bool {
+    pub(super) fn collect_agent_jobs(&mut self) -> bool {
         self.recent_sent_prompts.retain(|_, sent| sent.at.elapsed() < super::super::DUPLICATE_QUEUE_WINDOW);
         let mut keys = self.sending_threads.keys().cloned().collect::<Vec<_>>();
         keys.extend(self.refresh.queue_sending.keys().cloned());
@@ -141,12 +145,21 @@ impl RootView {
             changed |= self.poll_thread_send(&key).is_some();
         }
 
+        changed |= self.collect_wsl_checks();
+
         let selected = self.selected_key();
         let hibernated = &mut self.ops.hibernated;
         self.refresh.reconnecting.retain(|key, job| {
             let Some(result) = job.poll() else { return true };
             match result {
-                Ok(_) => { hibernated.remove(key); }
+                Ok(ResumeAttempt::Connected(_)) => { hibernated.remove(key); }
+                Ok(ResumeAttempt::WslTimeout { distro, error }) => {
+                    if self.queue.threads.get(key).is_some_and(|queue| !queue.items.is_empty()) {
+                        self.refresh.waiting_for_wsl.insert(key.clone(), distro);
+                    } else if selected.as_ref() == Some(key) {
+                        self.thread_errors.insert(key.clone(), error);
+                    }
+                }
                 Err(error) => {
                     if selected.as_ref() == Some(key) {
                         self.thread_errors.insert(key.clone(), error);
@@ -167,6 +180,48 @@ impl RootView {
         self.start_project_runner_after_resume();
 
         changed
+    }
+
+    // The probe never owns a prompt. Recheck edits, removals and holds on the UI thread.
+    fn collect_wsl_checks(&mut self) -> bool {
+        let mut changed = false;
+        let mut finished = Vec::new();
+        self.refresh.wsl_checks.retain(|distro, job| {
+            let Some(result) = job.poll() else { return true };
+            if !matches!(result, Ok(false)) {
+                self.refresh.waiting_for_wsl.retain(|key, waiting| {
+                    if waiting != distro { return true; }
+                    finished.push((key.clone(), result.clone()));
+                    false
+                });
+            }
+            changed = true;
+            false
+        });
+        for (key, result) in finished {
+            let Some(item) = self.next_queued_prompt(&key, ThreadState::Idle) else { continue };
+            if let Err(error) = result {
+                self.finish_queue_delivery(item, Err(error));
+            } else if parse_slash(&item.text).is_none() {
+                self.auto_resume_queue_head.insert(key, item.id);
+            }
+        }
+        changed
+    }
+
+    fn start_wsl_check(&mut self, distro: String) -> Result<(), String> {
+        let target = distro.clone();
+        let job = ThreadJob::spawn_notifying("queue.wsl", self.refresh.agent_job_wakeup(), move || {
+            let started = Instant::now();
+            let ready = hisyocode_core::agent::location::wsl_responding(&target)
+                .map_err(|error| error.to_string())?;
+            if !ready {
+                std::thread::sleep(Duration::from_secs(1).saturating_sub(started.elapsed()));
+            }
+            Ok(ready)
+        })?;
+        self.refresh.wsl_checks.insert(distro, job);
+        Ok(())
     }
 
     pub(super) fn update_auto_resumes(&mut self, now_ms: u64) -> bool {
@@ -446,8 +501,32 @@ impl RootView {
         }
         let Some(mut item) = self.next_queued_prompt(key, ThreadState::Idle) else {
             self.refresh.queue_flush_skips.remove(key);
+            if self.queue.threads.get(key).is_none_or(|queue| queue.items.is_empty() || queue.held) {
+                self.refresh.waiting_for_wsl.remove(key);
+            }
             return Ok(false);
         };
+        if let Some(distro) = self.refresh.waiting_for_wsl.get(key) {
+            let Some(index) = self.list.index_of(key) else { return Ok(false) };
+            if threads::is_deleted(self.sidebar.store.threads.get(key)) {
+                self.refresh.waiting_for_wsl.remove(key);
+                return Ok(false);
+            }
+            if self.local_thread_state(self.list.sessions.get(index))
+                .is_some_and(|(_, status)| !status.is_exited())
+            {
+                self.refresh.waiting_for_wsl.remove(key);
+            } else {
+                if !self.refresh.wsl_checks.contains_key(distro) {
+                    if let Err(error) = self.start_wsl_check(distro.clone()) {
+                        self.refresh.waiting_for_wsl.remove(key);
+                        self.finish_queue_delivery(item, Err(error.clone()));
+                        return Err(error);
+                    }
+                }
+                return Ok(false);
+            }
+        }
         let target = self.live.supervisor_handle().ok_or("supervisor_missing")
             .and_then(|supervisor| self.queue_target(&item).map(|target| (supervisor, target)));
         let (supervisor, (target, switch_target)) = match target {
@@ -604,7 +683,10 @@ impl RootView {
                             }
                         }
                         target.send(client.as_ref(), &text, &images, options, cutoff, "queue_send", scheduled_send)
-                            .map(|(_, compact_error)| QueueDelivery::Sent(compact_error))
+                            .map(|attempt| match attempt {
+                                ResumeAttempt::Connected((_, error)) => QueueDelivery::Sent(error),
+                                ResumeAttempt::WslTimeout { distro, .. } => QueueDelivery::WaitingForWsl(distro),
+                            })
                     })
                 });
                 (job, pending)

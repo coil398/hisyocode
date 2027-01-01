@@ -280,6 +280,7 @@ impl RootView {
         self.queue_interrupt_item.remove(&key);
         if held {
             self.queue_explicit_front.retain(|(thread, _)| thread != &key);
+            self.refresh.waiting_for_wsl.remove(&key);
         }
         if !held && !self.desktop_services {
             self.flush_queue();
@@ -305,6 +306,9 @@ impl RootView {
     pub(in crate::root) fn remove_queue_item(&mut self, id: &str) -> Result<(), String> {
         let queue_id = id.to_owned();
         let item = self.update_queue(move |queue| queue.remove(&queue_id))?;
+        if !self.queue.threads.contains_key(&item.thread) {
+            self.refresh.waiting_for_wsl.remove(&item.thread);
+        }
         if self.queue_send_now_item.get(&item.thread).is_some_and(|selected| selected == id) {
             self.queue_send_now_item.remove(&item.thread);
         }
@@ -664,9 +668,10 @@ impl RootView {
             Ok(QueueDelivery::Interrupted) => "interrupted",
             Ok(QueueDelivery::Ready) => "idle",
             Ok(QueueDelivery::Deferred) => "waiting",
+            Ok(QueueDelivery::WaitingForWsl(_)) => "waiting_for_wsl",
             Err(_) => "failed",
         });
-        if !matches!(result, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready | QueueDelivery::Deferred)) {
+        if matches!(result, Ok(QueueDelivery::Sent(_) | QueueDelivery::Steered) | Err(_)) {
             self.queue_explicit_front.remove(&(item.thread.clone(), item.id.clone()));
             if self.queue_send_now_item.get(&item.thread) == Some(&item.id) {
                 self.queue_send_now_item.remove(&item.thread);
@@ -692,6 +697,9 @@ impl RootView {
                 let _ = self.defer_queue_send(&item.id);
             }
             Ok(QueueDelivery::Deferred) => {}
+            Ok(QueueDelivery::WaitingForWsl(distro)) => {
+                self.refresh.waiting_for_wsl.insert(item.thread, distro);
+            }
             Err(error) => {
                 let key = error_key.unwrap_or_else(|| item.thread.clone());
                 self.save_queue_delivery(item, false);

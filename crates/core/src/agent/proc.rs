@@ -138,7 +138,8 @@ impl ChildProc {
     pub(super) fn spawn_for(spec: &LaunchSpec, provider: &str, params: &StartParams) -> Result<Self, AgentError> {
         let lease = params.resume_native_id.as_deref()
             .filter(|_| params.fork_from_native_id.is_none())
-            .map(|id| SessionLease::acquire_for_spawn(provider, &params.location, id)).transpose()?;
+            .map(|id| SessionLease::acquire_for_spawn(provider, &params.location, id,
+                cfg!(windows) && spec.program.eq_ignore_ascii_case("wsl.exe"))).transpose()?;
         let owner = (provider.to_owned(), params.location.clone());
         let remove = if provider == "claude" && params.account_profile.is_some() { super::claude::PROFILE_ENV_REMOVE } else { &[] };
         Self::spawn_inner(spec, Some(owner), lease, remove, false)
@@ -150,7 +151,8 @@ impl ChildProc {
     ) -> Result<Self, AgentError> {
         #[cfg(windows)]
         let started = Instant::now();
-        let opened = Self::open(spec, session_owner.clone(), remove, Duration::ZERO);
+        let previous = lease.as_ref().filter(|lease| lease.previous_wsl.is_some());
+        let opened = Self::open(spec, session_owner.clone(), remove, Duration::ZERO, previous);
         #[cfg(windows)]
         let opened = match opened {
             // 監視シェルが始まる前に落とされたので、エージェントはまだ動いていない。
@@ -159,7 +161,7 @@ impl ChildProc {
                 crate::dlog::kv("wsl.connect.retry", &[
                     ("elapsed_ms", &elapsed.as_millis().to_string()), ("message", &error.to_string()),
                 ]);
-                Self::open(spec, session_owner, remove, elapsed)
+                Self::open(spec, session_owner, remove, elapsed, previous)
             }
             opened => opened,
         };
@@ -185,6 +187,7 @@ impl ChildProc {
     /// `waited` は同じ起動でここまでに待った長さ。
     fn open(
         spec: &LaunchSpec, session_owner: Option<(String, location::Location)>, remove: &[&str], waited: Duration,
+        previous: Option<&SessionLease>,
     ) -> Result<(Self, std::sync::mpsc::Receiver<ProcLine>), AgentError> {
         let wsl = spec.program.eq_ignore_ascii_case("wsl.exe");
         #[cfg(unix)]
@@ -193,7 +196,7 @@ impl ChildProc {
         let mut child = {
             let wrapped;
             let spec = if wsl {
-                wrapped = location::wsl_agent_launch(spec, WATCH_AGENT)
+                wrapped = location::wsl_agent_launch(spec, WATCH_AGENT, previous.and_then(|lease| lease.previous_wsl.as_ref()))
                     .map_err(|error| io_agent(io::Error::other(error)))?;
                 &wrapped
             } else {
@@ -252,7 +255,8 @@ impl ChildProc {
         *lock(&proc.stderr_thread) = Some(thread::Builder::new().name("agent-stderr".into())
             .spawn(move || stderr_loop(shared, stderr)).map_err(io_agent)?);
         if monitored {
-            proc.identity = monitor_ready(&rx, &proc, waited)?;
+            let timeout = if wsl { location::wsl_connect_budget(waited) } else { Duration::from_secs(10) };
+            proc.identity = monitor_ready(&rx, &proc, timeout, previous)?;
         }
         Ok((proc, rx))
     }
@@ -525,23 +529,27 @@ enum ReadyFailure {
 }
 
 fn monitor_ready(
-    rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc, waited: Duration,
-) -> Result<ProcessIdentity, AgentError> {
-    let timeout = if proc.shared.wsl { location::wsl_connect_budget(waited) } else { Duration::from_secs(10) };
-    monitor_ready_with(rx, proc, timeout)
-}
-
-fn monitor_ready_with(
     rx: &std::sync::mpsc::Receiver<ProcLine>,
     proc: &ChildProc,
     timeout: Duration,
+    mut previous: Option<&SessionLease>,
 ) -> Result<ProcessIdentity, AgentError> {
     let deadline = Instant::now() + timeout;
     let mut non_wsl_stdout = String::new();
     let failure = loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(ProcLine::Line(line)) => {
+                if let (Some(lease), Some((_, location)), Some(result)) =
+                    (previous, &proc.session_owner, line.strip_prefix("__hisyocode_reaped__ "))
+                {
+                    lease.confirm_previous_wsl(location, result)?;
+                    previous = None;
+                    continue;
+                }
                 if let Some(rest) = line.strip_prefix(READY_PREFIX) {
+                    if previous.is_some() {
+                        break ReadyFailure::Malformed { line };
+                    }
                     let mut fields = rest.split_whitespace();
                     if let Some(pid) = fields.next().and_then(|pid| pid.parse::<u32>().ok()).filter(|pid| *pid > 1) {
                         #[cfg(target_os = "macos")]

@@ -33,7 +33,7 @@ use hisyocode_core::git::worktrees::{self, ArchivedWorktree, WorktreeCandidate};
 use crate::composer::{Attachment, Composer, PromptStash};
 use crate::find::FindBar;
 use crate::keys;
-use crate::live::{AgentClient, LivePanel};
+use crate::live::{AgentClient, LivePanel, ResumeAttempt};
 use crate::palette::Palette;
 use hisyocode_core::{i18n::{self, ui_label}, ui_prefs::UiLanguage};
 use crate::remote::{RemoteAgent, RemotePanel};

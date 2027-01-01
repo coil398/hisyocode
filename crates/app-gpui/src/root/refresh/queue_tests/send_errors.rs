@@ -1,5 +1,96 @@
 use super::*;
 
+#[test]
+fn wsl_resume_timeout_keeps_the_original_queue_live_until_the_distro_answers() {
+    use hisyocode_core::agent::AgentError;
+    for mode in ["now", "queue"] {
+        let home = tempfile::tempdir().unwrap();
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        event_replay::persist(home.path(), &ThreadEvent {
+            thread_id: ThreadId(THREAD.into()), seq: 1, at_ms: 1,
+            event: AgentEvent::Started { native_session_id: "native-agy".into(), model: "fake".into() },
+        }, Some(&MetaHint {
+            agent: "agy".into(), cwd: Some(home.path().display().to_string()), ..Default::default()
+        })).unwrap();
+        root.refresh.home = Some(home.path().to_owned());
+        root.term_base = Some(home.path().to_owned());
+        root.start_state_writer(home.path().to_owned());
+        root.list.sessions.push(super::super::super::test_session("other", "other", TurnStatus::Completed));
+        let (done, reconnecting) = mpsc::channel();
+        root.refresh.reconnecting.insert(key.clone(), ThreadJob(reconnecting));
+        root.composer.send_mode = mode.into();
+        root.composer.set_draft("before editing");
+        root.dispatch("composer.send").unwrap();
+        let item = root.queue.threads[&key].items[0].clone();
+        let (probe, pending) = mpsc::channel();
+        root.refresh.wsl_checks.insert("Ubuntu".into(), ThreadJob(pending));
+        done.send(ResumeAttempt::from_result(Err(AgentError::Launch {
+            message: "WSL が応答しません（WSL2 Ubuntu）".into(), detail: "wsl.exe timed out".into(),
+        }), Some(&Location::Wsl { distro: "Ubuntu".into() }))).unwrap();
+        assert!(root.poll_agent_jobs());
+        assert!(root.local_reconnecting(&key));
+        assert!(!root.queue.threads[&key].held);
+        assert!(root.refresh.queue_sending.is_empty());
+        assert!(root.shown_error().is_none());
+        assert_eq!(root.queue_send_plan(&item).unwrap().0.label(), "今すぐ送る");
+        root.queue_selected = Some(item.id.clone());
+        root.dispatch("queue.edit").unwrap();
+        root.composer.set_draft(MESSAGE);
+        root.dispatch("queue.applyEdit").unwrap();
+        root.list.select(1);
+        probe.send(Ok(false)).unwrap();
+        assert!(root.collect_agent_jobs());
+        assert!(!root.refresh.wsl_checks.contains_key("Ubuntu"));
+        assert!(!root.thread_send_pending(&key));
+        let (probe, pending) = mpsc::channel();
+        root.refresh.wsl_checks.insert("Ubuntu".into(), ThreadJob(pending));
+        assert!(!root.try_start_queue_send(&key).unwrap());
+        assert_eq!(root.queue.threads[&key].items[0].id, item.id);
+        assert!(!events.try_iter().any(|event| matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, .. })));
+        probe.send(Ok(true)).unwrap();
+        assert!(root.poll_agent_jobs());
+        assert!(!root.refresh.waiting_for_wsl.contains_key(&key));
+        assert!(root.refresh.queue_sending.contains_key(&key));
+        wait_agent_jobs(&mut root);
+        expect_prompt(&events);
+        assert!(root.queue.list(&key).is_empty());
+        assert!(!root.try_start_queue_send(&key).unwrap());
+        assert!(!events.try_iter().any(|event| matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, .. })));
+    }
+}
+
+#[test]
+fn waiting_for_wsl_respects_hold_and_removal_and_never_retries_an_unknown_send() {
+    use hisyocode_core::agent::AgentError;
+    for action in ["queue.hold", "queue.remove", "unknown"] {
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        root.queue_selected = Some(item.id.clone());
+        if action == "unknown" {
+            let error = AgentError::SupervisorOutcomeUnknown { message: "wsl.exe timed out".into() };
+            let failure = ResumeAttempt::from_result(Err(error), Some(&Location::Wsl { distro: "Ubuntu".into() }));
+            root.finish_queue_delivery(item, Err(failure.err().unwrap()));
+        } else {
+            root.finish_queue_delivery(item, Ok(QueueDelivery::WaitingForWsl("Ubuntu".into())));
+            let (probe, pending) = mpsc::channel();
+            root.refresh.wsl_checks.insert("Ubuntu".into(), ThreadJob(pending));
+            assert!(!root.try_start_queue_send(&key).unwrap());
+            root.dispatch(action).unwrap();
+            probe.send(Ok(true)).unwrap();
+            assert!(root.poll_agent_jobs());
+        }
+        assert!(!root.refresh.waiting_for_wsl.contains_key(&key));
+        if action == "queue.remove" {
+            assert!(root.queue.list(&key).is_empty());
+        } else {
+            assert!(root.queue.threads[&key].held);
+        }
+        assert!(!root.try_start_queue_send(&key).unwrap());
+        assert!(root.refresh.queue_sending.is_empty());
+        assert!(events.try_recv().is_err());
+    }
+}
+
 #[cfg(unix)]
 #[gpui::test]
 fn ignored_acp_cancel_restarts_the_process_and_flushes_the_queue(cx: &mut gpui::TestAppContext) {

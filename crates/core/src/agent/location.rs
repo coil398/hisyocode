@@ -653,15 +653,30 @@ pub(super) fn bash_script(text: &str) -> String {
 
 /// Add the lifetime monitor after the login shell has resolved PATH and before the agent.
 #[cfg(any(windows, test))]
-pub(super) fn wsl_agent_launch(spec: &LaunchSpec, watcher: &str) -> Result<LaunchSpec, LocationError> {
+pub(super) fn wsl_agent_launch(
+    spec: &LaunchSpec, watcher: &str, previous: Option<&super::session_lease::ProcessIdentity>,
+) -> Result<LaunchSpec, LocationError> {
     const ISOLATE: &str = r#"exec setsid --wait bash -p -c "$1" hisyocode-agent "$PPID" linux "${@:2}""#;
     let mut launch = spec.clone();
     let Some(index) = launch.args.iter().position(|arg| arg == LOGIN_EXEC) else {
         return Err(LocationError::InvalidProgram);
     };
-    launch.args.splice(index + 1..index + 1, [
-        "bash".into(), "-c".into(), ISOLATE.into(), "hisyocode-agent".into(), bash_script(watcher),
-    ]);
+    let mut args = vec!["bash".into(), "-c".into(), ISOLATE.into(), "hisyocode-agent".into()];
+    if let Some(previous) = previous {
+        // $1 and $2 are the owner and platform supplied by ISOLATE. Keep process
+        // identities and the provider command in argv, outside the shell program.
+        let guarded = format!(r#"reap_previous() (
+{}
+)
+result=$(reap_previous "$3" "$4" "") || exit 125
+printf '__hisyocode_reaped__ %s\n' "$result"
+set -- "$1" "$2" "${{@:5}}"
+{watcher}"#, include_str!("reap_agent.bash"));
+        args.extend([bash_script(&guarded), previous.pid.to_string(), previous.started.clone()]);
+    } else {
+        args.push(bash_script(watcher));
+    }
+    launch.args.splice(index + 1..index + 1, args);
     Ok(launch)
 }
 
@@ -675,7 +690,7 @@ fn wsl_agent_monitor_preserves_login_cwd_env_and_argv() {
         cwd: Some("/home/user/project space".into()),
         env: vec![("PATH".into(), "/home/user/bin:/usr/bin".into())],
     }, HostOs::Windows).unwrap();
-    let launch = wsl_agent_launch(&spec, "monitor script").unwrap();
+    let launch = wsl_agent_launch(&spec, "monitor script", None).unwrap();
     assert_eq!(launch.program, "wsl.exe");
     assert_eq!(&launch.args[..8], &spec.args[..8]);
     assert_eq!(&launch.args[8..10], ["bash", "-c"]);
@@ -699,7 +714,7 @@ fn wsl_agent_launch_strips_cr_from_watcher() {
     }, HostOs::Windows).unwrap();
     let crlf = include_str!("watch_agent.bash").replace('\n', "\r\n");
     for watcher in ["shift\r\nf() {\r\n:\r\n}\r\n", crlf.as_str()] {
-        let launch = wsl_agent_launch(&spec, watcher).unwrap();
+        let launch = wsl_agent_launch(&spec, watcher, None).unwrap();
         assert!(launch.args.iter().all(|arg| !arg.contains('\r')));
     }
     assert!(!include_str!("watch_agent.bash").contains('\r'));
@@ -799,7 +814,7 @@ fn wsl_login_path_with_mode(distro: &str, explicit: bool) -> Result<Option<Strin
             if probe_terminal {
                 paths.terminal(distro, failure_ttl, explicit).ok()
             } else {
-                paths.terminal.success()
+                paths.terminal.cached_success()
             }
         },
     )
@@ -942,9 +957,9 @@ impl<T: Clone> WslProbe<T> {
         }
         result
     }
-    #[cfg(windows)]
-    fn success(&self) -> Option<T> {
-        let cached = self.0.lock().unwrap_or_else(|err| err.into_inner());
+    // Supplement an already resolved login PATH only with results that are ready.
+    fn cached_success(&self) -> Option<T> {
+        let cached = self.0.try_lock().ok()?;
         cached.as_ref()?.result.as_ref().ok().cloned()
     }
     fn clear_failure(&self) {
@@ -1472,6 +1487,27 @@ fn capture_wsl_connected(args: &[String], timeout: Duration) -> Result<WslOutput
 #[cfg(windows)]
 pub(crate) fn capture_wsl_with_timeout(args: &[String], timeout: Duration) -> Result<Vec<u8>, LocationError> {
     run_wsl(args, None, timeout).and_then(|(output, _)| wsl_stdout_or_error(output))
+}
+
+pub(super) fn wsl_service_timed_out(message: &str) -> bool {
+    message.contains("Wsl/Service/WSAETIMEDOUT") || message.contains("Wsl/Service/0x8007274c")
+}
+
+/// Check the distro after a failed connection without running another launch or resume.
+pub fn wsl_responding(distro: &str) -> Result<bool, LocationError> {
+    validate_distro(distro)?;
+    #[cfg(windows)]
+    {
+        let args = ["-d".into(), distro.into(), "--cd".into(), "/".into(), "--exec".into(), "/bin/true".into()];
+        match capture_wsl_with_timeout(&args, Duration::from_secs(4)) {
+            Ok(_) => Ok(true),
+            Err(LocationError::Timeout) => Ok(false),
+            Err(LocationError::Spawn(message)) if wsl_service_timed_out(&message) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(windows))]
+    Err(LocationError::Unsupported)
 }
 
 /// `connect` があれば合図が届くまでその長さを待ち、`timeout` は合図から数える。
