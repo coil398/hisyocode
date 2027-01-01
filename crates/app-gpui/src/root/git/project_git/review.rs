@@ -349,7 +349,7 @@ impl RootView {
                             .debug_selector(|| "diff-review-insert".into())
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                                 root.last_error = root.insert_diff_review().err();
-                                root.ensure_focus(cx).focus(window);
+                                root.ensure_focus_for_window(window, cx).focus(window);
                                 cx.notify();
                             })))
                         .child(ui::compact_button("diff-review-send", "修正を頼む", ButtonVariant::Primary, false, true, theme)

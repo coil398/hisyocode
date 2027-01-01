@@ -896,7 +896,7 @@ impl RootView {
             .when_some(title, |tab, title| tab.tooltip(theme::tooltip(title.to_owned())))
             .on_click(cx.listener(|root, _, window, cx| {
                 root.show_conversation();
-                root.ensure_focus(cx).focus(window);
+                root.ensure_focus_for_window(window, cx).focus(window);
                 cx.notify();
             }));
         let files = div().id("open-file-tabs").flex().flex_1().min_w_0().gap(theme::SP_1).overflow_x_scroll()
@@ -924,13 +924,13 @@ impl RootView {
                         root.clear_readonly_selection();
                         root.context_menu = None;
                         root.focus_composer();
-                        root.ensure_focus(cx).focus(window);
+                        root.ensure_focus_for_window(window, cx).focus(window);
                         cx.notify();
                     }))
                     .on_mouse_up(MouseButton::Middle, cx.listener(move |root, _, window, cx| {
                         root.close_file_tab(index);
                         cx.stop_propagation();
-                        root.ensure_focus(cx).focus(window);
+                        root.ensure_focus_for_window(window, cx).focus(window);
                         cx.notify();
                     }))
                     .child(ui::icon_close_button(("file-tab-close", index), "閉じる", theme)
@@ -941,7 +941,7 @@ impl RootView {
                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                             root.close_file_tab(index);
                             cx.stop_propagation();
-                            root.ensure_focus(cx).focus(window);
+                            root.ensure_focus_for_window(window, cx).focus(window);
                             cx.notify();
                         })))
             }));
@@ -991,7 +991,7 @@ impl RootView {
                         view.update(cx, |root, cx| {
                             if root.active_file_preview().is_some_and(|current| Rc::ptr_eq(current, &preview)) {
                                 root.last_error = root.comment_at_preview_line(index, event.modifiers().shift).err();
-                                root.ensure_focus(cx).focus(window);
+                                root.ensure_focus_for_window(window, cx).focus(window);
                                 cx.notify();
                             }
                         });
@@ -1040,7 +1040,7 @@ impl RootView {
                     }
                     root.close_active_file_tab();
                     cx.stop_propagation();
-                    root.ensure_focus(cx).focus(window);
+                    root.ensure_focus_for_window(window, cx).focus(window);
                     cx.notify();
                 };
                 let mut cache = ui::file_image_cache(&file.path);
@@ -1238,12 +1238,6 @@ impl RootView {
                     .border_color(rgb(theme.line))
                     .child(preview_name)
                     .when_some(lsp_badge, |header, badge| {
-                        let running = matches!(
-                            badge.state,
-                            hisyocode_core::lsp::ServerState::Starting
-                                | hisyocode_core::lsp::ServerState::Indexing
-                                | hisyocode_core::lsp::ServerState::Ready
-                        );
                         let sid = badge.server_id.clone();
                         header.child(
                             super::code_reader::render_lsp_badge(
@@ -1259,21 +1253,142 @@ impl RootView {
                                 cx.notify();
                             }))
                             .when(lsp_badge_menu_open, |trigger| {
+                                let running = matches!(
+                                    badge.state,
+                                    hisyocode_core::lsp::ServerState::Starting
+                                        | hisyocode_core::lsp::ServerState::Indexing
+                                        | hisyocode_core::lsp::ServerState::Ready
+                                );
+                                let installing = badge.state == hisyocode_core::lsp::ServerState::Installing;
+                                let failed = badge.state == hisyocode_core::lsp::ServerState::Failed;
+                                let unapproved = badge.project_command_unapproved;
+                                let approval_cmd = badge.project_command.clone().unwrap_or_default();
+                                let approval_root = badge
+                                    .approval_root
+                                    .clone()
+                                    .or_else(|| self.lsp_panel_source().map(|s| s.root().to_path_buf()));
+                                let mut log_lines = Vec::new();
+                                if let Some(err) = &badge.last_error {
+                                    log_lines.push(err.clone());
+                                }
+                                log_lines.extend(badge.stderr_tail.iter().cloned());
                                 let s_restart = sid.clone();
+                                let s_retry = sid.clone();
                                 let s_stop = sid.clone();
                                 let s_start = sid.clone();
                                 let s_install = sid.clone();
+                                let s_cancel = sid.clone();
+                                let s_approve = sid.clone();
                                 trigger.child(ui::trigger_popover(
                                     gpui::Corner::TopRight,
                                     ui::popover_surface(theme)
                                         .id("file-preview-lsp-menu")
                                         .debug_selector(|| "file-preview-lsp-menu".into())
-                                        .w(px(220.))
+                                        .w(px(if unapproved || (failed && !log_lines.is_empty()) {
+                                            340.
+                                        } else {
+                                            240.
+                                        }))
                                         .p(theme::SP_1)
                                         .flex()
                                         .flex_col()
                                         .gap(theme::SP_HALF)
-                                        .when(running, |menu| {
+                                        .when(unapproved, |menu| {
+                                            let cmd_text = approval_cmd.clone();
+                                            let cmd_click = approval_cmd.clone();
+                                            let root_click = approval_root.clone();
+                                            let s_approve = s_approve.clone();
+                                            menu.child(
+                                                div()
+                                                    .px(theme::SP_2)
+                                                    .py(theme::SP_1)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(theme::SP_1_5)
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::TEXT_XS)
+                                                            .text_color(rgb(theme.fg[1]))
+                                                            .child(format!(
+                                                                ".hisyocode/lsp.toml のカスタムコマンド `{cmd_text}` の実行確認"
+                                                            )),
+                                                    )
+                                                    .when_some(root_click, |el, root_path| {
+                                                        el.child(
+                                                            ui::compact_button(
+                                                                "file-preview-lsp-approve",
+                                                                "許可して起動",
+                                                                ui::ButtonVariant::Primary,
+                                                                false,
+                                                                !cmd_click.is_empty(),
+                                                                theme,
+                                                            )
+                                                            .debug_selector(|| {
+                                                                "file-preview-lsp-approve".into()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |root, _: &ClickEvent, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    root.right_panel.lsp.badge_menu_open = false;
+                                                                    root.approve_project_lsp_command(
+                                                                        root_path.clone(),
+                                                                        s_approve.clone(),
+                                                                        cmd_click.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                    }),
+                                            )
+                                        })
+                                        .when(failed && !log_lines.is_empty(), |menu| {
+                                            menu.child(
+                                                div()
+                                                    .id("file-preview-lsp-stderr")
+                                                    .mx(theme::SP_1)
+                                                    .p(theme::SP_1_5)
+                                                    .max_h(px(140.))
+                                                    .overflow_y_scroll()
+                                                    .rounded(theme::R_MD)
+                                                    .bg(rgb(theme.bg[2]))
+                                                    .font_family(theme::font_mono())
+                                                    .text_size(theme::TEXT_MICRO)
+                                                    .text_color(rgb(theme.fg[1]))
+                                                    .children(log_lines.into_iter().map(|line| {
+                                                        div().min_w_0().child(line)
+                                                    })),
+                                            )
+                                        })
+                                        .when(!badge.installed && badge.skip_reason.is_some(), |menu| {
+                                            let reason = badge.skip_reason.clone().unwrap_or_default();
+                                            menu.child(
+                                                div()
+                                                    .px(theme::SP_2)
+                                                    .py(theme::SP_1)
+                                                    .text_size(theme::TEXT_XS)
+                                                    .text_color(rgb(theme.fg[1]))
+                                                    .child(reason),
+                                            )
+                                        })
+                                        .when(installing, |menu| {
+                                            menu.child(
+                                                ui::menu_row(
+                                                    "file-preview-lsp-cancel-install",
+                                                    Some(ui::Icon::CircleStop),
+                                                    "中止",
+                                                    false,
+                                                    true,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    root.right_panel.lsp.badge_menu_open = false;
+                                                    root.cancel_lsp_install(s_cancel.clone(), cx);
+                                                })),
+                                            )
+                                        })
+                                        .when(running && !unapproved, |menu| {
                                             menu.child(
                                                 ui::menu_row(
                                                     "file-preview-lsp-restart",
@@ -1313,7 +1428,28 @@ impl RootView {
                                                 })),
                                             )
                                         })
-                                        .when(!running && badge.installed, |menu| {
+                                        .when(failed && !unapproved, |menu| {
+                                            menu.child(
+                                                ui::menu_row(
+                                                    "file-preview-lsp-retry",
+                                                    Some(ui::Icon::RefreshCw),
+                                                    "再起動",
+                                                    false,
+                                                    true,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    root.right_panel.lsp.badge_menu_open = false;
+                                                    root.control_lsp_server(
+                                                        s_retry.clone(),
+                                                        hisyocode_core::lsp::ServerAction::Restart,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        })
+                                        .when(!running && !installing && !failed && badge.installed && !unapproved, |menu| {
                                             menu.child(
                                                 ui::menu_row(
                                                     "file-preview-lsp-start",
@@ -1334,7 +1470,7 @@ impl RootView {
                                                 })),
                                             )
                                         })
-                                        .when(!badge.installed && badge.can_install, |menu| {
+                                        .when(!badge.installed && !installing && badge.can_install, |menu| {
                                             menu.child(
                                                 ui::menu_row(
                                                     "file-preview-lsp-install",

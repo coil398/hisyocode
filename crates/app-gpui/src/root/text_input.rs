@@ -356,13 +356,23 @@ pub(crate) fn settings_filter_field(
     committed: &str,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
+    settings_filter_field_with_hint(input, id, committed, "モデルを絞り込む", cx)
+}
+
+pub(crate) fn settings_filter_field_with_hint(
+    input: &TextInput,
+    id: &str,
+    committed: &str,
+    hint: &str,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
     input_field_with_id(
         input,
         InputField::SettingsFilter,
         Some(id),
         Some(id),
         committed,
-        "モデルを絞り込む",
+        hint,
         false,
         false,
         cx,

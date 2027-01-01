@@ -207,7 +207,7 @@ impl RootView {
         self.context_menu = None;
         self.insert_chip(text);
         self.request_reveal_caret();
-        self.ensure_focus(cx).focus(window);
+        self.ensure_focus_for_window(window, cx).focus(window);
     }
 
     pub(crate) fn copy_transcript_code(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -443,7 +443,7 @@ impl MenuAction {
                     root.composer.cite(&text);
                     root.focus_composer();
                     root.request_reveal_caret();
-                    root.ensure_focus(cx).focus(window);
+                    root.ensure_focus_for_window(window, cx).focus(window);
                 }
             }
             Self::SelectAll => root.select_all_readonly(),

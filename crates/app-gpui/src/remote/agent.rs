@@ -586,60 +586,65 @@ pub(crate) struct LspStatusResult {
 }
 
 impl RemoteAgent {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn lsp_definition(
         &self,
         cwd: &Path,
         location: &Location,
+        thread_id: Option<&str>,
         path: &str,
         line: u32,
         character: u32,
         symbol: Option<&str>,
         language_id: Option<&str>,
     ) -> Result<LspLocationsResult, String> {
-        self.call_with_timeout(
-            "lsp.definition",
-            json!({
-                "cwd": cwd,
-                "location": location,
-                "path": path,
-                "line": line,
-                "character": character,
-                "symbol": symbol,
-                "languageId": language_id,
-            }),
-            Duration::from_secs(30),
-        )
+        let mut body = json!({
+            "cwd": cwd,
+            "location": location,
+            "path": path,
+            "line": line,
+            "character": character,
+            "symbol": symbol,
+            "languageId": language_id,
+        });
+        if let Some(tid) = thread_id {
+            body["threadId"] = json!(tid);
+        }
+        self.call_with_timeout("lsp.definition", body, Duration::from_secs(30))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn lsp_references(
         &self,
         cwd: &Path,
         location: &Location,
+        thread_id: Option<&str>,
         path: &str,
         line: u32,
         character: u32,
         include_declaration: bool,
         symbol: Option<&str>,
     ) -> Result<LspLocationsResult, String> {
-        self.call_with_timeout(
-            "lsp.references",
-            json!({
-                "cwd": cwd,
-                "location": location,
-                "path": path,
-                "line": line,
-                "character": character,
-                "includeDeclaration": include_declaration,
-                "symbol": symbol,
-            }),
-            Duration::from_secs(30),
-        )
+        let mut body = json!({
+            "cwd": cwd,
+            "location": location,
+            "path": path,
+            "line": line,
+            "character": character,
+            "includeDeclaration": include_declaration,
+            "symbol": symbol,
+        });
+        if let Some(tid) = thread_id {
+            body["threadId"] = json!(tid);
+        }
+        self.call_with_timeout("lsp.references", body, Duration::from_secs(30))
     }
 
     pub(crate) fn lsp_hover(
         &self,
         cwd: &Path,
         location: &Location,
+        thread_id: Option<&str>,
         path: &str,
         line: u32,
         character: u32,
@@ -648,17 +653,18 @@ impl RemoteAgent {
         struct HoverResponse {
             hover: Option<hisyocode_core::lsp::LspHover>,
         }
-        let res: HoverResponse = self.call_with_timeout(
-            "lsp.hover",
-            json!({
-                "cwd": cwd,
-                "location": location,
-                "path": path,
-                "line": line,
-                "character": character,
-            }),
-            Duration::from_secs(30),
-        )?;
+        let mut body = json!({
+            "cwd": cwd,
+            "location": location,
+            "path": path,
+            "line": line,
+            "character": character,
+        });
+        if let Some(tid) = thread_id {
+            body["threadId"] = json!(tid);
+        }
+        let res: HoverResponse =
+            self.call_with_timeout("lsp.hover", body, Duration::from_secs(30))?;
         Ok(res.hover)
     }
 
@@ -666,21 +672,23 @@ impl RemoteAgent {
         &self,
         cwd: &Path,
         location: &Location,
+        thread_id: Option<&str>,
         path: &str,
     ) -> Result<Vec<hisyocode_core::lsp::LspSymbol>, String> {
         #[derive(serde::Deserialize)]
         struct SymbolsResponse {
             symbols: Vec<hisyocode_core::lsp::LspSymbol>,
         }
-        let res: SymbolsResponse = self.call_with_timeout(
-            "lsp.symbols",
-            json!({
-                "cwd": cwd,
-                "location": location,
-                "path": path,
-            }),
-            Duration::from_secs(30),
-        )?;
+        let mut body = json!({
+            "cwd": cwd,
+            "location": location,
+            "path": path,
+        });
+        if let Some(tid) = thread_id {
+            body["threadId"] = json!(tid);
+        }
+        let res: SymbolsResponse =
+            self.call_with_timeout("lsp.symbols", body, Duration::from_secs(30))?;
         Ok(res.symbols)
     }
 
@@ -688,23 +696,25 @@ impl RemoteAgent {
         &self,
         cwd: &Path,
         location: &Location,
+        thread_id: Option<&str>,
         include_versions: bool,
     ) -> Result<LspStatusResult, String> {
-        self.call_with_timeout(
-            "lsp.status",
-            json!({
-                "cwd": cwd,
-                "location": location,
-                "includeVersions": include_versions,
-            }),
-            Duration::from_secs(30),
-        )
+        let mut body = json!({
+            "cwd": cwd,
+            "location": location,
+            "includeVersions": include_versions,
+        });
+        if let Some(tid) = thread_id {
+            body["threadId"] = json!(tid);
+        }
+        self.call_with_timeout("lsp.status", body, Duration::from_secs(30))
     }
 
     pub(crate) fn lsp_control(
         &self,
         cwd: &Path,
         location: &Location,
+        thread_id: Option<&str>,
         server_id: &str,
         action: hisyocode_core::lsp::ServerAction,
     ) -> Result<Vec<hisyocode_core::lsp::ServerStatusSnapshot>, String> {
@@ -716,17 +726,19 @@ impl RemoteAgent {
             hisyocode_core::lsp::ServerAction::Start => "start",
             hisyocode_core::lsp::ServerAction::Restart => "restart",
             hisyocode_core::lsp::ServerAction::Stop => "stop",
+            hisyocode_core::lsp::ServerAction::StopAll => "stop_all",
         };
-        let res: ControlResponse = self.call_with_timeout(
-            "lsp.control",
-            json!({
-                "cwd": cwd,
-                "location": location,
-                "serverId": server_id,
-                "action": action,
-            }),
-            Duration::from_secs(60),
-        )?;
+        let mut body = json!({
+            "cwd": cwd,
+            "location": location,
+            "serverId": server_id,
+            "action": action,
+        });
+        if let Some(tid) = thread_id {
+            body["threadId"] = json!(tid);
+        }
+        let res: ControlResponse =
+            self.call_with_timeout("lsp.control", body, Duration::from_secs(60))?;
         Ok(res.servers)
     }
 

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::location::{self, HostOs, Location, WslPathCfg};
 
 use super::LspError;
+use super::manager::{InstallProgress, LspProvenance};
 
 /// Percent-encoding set for individual URI path segments (RFC 3986 unreserved preserved).
 const SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
@@ -97,6 +98,7 @@ pub struct LspSymbol {
 pub enum ServerState {
     #[default]
     Stopped,
+    Installing,
     Starting,
     Indexing,
     Ready,
@@ -133,6 +135,14 @@ pub struct ServerStatusSnapshot {
     pub stderr_tail: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_progress: Option<InstallProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<LspProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
+    #[serde(default)]
+    pub project_command_unapproved: bool,
 }
 
 /// Minimal read-only client capabilities. Completion, semantic tokens, code actions,

@@ -426,7 +426,7 @@ impl RootView {
                             root.notify_right_panel(cx);
                         } else {
                             root.insert_diff_prompt(text.clone(), root.label("検証結果を下書きに追加しました"));
-                            root.ensure_focus(cx).focus(window);
+                            root.ensure_focus_for_window(window, cx).focus(window);
                             root.focus_webview_parent(crate::webview::FocusReason::TextInput, window, cx);
                             root.notify_composer(cx);
                             root.notify_right_panel(cx);
@@ -694,7 +694,7 @@ impl RootView {
                     cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.last_error = root.append_preview_annotation().err();
                         if root.last_error.is_none() {
-                            root.ensure_focus(cx).focus(window);
+                            root.ensure_focus_for_window(window, cx).focus(window);
                             root.focus_webview_parent(
                                 crate::webview::FocusReason::TextInput,
                                 window,

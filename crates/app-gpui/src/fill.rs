@@ -401,6 +401,14 @@ impl RootView {
                 self.show_lsp_panel();
                 Ok(())
             }
+            "lsp.restart" => {
+                self.request_lsp_command("lsp.restart");
+                Ok(())
+            }
+            "lsp.stopAll" => {
+                self.request_lsp_command("lsp.stopAll");
+                Ok(())
+            }
             "reader.splitRight" => {
                 self.fill.prefs.popout.split_open = true;
                 self.fill.prefs.popout.split_axis = hisyocode_core::ui_prefs::SplitAxisPref::Horizontal;

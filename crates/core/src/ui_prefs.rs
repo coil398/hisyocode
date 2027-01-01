@@ -160,6 +160,8 @@ pub enum LspStartMode {
 
 fn default_lsp_idle_timeout_minutes() -> u32 { 10 }
 fn default_lsp_max_running() -> usize { 3 }
+fn default_lsp_auto_install() -> bool { true }
+fn default_lsp_prefer_managed() -> bool { false }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -171,6 +173,14 @@ pub struct LspPrefs {
     pub max_running: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_servers: Vec<String>,
+    #[serde(default = "default_lsp_auto_install")]
+    pub auto_install: bool,
+    #[serde(default = "default_lsp_prefer_managed")]
+    pub prefer_managed: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disabled_project_servers: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub approved_project_commands: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for LspPrefs {
@@ -180,6 +190,10 @@ impl Default for LspPrefs {
             idle_timeout_minutes: default_lsp_idle_timeout_minutes(),
             max_running: default_lsp_max_running(),
             disabled_servers: Vec::new(),
+            auto_install: default_lsp_auto_install(),
+            prefer_managed: default_lsp_prefer_managed(),
+            disabled_project_servers: BTreeMap::new(),
+            approved_project_commands: BTreeMap::new(),
         }
     }
 }

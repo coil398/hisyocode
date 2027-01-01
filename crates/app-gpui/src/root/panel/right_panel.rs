@@ -391,7 +391,7 @@ impl RootView {
             .debug_selector(|| "right-panel-toggle".into())
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                 root.toggle_right_panel();
-                root.ensure_focus(cx).focus(window);
+                root.ensure_focus_for_window(window, cx).focus(window);
                 cx.notify();
             }));
         div().flex().items_center().gap(theme::SP_1)
@@ -477,7 +477,7 @@ impl RootView {
                                 .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
                                     root.select_right_panel_tab(item);
-                                    root.ensure_focus(cx).focus(window);
+                                    root.ensure_focus_for_window(window, cx).focus(window);
                                     root.notify_right_panel(cx);
                                 }))
                         })),
@@ -551,7 +551,7 @@ impl RootView {
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                                 if let Some(tab) = root.panel_tab() {
                                     let _ = root.toggle_panel_tab(tab);
-                                    root.ensure_focus(cx).focus(window);
+                                    root.ensure_focus_for_window(window, cx).focus(window);
                                     cx.notify();
                                 }
                             })),

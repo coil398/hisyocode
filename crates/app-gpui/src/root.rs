@@ -177,7 +177,7 @@ use project_files::ProjectFiles;
 use file_preview::{FileDrafts, FileTabScope, FileTabs, PreviewImage};
 
 mod text_input;
-pub(crate) use text_input::{InputField, TextInput, SelectableSpan, SelectableText, TextRegion, composer_input_field, input_field, palette_input_field, plugin_url_field, settings_filter_field, terminal_input_field};
+pub(crate) use text_input::{InputField, TextInput, SelectableSpan, SelectableText, TextRegion, composer_input_field, input_field, palette_input_field, plugin_url_field, settings_filter_field, settings_filter_field_with_hint, terminal_input_field};
 
 #[derive(Clone, PartialEq, Eq)]
 struct ClaudeCommandSource {

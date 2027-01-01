@@ -474,6 +474,8 @@ pub(in crate::root) struct CodeReaderStore {
     pub(in crate::root) on_open_editor:
         Option<Rc<dyn Fn(PathBuf, Option<usize>, Option<usize>, &mut gpui::App)>>,
     pub(in crate::root) on_open_lsp_panel: Option<Rc<dyn Fn(&mut gpui::App)>>,
+    pub(in crate::root) on_approve_project_command:
+        Option<Rc<dyn Fn(PathBuf, String, String, &mut gpui::App)>>,
     pub(in crate::root) lsp_ctx: Option<super::lsp_ui::LspQueryContext>,
     pub(in crate::root) lsp_state: super::lsp_ui::LspUiState,
 }
@@ -505,6 +507,7 @@ impl CodeReaderStore {
             on_layout_change: None,
             on_open_editor: None,
             on_open_lsp_panel: None,
+            on_approve_project_command: None,
             lsp_ctx: None,
             lsp_state: super::lsp_ui::LspUiState::default(),
         }
@@ -813,14 +816,18 @@ impl CodeReaderStore {
         record_jump: bool,
         cx: &mut Context<Self>,
     ) {
+        let remote_ctx = self.lsp_ctx.as_ref().and_then(|c| {
+            c.remote
+                .as_ref()
+                .map(|(agent, thread_id)| (agent.clone(), thread_id.clone(), c.root.clone()))
+        });
+        let is_remote = remote_ctx.is_some();
         let Some(pane) = self.panes.get_mut(&pane_id.0) else {
             return;
         };
-        if let Some(existing_idx) = pane
-            .tabs
-            .iter()
-            .position(|tab| !tab.remote && tab.snapshot_label.is_none() && tab.path == path)
-        {
+        if let Some(existing_idx) = pane.tabs.iter().position(|tab| {
+            tab.remote == is_remote && tab.snapshot_label.is_none() && tab.path == path
+        }) {
             if record_jump {
                 if let Some((prev_path, prev_line, prev_col)) = pane.current_jump_position() {
                     pane.jump_stack.push(prev_path, prev_line, prev_col);
@@ -849,9 +856,25 @@ impl CodeReaderStore {
         pane.load_generation = load_gen;
         cx.spawn(async move |store, cx| {
             let load_path = path.clone();
-            let loaded = cx
+            let loaded: Result<(PathBuf, String, Kind, bool, bool), String> = cx
                 .background_executor()
-                .spawn(async move { file_view::load(&load_path) })
+                .spawn(async move {
+                    if let Some((agent, thread_id, root)) = remote_ctx {
+                        let rel = super::lsp_ui::relative_remote_path(&root, &load_path);
+                        let file = agent.project_file(
+                            &hisyocode_core::agent::ThreadId(thread_id),
+                            &rel,
+                        )?;
+                        let kind = if file.html { Kind::Html } else { Kind::Text };
+                        Ok((file.path, file.text, kind, false, true))
+                    } else {
+                        let file = file_view::load(&load_path)?;
+                        let editable = file.kind.editable();
+                        let kind = file.kind;
+                        let text = file.source_text().to_owned();
+                        Ok((file.path, text, kind, editable, false))
+                    }
+                })
                 .await;
             let _ = store.update(cx, |store, cx| {
                 let Some(pane) = store.panes.get_mut(&pane_id.0) else {
@@ -861,14 +884,13 @@ impl CodeReaderStore {
                     return;
                 }
                 match loaded {
-                    Ok(file) => {
-                        let text: Arc<str> = Arc::from(file.source_text());
+                    Ok((file_path, text, kind, editable, remote)) => {
                         let tab = ReaderTab::from_text(
-                            file.path,
-                            text,
-                            file.kind,
-                            file.kind.editable(),
-                            false,
+                            file_path,
+                            Arc::from(text),
+                            kind,
+                            editable,
+                            remote,
                             None,
                         );
                         store.open_tab_immediate(pane_id, tab, line, col, record_jump, cx);

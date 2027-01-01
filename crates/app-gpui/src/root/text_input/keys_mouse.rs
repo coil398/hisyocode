@@ -134,7 +134,7 @@ impl RootView {
         if self.input_target() != Some(field) {
             return;
         }
-        self.ensure_focus(cx).focus(window);
+        self.ensure_focus_for_window(window, cx).focus(window);
         if !same_field {
             self.text_input.composition_ended = None;
             self.text_input.selection = None;

@@ -12,8 +12,8 @@ use gpui::{
 };
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::lsp::{
-    CancelToken, LspHover, LspLocation, LspSymbol, ServerAction, ServerSourceKind, ServerState,
-    catalog, fallback_symbol_search,
+    CancelToken, LspError, LspHover, LspLocation, LspSymbol, ServerAction, ServerSourceKind,
+    ServerState, catalog, fallback_symbol_search,
 };
 use hisyocode_core::ui_prefs::LspStartMode;
 
@@ -41,19 +41,46 @@ pub(in crate::root) struct LspBadgeInfo {
     pub(in crate::root) can_install: bool,
     pub(in crate::root) source: ServerSourceKind,
     pub(in crate::root) last_error: Option<String>,
+    pub(in crate::root) stderr_tail: Vec<String>,
+    pub(in crate::root) skip_reason: Option<String>,
+    pub(in crate::root) project_command_unapproved: bool,
+    pub(in crate::root) project_command: Option<String>,
+    pub(in crate::root) approval_root: Option<PathBuf>,
 }
 
 impl LspBadgeInfo {
+    pub(in crate::root) fn glyph(&self) -> &'static str {
+        if self.project_command_unapproved || self.state == ServerState::Failed {
+            return "▲";
+        }
+        match self.state {
+            ServerState::Ready => "●",
+            ServerState::Installing | ServerState::Indexing | ServerState::Starting => "◐",
+            ServerState::Failed => "▲",
+            ServerState::Stopped => "○",
+        }
+    }
+
     pub(in crate::root) fn label(&self) -> String {
+        if self.project_command_unapproved {
+            return format!("{} 承認待ち", self.display_name);
+        }
         match self.state {
             ServerState::Ready => self.display_name.clone(),
-            ServerState::Indexing | ServerState::Starting => {
-                server_state_label(self.state, self.progress_percent, self.installed)
-            }
-            ServerState::Failed => format!("{} エラー", self.display_name),
+            ServerState::Installing => match self.progress_percent {
+                Some(pct) => format!("{} 導入中 {pct}%", self.display_name),
+                None => format!("{} 導入中", self.display_name),
+            },
+            ServerState::Indexing | ServerState::Starting => match self.progress_percent {
+                Some(pct) => format!("{} 読込中 {pct}%", self.display_name),
+                None => format!("{} 読込中", self.display_name),
+            },
+            ServerState::Failed => format!("{} 失敗", self.display_name),
             ServerState::Stopped => {
                 if self.installed {
-                    format!("{} 停止中", self.display_name)
+                    format!("{} 待機", self.display_name)
+                } else if let Some(reason) = &self.skip_reason {
+                    format!("{} 未導入 · {reason}", self.display_name)
                 } else {
                     format!("{} 未導入", self.display_name)
                 }
@@ -304,15 +331,19 @@ fn resolve_server_for_path(
     let home = ctx.backend.resolved_home();
     let prefs = ctx.backend.current_prefs();
     let specs = catalog::load_catalog(&home, Some(&ctx.root));
+    let root_key = ctx.root.to_string_lossy();
+    let project_disabled = prefs.disabled_project_servers.get(root_key.as_ref());
     let spec = catalog::candidates_for_path(path, &specs)
         .into_iter()
-        .find(|s| !prefs.disabled_servers.contains(&s.id))?;
+        .find(|s| {
+            !prefs.disabled_servers.contains(&s.id)
+                && !project_disabled.is_some_and(|list| list.iter().any(|id| id == &s.id))
+        })?;
     let language_id = catalog::language_id_for_path(path, std::slice::from_ref(&spec))?;
-    let server_root = catalog::find_project_root(path, &spec).unwrap_or_else(|| ctx.root.clone());
-    Some((server_root, spec.id, language_id))
+    Some((ctx.root.clone(), spec.id, language_id))
 }
 
-fn relative_remote_path(root: &Path, path: &Path) -> String {
+pub(super) fn relative_remote_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.to_string_lossy().into_owned())
@@ -324,28 +355,57 @@ pub(in crate::root) fn render_lsp_badge(
     badge: &LspBadgeInfo,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    let tone = server_state_tone(badge.state, badge.installed);
+    let tone = if badge.project_command_unapproved {
+        theme::StatusTone::Watching
+    } else {
+        server_state_tone(badge.state, badge.installed)
+    };
+    let glyph = badge.glyph();
     let label = badge.label();
+    let tip = if badge.project_command_unapproved {
+        match &badge.project_command {
+            Some(cmd) => format!(
+                ".hisyocode/lsp.toml のカスタムコマンド {cmd} の実行確認が必要です"
+            ),
+            None => ".hisyocode/lsp.toml のカスタムコマンドの実行確認が必要です".into(),
+        }
+    } else if !badge.installed {
+        match &badge.skip_reason {
+            Some(reason) => format!("{} — 未導入 ({reason})", badge.display_name),
+            None => format!("{} — 未導入", badge.display_name),
+        }
+    } else {
+        format!(
+            "{} — {}",
+            badge.display_name,
+            server_state_label(badge.state, badge.progress_percent, badge.installed)
+        )
+    };
+    let text_color = if badge.state == ServerState::Failed {
+        theme.danger
+    } else if badge.project_command_unapproved {
+        theme.warn
+    } else {
+        theme.fg[1]
+    };
     ui::button_shell(id, ButtonVariant::Ghost, false, true, theme)
         .debug_selector(move || selector.clone())
         .h(theme::CONTROL_SM_H)
         .px(theme::SP_1_5)
         .gap(theme::SP_1)
         .flex_shrink_0()
-        .tooltip(theme::tooltip(format!(
-            "{} — {}",
-            badge.display_name,
-            server_state_label(badge.state, badge.progress_percent, badge.installed)
-        )))
-        .child(theme::dot(theme.status_bar(tone)))
+        .tooltip(theme::tooltip(tip))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(theme::TEXT_MICRO)
+                .text_color(rgb(theme.status_bar(tone)))
+                .child(glyph),
+        )
         .child(
             theme::single_line(label)
                 .text_size(theme::TEXT_MICRO)
-                .text_color(rgb(if badge.state == ServerState::Failed {
-                    theme.danger
-                } else {
-                    theme.fg[1]
-                })),
+                .text_color(rgb(text_color)),
         )
 }
 
@@ -513,6 +573,23 @@ impl CodeReaderStore {
         if let Some(info) = self.lsp_state.badges.get(&spec.id) {
             return Some(info.clone());
         }
+        let (project_command, project_command_unapproved, approval_root) = match self.lsp_ctx.as_ref() {
+            Some(ctx) => {
+                let prefs = ctx.backend.current_prefs();
+                let cmd = catalog::project_command_override(&ctx.root, &spec.id);
+                let unapproved = catalog::project_command_requires_approval(
+                    &ctx.root,
+                    &spec,
+                    &prefs.approved_project_commands,
+                );
+                (
+                    unapproved.then_some(cmd).flatten(),
+                    unapproved,
+                    unapproved.then_some(ctx.root.clone()),
+                )
+            }
+            None => (None, false, None),
+        };
         Some(LspBadgeInfo {
             server_id: spec.id,
             display_name: spec.display_name,
@@ -522,6 +599,11 @@ impl CodeReaderStore {
             can_install: !matches!(spec.install, hisyocode_core::lsp::InstallRecipe::SystemOnly),
             source: ServerSourceKind::NotFound,
             last_error: None,
+            stderr_tail: Vec::new(),
+            skip_reason: None,
+            project_command_unapproved,
+            project_command,
+            approval_root,
         })
     }
 
@@ -775,45 +857,50 @@ impl CodeReaderStore {
             .map(|t| t.text.clone());
 
         cx.spawn(async move |store, cx| {
-            let result: (Vec<LspLocation>, bool) = cx
+            let result: (Vec<LspLocation>, bool, Option<(PathBuf, String, String)>) = cx
                 .background_executor()
                 .spawn(async move {
                     if let Some(ctx) = ctx {
                         #[cfg(test)]
                         if let Some(mock) = &ctx.mock {
                             match mock.definition(&path, line as u32, byte_col as u32, symbol.as_deref(), cancel.clone()) {
-                                Ok(locs) if !locs.is_empty() => return (locs, false),
+                                Ok(locs) if !locs.is_empty() => return (locs, false, None),
                                 Ok(_) => {}
                                 Err(_) => {}
                             }
                             if let (Some(root), Some(sym)) = (&root_hint, symbol.as_deref()) {
                                 let fallback = fallback_symbol_search(root, sym, &location_hint);
-                                return (fallback, true);
+                                return (fallback, true, None);
                             }
-                            return (Vec::new(), false);
+                            return (Vec::new(), false, None);
                         }
-                        if let Some((agent, _thread_id)) = ctx.remote.as_ref() {
+                        if let Some((agent, thread_id)) = ctx.remote.as_ref() {
                             let rel = relative_remote_path(&ctx.root, &path);
                             let lang_id = resolve_server_for_path(&ctx, &path).map(|(_, _, l)| l);
                             if let Ok(res) = agent.lsp_definition(
                                 &ctx.root,
                                 &ctx.location,
+                                Some(thread_id.as_str()),
                                 &rel,
                                 line as u32,
                                 byte_col as u32,
                                 symbol.as_deref(),
                                 lang_id.as_deref(),
                             ) {
-                                return (res.locations, res.fallback);
+                                return (res.locations, res.fallback, None);
                             }
-                            return (Vec::new(), false);
+                            return (Vec::new(), false, None);
                         }
                         if let Some((server_root, server_id, language_id)) =
                             resolve_server_for_path(&ctx, &path)
                         {
                             let pool = ctx.backend.get_or_init_pool();
                             if let Some(text) = tab_text.as_deref() {
-                                let _ = pool
+                                if let Err(LspError::ApprovalRequired {
+                                    project_root,
+                                    server_id,
+                                    command,
+                                }) = pool
                                     .ensure_open(
                                         &server_root,
                                         &ctx.location,
@@ -822,7 +909,10 @@ impl CodeReaderStore {
                                         text,
                                         &language_id,
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    return (Vec::new(), false, Some((project_root, server_id, command)));
+                                }
                             }
                             match pool
                                 .definition(
@@ -836,16 +926,23 @@ impl CodeReaderStore {
                                 )
                                 .await
                             {
-                                Ok(locs) if !locs.is_empty() => return (locs, false),
-                                Ok(_) => return (Vec::new(), false),
+                                Ok(locs) if !locs.is_empty() => return (locs, false, None),
+                                Ok(_) => return (Vec::new(), false, None),
+                                Err(LspError::ApprovalRequired {
+                                    project_root,
+                                    server_id,
+                                    command,
+                                }) => {
+                                    return (Vec::new(), false, Some((project_root, server_id, command)));
+                                }
                                 Err(_) => {}
                             }
                         }
                     }
                     if let (Some(root), Some(sym)) = (&root_hint, symbol.as_deref()) {
-                        return (fallback_symbol_search(root, sym, &location_hint), true);
+                        return (fallback_symbol_search(root, sym, &location_hint), true, None);
                     }
-                    (Vec::new(), false)
+                    (Vec::new(), false, None)
                 })
                 .await;
             let _ = store.update(cx, |store, cx| {
@@ -853,7 +950,11 @@ impl CodeReaderStore {
                     return;
                 }
                 store.lsp_state.query_cancel = None;
-                let (items, fallback) = result;
+                let (items, fallback, approval) = result;
+                if let Some((project_root, server_id, command)) = approval {
+                    store.show_project_command_approval(pane_id, project_root, server_id, command, cx);
+                    return;
+                }
                 if items.is_empty() {
                     store.lsp_state.notice = Some("定義が見つかりませんでした".into());
                     cx.notify();
@@ -908,43 +1009,48 @@ impl CodeReaderStore {
         let tab_text = Some(text);
 
         cx.spawn(async move |store, cx| {
-            let result: (Vec<LspLocation>, bool) = cx
+            let result: (Vec<LspLocation>, bool, Option<(PathBuf, String, String)>) = cx
                 .background_executor()
                 .spawn(async move {
                     if let Some(ctx) = ctx {
                         #[cfg(test)]
                         if let Some(mock) = &ctx.mock {
                             match mock.references(&path, line as u32, byte_col as u32, symbol.as_deref(), cancel.clone()) {
-                                Ok(locs) if !locs.is_empty() => return (locs, false),
-                                Ok(_) => return (Vec::new(), false),
+                                Ok(locs) if !locs.is_empty() => return (locs, false, None),
+                                Ok(_) => return (Vec::new(), false, None),
                                 Err(_) => {}
                             }
                             if let (Some(root), Some(sym)) = (&root_hint, symbol.as_deref()) {
-                                return (fallback_symbol_search(root, sym, &location_hint), true);
+                                return (fallback_symbol_search(root, sym, &location_hint), true, None);
                             }
-                            return (Vec::new(), false);
+                            return (Vec::new(), false, None);
                         }
-                        if let Some((agent, _)) = ctx.remote.as_ref() {
+                        if let Some((agent, thread_id)) = ctx.remote.as_ref() {
                             let rel = relative_remote_path(&ctx.root, &path);
                             if let Ok(res) = agent.lsp_references(
                                 &ctx.root,
                                 &ctx.location,
+                                Some(thread_id.as_str()),
                                 &rel,
                                 line as u32,
                                 byte_col as u32,
                                 true,
                                 symbol.as_deref(),
                             ) {
-                                return (res.locations, res.fallback);
+                                return (res.locations, res.fallback, None);
                             }
-                            return (Vec::new(), false);
+                            return (Vec::new(), false, None);
                         }
                         if let Some((server_root, server_id, language_id)) =
                             resolve_server_for_path(&ctx, &path)
                         {
                             let pool = ctx.backend.get_or_init_pool();
                             if let Some(text) = tab_text.as_deref() {
-                                let _ = pool
+                                if let Err(LspError::ApprovalRequired {
+                                    project_root,
+                                    server_id,
+                                    command,
+                                }) = pool
                                     .ensure_open(
                                         &server_root,
                                         &ctx.location,
@@ -953,7 +1059,10 @@ impl CodeReaderStore {
                                         text,
                                         &language_id,
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    return (Vec::new(), false, Some((project_root, server_id, command)));
+                                }
                             }
                             match pool
                                 .references(
@@ -968,16 +1077,23 @@ impl CodeReaderStore {
                                 )
                                 .await
                             {
-                                Ok(locs) if !locs.is_empty() => return (locs, false),
-                                Ok(_) => return (Vec::new(), false),
+                                Ok(locs) if !locs.is_empty() => return (locs, false, None),
+                                Ok(_) => return (Vec::new(), false, None),
+                                Err(LspError::ApprovalRequired {
+                                    project_root,
+                                    server_id,
+                                    command,
+                                }) => {
+                                    return (Vec::new(), false, Some((project_root, server_id, command)));
+                                }
                                 Err(_) => {}
                             }
                         }
                     }
                     if let (Some(root), Some(sym)) = (&root_hint, symbol.as_deref()) {
-                        return (fallback_symbol_search(root, sym, &location_hint), true);
+                        return (fallback_symbol_search(root, sym, &location_hint), true, None);
                     }
-                    (Vec::new(), false)
+                    (Vec::new(), false, None)
                 })
                 .await;
             let _ = store.update(cx, |store, cx| {
@@ -985,7 +1101,11 @@ impl CodeReaderStore {
                     return;
                 }
                 store.lsp_state.query_cancel = None;
-                let (items, fallback) = result;
+                let (items, fallback, approval) = result;
+                if let Some((project_root, server_id, command)) = approval {
+                    store.show_project_command_approval(pane_id, project_root, server_id, command, cx);
+                    return;
+                }
                 if items.is_empty() {
                     store.lsp_state.notice = Some("参照が見つかりませんでした".into());
                 } else {
@@ -1068,10 +1188,17 @@ impl CodeReaderStore {
                     if let Some(mock) = &ctx.mock {
                         return mock.hover(&path, line as u32, byte_col as u32, cancel.clone()).ok().flatten();
                     }
-                    if let Some((agent, _)) = ctx.remote.as_ref() {
+                    if let Some((agent, thread_id)) = ctx.remote.as_ref() {
                         let rel = relative_remote_path(&ctx.root, &path);
                         return agent
-                            .lsp_hover(&ctx.root, &ctx.location, &rel, line as u32, byte_col as u32)
+                            .lsp_hover(
+                                &ctx.root,
+                                &ctx.location,
+                                Some(thread_id.as_str()),
+                                &rel,
+                                line as u32,
+                                byte_col as u32,
+                            )
                             .ok()
                             .flatten();
                     }
@@ -1157,9 +1284,14 @@ impl CodeReaderStore {
                             }
                             return (highlight::extract_document_symbols(&path, &text), true);
                         }
-                        if let Some((agent, _)) = ctx.remote.as_ref() {
+                        if let Some((agent, thread_id)) = ctx.remote.as_ref() {
                             let rel = relative_remote_path(&ctx.root, &path);
-                            if let Ok(syms) = agent.lsp_symbols(&ctx.root, &ctx.location, &rel) {
+                            if let Ok(syms) = agent.lsp_symbols(
+                                &ctx.root,
+                                &ctx.location,
+                                Some(thread_id.as_str()),
+                                &rel,
+                            ) {
                                 if !syms.is_empty() {
                                     return (syms, false);
                                 }
@@ -1238,6 +1370,34 @@ impl CodeReaderStore {
         cx.notify();
     }
 
+    fn show_project_command_approval(
+        &mut self,
+        pane_id: PaneId,
+        project_root: PathBuf,
+        server_id: String,
+        command: String,
+        cx: &mut Context<Self>,
+    ) {
+        let badge = LspBadgeInfo {
+            server_id: server_id.clone(),
+            display_name: server_id.clone(),
+            state: ServerState::Stopped,
+            progress_percent: None,
+            installed: true,
+            can_install: false,
+            source: ServerSourceKind::ProjectLocal,
+            last_error: None,
+            stderr_tail: Vec::new(),
+            skip_reason: None,
+            project_command_unapproved: true,
+            project_command: Some(command),
+            approval_root: Some(project_root),
+        };
+        self.lsp_state.badges.insert(server_id, badge.clone());
+        self.lsp_state.popover = Some(LspPopover::StatusMenu { pane_id, badge });
+        cx.notify();
+    }
+
     fn control_from_badge(
         &mut self,
         server_id: String,
@@ -1252,16 +1412,28 @@ impl CodeReaderStore {
             ServerAction::Start => "起動",
             ServerAction::Restart => "再起動",
             ServerAction::Stop => "停止",
+            ServerAction::StopAll => "すべて停止",
         };
         cx.spawn(async move |store, cx| {
             let sid = server_id.clone();
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some((agent, _)) = ctx.remote.as_ref() {
+                    if let Some((agent, thread_id)) = ctx.remote.as_ref() {
                         agent
-                            .lsp_control(&ctx.root, &ctx.location, &sid, action)
+                            .lsp_control(
+                                &ctx.root,
+                                &ctx.location,
+                                Some(thread_id.as_str()),
+                                &sid,
+                                action,
+                            )
                             .map(|_| ())
+                    } else if action == ServerAction::StopAll {
+                        if let Some(pool) = ctx.backend.pool_if_running() {
+                            pool.stop_all().await;
+                        }
+                        Ok(())
                     } else {
                         let pool = if action == ServerAction::Stop {
                             match ctx.backend.pool_if_running() {
@@ -1279,6 +1451,9 @@ impl CodeReaderStore {
                 .await;
             let _ = store.update(cx, |store, cx| {
                 store.lsp_state.notice = Some(match res {
+                    Ok(()) if action == ServerAction::StopAll => {
+                        "言語サーバーをすべて停止しました".into()
+                    }
                     Ok(()) => format!("{server_id} を{label}しました"),
                     Err(err) => format!("{server_id} を{label}できませんでした: {err}"),
                 });
@@ -1286,6 +1461,17 @@ impl CodeReaderStore {
             });
         })
         .detach();
+    }
+
+    fn cancel_install_from_badge(&mut self, server_id: String, cx: &mut Context<Self>) {
+        self.lsp_state.popover = None;
+        if let Some(ctx) = self.lsp_ctx.as_ref() {
+            if let Some(pool) = ctx.backend.pool_if_running() {
+                pool.cancel_install(&ctx.location, &server_id);
+            }
+        }
+        self.lsp_state.notice = Some(format!("{server_id} の導入を中止しました"));
+        cx.notify();
     }
 
     fn install_from_badge(&mut self, server_id: String, cx: &mut Context<Self>) {
@@ -1301,6 +1487,9 @@ impl CodeReaderStore {
                     if let Some((agent, _)) = ctx.remote.as_ref() {
                         agent.lsp_install(&ctx.location, &sid, LspInstallAction::Install)
                     } else {
+                        if let Some(pool) = ctx.backend.pool_if_running() {
+                            pool.clear_install_failure(&ctx.location, &sid);
+                        }
                         let home = ctx.backend.resolved_home();
                         hisyocode_core::lsp::manager::install_server(&sid, &home, &ctx.location)
                             .map(|p| format!("{sid} を導入しました ({})", p.display()))
@@ -1598,12 +1787,34 @@ impl CodeReaderStore {
                     badge.state,
                     ServerState::Starting | ServerState::Indexing | ServerState::Ready
                 );
+                let installing = badge.state == ServerState::Installing;
+                let failed = badge.state == ServerState::Failed;
                 let sid = badge.server_id.clone();
                 let open_panel = self.on_open_lsp_panel.clone();
+                let approve_cb = self.on_approve_project_command.clone();
+                let approval_root = badge
+                    .approval_root
+                    .clone()
+                    .or_else(|| self.lsp_ctx.as_ref().map(|c| c.root.clone()));
+                let approval_cmd = badge.project_command.clone();
+                let tone = if badge.project_command_unapproved {
+                    theme::StatusTone::Watching
+                } else {
+                    server_state_tone(badge.state, badge.installed)
+                };
+                let mut log_lines = Vec::new();
+                if let Some(err) = &badge.last_error {
+                    log_lines.push(err.clone());
+                }
+                log_lines.extend(badge.stderr_tail.iter().cloned());
                 ui::popover_surface(theme)
                     .id(("code-reader-lsp-status-menu", pane_id.0))
                     .debug_selector(move || format!("code-reader-lsp-status-menu-{}", pane_id.0))
-                    .w(px(220.))
+                    .w(px(if badge.project_command_unapproved || (failed && !log_lines.is_empty()) {
+                        340.
+                    } else {
+                        240.
+                    }))
                     .p(theme::SP_1)
                     .flex()
                     .flex_col()
@@ -1615,16 +1826,114 @@ impl CodeReaderStore {
                             .flex()
                             .items_center()
                             .gap(theme::SP_1_5)
-                            .child(theme::dot(
-                                theme.status_bar(server_state_tone(badge.state, badge.installed)),
-                            ))
                             .child(
-                                theme::single_line(badge.display_name.clone())
+                                div()
+                                    .text_size(theme::TEXT_MICRO)
+                                    .text_color(rgb(theme.status_bar(tone)))
+                                    .child(badge.glyph()),
+                            )
+                            .child(
+                                theme::single_line(badge.label())
                                     .text_size(theme::TEXT_XS)
                                     .text_color(rgb(theme.fg[0])),
                             ),
                     )
-                    .when(running, |menu| {
+                    .when(badge.project_command_unapproved, |menu| {
+                        let cmd_text = approval_cmd.clone().unwrap_or_default();
+                        let root_for_click = approval_root.clone();
+                        let sid_for_click = sid.clone();
+                        let cmd_for_click = cmd_text.clone();
+                        let approve_cb = approve_cb.clone();
+                        menu.child(
+                            div()
+                                .px(theme::SP_2)
+                                .py(theme::SP_1)
+                                .flex()
+                                .flex_col()
+                                .gap(theme::SP_1_5)
+                                .child(
+                                    div()
+                                        .text_size(theme::TEXT_XS)
+                                        .text_color(rgb(theme.fg[1]))
+                                        .child(format!(
+                                            ".hisyocode/lsp.toml のカスタムコマンド `{cmd_text}` の実行確認"
+                                        )),
+                                )
+                                .when_some(root_for_click.zip(approve_cb), |box_el, (root_path, cb)| {
+                                    box_el.child(
+                                        ui::compact_button(
+                                            ("code-reader-lsp-approve", pane_id.0),
+                                            "許可して起動",
+                                            ButtonVariant::Primary,
+                                            false,
+                                            !cmd_for_click.is_empty(),
+                                            theme,
+                                        )
+                                        .debug_selector(move || {
+                                            format!("code-reader-lsp-approve-{}", pane_id.0)
+                                        })
+                                        .on_click(cx.listener(move |store, _: &ClickEvent, _, cx| {
+                                            store.lsp_state.popover = None;
+                                            let mut next = store.lsp_state.badges.get(&sid_for_click).cloned();
+                                            if let Some(b) = next.as_mut() {
+                                                b.project_command_unapproved = false;
+                                                store.lsp_state.badges.insert(sid_for_click.clone(), b.clone());
+                                            }
+                                            cx.notify();
+                                            let root_path = root_path.clone();
+                                            let sid = sid_for_click.clone();
+                                            let cmd = cmd_for_click.clone();
+                                            let cb = cb.clone();
+                                            cx.defer(move |cx| cb(root_path, sid, cmd, cx));
+                                        })),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(failed && !log_lines.is_empty(), |menu| {
+                        menu.child(
+                            div()
+                                .id(("code-reader-lsp-stderr", pane_id.0))
+                                .mx(theme::SP_1)
+                                .p(theme::SP_1_5)
+                                .max_h(px(140.))
+                                .overflow_y_scroll()
+                                .rounded(theme::R_MD)
+                                .bg(rgb(theme.bg[2]))
+                                .font_family(theme::font_mono())
+                                .text_size(theme::TEXT_MICRO)
+                                .text_color(rgb(theme.fg[1]))
+                                .children(log_lines.into_iter().map(|line| div().min_w_0().child(line))),
+                        )
+                    })
+                    .when(!badge.installed && badge.skip_reason.is_some(), |menu| {
+                        let reason = badge.skip_reason.clone().unwrap_or_default();
+                        menu.child(
+                            div()
+                                .px(theme::SP_2)
+                                .py(theme::SP_1)
+                                .text_size(theme::TEXT_XS)
+                                .text_color(rgb(theme.fg[1]))
+                                .child(reason),
+                        )
+                    })
+                    .when(installing, |menu| {
+                        let s = sid.clone();
+                        menu.child(
+                            ui::menu_row(
+                                ("code-reader-lsp-cancel-install", pane_id.0),
+                                Some(Icon::CircleStop),
+                                "中止",
+                                false,
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |store, _: &ClickEvent, _, cx| {
+                                store.cancel_install_from_badge(s.clone(), cx);
+                            })),
+                        )
+                    })
+                    .when(running && !badge.project_command_unapproved, |menu| {
                         let s1 = sid.clone();
                         let s2 = sid.clone();
                         menu.child(
@@ -1654,7 +1963,23 @@ impl CodeReaderStore {
                             })),
                         )
                     })
-                    .when(!running && badge.installed, |menu| {
+                    .when(failed && !badge.project_command_unapproved, |menu| {
+                        let s = sid.clone();
+                        menu.child(
+                            ui::menu_row(
+                                ("code-reader-lsp-retry", pane_id.0),
+                                Some(Icon::RefreshCw),
+                                "再起動",
+                                false,
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |store, _: &ClickEvent, _, cx| {
+                                store.control_from_badge(s.clone(), ServerAction::Restart, cx);
+                            })),
+                        )
+                    })
+                    .when(!running && !installing && !failed && badge.installed && !badge.project_command_unapproved, |menu| {
                         let s = sid.clone();
                         menu.child(
                             ui::menu_row(
@@ -1670,7 +1995,7 @@ impl CodeReaderStore {
                             })),
                         )
                     })
-                    .when(!badge.installed && badge.can_install, |menu| {
+                    .when(!badge.installed && !installing && badge.can_install, |menu| {
                         let s = sid.clone();
                         menu.child(
                             ui::menu_row(

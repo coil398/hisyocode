@@ -270,7 +270,16 @@ impl<B: Backend> Loopback<B> {
                     .backend
                     .phone_home()
                     .unwrap_or_else(hisyocode_core::sys::home_dir);
-                crate::rpc::lsp_rpc::dispatch(&self.lsp_pool, &home, id, &method, body)
+                let sessions = self.backend.sessions();
+                crate::rpc::lsp_rpc::dispatch(
+                    &self.lsp_pool,
+                    &home,
+                    self.backend.supervisor(),
+                    &sessions,
+                    id,
+                    &method,
+                    body,
+                )
             }
             "pending.list" => crate::rpc::pending_rpc::list(&self.backend, id, body),
             "pending.enqueue" => crate::rpc::pending_rpc::enqueue(&mut self.backend, id, body),

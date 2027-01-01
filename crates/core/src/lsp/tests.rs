@@ -397,7 +397,7 @@ async fn end_to_end_queries_utf16_progress_cancel_and_timeout() {
             idle_timeout: Duration::from_secs(60),
             max_running: 2,
             request_timeout: Duration::from_millis(250),
-            disabled_servers: Vec::new(),
+            ..Default::default()
         },
     );
     pool.register_override(mock_spec("mock-rs", &wrapper, &log, "rs"));
@@ -524,8 +524,10 @@ async fn end_to_end_queries_utf16_progress_cancel_and_timeout() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // 6. RSS populated for running native server
+    // 6. RSS omitted on lightweight snapshot, populated via status_for_project_with_rss
     let snaps = pool.status_for_project(&root, &Location::Native);
+    assert_eq!(snaps[0].rss_bytes, None);
+    let snaps = pool.status_for_project_with_rss(&root, &Location::Native);
     assert!(snaps[0].rss_bytes.is_some_and(|b| b > 0));
     assert_eq!(snaps[0].source_kind, ServerSourceKind::SystemPath);
 
@@ -561,7 +563,7 @@ async fn pool_idle_timeout_lru_eviction_and_file_reload() {
             idle_timeout: Duration::from_millis(400),
             max_running: 1,
             request_timeout: Duration::from_secs(2),
-            disabled_servers: Vec::new(),
+            ..Default::default()
         },
     );
     pool.register_override(mock_spec("srv-a", &bin_a, &log_a, "rs"));
@@ -612,11 +614,741 @@ async fn pool_idle_timeout_lru_eviction_and_file_reload() {
         idle_timeout: Duration::from_secs(60),
         max_running: 3,
         request_timeout: Duration::from_secs(2),
-        disabled_servers: Vec::new(),
+        ..Default::default()
     });
     let err = pool
         .hover(&root, &Location::Native, "srv-a", &file, 0, 0, None)
         .await
         .unwrap_err();
     assert!(matches!(err, LspError::NotRunning(_)));
+}
+
+#[test]
+fn project_command_approval_and_append_custom_server_to_toml() {
+    use std::collections::BTreeMap;
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let cfg_dir = project.path().join(".hisyocode");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let project_toml = cfg_dir.join("lsp.toml");
+
+    // Only initialization_options (no command) requires no approval.
+    std::fs::write(
+        &project_toml,
+        r#"
+[servers.rust-analyzer]
+initialization_options = { checkOnSave = false }
+"#,
+    )
+    .unwrap();
+    let ra = catalog::presets()
+        .into_iter()
+        .find(|s| s.id == "rust-analyzer")
+        .unwrap();
+    let mut approved = BTreeMap::new();
+    assert!(!catalog::project_command_requires_approval(
+        project.path(),
+        &ra,
+        &approved
+    ));
+
+    // Specifying custom command requires approval until approved map includes its key.
+    std::fs::write(
+        &project_toml,
+        r#"
+[servers.custom-ls]
+display_name = "Custom LS"
+command = "./scripts/custom-ls"
+args = ["--stdio"]
+extensions = ["cu"]
+"#,
+    )
+    .unwrap();
+    let specs = catalog::load_catalog(home.path(), Some(project.path()));
+    let custom = specs.iter().find(|s| s.id == "custom-ls").unwrap();
+    assert!(catalog::project_command_requires_approval(
+        project.path(),
+        custom,
+        &approved
+    ));
+    approved.insert(
+        project.path().to_string_lossy().into_owned(),
+        vec![catalog::project_command_approval_key(
+            "custom-ls",
+            "./scripts/custom-ls",
+        )],
+    );
+    assert!(!catalog::project_command_requires_approval(
+        project.path(),
+        custom,
+        &approved
+    ));
+
+    // append_custom_server_to_toml preserves comments, creates valid TOML, and rejects duplicate.
+    let servers_toml = manager::ensure_servers_toml_template(home.path()).unwrap();
+    let new_spec = ServerSpec {
+        id: "demo-ls".into(),
+        display_name: "Demo LS".into(),
+        command: "demo-ls".into(),
+        args: vec!["--stdio".into()],
+        extensions: vec!["demo".into()],
+        language_ids: Default::default(),
+        default_language_id: Some("demo".into()),
+        root_markers: vec!["demo.toml".into()],
+        initialization_options: Some(serde_json::json!({ "strict": true })),
+        install: InstallRecipe::SystemOnly,
+    };
+    catalog::append_custom_server_to_toml(&servers_toml, &new_spec).unwrap();
+    let content = std::fs::read_to_string(&servers_toml).unwrap();
+    assert!(content.contains("# hisyocode カスタム LSP 設定"));
+    let reloaded = catalog::load_catalog(home.path(), None);
+    let demo = reloaded.iter().find(|s| s.id == "demo-ls").unwrap();
+    assert_eq!(demo.command, "demo-ls");
+    assert_eq!(demo.args, vec!["--stdio"]);
+    assert_eq!(demo.default_language_id.as_deref(), Some("demo"));
+    assert!(catalog::append_custom_server_to_toml(&servers_toml, &new_spec).is_err());
+
+    // rust-analyzer preset uses direct GitHub Release by default.
+    assert!(matches!(
+        ra.install,
+        InstallRecipe::GitHubRelease { ref repo, .. } if repo == "rust-lang/rust-analyzer"
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multi_root_resolution_uses_nearest_subcrate_marker_and_project_controls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("monorepo");
+    let sub_a = workspace.join("crates/alpha");
+    let sub_b = workspace.join("crates/beta");
+    std::fs::create_dir_all(sub_a.join("src")).unwrap();
+    std::fs::create_dir_all(sub_b.join("src")).unwrap();
+    std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::write(sub_a.join("Cargo.toml"), "[package]\nname = \"alpha\"\n").unwrap();
+    std::fs::write(sub_b.join("Cargo.toml"), "[package]\nname = \"beta\"\n").unwrap();
+    let file_a = sub_a.join("src/lib.rs");
+    let file_b = sub_b.join("src/lib.rs");
+    let file_plain = workspace.join("notes/main.rs");
+    std::fs::create_dir_all(file_plain.parent().unwrap()).unwrap();
+    std::fs::write(&file_a, "pub fn a() {}\n").unwrap();
+    std::fs::write(&file_b, "pub fn b() {}\n").unwrap();
+    std::fs::write(&file_plain, "pub fn w() {}\n").unwrap();
+
+    let markers = vec!["Cargo.toml".to_owned()];
+    assert_eq!(catalog::resolve_project_root(&file_a, &workspace, &markers), sub_a);
+    assert_eq!(catalog::resolve_project_root(&file_b, &workspace, &markers), sub_b);
+    assert_eq!(
+        catalog::resolve_project_root(&file_plain, &workspace, &markers),
+        workspace
+    );
+
+    let log = tmp.path().join("multi.log");
+    let wrapper = make_logged_mock_bin(tmp.path(), "mock-multi", &log, "utf-16");
+    let pool = LspPool::new(
+        tmp.path().to_path_buf(),
+        LspPoolConfig {
+            idle_timeout: Duration::from_secs(60),
+            max_running: 4,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    pool.register_override(mock_spec("mock-rs", &wrapper, &log, "rs"));
+
+    pool.ensure_open(&workspace, &Location::Native, "mock-rs", &file_a, "pub fn a() {}\n", "rust")
+        .await
+        .unwrap();
+    pool.ensure_open(&workspace, &Location::Native, "mock-rs", &file_b, "pub fn b() {}\n", "rust")
+        .await
+        .unwrap();
+    let snaps = pool.status_for_project(&workspace, &Location::Native);
+    assert_eq!(snaps.len(), 2);
+    assert!(snaps.iter().any(|s| s.root == sub_a));
+    assert!(snaps.iter().any(|s| s.root == sub_b));
+
+    // Per-project disable blocks starting for that project only.
+    let mut cfg = LspPoolConfig {
+        idle_timeout: Duration::from_secs(60),
+        max_running: 4,
+        request_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    cfg.disabled_project_servers
+        .insert(sub_a.to_string_lossy().into_owned(), vec!["mock-rs".into()]);
+    pool.update_config(cfg);
+    let err = pool
+        .hover(&workspace, &Location::Native, "mock-rs", &file_a, 0, 0, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LspError::Disabled(_)));
+    assert!(pool
+        .hover(&workspace, &Location::Native, "mock-rs", &file_b, 0, 0, None)
+        .await
+        .is_ok());
+
+    // Unapproved project custom command returns ApprovalRequired.
+    let custom_proj = tmp.path().join("custom-proj");
+    std::fs::create_dir_all(custom_proj.join(".hisyocode")).unwrap();
+    std::fs::write(
+        custom_proj.join(".hisyocode/lsp.toml"),
+        format!(
+            "[servers.proj-cmd]\ncommand = \"{}\"\nextensions = [\"rs\"]\n",
+            wrapper.display()
+        ),
+    )
+    .unwrap();
+    let err = pool
+        .control(
+            custom_proj.clone(),
+            Location::Native,
+            "proj-cmd".into(),
+            ServerAction::Start,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LspError::ApprovalRequired { .. }));
+    let custom_snaps = pool.status_for_project(&custom_proj, &Location::Native);
+    assert!(custom_snaps.iter().any(|s| s.project_command_unapproved));
+
+    // stop_all stops every running server across subcrates and keeps pool usable.
+    pool.stop_all().await;
+    let snaps = pool.status_for_project(&workspace, &Location::Native);
+    assert!(snaps.iter().all(|s| s.state == ServerState::Stopped));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn crash_loop_suppresses_auto_restart_after_three_crashes_and_manual_restart_resets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let counter_file = tmp.path().join("starts.log");
+    let flag_file = tmp.path().join("should_crash");
+    std::fs::write(&flag_file, "1").unwrap();
+
+    // Shell launcher that logs every start and exits immediately while `should_crash` exists.
+    let base = mock_server_binary();
+    let flaky = tmp.path().join("flaky-ls");
+    std::fs::write(
+        &flaky,
+        format!(
+            "#!/bin/sh\necho start >> '{}'\nif [ -f '{}' ]; then\n  exit 1\nfi\nexec '{}'\n",
+            counter_file.display(),
+            flag_file.display(),
+            base.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&flaky).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&flaky, perms.clone()).unwrap();
+
+    let pool = LspPool::new(
+        tmp.path().to_path_buf(),
+        LspPoolConfig {
+            idle_timeout: Duration::from_secs(60),
+            max_running: 2,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    pool.set_test_hooks(Some([Duration::from_millis(40), Duration::from_millis(60)]), None)
+        .await;
+    pool.register_override(mock_spec("flaky", &flaky, &counter_file, "rs"));
+
+    // Start #1 fails during initialize -> triggers loop? Manually drive via start if exits immediately.
+    // To observe auto-restart cleanly, make mock exit *after* initialize on first 3 runs.
+    let crash_after_init = tmp.path().join("crash-after-init");
+    let wrapper = tmp.path().join("flaky-after-init");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho start >> '{}'\nif [ -f '{}' ]; then\n  (\n    sleep 0.05\n    kill -TERM $$\n  ) &\nfi\nexec '{}'\n",
+            counter_file.display(),
+            crash_after_init.display(),
+            base.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, perms).unwrap();
+    std::fs::write(&crash_after_init, "1").unwrap();
+    pool.register_override(mock_spec("flaky2", &wrapper, &counter_file, "rs"));
+
+    pool.control(root.clone(), Location::Native, "flaky2".into(), ServerAction::Start)
+        .await
+        .unwrap();
+
+    // Wait until 3 crashes happen and auto-restart stops.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let snaps = pool.status_for_project(&root, &Location::Native);
+        if snaps.iter().any(|s| {
+            s.server_id == "flaky2"
+                && s.state == ServerState::Failed
+                && s.last_error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("繰り返し終了"))
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "crash loop did not suppress: {snaps:?}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let starts_after_suppress = read_log(&counter_file).len();
+    assert_eq!(starts_after_suppress, 3);
+    // Wait a bit more to verify no 4th auto-restart occurs.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(read_log(&counter_file).len(), 3);
+
+    // Manual Restart clears the crash counter and succeeds once the server stops crashing.
+    std::fs::remove_file(&crash_after_init).unwrap();
+    pool.control(root.clone(), Location::Native, "flaky2".into(), ServerAction::Restart)
+        .await
+        .unwrap();
+    let snaps = pool.status_for_project(&root, &Location::Native);
+    assert_eq!(
+        snaps.iter().find(|s| s.server_id == "flaky2").unwrap().state,
+        ServerState::Ready
+    );
+    assert_eq!(read_log(&counter_file).len(), 4);
+
+    pool.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_install_queue_serializes_caches_failures_and_guards_official_presets() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let _env_guard = manager::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("main.zig");
+    std::fs::write(&file, "pub fn main() void {}\n").unwrap();
+
+    // Ensure zls and taplo are NOT found on PATH during this test.
+    struct RestorePath(Option<std::ffi::OsString>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(p) => unsafe { std::env::set_var("PATH", p) },
+                None => unsafe { std::env::remove_var("PATH") },
+            }
+        }
+    }
+    let _restore_path = RestorePath(std::env::var_os("PATH"));
+    unsafe { std::env::set_var("PATH", "") };
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let active_c = Arc::clone(&active);
+    let max_c = Arc::clone(&max_concurrent);
+    let calls_c = Arc::clone(&calls);
+    let installer: super::pool::TestInstallerFn = Arc::new(
+        move |server_id, _home, _loc, _update, prog_tx, cancel| {
+            let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+            max_c.fetch_max(cur, Ordering::SeqCst);
+            calls_c.lock().unwrap().push(server_id.to_owned());
+            if let Some(tx) = prog_tx {
+                let _ = tx.try_send(manager::InstallProgress {
+                    server_id: server_id.to_owned(),
+                    stage: manager::InstallStage::Downloading,
+                    percent: Some(50),
+                    message: Some("downloading".into()),
+                });
+            }
+            for _ in 0..8 {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                    return Err(LspError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            active_c.fetch_sub(1, Ordering::SeqCst);
+            if server_id == "zls" {
+                Err(LspError::Spawn("offline".into()))
+            } else {
+                Err(LspError::Spawn("go が必要".into()))
+            }
+        },
+    );
+
+    let pool = LspPool::new(
+        home.path().to_path_buf(),
+        LspPoolConfig {
+            auto_install: true,
+            idle_timeout: Duration::from_secs(60),
+            max_running: 2,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    pool.set_test_hooks(None, Some(installer)).await;
+
+    // Official presets enqueue serially and return Installing immediately.
+    let e1 = pool
+        .hover(root.path(), &Location::Native, "zls", &file, 0, 0, None)
+        .await
+        .unwrap_err();
+    let e2 = pool
+        .hover(root.path(), &Location::Native, "taplo", &file, 0, 0, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e1, LspError::Installing(ref id) if id == "zls"));
+    assert!(matches!(e2, LspError::Installing(ref id) if id == "taplo"));
+
+    // Custom project command must NOT trigger auto-install.
+    let proj_custom = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(proj_custom.path().join(".hisyocode")).unwrap();
+    std::fs::write(
+        proj_custom.path().join(".hisyocode/lsp.toml"),
+        "[servers.custom-ls]\ncommand = \"missing-custom-ls\"\nextensions = [\"cu\"]\n",
+    )
+    .unwrap();
+    let e_custom = pool
+        .control(
+            proj_custom.path().to_path_buf(),
+            Location::Native,
+            "custom-ls".into(),
+            ServerAction::Start,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e_custom, LspError::ApprovalRequired { .. }));
+
+    // Wait for both queued installs to finish.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if pool.failed_install_reason(&Location::Native, "zls").is_some()
+            && pool.failed_install_reason(&Location::Native, "taplo").is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "installs did not finish");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1, "queue must be strictly serial");
+    assert_eq!(*calls.lock().unwrap(), vec!["zls", "taplo"]);
+    assert!(
+        pool.failed_install_reason(&Location::Native, "taplo")
+            .unwrap()
+            .contains("go が必要")
+    );
+
+    // Failure cache suppresses automatic retry within the same session.
+    let e_cached = pool
+        .hover(root.path(), &Location::Native, "zls", &file, 0, 0, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e_cached, LspError::NotFound(_)));
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    // Manual clear allows retry.
+    pool.clear_install_failure(&Location::Native, "zls");
+    let e_retry = pool
+        .hover(root.path(), &Location::Native, "zls", &file, 0, 0, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e_retry, LspError::Installing(ref id) if id == "zls"));
+
+    // Cancel running install before it completes.
+    pool.cancel_install(&Location::Native, "zls");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if pool.failed_install_reason(&Location::Native, "zls").is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "cancel did not settle");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    pool.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hot_swap_update_restarts_running_server_and_restores_open_documents() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("main.rs");
+    std::fs::write(&file, "fn hot() {}\n").unwrap();
+
+    let log = tmp.path().join("hotswap.log");
+    let managed_bin = manager::managed_dir(&home).join("bin/swap-ls");
+    std::fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+    let base = mock_server_binary();
+    std::fs::write(
+        &managed_bin,
+        format!(
+            "#!/bin/sh\necho version:v1 >> '{}'\nHISYOCODE_MOCK_LOG='{}' exec '{}'\n",
+            log.display(),
+            log.display(),
+            base.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&managed_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&managed_bin, perms.clone()).unwrap();
+
+    let log_for_hook = log.clone();
+    let base_for_hook = base.clone();
+    let managed_for_hook = managed_bin.clone();
+    let updater: super::pool::TestInstallerFn = Arc::new(
+        move |server_id, _home, _loc, is_update, prog_tx, _cancel| {
+            assert!(is_update);
+            assert_eq!(server_id, "swap-ls");
+            // Verify previous process already logged shutdown before binary replacement.
+            assert!(
+                read_log(&log_for_hook).iter().any(|l| l == "shutdown"),
+                "server must be shut down before update runs"
+            );
+            if let Some(tx) = prog_tx {
+                let _ = tx.try_send(manager::InstallProgress {
+                    server_id: server_id.to_owned(),
+                    stage: manager::InstallStage::Installing,
+                    percent: Some(90),
+                    message: Some("swapping".into()),
+                });
+            }
+            std::fs::write(
+                &managed_for_hook,
+                format!(
+                    "#!/bin/sh\necho version:v2 >> '{}'\nHISYOCODE_MOCK_LOG='{}' exec '{}'\n",
+                    log_for_hook.display(),
+                    log_for_hook.display(),
+                    base_for_hook.display()
+                ),
+            )
+            .unwrap();
+            let mut p = std::fs::metadata(&managed_for_hook).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&managed_for_hook, p).unwrap();
+            Ok(managed_for_hook.clone())
+        },
+    );
+
+    let pool = LspPool::new(
+        home,
+        LspPoolConfig {
+            idle_timeout: Duration::from_secs(60),
+            max_running: 2,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    pool.set_test_hooks(None, Some(updater)).await;
+    pool.register_override(mock_spec("swap-ls", &managed_bin, &log, "rs"));
+
+    pool.ensure_open(&root, &Location::Native, "swap-ls", &file, "fn hot() {}\n", "rust")
+        .await
+        .unwrap();
+    assert!(wait_for_log(&log, "version:v1", Duration::from_secs(2)));
+    assert!(wait_for_log(&log, "didOpen:v1", Duration::from_secs(2)));
+
+    let (prog_tx, prog_rx) = async_channel::unbounded();
+    let updated_path = pool
+        .hot_swap_update(Location::Native, "swap-ls".into(), Some(prog_tx), None)
+        .await
+        .unwrap();
+    assert_eq!(updated_path, managed_bin);
+    assert!(prog_rx.try_recv().is_ok());
+
+    assert!(wait_for_log(&log, "version:v2", Duration::from_secs(2)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut restored = false;
+    while Instant::now() < deadline {
+        let events = read_log(&log);
+        if let Some(v2_idx) = events.iter().position(|l| l == "version:v2") {
+            if events[v2_idx..].iter().any(|l| l == "didOpen:v1") {
+                restored = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        restored,
+        "didOpen must be restored after hot-swap restart: {:?}",
+        read_log(&log)
+    );
+    let snaps = pool.status_for_project(&root, &Location::Native);
+    assert_eq!(snaps[0].state, ServerState::Ready);
+
+    pool.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn monorepo_control_stop_and_restart_from_workspace_root_manage_subcrate_servers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("monorepo");
+    let sub_a = workspace.join("crates/alpha");
+    std::fs::create_dir_all(sub_a.join("src")).unwrap();
+    std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::write(sub_a.join("Cargo.toml"), "[package]\nname = \"alpha\"\n").unwrap();
+    let file_a = sub_a.join("src/lib.rs");
+    std::fs::write(&file_a, "pub fn alpha_fn() {}\n").unwrap();
+
+    let log = tmp.path().join("mono_ctrl.log");
+    let wrapper = make_logged_mock_bin(tmp.path(), "mock-mono", &log, "utf-16");
+    let pool = LspPool::new(
+        tmp.path().to_path_buf(),
+        LspPoolConfig {
+            idle_timeout: Duration::from_secs(60),
+            max_running: 4,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    pool.register_override(mock_spec("mock-rs", &wrapper, &log, "rs"));
+
+    pool.ensure_open(
+        &workspace,
+        &Location::Native,
+        "mock-rs",
+        &file_a,
+        "pub fn alpha_fn() {}\n",
+        "rust",
+    )
+    .await
+    .unwrap();
+    assert!(wait_for_log(&log, "didOpen:", Duration::from_secs(2)));
+    let snaps = pool.status_for_project(&workspace, &Location::Native);
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].root, sub_a);
+    assert_eq!(snaps[0].state, ServerState::Ready);
+
+    // Control Stop using parent workspace_root must stop the subcrate instance.
+    pool.control(
+        workspace.clone(),
+        Location::Native,
+        "mock-rs".into(),
+        ServerAction::Stop,
+    )
+    .await
+    .unwrap();
+    let snaps = pool.status_for_project(&workspace, &Location::Native);
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].root, sub_a);
+    assert_eq!(snaps[0].state, ServerState::Stopped);
+
+    // Restart from subcrate to re-open, then Restart from workspace_root and confirm didOpen restore.
+    pool.ensure_open(
+        &workspace,
+        &Location::Native,
+        "mock-rs",
+        &file_a,
+        "pub fn alpha_fn() {}\n",
+        "rust",
+    )
+    .await
+    .unwrap();
+    let before_opens = read_log(&log)
+        .iter()
+        .filter(|l| l.starts_with("didOpen:"))
+        .count();
+    pool.control(
+        workspace.clone(),
+        Location::Native,
+        "mock-rs".into(),
+        ServerAction::Restart,
+    )
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut reopened = false;
+    while Instant::now() < deadline {
+        let count = read_log(&log)
+            .iter()
+            .filter(|l| l.starts_with("didOpen:"))
+            .count();
+        if count > before_opens {
+            reopened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        reopened,
+        "workspace_root Restart must restart subcrate server and restore didOpen: {:?}",
+        read_log(&log)
+    );
+    let snaps = pool.status_for_project(&workspace, &Location::Native);
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].root, sub_a);
+    assert_eq!(snaps[0].state, ServerState::Ready);
+
+    pool.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_for_project_skips_rss_and_with_rss_populates_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let log = tmp.path().join("rss.log");
+    let wrapper = make_logged_mock_bin(tmp.path(), "mock-rss", &log, "utf-16");
+    let pool = LspPool::new(
+        tmp.path().to_path_buf(),
+        LspPoolConfig {
+            idle_timeout: Duration::from_secs(60),
+            max_running: 2,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    pool.register_override(mock_spec("mock-rs", &wrapper, &log, "rs"));
+    pool.ensure_open(&root, &Location::Native, "mock-rs", &file, "fn main() {}\n", "rust")
+        .await
+        .unwrap();
+
+    let without_rss = pool.status_for_project(&root, &Location::Native);
+    assert_eq!(without_rss.len(), 1);
+    assert_eq!(without_rss[0].rss_bytes, None);
+
+    let with_rss = pool.status_for_project_with_rss(&root, &Location::Native);
+    assert_eq!(with_rss.len(), 1);
+    assert!(
+        with_rss[0].rss_bytes.is_some_and(|b| b > 0),
+        "expected Some(>0) rss_bytes, got {:?}",
+        with_rss[0].rss_bytes
+    );
+
+    pool.stop_all().await;
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_managed_server_rejects_uv_bin_symlink_outside_managed_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let outside = tmp.path().join("victim");
+    std::fs::write(&outside, "keep me").unwrap();
+    let uv_bin = manager::managed_dir(&home).join("uv").join("bin");
+    std::fs::create_dir_all(&uv_bin).unwrap();
+    let link = uv_bin.join("pyright-langserver");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    let _ = manager::remove_managed_server("pyright", &home, &Location::Native);
+    assert!(outside.exists(), "outside target must not be deleted");
+    assert!(link.exists(), "symlink pointing outside managed dir must not be removed");
 }

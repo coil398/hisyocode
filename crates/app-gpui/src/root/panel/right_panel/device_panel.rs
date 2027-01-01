@@ -460,7 +460,7 @@ impl RootView {
                             ))
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                                 root.focus = Focus::DeviceText;
-                                root.ensure_focus(cx).focus(window);
+                                root.ensure_focus_for_window(window, cx).focus(window);
                                 root.notify_right_panel(cx);
                             })),
                     )

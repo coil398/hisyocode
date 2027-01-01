@@ -851,3 +851,280 @@ fn popout_lsp_operations_keep_main_notify_count_zero(cx: &mut gpui::TestAppConte
         "LSP interactions inside pop-out must not notify main RootView"
     );
 }
+
+#[test]
+fn lsp_badge_formats_five_states_and_unapproved_command() {
+    use super::lsp_ui::LspBadgeInfo;
+    use hisyocode_core::lsp::{ServerSourceKind, ServerState};
+
+    let base = |state, installed, progress_percent, skip_reason, unapproved| LspBadgeInfo {
+        server_id: "rust-analyzer".into(),
+        display_name: "rust-analyzer".into(),
+        state,
+        progress_percent,
+        installed,
+        can_install: true,
+        source: ServerSourceKind::Managed,
+        last_error: None,
+        stderr_tail: Vec::new(),
+        skip_reason,
+        project_command_unapproved: unapproved,
+        project_command: unapproved.then(|| "/custom/ra".into()),
+        approval_root: None,
+    };
+
+    let ready = base(ServerState::Ready, true, None, None, false);
+    assert_eq!((ready.glyph(), ready.label().as_str()), ("●", "rust-analyzer"));
+
+    let installing = base(ServerState::Installing, false, Some(42), None, false);
+    assert_eq!(
+        (installing.glyph(), installing.label().as_str()),
+        ("◐", "rust-analyzer 導入中 42%")
+    );
+
+    let indexing = base(ServerState::Indexing, true, Some(65), None, false);
+    assert_eq!(
+        (indexing.glyph(), indexing.label().as_str()),
+        ("◐", "rust-analyzer 読込中 65%")
+    );
+
+    let waiting = base(ServerState::Stopped, true, None, None, false);
+    assert_eq!(
+        (waiting.glyph(), waiting.label().as_str()),
+        ("○", "rust-analyzer 待機")
+    );
+
+    let missing = base(ServerState::Stopped, false, None, Some("go が必要".into()), false);
+    assert_eq!(
+        (missing.glyph(), missing.label().as_str()),
+        ("○", "rust-analyzer 未導入 · go が必要")
+    );
+
+    let failed = base(ServerState::Failed, true, None, None, false);
+    assert_eq!(
+        (failed.glyph(), failed.label().as_str()),
+        ("▲", "rust-analyzer 失敗")
+    );
+
+    let approval = base(ServerState::Stopped, true, None, None, true);
+    assert_eq!(
+        (approval.glyph(), approval.label().as_str()),
+        ("▲", "rust-analyzer 承認待ち")
+    );
+}
+
+#[gpui::test]
+fn remote_file_jump_and_jump_stack_reuse_remote_tab_without_reading_local_fs(
+    cx: &mut gpui::TestAppContext,
+) {
+    let remote_root = PathBuf::from("/nonexistent-remote-repo-for-test");
+    let remote_a = remote_root.join("src/alpha.rs");
+    let remote_b = remote_root.join("src/beta.rs");
+    let ctx = super::lsp_ui::LspQueryContext {
+        backend: crate::root::panel::right_panel::lsp_panel::LspBackend::default(),
+        root: remote_root,
+        location: hisyocode_core::agent::location::Location::Native,
+        remote: Some((
+            crate::remote::RemoteAgent::new("http://127.0.0.1:1", "tok"),
+            "thread-remote-1".into(),
+        )),
+        mock: None,
+    };
+
+    let (store, cx) = cx.add_window_view(|_, cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.set_lsp_context(Some(ctx));
+        let tab_a = ReaderTab::from_text(
+            remote_a.clone(),
+            Arc::from("fn a1() {}\nfn a2() {}\n"),
+            Kind::Text,
+            false,
+            true,
+            None,
+        );
+        let tab_b = ReaderTab::from_text(
+            remote_b.clone(),
+            Arc::from("fn b1() {}\nfn b2() {}\nfn b3() {}\n"),
+            Kind::Text,
+            false,
+            true,
+            None,
+        );
+        s.open_tab_immediate(PaneId(0), tab_a, Some(1), Some(1), true, cx);
+        s.open_tab_immediate(PaneId(0), tab_b, Some(1), Some(1), true, cx);
+        s
+    });
+
+    store.update(cx, |s, cx| {
+        s.open_file_in_pane(PaneId(0), remote_a.clone(), Some(2), Some(4), true, cx);
+    });
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        let pane = s.pane(PaneId(0)).unwrap();
+        assert_eq!(pane.last_error, None);
+        let tab = pane.active_tab().unwrap();
+        assert!(tab.remote);
+        assert_eq!(tab.path, remote_a);
+        assert_eq!(tab.target, Some(1));
+        assert_eq!(tab.target_col, Some(4));
+    });
+
+    store.update(cx, |s, cx| s.go_back(PaneId(0), cx));
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        let pane = s.pane(PaneId(0)).unwrap();
+        assert_eq!(pane.last_error, None);
+        let tab = pane.active_tab().unwrap();
+        assert!(tab.remote);
+        assert_eq!(tab.path, remote_b);
+    });
+
+    store.update(cx, |s, cx| s.go_forward(PaneId(0), cx));
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        let pane = s.pane(PaneId(0)).unwrap();
+        assert_eq!(pane.last_error, None);
+        let tab = pane.active_tab().unwrap();
+        assert!(tab.remote);
+        assert_eq!(tab.path, remote_a);
+        assert_eq!(tab.target, Some(1));
+    });
+}
+
+#[gpui::test]
+fn popout_open_syncs_lsp_badges_from_running_pool_in_memory(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let project_root = dir.path().to_path_buf();
+    let mut sess = session("popout-badge", "Popout Badge", TurnStatus::Completed);
+    sess.cwd = Some(project_root.clone());
+
+    let (main_view, main_cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![sess]);
+        root.list.select(0);
+        root.show_panel_tab(PanelTab::Files);
+        root
+    });
+    main_cx.simulate_resize(size(px(1200.), px(800.)));
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    let reader = main_view.update(main_cx, |root, cx| {
+        let reader = root.open_popout_panel(cx).unwrap();
+        root.sync_lsp_panel(cx);
+        reader
+    });
+    main_cx.run_until_parked();
+
+    // Mark checked_at so badge-only mode reads only in-memory pool statuses without re-detecting.
+    let pool = main_view.update(main_cx, |root, _| {
+        root.right_panel.lsp.checked_at = Some(std::time::Instant::now());
+        root.right_panel.lsp.source = Some(
+            crate::root::panel::right_panel::lsp_panel::LspPanelSource::Local {
+                root: project_root.clone(),
+                location: hisyocode_core::agent::location::Location::Native,
+            },
+        );
+        root.right_panel.lsp.backend.get_or_init_pool()
+    });
+    let _ = pool;
+
+    let count = NotifyCount::watch(&main_view, main_cx);
+    // Simulate an in-memory status transition by replacing statuses directly and confirming sync_lsp_panel
+    // pushes badges to Pop-out when panel_tab != Lsp.
+    main_view.update(main_cx, |root, cx| {
+        assert!(!root.file_preview_visible());
+        assert!(root.popout_open());
+        root.right_panel.lsp.detected = vec![hisyocode_core::lsp::ServerDetection {
+            server_id: "rust-analyzer".into(),
+            display_name: "rust-analyzer".into(),
+            languages: vec!["Rust".into()],
+            installed: true,
+            enabled: true,
+            can_install: true,
+            can_remove: false,
+            resolved_path: None,
+            source: hisyocode_core::lsp::ServerSourceKind::SystemPath,
+            version: None,
+            update_available: None,
+            provenance: None,
+            skip_reason: None,
+        }];
+        let badges = root.right_panel.lsp.badge_map();
+        if let Some(handle) = root.right_panel.popout.active.as_ref() {
+            let r = handle.reader.clone();
+            r.update(cx, |store, cx| store.set_lsp_badges(badges, cx));
+        }
+        root.sync_lsp_panel(cx);
+    });
+    main_cx.run_until_parked();
+    assert_eq!(count.take(), (0, 0), "badge-only popout sync must not notify main RootView");
+    reader.read_with(main_cx, |store, _| {
+        assert!(store.lsp_state.badges.contains_key("rust-analyzer"));
+    });
+}
+
+#[gpui::test]
+fn popout_ctrl_alt_p_docks_back_and_sidebar_focus_uses_popout_handle(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (main_view, main_cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![session(
+            "popout-keys",
+            "Popout Keys",
+            TurnStatus::Completed,
+        )]);
+        root.list.select(0);
+        root.show_panel_tab(PanelTab::Files);
+        root
+    });
+    main_cx.simulate_resize(size(px(1200.), px(800.)));
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    let (popout_win, main_focus, popout_focus) = main_view.update(main_cx, |root, cx| {
+        root.open_popout_panel(cx).unwrap();
+        let win = root.right_panel.popout.active.as_ref().unwrap().window;
+        let main_f = root.ensure_focus(cx);
+        let pop_f = root.ensure_popout_focus(cx);
+        (win, main_f, pop_f)
+    });
+    assert_ne!(main_focus, popout_focus);
+    main_cx.run_until_parked();
+
+    // `ensure_focus_for_window` returns main handle on main window and pop-out handle on pop-out window.
+    let main_resolved = main_cx.update(|window, cx| {
+        main_view.update(cx, |root, cx| root.ensure_focus_for_window(window, cx))
+    });
+    assert_eq!(main_resolved, main_focus);
+
+    let mut popout_cx = gpui::VisualTestContext::from_window(popout_win.into(), cx);
+    let popout_resolved = popout_cx.update(|window, cx| {
+        main_view.update(cx, |root, cx| root.ensure_focus_for_window(window, cx))
+    });
+    assert_eq!(popout_resolved, popout_focus);
+
+    // PopoutPanelView render never touches RootView (NotifyCount == (0, 0)), and Ctrl+Alt+P docks back.
+    let count = NotifyCount::watch(&main_view, &mut popout_cx);
+    let popout_view = main_view.read_with(&popout_cx, |root, _| {
+        root.right_panel.popout.active.as_ref().unwrap().view.clone()
+    });
+    popout_view.update(&mut popout_cx, |_, cx| cx.notify());
+    popout_cx.run_until_parked();
+    assert_eq!(count.take(), (0, 0));
+
+    // Focus popout sidebar and verify keyboard input reaches root state.
+    popout_cx.update(|window, cx| {
+        main_view.update(cx, |root, cx| {
+            root.focus = crate::root::Focus::FileFilter;
+            root.ensure_focus_for_window(window, cx).focus(window);
+        });
+    });
+    popout_cx.run_until_parked();
+    let focused_on_popout = popout_cx.update(|window, _| popout_focus.is_focused(window));
+    assert!(focused_on_popout, "popout FocusHandle must receive focus in Pop-out window");
+
+    // Ctrl+Alt+P while Pop-out window is active docks back to main window.
+    popout_cx.simulate_keystrokes("ctrl-alt-p");
+    cx.run_until_parked();
+    main_view.read_with(cx, |root, _| {
+        assert!(!root.popout_open(), "ctrl-alt-p in Pop-out must dock back");
+    });
+}

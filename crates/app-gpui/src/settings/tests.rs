@@ -1267,21 +1267,28 @@ fn settings_lsp_page_persists_execution_prefs_and_disabled_servers(cx: &mut gpui
             can_install: true,
             can_remove: false,
             enabled: true,
+            provenance: None,
+            skip_reason: None,
+            update_available: None,
         }];
         root
     });
-    cx.simulate_resize(gpui::size(px(1280.), px(1200.)));
+    cx.simulate_resize(gpui::size(px(1280.), px(1600.)));
     let click = |cx: &mut gpui::VisualTestContext, selector| {
         cx.update(|window, cx| window.draw(cx).clear());
         let target = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}")).center();
         cx.simulate_click(target, gpui::Modifiers::default());
     };
+    click(cx, "settings-lsp-auto-install");
+    click(cx, "settings-lsp-prefer-managed");
     click(cx, "settings-lsp-start-OnOpen");
     click(cx, "settings-lsp-idle-30");
     click(cx, "settings-lsp-max-5");
     click(cx, "settings-lsp-toggle-rust-analyzer");
     view.read_with(cx, |root, _| {
         root.save_ui_preferences_before_launch().unwrap();
+        assert!(!root.fill.prefs.lsp.auto_install);
+        assert!(root.fill.prefs.lsp.prefer_managed);
         assert_eq!(root.fill.prefs.lsp.start_mode, LspStartMode::OnOpen);
         assert_eq!(root.fill.prefs.lsp.idle_timeout_minutes, 30);
         assert_eq!(root.fill.prefs.lsp.max_running, 5);
@@ -1289,5 +1296,54 @@ fn settings_lsp_page_persists_execution_prefs_and_disabled_servers(cx: &mut gpui
         let saved = hisyocode_core::ui_prefs::load(home.path());
         assert_eq!(saved.lsp, root.fill.prefs.lsp);
     });
+    assert!(cx.debug_bounds("settings-lsp-check-updates").is_some());
     assert!(cx.debug_bounds("settings-lsp-open-toml").is_some());
+    assert!(cx.debug_bounds("settings-lsp-custom-add").is_some());
+
+    // Search terms resolve to Page::Lsp.
+    for term in [
+        "自動導入",
+        "LSP",
+        "起動のタイミング",
+        "自動停止",
+        "同時",
+        "言語サーバー",
+        "カスタム",
+    ] {
+        assert!(
+            search_rows(term).any(|(page, row)| page == Page::Lsp && row.id() == "lsp"),
+            "search term `{term}` did not match Page::Lsp"
+        );
+    }
+
+    // Custom server form appends to ~/.hisyocode/lsp/servers.toml.
+    view.update(cx, |root, cx| {
+        root.settings
+            .group_filters
+            .insert("lsp-custom-name".into(), "zls".into());
+        root.settings
+            .group_filters
+            .insert("lsp-custom-extensions".into(), "zig, zon".into());
+        root.settings
+            .group_filters
+            .insert("lsp-custom-command".into(), "zls".into());
+        root.settings
+            .group_filters
+            .insert("lsp-custom-args".into(), "--stdio".into());
+        root.settings
+            .group_filters
+            .insert("lsp-custom-markers".into(), "build.zig".into());
+        root.settings.scroll().scroll_to_bottom();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear());
+    click(cx, "settings-lsp-custom-add");
+    cx.run_until_parked();
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.settings.lsp.error, None, "note={:?}", root.settings.lsp.note);
+        assert_eq!(root.settings.lsp.note.as_deref(), Some("zls を追加しました"));
+    });
+    let toml_text = std::fs::read_to_string(hisyocode_core::lsp::manager::servers_toml_path(home.path())).unwrap();
+    assert!(toml_text.contains("[servers.zls]"), "{toml_text}");
+    assert!(toml_text.contains("command = \"zls\""), "{toml_text}");
 }

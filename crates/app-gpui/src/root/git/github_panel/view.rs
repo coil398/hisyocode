@@ -426,7 +426,7 @@ impl RootView {
                                             root.github.search.clear();
                                             root.github.submitted_search.clear();
                                             root.focus = Focus::IssueSearch;
-                                            root.ensure_focus(cx).focus(window);
+                                            root.ensure_focus_for_window(window, cx).focus(window);
                                             cx.notify();
                                         },
                                     )),
@@ -436,7 +436,7 @@ impl RootView {
                                 MouseButton::Left,
                                 cx.listener(|root, _: &MouseDownEvent, window, cx| {
                                     root.focus = Focus::IssueSearch;
-                                    root.ensure_focus(cx).focus(window);
+                                    root.ensure_focus_for_window(window, cx).focus(window);
                                     cx.notify();
                                 }),
                             ),

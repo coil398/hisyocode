@@ -94,7 +94,7 @@ impl RootView {
                     ui::icon_button("diff-search", Icon::Search, "差分の中を検索", ButtonVariant::Ghost, self.diff_search_open(), true, theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                             root.toggle_diff_search();
-                            root.ensure_focus(cx).focus(window);
+                            root.ensure_focus_for_window(window, cx).focus(window);
                             cx.notify();
                         })),
                 ))
@@ -110,7 +110,7 @@ impl RootView {
                     .debug_selector(|| "diff-ask-side".into())
                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.last_error = root.ask_about_diff(None).err();
-                        root.ensure_focus(cx).focus(window);
+                        root.ensure_focus_for_window(window, cx).focus(window);
                         cx.notify();
                     }))))
                 .when(!self.terminal_remote(), |row| row
@@ -145,7 +145,7 @@ impl RootView {
                         } else {
                             root.last_error = root.open_diff_commit(false).err();
                         }
-                        root.ensure_focus(cx).focus(window);
+                        root.ensure_focus_for_window(window, cx).focus(window);
                         cx.notify();
                     })))
                 .when(staged > 0, |row| row.child(div().text_size(theme::TEXT_MICRO).font_family(theme::font_mono())
@@ -264,7 +264,7 @@ impl RootView {
                 cell.cursor_pointer().debug_selector(move || selector.clone())
                     .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
                         root.last_error = root.comment_at_diff_line(&path, line, side, event.modifiers().shift).err();
-                        root.ensure_focus(cx).focus(window);
+                        root.ensure_focus_for_window(window, cx).focus(window);
                         cx.notify();
                     }))
             })
@@ -343,7 +343,7 @@ impl RootView {
                         .debug_selector(move || format!("diff-file-ask-side-{index}"))
                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                             root.last_error = root.ask_about_diff(Some((&path, untracked))).err();
-                            root.ensure_focus(cx).focus(window);
+                            root.ensure_focus_for_window(window, cx).focus(window);
                             cx.notify();
                         })))
                 })
@@ -439,7 +439,7 @@ impl RootView {
                         toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
                             .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                                 root.last_error = root.comment_at_diff_line(&path, line, side, false).err();
-                                root.ensure_focus(cx).focus(window);
+                                root.ensure_focus_for_window(window, cx).focus(window);
                                 cx.notify();
                             }))))));
             if split {

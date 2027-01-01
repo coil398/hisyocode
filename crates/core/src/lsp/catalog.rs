@@ -142,9 +142,9 @@ pub fn presets() -> Vec<ServerSpec> {
             default_language_id: Some("rust".into()),
             root_markers: owned(&["Cargo.toml", "rust-project.json"]),
             initialization_options: None,
-            install: InstallRecipe::RustupComponent {
-                component: "rust-analyzer".into(),
-                fallback_github_repo: "rust-lang/rust-analyzer".into(),
+            install: InstallRecipe::GitHubRelease {
+                repo: "rust-lang/rust-analyzer".into(),
+                asset_hint: "rust-analyzer".into(),
             },
         },
         ServerSpec {
@@ -463,6 +463,236 @@ pub fn language_id_for_path(path: &Path, catalog: &[ServerSpec]) -> Option<Strin
     catalog
         .iter()
         .find_map(|spec| spec.language_id_for_ext(&ext))
+}
+
+/// Return true if `server_id` matches a built-in official preset.
+pub fn is_official_preset(server_id: &str) -> bool {
+    presets().iter().any(|s| s.id == server_id)
+}
+
+/// Key stored inside `LspPrefs::approved_project_commands[project_root]`.
+pub fn project_command_approval_key(server_id: &str, command: &str) -> String {
+    format!("{server_id}:{command}")
+}
+
+/// Return the explicit `command` override declared in `<project_root>/.hisyocode/lsp.toml`, if any.
+/// Overriding only `enabled`, `args`, or `initialization_options` returns `None`.
+pub fn project_command_override(project_root: &Path, server_id: &str) -> Option<String> {
+    let path = project_root.join(".hisyocode").join("lsp.toml");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: CustomCatalogFile = toml::from_str(&raw).ok()?;
+    let ov = parsed.servers.get(server_id)?;
+    ov.command
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+}
+
+/// Return `true` when `<project_root>/.hisyocode/lsp.toml` sets a custom `command` for `spec`
+/// that has not yet been approved in `approved`.
+pub fn project_command_requires_approval(
+    project_root: &Path,
+    spec: &ServerSpec,
+    approved: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    let Some(cmd) = project_command_override(project_root, &spec.id) else {
+        return false;
+    };
+    let root_key = project_root.to_string_lossy();
+    let expected = project_command_approval_key(&spec.id, &cmd);
+    !approved
+        .get(root_key.as_ref())
+        .is_some_and(|list| list.iter().any(|entry| entry == &expected))
+}
+
+fn toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        key.to_owned()
+    } else {
+        toml::Value::String(key.to_owned()).to_string()
+    }
+}
+
+fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(toml::Value::Boolean(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(toml::Value::Integer(i))
+            } else {
+                n.as_f64().map(toml::Value::Float)
+            }
+        }
+        serde_json::Value::String(s) => Some(toml::Value::String(s.clone())),
+        serde_json::Value::Array(items) => Some(toml::Value::Array(
+            items.iter().filter_map(json_to_toml).collect(),
+        )),
+        serde_json::Value::Object(map) => {
+            let mut table = toml::map::Map::new();
+            for (k, v) in map {
+                if let Some(tv) = json_to_toml(v) {
+                    table.insert(k.clone(), tv);
+                }
+            }
+            Some(toml::Value::Table(table))
+        }
+    }
+}
+
+/// Append a new `[servers.<id>]` entry to a TOML catalog file (preserving existing comments)
+/// using atomic write. Fails if the file has invalid TOML or already defines the same server id.
+pub fn append_custom_server_to_toml(path: &Path, spec: &ServerSpec) -> Result<(), LspError> {
+    let id = spec.id.trim();
+    if id.is_empty() {
+        return Err(LspError::Protocol("サーバーIDが空です".into()));
+    }
+    let command = spec.command.trim();
+    if command.is_empty() {
+        return Err(LspError::Protocol("コマンドが空です".into()));
+    }
+
+    let existing = if path.exists() {
+        std::fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    if !existing.trim().is_empty() {
+        let parsed: toml::Table = toml::from_str(&existing)
+            .map_err(|err| LspError::Protocol(format!("既存 TOML を読めません: {err}")))?;
+        if parsed
+            .get("servers")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|servers| servers.contains_key(id))
+        {
+            return Err(LspError::Protocol(format!(
+                "同名のサーバーが既に設定されています: {id}"
+            )));
+        }
+    }
+
+    let mut entry = toml::map::Map::new();
+    if !spec.display_name.trim().is_empty() {
+        entry.insert(
+            "display_name".into(),
+            toml::Value::String(spec.display_name.trim().to_owned()),
+        );
+    }
+    entry.insert("command".into(), toml::Value::String(command.to_owned()));
+    if !spec.args.is_empty() {
+        entry.insert(
+            "args".into(),
+            toml::Value::Array(
+                spec.args
+                    .iter()
+                    .map(|a| toml::Value::String(a.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if !spec.extensions.is_empty() {
+        entry.insert(
+            "extensions".into(),
+            toml::Value::Array(
+                spec.extensions
+                    .iter()
+                    .map(|e| toml::Value::String(e.trim_start_matches('.').to_ascii_lowercase()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(lang) = spec
+        .default_language_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        entry.insert("language_id".into(), toml::Value::String(lang.to_owned()));
+    }
+    if !spec.language_ids.is_empty() {
+        let mut langs = toml::map::Map::new();
+        for (k, v) in &spec.language_ids {
+            langs.insert(
+                k.trim_start_matches('.').to_ascii_lowercase(),
+                toml::Value::String(v.clone()),
+            );
+        }
+        entry.insert("language_ids".into(), toml::Value::Table(langs));
+    }
+    if !spec.root_markers.is_empty() {
+        entry.insert(
+            "root_markers".into(),
+            toml::Value::Array(
+                spec.root_markers
+                    .iter()
+                    .map(|m| toml::Value::String(m.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(init) = spec.initialization_options.as_ref().and_then(json_to_toml) {
+        entry.insert("initialization_options".into(), init);
+    }
+
+    let body = toml::to_string(&entry)
+        .map_err(|err| LspError::Protocol(format!("TOML 形式に変換できません: {err}")))?;
+    let mut updated = existing;
+    if !updated.is_empty() {
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        if !updated.ends_with("\n\n") {
+            updated.push('\n');
+        }
+    }
+    updated.push_str(&format!("[servers.{}]\n{body}", toml_key(id)));
+
+    // Verify the merged file parses cleanly before writing.
+    toml::from_str::<CustomCatalogFile>(&updated)
+        .map_err(|err| LspError::Protocol(format!("生成した TOML が不正です: {err}")))?;
+
+    let dir = path
+        .parent()
+        .ok_or_else(|| LspError::Io("LSP 設定フォルダを特定できません".into()))?;
+    std::fs::create_dir_all(dir)?;
+    crate::events::save_atomic(dir, path, updated.as_bytes())
+        .map_err(|err| LspError::Io(err.to_owned()))?;
+    Ok(())
+}
+
+/// Walk upward from `file_path` to `workspace_root` (inclusive) and return the nearest directory
+/// containing one of `root_markers`. Falls back to `workspace_root` when no marker matches or
+/// when `file_path` is outside `workspace_root`.
+pub fn resolve_project_root(
+    file_path: &Path,
+    workspace_root: &Path,
+    root_markers: &[String],
+) -> PathBuf {
+    let start = if file_path.is_dir() {
+        file_path
+    } else {
+        file_path.parent().unwrap_or(workspace_root)
+    };
+    if !start.starts_with(workspace_root) {
+        return workspace_root.to_path_buf();
+    }
+    for dir in start.ancestors() {
+        if !dir.starts_with(workspace_root) {
+            break;
+        }
+        if root_markers.iter().any(|marker| dir.join(marker).exists()) {
+            return dir.to_path_buf();
+        }
+        if dir == workspace_root {
+            break;
+        }
+    }
+    workspace_root.to_path_buf()
 }
 
 /// Walk upward from `file` to find the nearest ancestor containing one of `spec.root_markers`

@@ -251,7 +251,7 @@ impl Page {
                 ),
             ],
             Self::Mcp => &[Group::Settings("", &[Row("agent-mcp", "AI が使う MCP", "")])],
-            Self::Lsp => &[Group::Settings("", &[Row("lsp", "LSP", "")])],
+            Self::Lsp => &[Group::Settings("", &[Row("lsp", "LSP", "言語サーバーの自動導入・管理版優先・起動のタイミング・自動停止・同時稼働数・更新確認・カスタムサーバー設定")])],
             Self::Sharing => &[Group::Settings(
                 "",
                 &[Row("mcp", "外部アプリ連携 (MCP)", "")],

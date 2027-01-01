@@ -8,14 +8,20 @@ pub mod protocol;
 pub mod transport;
 
 pub use catalog::{
-    InstallRecipe, ServerSpec, candidates_for_path, find_project_root, language_id_for_path,
-    load_catalog, load_catalog_toml, presets,
+    InstallRecipe, ServerSpec, append_custom_server_to_toml, candidates_for_path,
+    find_project_root, is_official_preset, language_id_for_path, load_catalog, load_catalog_toml,
+    presets, project_command_approval_key, project_command_override,
+    project_command_requires_approval, resolve_project_root,
 };
 pub use client::{CancelToken, LspClient};
 pub use manager::{
-    ResolvedBinary, ServerDetection, detect_servers, detect_servers_with_versions,
-    ensure_servers_toml_template, install_server, managed_dir, probe_server_version,
-    remove_managed_server, resolve_binary, servers_toml_path, update_server,
+    InstallMethod, InstallProgress, InstallStage, LspProvenance, ManagedManifest,
+    ManagedManifestEntry, ManagedUpdateInfo, ResolvedBinary, ServerDetection,
+    check_managed_updates, detect_servers, detect_servers_with_versions,
+    ensure_servers_toml_template, infer_external_manager, install_server,
+    install_server_with_progress, load_manifest, managed_dir, probe_server_version,
+    remove_managed_server, resolve_binary, resolve_binary_with_provenance, save_manifest,
+    servers_toml_path, update_server, update_server_with_progress,
 };
 pub use pool::{
     LspPool, LspPoolConfig, ServerAction, fallback_symbol_search,
@@ -31,6 +37,12 @@ pub enum LspError {
     NotFound(String),
     NotRunning(String),
     Disabled(String),
+    Installing(String),
+    ApprovalRequired {
+        project_root: std::path::PathBuf,
+        server_id: String,
+        command: String,
+    },
     Timeout,
     Cancelled,
     Closed,
@@ -48,6 +60,13 @@ impl std::fmt::Display for LspError {
             Self::NotFound(msg) => write!(f, "LSP サーバーが見つかりません: {msg}"),
             Self::NotRunning(msg) => write!(f, "LSP サーバーは起動していません: {msg}"),
             Self::Disabled(msg) => write!(f, "LSP サーバーは無効です: {msg}"),
+            Self::Installing(msg) => write!(f, "LSP サーバーをインストール中です: {msg}"),
+            Self::ApprovalRequired {
+                server_id, command, ..
+            } => write!(
+                f,
+                "プロジェクトの LSP コマンド実行には承認が必要です ({server_id}: {command})"
+            ),
             Self::Timeout => write!(f, "LSP の応答がタイムアウトしました"),
             Self::Cancelled => write!(f, "LSP の要求を取り消しました"),
             Self::Closed => write!(f, "LSP サーバーとの接続が閉じました"),

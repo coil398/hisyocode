@@ -17,7 +17,7 @@ impl RootView {
             }
         }
         self.focus_github_draft("pr-title");
-        self.ensure_focus(cx).focus(window);
+        self.ensure_focus_for_window(window, cx).focus(window);
         cx.notify();
     }
 
@@ -104,7 +104,7 @@ impl RootView {
                 MouseButton::Left,
                 cx.listener(move |root, _: &MouseDownEvent, window, cx| {
                     root.focus_github_draft(key);
-                    root.ensure_focus(cx).focus(window);
+                    root.ensure_focus_for_window(window, cx).focus(window);
                     cx.notify();
                 }),
             )
@@ -230,7 +230,7 @@ impl RootView {
         self.github.compose = Some(compose);
         self.github.compose_selection = self.selection_revision;
         self.focus_github_draft("compose");
-        self.ensure_focus(cx).focus(window);
+        self.ensure_focus_for_window(window, cx).focus(window);
         cx.notify();
     }
 

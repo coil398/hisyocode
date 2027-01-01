@@ -970,13 +970,13 @@ impl RootView {
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.set_project_file_query(String::new());
                                     this.focus_file_filter();
-                                    this.ensure_focus(cx).focus(window);
+                                    this.ensure_focus_for_window(window, cx).focus(window);
                                     cx.notify();
                                 })),
                         ))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.focus_file_filter();
-                            this.ensure_focus(cx).focus(window);
+                            this.ensure_focus_for_window(window, cx).focus(window);
                             cx.notify();
                         })),
                 )
@@ -1144,7 +1144,7 @@ impl RootView {
                                 return;
                             }
                             this.show_file_menu(path.clone());
-                            this.ensure_focus(cx).focus(window);
+                            this.ensure_focus_for_window(window, cx).focus(window);
                             cx.notify();
                         }
                     }))
@@ -1159,7 +1159,7 @@ impl RootView {
                         return;
                     }
                     this.show_file_menu(path.clone());
-                    this.ensure_focus(cx).focus(window);
+                    this.ensure_focus_for_window(window, cx).focus(window);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1169,7 +1169,7 @@ impl RootView {
                     return;
                 }
                 this.last_error = this.activate_project_file(entry.clone()).err();
-                this.ensure_focus(cx).focus(window);
+                this.ensure_focus_for_window(window, cx).focus(window);
                 cx.notify();
             }))
     }
@@ -1217,7 +1217,7 @@ impl RootView {
                     return;
                 }
                 this.last_error = this.open_project_file_hit(&hit.path, hit.line).err();
-                this.ensure_focus(cx).focus(window);
+                this.ensure_focus_for_window(window, cx).focus(window);
                 cx.notify();
             }))
     }

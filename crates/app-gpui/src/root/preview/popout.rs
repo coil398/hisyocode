@@ -120,11 +120,20 @@ impl Render for PopoutSidebarRegion {
                     let stroke = keystroke_label(&event.keystroke);
                     let _ = root.update(cx, |root, cx| {
                         let input = root.platform_input_target(window);
-                        if root.on_text_edit_key(&stroke, window, cx) {
+                        if let Some(result) = (stroke != "backspace")
+                            .then(|| root.project_files_key(&stroke))
+                            .flatten()
+                        {
+                            root.last_error = result.err();
+                            root.sync_file_preview(cx);
+                            root.notify_right_panel(cx);
+                            cx.stop_propagation();
+                        } else if root.on_text_edit_key(&stroke, window, cx) {
                             root.notify_text_input(input, cx);
                             cx.stop_propagation();
                         } else if let Some(result) = root.preview_field_key(&stroke) {
                             root.last_error = result.err();
+                            root.sync_file_preview(cx);
                             root.notify_right_panel(cx);
                             cx.stop_propagation();
                         }
@@ -143,6 +152,7 @@ pub(in crate::root) struct PopoutPanelView {
     root: WeakEntity<RootView>,
     pub(in crate::root) reader: Entity<CodeReaderStore>,
     pub(in crate::root) sidebar_entity: Entity<PopoutSidebarRegion>,
+    pub(in crate::root) focus_handle: FocusHandle,
     sidebar: AnyView,
     pub(in crate::root) sidebar_open: bool,
     pub(in crate::root) sidebar_width: f32,
@@ -154,6 +164,7 @@ impl PopoutPanelView {
         root: WeakEntity<RootView>,
         reader: Entity<CodeReaderStore>,
         sidebar_entity: Entity<PopoutSidebarRegion>,
+        focus_handle: FocusHandle,
         sidebar_width: f32,
     ) -> Self {
         let sidebar_width = clamp_sidebar_width(sidebar_width);
@@ -162,6 +173,7 @@ impl PopoutPanelView {
             root,
             reader,
             sidebar_entity,
+            focus_handle,
             sidebar,
             sidebar_open: true,
             sidebar_width,
@@ -221,6 +233,112 @@ impl PopoutPanelView {
                 root.dock_popout_panel(cx);
             });
         });
+    }
+
+    fn handle_shortcut(&self, stroke: &str, cx: &mut Context<Self>) -> bool {
+        let Some(root) = self.root.upgrade() else {
+            return false;
+        };
+        // Read-only lookup inside key handler; `render` never touches `RootView`.
+        let Some(command) = root.read(cx).lookup_key(stroke) else {
+            return false;
+        };
+        match command.as_str() {
+            "panel.popout" => {
+                self.request_dock(cx);
+                true
+            }
+            "panel.lsp" => {
+                let weak_root = self.root.clone();
+                cx.defer(move |cx| {
+                    let _ = weak_root.update(cx, |root, cx| {
+                        root.show_lsp_panel();
+                        root.notify_right_panel(cx);
+                        cx.notify();
+                    });
+                });
+                true
+            }
+            "lsp.restart" => {
+                let weak_root = self.root.clone();
+                cx.defer(move |cx| {
+                    let _ = weak_root.update(cx, |root, cx| {
+                        root.restart_active_or_project_lsp(cx);
+                    });
+                });
+                true
+            }
+            "lsp.stopAll" => {
+                let weak_root = self.root.clone();
+                cx.defer(move |cx| {
+                    let _ = weak_root.update(cx, |root, cx| {
+                        root.stop_all_lsp_servers(cx);
+                    });
+                });
+                true
+            }
+            "reader.splitRight" => {
+                self.reader.update(cx, |store, cx| {
+                    store.split_right(cx);
+                });
+                true
+            }
+            "reader.closeSplit" => {
+                self.reader.update(cx, |store, cx| {
+                    store.close_split(cx);
+                });
+                true
+            }
+            "reader.gotoDefinition" => {
+                self.reader.update(cx, |store, cx| {
+                    store.goto_definition(store.active_pane, false, cx);
+                });
+                true
+            }
+            "reader.openDefinitionSplit" => {
+                self.reader.update(cx, |store, cx| {
+                    store.goto_definition(store.active_pane, true, cx);
+                });
+                true
+            }
+            "reader.findReferences" => {
+                self.reader.update(cx, |store, cx| {
+                    store.find_references(store.active_pane, cx);
+                });
+                true
+            }
+            "reader.hover" => {
+                self.reader.update(cx, |store, cx| {
+                    store.request_hover(store.active_pane, cx);
+                });
+                true
+            }
+            "reader.symbols" => {
+                self.reader.update(cx, |store, cx| {
+                    store.open_symbols(store.active_pane, cx);
+                });
+                true
+            }
+            "reader.back" => {
+                self.reader.update(cx, |store, cx| {
+                    store.go_back(store.active_pane, cx);
+                });
+                true
+            }
+            "reader.forward" => {
+                self.reader.update(cx, |store, cx| {
+                    store.go_forward(store.active_pane, cx);
+                });
+                true
+            }
+            "file.openEditor" => {
+                self.reader.update(cx, |store, cx| {
+                    store.open_pane_in_editor(store.active_pane, cx);
+                });
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -323,6 +441,7 @@ impl Render for PopoutPanelView {
         div()
             .id("popout-panel-root")
             .debug_selector(|| "popout-panel-root".into())
+            .track_focus(&self.focus_handle)
             .flex()
             .flex_col()
             .size_full()
@@ -330,6 +449,12 @@ impl Render for PopoutPanelView {
             .text_color(rgb(theme.fg[0]))
             .text_size(theme::TEXT_SM)
             .when_some(theme::font_sans(), |root, font| root.font_family(font))
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                let stroke = keystroke_label(&event.keystroke);
+                if view.handle_shortcut(&stroke, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
                 if let Some((start_x, start_w)) = view.sidebar_drag {
                     if !event.dragging() {
@@ -426,6 +551,27 @@ impl RootView {
             .focus_handle
             .get_or_insert_with(|| cx.focus_handle())
             .clone()
+    }
+
+    pub(in crate::root) fn ensure_focus_for_window(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        let is_popout = self
+            .right_panel
+            .popout
+            .active
+            .as_ref()
+            .is_some_and(|handle| {
+                let any: AnyWindowHandle = handle.window.into();
+                any == window.window_handle()
+            });
+        if is_popout {
+            self.ensure_popout_focus(cx)
+        } else {
+            self.ensure_focus(cx)
+        }
     }
 
     pub(in crate::root) fn focused_input_handle(&self, window: &Window) -> Option<&FocusHandle> {
@@ -594,6 +740,7 @@ impl RootView {
         // Wire callbacks without storing `Entity<RootView>` inside `CodeReaderStore`.
         let lsp_ctx = self.lsp_query_context();
         let on_open_lsp_panel = self.open_lsp_panel_callback(cx);
+        let on_approve_project_command = self.approve_project_command_callback(cx);
         let lsp_badges = self.right_panel.lsp.badge_map();
         let send_root = weak_root.clone();
         let layout_root = weak_root.clone();
@@ -601,6 +748,7 @@ impl RootView {
         reader.update(cx, |store, cx| {
             store.set_lsp_context(lsp_ctx);
             store.on_open_lsp_panel = Some(on_open_lsp_panel);
+            store.on_approve_project_command = Some(on_approve_project_command);
             store.set_lsp_badges(lsp_badges, cx);
             store.on_send_context = Some(Rc::new(move |chip, cx| {
                 let _ = send_root.update(cx, |root, cx| {
@@ -639,11 +787,12 @@ impl RootView {
 
         let sidebar_width = clamp_sidebar_width(prefs.sidebar_width as f32);
         let sidebar_entity = cx.new(|_| PopoutSidebarRegion::new(weak_root.clone(), sidebar_width));
-        let view = cx.new(|_| {
+        let view = cx.new(|cx| {
             PopoutPanelView::new(
                 weak_root.clone(),
                 reader.clone(),
                 sidebar_entity.clone(),
+                cx.focus_handle(),
                 sidebar_width,
             )
         });
@@ -682,7 +831,8 @@ impl RootView {
                         });
                         true
                     });
-                    view.update(cx, |_, cx| {
+                    view.update(cx, |v, cx| {
+                        v.focus_handle.focus(window);
                         cx.observe_window_activation(window, move |_, window, cx| {
                             if window.is_window_active() {
                                 WebViewHost::schedule(

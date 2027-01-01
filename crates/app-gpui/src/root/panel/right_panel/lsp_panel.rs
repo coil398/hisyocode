@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ClickEvent, Context, SharedString, div, px, rgb};
+use gpui::{AnyElement, App, ClickEvent, ClipboardItem, Context, SharedString, div, rgb};
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::lsp::{
-    LspPool, LspPoolConfig, ServerAction, ServerDetection, ServerSourceKind, ServerState,
-    ServerStatusSnapshot, catalog, manager,
+    LspPool, LspPoolConfig, LspProvenance, ServerAction, ServerDetection, ServerSourceKind,
+    ServerState, ServerStatusSnapshot, catalog, manager,
 };
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::ui_prefs::LspPrefs;
@@ -25,8 +25,7 @@ use crate::ui::{self, ButtonVariant, Icon};
 use super::rows::{expandable_panel_row, panel_heading, panel_message, panel_scroll};
 use super::{PanelTab, RightPanel};
 
-const POLL_INTERVAL_ACTIVE: Duration = Duration::from_secs(2);
-const POLL_INTERVAL_IDLE: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Cloneable handle to the lazy per-window `LspPool`.
 /// `pool` stays uninitialized until a server actually needs to start or handle a query.
@@ -103,7 +102,7 @@ pub(in crate::root) enum LspPanelSource {
 }
 
 impl LspPanelSource {
-    fn root(&self) -> &Path {
+    pub(in crate::root) fn root(&self) -> &Path {
         match self {
             Self::Local { root, .. } => root,
             Self::Remote { cwd, .. } => cwd,
@@ -142,6 +141,7 @@ pub(in crate::root) struct LspPanel {
     pub(in crate::root) badge_menu_open: bool,
     pub(in crate::root) was_window_active: bool,
     pub(in crate::root) last_project_root: Option<PathBuf>,
+    pub(in crate::root) pending_command: Option<&'static str>,
     #[cfg(test)]
     pub(in crate::root) test_override: bool,
 }
@@ -156,8 +156,22 @@ impl LspPanel {
     }
 
     pub(in crate::root) fn badge_map(&self) -> BTreeMap<String, LspBadgeInfo> {
+        let root_path = self.source.as_ref().map(|s| s.root().to_path_buf());
         let mut out = BTreeMap::new();
         for det in &self.detected {
+            let project_cmd = root_path
+                .as_deref()
+                .and_then(|r| catalog::project_command_override(r, &det.server_id));
+            let prefs = self.backend.current_prefs();
+            let unapproved = root_path.as_deref().is_some_and(|r| {
+                project_cmd.as_ref().is_some_and(|cmd| {
+                    let key = catalog::project_command_approval_key(&det.server_id, cmd);
+                    !prefs
+                        .approved_project_commands
+                        .get(r.to_string_lossy().as_ref())
+                        .is_some_and(|list| list.iter().any(|entry| entry == &key))
+                })
+            });
             out.insert(
                 det.server_id.clone(),
                 LspBadgeInfo {
@@ -169,6 +183,11 @@ impl LspPanel {
                     can_install: det.can_install,
                     source: det.source,
                     last_error: None,
+                    stderr_tail: Vec::new(),
+                    skip_reason: det.skip_reason.clone(),
+                    project_command_unapproved: unapproved,
+                    project_command: unapproved.then_some(project_cmd).flatten(),
+                    approval_root: unapproved.then_some(root_path.clone()).flatten(),
                 },
             );
         }
@@ -178,30 +197,76 @@ impl LspPanel {
                 .map(|d| d.installed)
                 .unwrap_or(snap.source_kind != ServerSourceKind::NotFound);
             let can_install = det.is_some_and(|d| d.can_install);
+            let project_command = if snap.project_command_unapproved {
+                catalog::project_command_override(&snap.root, &snap.server_id).or_else(|| {
+                    root_path
+                        .as_deref()
+                        .and_then(|r| catalog::project_command_override(r, &snap.server_id))
+                })
+            } else {
+                None
+            };
+            let approval_root = snap
+                .project_command_unapproved
+                .then(|| snap.root.clone());
             out.insert(
                 snap.server_id.clone(),
                 LspBadgeInfo {
                     server_id: snap.server_id.clone(),
                     display_name: snap.display_name.clone(),
                     state: snap.state,
-                    progress_percent: snap.progress_percent,
+                    progress_percent: snap
+                        .install_progress
+                        .as_ref()
+                        .and_then(|p| p.percent.map(u32::from))
+                        .or(snap.progress_percent),
                     installed,
                     can_install,
                     source: snap.source_kind,
                     last_error: snap.last_error.clone(),
+                    stderr_tail: snap.stderr_tail.clone(),
+                    skip_reason: snap
+                        .skip_reason
+                        .clone()
+                        .or_else(|| det.and_then(|d| d.skip_reason.clone())),
+                    project_command_unapproved: snap.project_command_unapproved,
+                    project_command,
+                    approval_root,
                 },
             );
         }
         out
     }
 
-    pub(in crate::root) fn has_active_servers(&self) -> bool {
-        self.statuses.iter().any(|s| {
-            matches!(
-                s.state,
-                ServerState::Starting | ServerState::Indexing | ServerState::Ready
-            )
-        })
+    pub(in crate::root) fn running_count(&self) -> usize {
+        self.statuses
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    ServerState::Starting | ServerState::Indexing | ServerState::Ready
+                )
+            })
+            .count()
+    }
+
+    pub(in crate::root) fn total_rss_bytes(&self) -> u64 {
+        self.statuses
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    ServerState::Starting | ServerState::Indexing | ServerState::Ready
+                )
+            })
+            .filter_map(|s| s.rss_bytes)
+            .sum()
+    }
+
+    pub(in crate::root) fn has_installing(&self) -> bool {
+        self.statuses
+            .iter()
+            .any(|s| s.state == ServerState::Installing)
     }
 }
 
@@ -211,7 +276,9 @@ pub(in crate::root) fn server_state_tone(state: ServerState, installed: bool) ->
     }
     match state {
         ServerState::Ready => StatusTone::Running,
-        ServerState::Starting | ServerState::Indexing => StatusTone::Watching,
+        ServerState::Installing | ServerState::Starting | ServerState::Indexing => {
+            StatusTone::Watching
+        }
         ServerState::Failed => StatusTone::Error,
         ServerState::Stopped => StatusTone::Idle,
     }
@@ -224,15 +291,19 @@ pub(in crate::root) fn server_state_label(
 ) -> String {
     match state {
         ServerState::Ready => "稼働中".into(),
+        ServerState::Installing => match progress_percent {
+            Some(pct) => format!("導入中 {pct}%"),
+            None => "導入中".into(),
+        },
         ServerState::Starting => "起動中".into(),
         ServerState::Indexing => match progress_percent {
-            Some(pct) => format!("インデックス中 {pct}%"),
-            None => "インデックス中".into(),
+            Some(pct) => format!("読込中 {pct}%"),
+            None => "読込中".into(),
         },
-        ServerState::Failed => "エラー".into(),
+        ServerState::Failed => "失敗".into(),
         ServerState::Stopped => {
             if installed {
-                "停止中".into()
+                "待機".into()
             } else {
                 "未導入".into()
             }
@@ -243,9 +314,57 @@ pub(in crate::root) fn server_state_label(
 pub(crate) fn source_kind_label(source: ServerSourceKind) -> &'static str {
     match source {
         ServerSourceKind::ProjectLocal => "プロジェクト",
-        ServerSourceKind::SystemPath => "システム",
-        ServerSourceKind::Managed => "管理導入",
+        ServerSourceKind::SystemPath => "PATH",
+        ServerSourceKind::Managed => "管理",
         ServerSourceKind::NotFound => "未導入",
+    }
+}
+
+fn path_origin_hint(path: &Path) -> Option<&'static str> {
+    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if norm.contains("/.venv/") || norm.contains("/venv/") {
+        Some(".venv")
+    } else if norm.contains("/node_modules/") {
+        Some("node_modules")
+    } else {
+        None
+    }
+}
+
+/// Return `(badge_label, tooltip_path)` from `LspProvenance`, falling back to `ServerSourceKind`.
+pub(crate) fn provenance_badge(
+    provenance: Option<&LspProvenance>,
+    fallback_source: ServerSourceKind,
+    fallback_path: Option<&Path>,
+) -> (String, String) {
+    match provenance {
+        Some(LspProvenance::Managed { path, .. }) => {
+            ("管理".to_owned(), path.display().to_string())
+        }
+        Some(LspProvenance::ProjectLocal { path }) => {
+            let label = path_origin_hint(path).unwrap_or("プロジェクト");
+            (label.to_owned(), path.display().to_string())
+        }
+        Some(LspProvenance::External { path, manager, .. }) => {
+            let label = if let Some(hint) = path_origin_hint(path) {
+                hint.to_owned()
+            } else {
+                match manager.as_deref() {
+                    Some("OS 標準 PATH") | None => "PATH".to_owned(),
+                    Some(name) => name.to_owned(),
+                }
+            };
+            (label, path.display().to_string())
+        }
+        None => {
+            let label = fallback_path
+                .and_then(path_origin_hint)
+                .unwrap_or_else(|| source_kind_label(fallback_source));
+            let tip = fallback_path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "見つかりませんでした".into());
+            (label.to_owned(), tip)
+        }
     }
 }
 
@@ -263,6 +382,18 @@ impl RootView {
 
     pub(crate) fn show_lsp_panel(&mut self) {
         self.show_panel_tab(PanelTab::Lsp);
+    }
+
+    pub(crate) fn request_lsp_command(&mut self, command: &'static str) {
+        self.right_panel.lsp.pending_command = Some(command);
+    }
+
+    pub(crate) fn lsp_project_root(&self) -> Option<PathBuf> {
+        self.lsp_panel_source().map(|s| s.root().to_path_buf())
+    }
+
+    pub(crate) fn lsp_running_pool(&self) -> Option<LspPool> {
+        self.right_panel.lsp.backend.pool_if_running().cloned()
     }
 
     pub(crate) fn sync_lsp_config(&self) {
@@ -355,27 +486,65 @@ impl RootView {
         })
     }
 
+    pub(in crate::root) fn approve_project_command_callback(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Rc<dyn Fn(PathBuf, String, String, &mut App)> {
+        let weak = cx.weak_entity();
+        Rc::new(move |root_path, server_id, command, cx: &mut App| {
+            let _ = weak.update(cx, |root, cx| {
+                root.approve_project_lsp_command(root_path, server_id, command, cx);
+            });
+        })
+    }
+
     pub(in crate::root) fn lsp_badge_for_path(&self, path: &Path) -> Option<LspBadgeInfo> {
         let home = self.lsp_home();
         let project_root = self.lsp_panel_source().map(|s| s.root().to_path_buf());
         let specs = catalog::load_catalog(&home, project_root.as_deref());
         let spec = catalog::candidates_for_path(path, &specs).into_iter().next()?;
         let panel = &self.right_panel.lsp;
+        let resolved_root = project_root
+            .as_deref()
+            .or_else(|| panel.source.as_ref().map(|s| s.root()));
+        let project_cmd =
+            resolved_root.and_then(|r| catalog::project_command_override(r, &spec.id));
+        let cmd_unapproved = resolved_root.is_some_and(|r| {
+            catalog::project_command_requires_approval(
+                r,
+                &spec,
+                &self.fill.prefs.lsp.approved_project_commands,
+            )
+        });
         if let Some(snap) = panel.status_for(&spec.id) {
             let det = panel.detected_for(&spec.id);
             let installed = det
                 .map(|d| d.installed)
                 .unwrap_or(snap.source_kind != ServerSourceKind::NotFound);
             let can_install = det.map_or_else(|| spec.can_install(), |d| d.can_install);
+            let unapproved = snap.project_command_unapproved || cmd_unapproved;
             return Some(LspBadgeInfo {
                 server_id: spec.id,
                 display_name: snap.display_name.clone(),
                 state: snap.state,
-                progress_percent: snap.progress_percent,
+                progress_percent: snap
+                    .install_progress
+                    .as_ref()
+                    .and_then(|p| p.percent.map(u32::from))
+                    .or(snap.progress_percent),
                 installed,
                 can_install,
                 source: snap.source_kind,
                 last_error: snap.last_error.clone(),
+                stderr_tail: snap.stderr_tail.clone(),
+                skip_reason: snap
+                    .skip_reason
+                    .clone()
+                    .or_else(|| det.and_then(|d| d.skip_reason.clone())),
+                project_command_unapproved: unapproved,
+                project_command: unapproved.then_some(project_cmd).flatten(),
+                approval_root: unapproved
+                    .then(|| resolved_root.map(Path::to_path_buf).unwrap_or_else(|| snap.root.clone())),
             });
         }
         if let Some(det) = panel.detected_for(&spec.id) {
@@ -388,6 +557,13 @@ impl RootView {
                 can_install: det.can_install,
                 source: det.source,
                 last_error: None,
+                stderr_tail: Vec::new(),
+                skip_reason: det.skip_reason.clone(),
+                project_command_unapproved: cmd_unapproved,
+                project_command: cmd_unapproved.then_some(project_cmd).flatten(),
+                approval_root: cmd_unapproved
+                    .then(|| resolved_root.map(Path::to_path_buf))
+                    .flatten(),
             });
         }
         Some(LspBadgeInfo {
@@ -399,6 +575,13 @@ impl RootView {
             can_install: spec.can_install(),
             source: ServerSourceKind::NotFound,
             last_error: None,
+            stderr_tail: Vec::new(),
+            skip_reason: None,
+            project_command_unapproved: cmd_unapproved,
+            project_command: cmd_unapproved.then_some(project_cmd).flatten(),
+            approval_root: cmd_unapproved
+                .then(|| resolved_root.map(Path::to_path_buf))
+                .flatten(),
         })
     }
 
@@ -431,7 +614,12 @@ impl RootView {
         }
     }
 
-    pub(in crate::root) fn notify_lsp_on_open(&mut self, path: &Path, text: &str, cx: &mut Context<Self>) {
+    pub(in crate::root) fn notify_lsp_on_open(
+        &mut self,
+        path: &Path,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_lsp_config();
         let prefs = self.right_panel.lsp.backend.current_prefs();
         if prefs.start_mode != hisyocode_core::ui_prefs::LspStartMode::OnOpen {
@@ -442,9 +630,14 @@ impl RootView {
         };
         let home = self.lsp_home();
         let specs = catalog::load_catalog(&home, Some(&root));
+        let root_key = root.to_string_lossy();
+        let project_disabled = prefs.disabled_project_servers.get(root_key.as_ref());
         let Some(spec) = catalog::candidates_for_path(path, &specs)
             .into_iter()
-            .find(|s| !prefs.disabled_servers.contains(&s.id))
+            .find(|s| {
+                !prefs.disabled_servers.contains(&s.id)
+                    && !project_disabled.is_some_and(|list| list.iter().any(|id| id == &s.id))
+            })
         else {
             return;
         };
@@ -452,27 +645,46 @@ impl RootView {
         else {
             return;
         };
-        let server_root = catalog::find_project_root(path, &spec).unwrap_or(root);
         let pool = self.right_panel.lsp.backend.get_or_init_pool();
         let file_path = path.to_path_buf();
         let text = text.to_owned();
         cx.background_executor()
             .spawn(async move {
                 let _ = pool
-                    .ensure_open(&server_root, &location, &spec.id, &file_path, &text, &language_id)
+                    .ensure_open(
+                        &root,
+                        &location,
+                        &spec.id,
+                        &file_path,
+                        &text,
+                        &language_id,
+                    )
                     .await;
             })
             .detach();
     }
 
     pub(in crate::root) fn sync_lsp_panel(&mut self, cx: &mut Context<Self>) {
+        if let Some(command) = self.right_panel.lsp.pending_command.take() {
+            match command {
+                "lsp.restart" => self.restart_active_or_project_lsp(cx),
+                "lsp.stopAll" => self.stop_all_lsp_servers(cx),
+                _ => {}
+            }
+        }
         #[cfg(test)]
         if self.right_panel.lsp.test_override {
             return;
         }
-        let want_badge = self.file_preview_visible();
-        let tab_open = self.panel_tab() == Some(PanelTab::Lsp);
-        if !tab_open && !want_badge {
+        let tab_open = self.panel_tab() == Some(PanelTab::Lsp)
+            && !self.settings.open
+            && !self.usage_page.open;
+        let settings_open =
+            self.settings.open && self.settings.page() == crate::settings::Page::Lsp;
+        let popout_open = self.popout_open();
+        let preview_visible = self.file_preview_visible();
+        let want_badge = preview_visible || popout_open;
+        if !tab_open && !settings_open && !want_badge {
             return;
         }
         let source = self.lsp_panel_source();
@@ -490,18 +702,45 @@ impl RootView {
             panel.note = None;
             panel.badge_menu_open = false;
         }
-        let interval = if panel.has_active_servers() || tab_open {
-            POLL_INTERVAL_ACTIVE
-        } else {
-            POLL_INTERVAL_IDLE
-        };
-        if panel.loading || panel.checked_at.is_some_and(|at| at.elapsed() < interval) {
+        if !tab_open && !settings_open {
+            // Badge-only mode: detect once without RSS, then sync only in-memory pool state changes.
+            if panel.checked_at.is_some() {
+                let mut changed = false;
+                if let Some(LspPanelSource::Local { root, location }) = &source {
+                    if let Some(pool) = panel.backend.pool_if_running() {
+                        let statuses = pool.status_for_project(root, location);
+                        if panel.statuses != statuses {
+                            panel.statuses = statuses;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    if popout_open {
+                        if let Some(handle) = self.right_panel.popout.active.as_ref() {
+                            let reader = handle.reader.clone();
+                            let badges = self.right_panel.lsp.badge_map();
+                            reader.update(cx, |store, cx| {
+                                store.set_lsp_badges(badges, cx);
+                            });
+                        }
+                    }
+                    if preview_visible {
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            if panel.loading {
+                return;
+            }
+        } else if panel.loading || panel.checked_at.is_some_and(|at| at.elapsed() < POLL_INTERVAL) {
             return;
         }
         let Some(source) = source else {
             return;
         };
-        self.refresh_lsp_status(source, remote_agent, false, cx);
+        self.refresh_lsp_status(source, remote_agent, false, tab_open || settings_open, cx);
     }
 
     pub(in crate::root) fn force_refresh_lsp_panel(&mut self, cx: &mut Context<Self>) {
@@ -512,8 +751,10 @@ impl RootView {
             LspPanelSource::Remote { thread, .. } => self.panel_remote_agent(thread),
             LspPanelSource::Local { .. } => None,
         };
+        let include_rss = self.panel_tab() == Some(PanelTab::Lsp)
+            || (self.settings.open && self.settings.page() == crate::settings::Page::Lsp);
         self.right_panel.lsp.checked_at = None;
-        self.refresh_lsp_status(source, remote_agent, false, cx);
+        self.refresh_lsp_status(source, remote_agent, false, include_rss, cx);
     }
 
     fn refresh_lsp_status(
@@ -521,11 +762,12 @@ impl RootView {
         source: LspPanelSource,
         remote_agent: Option<RemoteAgent>,
         include_versions: bool,
+        include_rss: bool,
         cx: &mut Context<Self>,
     ) {
         self.sync_lsp_config();
         let home = self.lsp_home();
-        let disabled = self.fill.prefs.lsp.disabled_servers.clone();
+        let prefs = self.fill.prefs.lsp.clone();
         let pool_opt = self.right_panel.lsp.backend.pool_if_running().cloned();
         self.right_panel.lsp.loading = true;
         cx.spawn(async move |view, cx| {
@@ -536,24 +778,37 @@ impl RootView {
                     match query_source {
                         LspPanelSource::Local { root, location } => {
                             let statuses = pool_opt
-                                .map(|pool| pool.status_for_project(&root, &location))
+                                .map(|pool| {
+                                    if include_rss {
+                                        pool.status_for_project_with_rss(&root, &location)
+                                    } else {
+                                        pool.status_for_project(&root, &location)
+                                    }
+                                })
                                 .unwrap_or_default();
-                            let detected = if include_versions {
-                                manager::detect_servers_with_versions(
-                                    &home,
-                                    Some(&root),
-                                    &location,
-                                    &disabled,
-                                )
-                            } else {
-                                manager::detect_servers(&home, Some(&root), &location, &disabled)
-                            };
+                            let detected = manager::detect_servers_with_prefs(
+                                &home,
+                                Some(&root),
+                                &location,
+                                &prefs,
+                                include_versions,
+                            );
                             Ok((statuses, detected))
                         }
-                        LspPanelSource::Remote { cwd, location, .. } => {
+                        LspPanelSource::Remote {
+                            thread,
+                            cwd,
+                            location,
+                            ..
+                        } => {
                             let agent = remote_agent
                                 .ok_or_else(|| "接続先が見つかりません".to_owned())?;
-                            let res = agent.lsp_status(&cwd, &location, include_versions)?;
+                            let res = agent.lsp_status(
+                                &cwd,
+                                &location,
+                                Some(thread.thread.0.as_str()),
+                                include_versions,
+                            )?;
                             Ok((res.servers, res.detected))
                         }
                     }
@@ -602,12 +857,204 @@ impl RootView {
         .detach();
     }
 
+    pub(in crate::root) fn restart_active_or_project_lsp(&mut self, cx: &mut Context<Self>) {
+        if let Some(file) = self.file_view().map(|f| f.path.clone()) {
+            if let Some(badge) = self.lsp_badge_for_path(&file) {
+                self.control_lsp_server(badge.server_id, ServerAction::Restart, cx);
+                return;
+            }
+        }
+        let running_ids: Vec<String> = self
+            .right_panel
+            .lsp
+            .statuses
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    ServerState::Starting | ServerState::Indexing | ServerState::Ready
+                )
+            })
+            .map(|s| s.server_id.clone())
+            .collect();
+        for sid in running_ids {
+            self.control_lsp_server(sid, ServerAction::Restart, cx);
+        }
+    }
+
+    pub(in crate::root) fn stop_all_lsp_servers(&mut self, cx: &mut Context<Self>) {
+        let source = self.lsp_panel_source();
+        let remote_agent = match &source {
+            Some(LspPanelSource::Remote { thread, .. }) => self.panel_remote_agent(thread),
+            _ => None,
+        };
+        let backend = self.right_panel.lsp.backend.clone();
+        self.right_panel.lsp.error = None;
+        self.right_panel.lsp.note = None;
+        self.notify_right_panel(cx);
+        cx.spawn(async move |view, cx| {
+            let res: Result<Option<Vec<ServerStatusSnapshot>>, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    match source {
+                        Some(LspPanelSource::Remote {
+                            thread,
+                            cwd,
+                            location,
+                            ..
+                        }) => {
+                            let agent = remote_agent
+                                .ok_or_else(|| "接続先が見つかりません".to_owned())?;
+                            agent
+                                .lsp_control(
+                                    &cwd,
+                                    &location,
+                                    Some(thread.thread.0.as_str()),
+                                    "",
+                                    ServerAction::StopAll,
+                                )
+                                .map(Some)
+                        }
+                        Some(LspPanelSource::Local { root, location }) => {
+                            if let Some(pool) = backend.pool_if_running() {
+                                pool.stop_all().await;
+                                Ok(Some(pool.status_for_project(&root, &location)))
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        None => {
+                            if let Some(pool) = backend.pool_if_running() {
+                                pool.stop_all().await;
+                            }
+                            Ok(None)
+                        }
+                    }
+                })
+                .await;
+            let _ = view.update(cx, |root, cx| {
+                let panel = &mut root.right_panel.lsp;
+                panel.busy_servers.clear();
+                match res {
+                    Ok(Some(statuses)) => {
+                        panel.statuses = statuses;
+                        panel.note = Some("言語サーバーをすべて停止しました".into());
+                        panel.checked_at = Some(Instant::now());
+                    }
+                    Ok(None) => {
+                        panel.statuses.clear();
+                        panel.note = Some("言語サーバーをすべて停止しました".into());
+                    }
+                    Err(err) => {
+                        panel.error = Some(format!(
+                            "言語サーバーを停止できませんでした: {err}"
+                        ));
+                    }
+                }
+                root.notify_right_panel(cx);
+                if root.file_preview_visible() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::root) fn cancel_lsp_install(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(LspPanelSource::Local { location, .. }) = self.lsp_panel_source() {
+            if let Some(pool) = self.right_panel.lsp.backend.pool_if_running() {
+                pool.cancel_install(&location, &server_id);
+            }
+        }
+        self.right_panel.lsp.busy_servers.remove(&server_id);
+        self.right_panel.lsp.note = Some(format!("{server_id} の導入を中止しました"));
+        self.right_panel.lsp.checked_at = None;
+        self.notify_right_panel(cx);
+        if self.file_preview_visible() {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::root) fn toggle_project_lsp_server(
+        &mut self,
+        root_path: PathBuf,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = root_path.to_string_lossy().into_owned();
+        let entry = self
+            .fill
+            .prefs
+            .lsp
+            .disabled_project_servers
+            .entry(key.clone())
+            .or_default();
+        let now_disabled = if let Some(pos) = entry.iter().position(|id| id == &server_id) {
+            entry.remove(pos);
+            false
+        } else {
+            entry.push(server_id.clone());
+            true
+        };
+        if entry.is_empty() {
+            self.fill.prefs.lsp.disabled_project_servers.remove(&key);
+        }
+        self.sync_lsp_config();
+        self.last_error = self.save_ui_preferences().err();
+        if now_disabled
+            && self.right_panel.lsp.status_for(&server_id).is_some_and(|s| {
+                matches!(
+                    s.state,
+                    ServerState::Starting | ServerState::Indexing | ServerState::Ready
+                )
+            })
+        {
+            self.control_lsp_server(server_id, ServerAction::Stop, cx);
+        }
+        self.notify_right_panel(cx);
+        cx.notify();
+    }
+
+    pub(in crate::root) fn approve_project_lsp_command(
+        &mut self,
+        root_path: PathBuf,
+        server_id: String,
+        command: String,
+        cx: &mut Context<Self>,
+    ) {
+        let root_key = root_path.to_string_lossy().into_owned();
+        let approval_key = catalog::project_command_approval_key(&server_id, &command);
+        let list = self
+            .fill
+            .prefs
+            .lsp
+            .approved_project_commands
+            .entry(root_key)
+            .or_default();
+        if !list.iter().any(|entry| entry == &approval_key) {
+            list.push(approval_key);
+        }
+        self.sync_lsp_config();
+        self.last_error = self.save_ui_preferences().err();
+        self.control_lsp_server(server_id, ServerAction::Restart, cx);
+        self.notify_right_panel(cx);
+        cx.notify();
+    }
+
     pub(in crate::root) fn control_lsp_server(
         &mut self,
         server_id: String,
         action: ServerAction,
         cx: &mut Context<Self>,
     ) {
+        if action == ServerAction::StopAll {
+            self.stop_all_lsp_servers(cx);
+            return;
+        }
         let Some(source) = self.lsp_panel_source() else {
             return;
         };
@@ -628,6 +1075,7 @@ impl RootView {
             ServerAction::Start => "起動",
             ServerAction::Restart => "再起動",
             ServerAction::Stop => "停止",
+            ServerAction::StopAll => "すべて停止",
         };
         cx.spawn(async move |view, cx| {
             let sid = server_id.clone();
@@ -650,11 +1098,22 @@ impl RootView {
                                 .map_err(|e| e.to_string())?;
                             Ok(Some(pool.status_for_project(&root, &location)))
                         }
-                        LspPanelSource::Remote { cwd, location, .. } => {
+                        LspPanelSource::Remote {
+                            thread,
+                            cwd,
+                            location,
+                            ..
+                        } => {
                             let agent = remote_agent
                                 .ok_or_else(|| "接続先が見つかりません".to_owned())?;
                             agent
-                                .lsp_control(&cwd, &location, &sid, action)
+                                .lsp_control(
+                                    &cwd,
+                                    &location,
+                                    Some(thread.thread.0.as_str()),
+                                    &sid,
+                                    action,
+                                )
                                 .map(Some)
                         }
                     }
@@ -676,6 +1135,14 @@ impl RootView {
                         panel.error = Some(format!(
                             "{server_id} を{action_label}できませんでした: {err}"
                         ));
+                    }
+                }
+                if root.popout_open() {
+                    if let Some(handle) = root.right_panel.popout.active.as_ref() {
+                        let badges = root.right_panel.lsp.badge_map();
+                        handle.reader.update(cx, |store, cx| {
+                            store.set_lsp_badges(badges, cx);
+                        });
                     }
                 }
                 root.notify_right_panel(cx);
@@ -702,6 +1169,7 @@ impl RootView {
         };
         self.sync_lsp_config();
         let home = self.lsp_home();
+        let backend = self.right_panel.lsp.backend.clone();
         let panel = &mut self.right_panel.lsp;
         if !panel.busy_servers.insert(server_id.clone()) {
             return;
@@ -722,12 +1190,28 @@ impl RootView {
                 .spawn(async move {
                     match src {
                         LspPanelSource::Local { location, .. } => match action {
-                            LspInstallAction::Install => manager::install_server(&sid, &home, &location)
-                                .map(|p| format!("{sid} を導入しました ({})", p.display()))
-                                .map_err(|e| e.to_string()),
-                            LspInstallAction::Update => manager::update_server(&sid, &home, &location)
-                                .map(|p| format!("{sid} を更新しました ({})", p.display()))
-                                .map_err(|e| e.to_string()),
+                            LspInstallAction::Install => {
+                                if let Some(pool) = backend.pool_if_running() {
+                                    pool.clear_install_failure(&location, &sid);
+                                }
+                                manager::install_server(&sid, &home, &location)
+                                    .map(|p| format!("{sid} を導入しました ({})", p.display()))
+                                    .map_err(|e| e.to_string())
+                            }
+                            LspInstallAction::Update => {
+                                if let Some(pool) = backend.pool_if_running() {
+                                    return pool
+                                        .hot_swap_update(location, sid.clone(), None, None)
+                                        .await
+                                        .map(|p| {
+                                            format!("{sid} を更新しました ({})", p.display())
+                                        })
+                                        .map_err(|e| e.to_string());
+                                }
+                                manager::update_server(&sid, &home, &location)
+                                    .map(|p| format!("{sid} を更新しました ({})", p.display()))
+                                    .map_err(|e| e.to_string())
+                            }
                             LspInstallAction::Remove => {
                                 manager::remove_managed_server(&sid, &home, &location)
                                     .map(|()| format!("{sid} を削除しました"))
@@ -768,7 +1252,9 @@ impl RootView {
         let mut body = panel_scroll("right-panel-lsp-scroll")
             .debug_selector(|| "right-panel-lsp-scroll".into())
             .gap(theme::SP_1);
-        let Some(source) = self.lsp_panel_source().or_else(|| self.right_panel.lsp.source.clone())
+        let Some(source) = self
+            .lsp_panel_source()
+            .or_else(|| self.right_panel.lsp.source.clone())
         else {
             return body
                 .child(panel_message("作業フォルダを選んでください", theme))
@@ -777,49 +1263,97 @@ impl RootView {
         let panel = &self.right_panel.lsp;
         let loc_label = source.location_label();
         let root_display = source.root().display().to_string();
+        let running_count = panel.running_count();
+        let total_rss = panel.total_rss_bytes();
+        let summary_text = if running_count > 0 && total_rss > 0 {
+            format!("{running_count} 件稼働 · {}", format_rss_mib(total_rss))
+        } else if running_count > 0 {
+            format!("{running_count} 件稼働")
+        } else if panel.has_installing() {
+            "導入中".into()
+        } else {
+            "稼働中なし".into()
+        };
+        let can_stop_all = running_count > 0
+            || panel.has_installing()
+            || panel.backend.pool_if_running().is_some();
 
         body = body.child(
             div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(theme::SP_2)
+                .flex_col()
+                .gap(theme::SP_1)
                 .pt(theme::SP_2)
                 .pb(theme::SP_1)
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .flex_1()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::SP_2)
                         .child(
-                            theme::single_line(loc_label)
-                                .text_size(theme::TEXT_XS)
-                                .text_color(rgb(theme.fg[1])),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    theme::single_line(loc_label)
+                                        .text_size(theme::TEXT_XS)
+                                        .text_color(rgb(theme.fg[1])),
+                                )
+                                .child(
+                                    theme::single_line(root_display.clone())
+                                        .id("lsp-panel-root")
+                                        .text_size(theme::TEXT_MICRO)
+                                        .text_color(rgb(theme.fg[2]))
+                                        .tooltip(theme::tooltip(root_display)),
+                                ),
                         )
                         .child(
-                            theme::single_line(root_display.clone())
-                                .id("lsp-panel-root")
-                                .text_size(theme::TEXT_MICRO)
-                                .text_color(rgb(theme.fg[2]))
-                                .tooltip(theme::tooltip(root_display)),
+                            ui::icon_button(
+                                "lsp-panel-refresh",
+                                Icon::RefreshCw,
+                                "更新",
+                                ButtonVariant::Ghost,
+                                false,
+                                !panel.loading,
+                                theme,
+                            )
+                            .debug_selector(|| "lsp-panel-refresh".into())
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.force_refresh_lsp_panel(cx);
+                                root.notify_right_panel(cx);
+                            })),
                         ),
                 )
                 .child(
-                    ui::icon_button(
-                        "lsp-panel-refresh",
-                        Icon::RefreshCw,
-                        "更新",
-                        ButtonVariant::Ghost,
-                        false,
-                        !panel.loading,
-                        theme,
-                    )
-                    .debug_selector(|| "lsp-panel-refresh".into())
-                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        root.force_refresh_lsp_panel(cx);
-                        root.notify_right_panel(cx);
-                    })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::SP_2)
+                        .child(
+                            div()
+                                .debug_selector(|| "lsp-panel-summary".into())
+                                .text_size(theme::TEXT_MICRO)
+                                .text_color(rgb(theme.fg[1]))
+                                .child(summary_text),
+                        )
+                        .child(
+                            ui::compact_button(
+                                "lsp-panel-stop-all",
+                                "すべて停止",
+                                ButtonVariant::Ghost,
+                                false,
+                                can_stop_all,
+                                theme,
+                            )
+                            .debug_selector(|| "lsp-panel-stop-all".into())
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.stop_all_lsp_servers(cx);
+                            })),
+                        ),
                 ),
         );
 
@@ -841,7 +1375,6 @@ impl RootView {
             );
         }
 
-        // Collect all servers known from statuses or detection, sorted cleanly.
         let mut by_id: BTreeMap<String, (Option<&ServerStatusSnapshot>, Option<&ServerDetection>)> =
             BTreeMap::new();
         for det in &panel.detected {
@@ -888,6 +1421,7 @@ impl RootView {
                 || det.is_some_and(|d| d.installed)
                 || !is_local;
             let row = self.render_lsp_server_row(
+                &root_path,
                 &server_id,
                 snap,
                 det,
@@ -921,8 +1455,10 @@ impl RootView {
         body.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_lsp_server_row(
         &self,
+        root_path: &Path,
         server_id: &str,
         snap: Option<&ServerStatusSnapshot>,
         det: Option<&ServerDetection>,
@@ -935,32 +1471,54 @@ impl RootView {
             .or_else(|| det.map(|d| d.display_name.clone()))
             .unwrap_or_else(|| server_id.to_owned());
         let state = snap.map_or(ServerState::Stopped, |s| s.state);
-        let progress_percent = snap.and_then(|s| s.progress_percent);
+        let progress_percent = snap
+            .and_then(|s| s.install_progress.as_ref().and_then(|p| p.percent.map(u32::from)))
+            .or_else(|| snap.and_then(|s| s.progress_percent));
         let rss_bytes = snap.and_then(|s| s.rss_bytes);
         let source_kind = snap
             .map(|s| s.source_kind)
             .or_else(|| det.map(|d| d.source))
             .unwrap_or(ServerSourceKind::NotFound);
         let resolved_path = snap
-            .and_then(|s| s.resolved_path.as_ref())
-            .or_else(|| det.and_then(|d| d.resolved_path.as_ref()));
+            .and_then(|s| s.resolved_path.as_deref())
+            .or_else(|| det.and_then(|d| d.resolved_path.as_deref()));
+        let provenance = snap
+            .and_then(|s| s.provenance.as_ref())
+            .or_else(|| det.and_then(|d| d.provenance.as_ref()));
+        let (prov_label, prov_tip) = provenance_badge(provenance, source_kind, resolved_path);
         let installed = det
             .map(|d| d.installed)
             .unwrap_or(source_kind != ServerSourceKind::NotFound);
         let can_install = det.is_some_and(|d| d.can_install);
+        let skip_reason = snap
+            .and_then(|s| s.skip_reason.as_deref())
+            .or_else(|| det.and_then(|d| d.skip_reason.as_deref()));
         let busy = self.right_panel.lsp.busy_servers.contains(server_id);
         let running = matches!(
             state,
             ServerState::Starting | ServerState::Indexing | ServerState::Ready
         );
+        let installing = state == ServerState::Installing;
         let tone = server_state_tone(state, installed);
         let state_label = server_state_label(state, progress_percent, installed);
-        let source_label = source_kind_label(source_kind);
-        let path_tip = resolved_path
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "見つかりませんでした".into());
 
-        let has_stderr = snap.is_some_and(|s| s.last_error.is_some() || !s.stderr_tail.is_empty());
+        let root_key = root_path.to_string_lossy();
+        let project_enabled = !self
+            .fill
+            .prefs
+            .lsp
+            .disabled_project_servers
+            .get(root_key.as_ref())
+            .is_some_and(|list| list.iter().any(|id| id == server_id));
+
+        let mut log_lines = Vec::new();
+        if let Some(err) = snap.and_then(|s| s.last_error.as_ref()) {
+            log_lines.push(err.clone());
+        }
+        if let Some(tail) = snap.map(|s| &s.stderr_tail) {
+            log_lines.extend(tail.iter().cloned());
+        }
+        let has_stderr = !log_lines.is_empty();
         let expand_key = (expand_thread_key.clone(), format!("lsp-stderr:{server_id}"));
         let stderr_open = has_stderr && self.right_panel.expanded.contains(&expand_key);
 
@@ -968,7 +1526,10 @@ impl RootView {
         let selector_name = format!("lsp-server-{server_id}");
         let selector_dot = format!("lsp-dot-{server_id}");
         let selector_rss = format!("lsp-rss-{server_id}");
+        let selector_prov = format!("lsp-prov-{server_id}");
         let selector_stderr = format!("lsp-stderr-body-{server_id}");
+        let selector_copy = format!("lsp-stderr-copy-{server_id}");
+        let selector_toggle = format!("lsp-project-toggle-{server_id}");
 
         let header = div()
             .flex()
@@ -983,7 +1544,7 @@ impl RootView {
                     .child(theme::dot(theme.status_bar(tone))),
             )
             .child(
-                theme::single_line(display_name)
+                theme::single_line(display_name.clone())
                     .flex_1()
                     .min_w_0()
                     .text_size(theme::TEXT_SM)
@@ -999,7 +1560,25 @@ impl RootView {
                         theme.fg[1]
                     }))
                     .child(state_label),
-            );
+            )
+            .child({
+                let root_for_toggle = root_path.to_path_buf();
+                let sid_for_toggle = sid.clone();
+                ui::toggle_switch(
+                    SharedString::from(selector_toggle.clone()),
+                    &display_name,
+                    project_enabled,
+                    theme,
+                )
+                .debug_selector(move || selector_toggle.clone())
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.toggle_project_lsp_server(
+                        root_for_toggle.clone(),
+                        sid_for_toggle.clone(),
+                        cx,
+                    );
+                }))
+            });
 
         let meta_row = div()
             .flex()
@@ -1011,8 +1590,13 @@ impl RootView {
             .child(
                 div()
                     .id(SharedString::from(format!("lsp-src-{server_id}")))
-                    .tooltip(theme::tooltip(path_tip))
-                    .child(source_label),
+                    .debug_selector(move || selector_prov.clone())
+                    .px(theme::SP_1)
+                    .rounded(theme::R_SM)
+                    .bg(rgb(theme.bg[2]))
+                    .text_color(rgb(theme.fg[1]))
+                    .tooltip(theme::tooltip(prov_tip))
+                    .child(prov_label),
             )
             .when_some(rss_bytes, |row, bytes| {
                 row.child(
@@ -1022,9 +1606,22 @@ impl RootView {
                         .child(format_rss_mib(bytes)),
                 )
             })
-            .when_some(snap.and_then(|s| s.progress_title.as_ref()), |row, title| {
-                row.child(theme::single_line(title.clone()).min_w_0())
-            });
+            .when_some(
+                snap.and_then(|s| s.progress_title.as_ref())
+                    .or_else(|| {
+                        snap.and_then(|s| {
+                            s.install_progress.as_ref().and_then(|p| p.message.as_ref())
+                        })
+                    }),
+                |row, title| row.child(theme::single_line(title.clone()).min_w_0()),
+            );
+
+        let skip_line = (!installed).then_some(skip_reason).flatten().map(|reason| {
+            div()
+                .text_size(theme::TEXT_MICRO)
+                .text_color(rgb(theme.fg[2]))
+                .child(reason.to_owned())
+        });
 
         let mut actions = div()
             .flex()
@@ -1032,7 +1629,26 @@ impl RootView {
             .flex_wrap()
             .gap(theme::SP_1)
             .flex_shrink_0();
-        if running {
+        if installing {
+            let sid_cancel = sid.clone();
+            actions = actions.child(
+                ui::compact_button(
+                    SharedString::from(format!("lsp-cancel-{server_id}")),
+                    "中止",
+                    ButtonVariant::Secondary,
+                    false,
+                    true,
+                    theme,
+                )
+                .debug_selector({
+                    let id = server_id.to_owned();
+                    move || format!("lsp-cancel-{id}")
+                })
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.cancel_lsp_install(sid_cancel.clone(), cx);
+                })),
+            );
+        } else if running {
             let sid_restart = sid.clone();
             let sid_stop = sid.clone();
             actions = actions
@@ -1089,11 +1705,15 @@ impl RootView {
                     theme,
                 )
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.install_lsp_server_action(sid_install.clone(), LspInstallAction::Install, cx);
+                    root.install_lsp_server_action(
+                        sid_install.clone(),
+                        LspInstallAction::Install,
+                        cx,
+                    );
                 })),
             );
         }
-        if source_kind == ServerSourceKind::Managed && can_install {
+        if !installing && source_kind == ServerSourceKind::Managed && can_install {
             let sid_update = sid.clone();
             actions = actions.child(
                 ui::compact_button(
@@ -1105,7 +1725,31 @@ impl RootView {
                     theme,
                 )
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.install_lsp_server_action(sid_update.clone(), LspInstallAction::Update, cx);
+                    root.install_lsp_server_action(
+                        sid_update.clone(),
+                        LspInstallAction::Update,
+                        cx,
+                    );
+                })),
+            );
+        }
+        if !installing && !running && det.is_some_and(|d| d.can_remove) {
+            let sid_remove = sid.clone();
+            actions = actions.child(
+                ui::compact_button(
+                    SharedString::from(format!("lsp-remove-{server_id}")),
+                    "削除",
+                    ButtonVariant::Ghost,
+                    false,
+                    !busy,
+                    theme,
+                )
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.install_lsp_server_action(
+                        sid_remove.clone(),
+                        LspInstallAction::Remove,
+                        cx,
+                    );
                 })),
             );
         }
@@ -1126,7 +1770,7 @@ impl RootView {
             .gap(theme::SP_1)
             .child(ui::animated_disclosure_icon(
                 stderr_open,
-                px(12.),
+                gpui::px(12.),
                 theme.fg[1],
             ))
             .child(
@@ -1138,25 +1782,49 @@ impl RootView {
             expandable_panel_row(toggle, expand_key.clone(), cx)
         });
 
-        let stderr_body = (stderr_open).then(|| {
-            let mut lines = Vec::new();
-            if let Some(err) = snap.and_then(|s| s.last_error.as_ref()) {
-                lines.push(err.clone());
-            }
-            if let Some(tail) = snap.map(|s| &s.stderr_tail) {
-                lines.extend(tail.iter().cloned());
-            }
+        let stderr_body = stderr_open.then(|| {
+            let copy_text = log_lines.join("\n");
+            let sid_note = server_id.to_owned();
             div()
                 .debug_selector(move || selector_stderr.clone())
                 .w_full()
                 .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme::SP_1)
                 .p(theme::SP_2)
                 .rounded(theme::R_MD)
                 .bg(rgb(theme.bg[2]))
-                .font_family(theme::font_mono())
-                .text_size(theme::TEXT_MICRO)
-                .text_color(rgb(theme.fg[1]))
-                .children(lines.into_iter().map(|line| div().min_w_0().child(line)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            ui::compact_button(
+                                SharedString::from(selector_copy.clone()),
+                                "コピー",
+                                ButtonVariant::Ghost,
+                                false,
+                                true,
+                                theme,
+                            )
+                            .debug_selector(move || selector_copy.clone())
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                root.right_panel.lsp.note =
+                                    Some(format!("{sid_note} のログをコピーしました"));
+                                root.notify_right_panel(cx);
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme::font_mono())
+                        .text_size(theme::TEXT_MICRO)
+                        .text_color(rgb(theme.fg[1]))
+                        .children(log_lines.into_iter().map(|line| div().min_w_0().child(line))),
+                )
         });
 
         div()
@@ -1174,6 +1842,7 @@ impl RootView {
             .bg(rgb(theme.card))
             .child(header)
             .child(meta_row)
+            .children(skip_line)
             .child(
                 div()
                     .flex()

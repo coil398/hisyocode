@@ -476,7 +476,7 @@ impl RootView {
                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.project_git.picker = false;
                         root.edit_settings_key("git.worktreeBase");
-                        root.ensure_focus(cx).focus(window);
+                        root.ensure_focus_for_window(window, cx).focus(window);
                         cx.notify();
                     }))))
             .child(ui::menu_row("create-branch", Some(Icon::Plus), "新しいブランチ", false, true, theme)
@@ -484,7 +484,7 @@ impl RootView {
                     root.project_git.picker = false;
                     root.close_thread_info();
                     root.edit_settings_key("git.createBranch");
-                    root.ensure_focus(cx).focus(window);
+                    root.ensure_focus_for_window(window, cx).focus(window);
                     if let Some(name) = root.new_thread.worktree_branch.clone().filter(|_| root.choosing_worktree_branch()) {
                         root.type_text(&name);
                     }

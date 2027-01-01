@@ -408,7 +408,7 @@ impl RootView {
                             row.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                                 root.github.review.target = Some((file_path.clone(), line_number, side));
                                 root.focus_github_draft("review-line");
-                                root.ensure_focus(cx).focus(window);
+                                root.ensure_focus_for_window(window, cx).focus(window);
                                 cx.notify();
                             }))
                         });

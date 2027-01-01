@@ -92,6 +92,10 @@ fn popout_and_lsp_prefs_default_clamp_and_round_trip() {
     assert_eq!(prefs.lsp.idle_timeout_minutes, 10);
     assert_eq!(prefs.lsp.max_running, 3);
     assert!(prefs.lsp.disabled_servers.is_empty());
+    assert!(prefs.lsp.auto_install);
+    assert!(!prefs.lsp.prefer_managed);
+    assert!(prefs.lsp.disabled_project_servers.is_empty());
+    assert!(prefs.lsp.approved_project_commands.is_empty());
 
     prefs.popout.bounds = Some(WindowBoundsPref {
         x: 10.0,
@@ -107,9 +111,30 @@ fn popout_and_lsp_prefs_default_clamp_and_round_trip() {
     prefs.lsp.idle_timeout_minutes = 0;
     prefs.lsp.max_running = 5;
     prefs.lsp.disabled_servers = vec!["pyright".into()];
+    prefs.lsp.auto_install = false;
+    prefs.lsp.prefer_managed = true;
+    prefs
+        .lsp
+        .disabled_project_servers
+        .insert("/repo/a".into(), vec!["zls".into()]);
+    prefs
+        .lsp
+        .approved_project_commands
+        .insert("/repo/a".into(), vec!["custom-ls:./scripts/ls".into()]);
 
     let raw = serde_json::to_string(&prefs).unwrap();
     assert_eq!(serde_json::from_str::<UiPrefs>(&raw).unwrap(), prefs);
+
+    // Existing saved JSON without the new LSP fields uses defaults.
+    let legacy: UiPrefs = serde_json::from_str(
+        r#"{"lsp":{"start_mode":"manual","idle_timeout_minutes":5,"max_running":2,"disabled_servers":["gopls"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.lsp.start_mode, LspStartMode::Manual);
+    assert!(legacy.lsp.auto_install);
+    assert!(!legacy.lsp.prefer_managed);
+    assert!(legacy.lsp.disabled_project_servers.is_empty());
+    assert!(legacy.lsp.approved_project_commands.is_empty());
 }
 
 #[test]

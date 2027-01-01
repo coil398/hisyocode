@@ -280,10 +280,19 @@ impl LspClient {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).state
     }
 
+    pub fn fetch_rss_bytes(&self) -> Option<u64> {
+        match &self.location {
+            Location::Native => self.native_pid.and_then(resources::process_rss_bytes),
+            Location::Wsl { distro } => self
+                .linux_pid()
+                .and_then(|pid| resources::wsl_process_rss_bytes(distro, pid)),
+        }
+    }
+
     pub fn status_snapshot(&self, cached_wsl_rss: Option<u64>) -> ServerStatusSnapshot {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let rss_bytes = match &self.location {
-            Location::Native => self.native_pid.and_then(resources::process_rss_bytes),
+            Location::Native => None,
             Location::Wsl { .. } => cached_wsl_rss,
         };
         ServerStatusSnapshot {
@@ -299,6 +308,10 @@ impl LspClient {
             source_kind: self.source_kind,
             stderr_tail: self.stderr.tail(),
             last_error: st.last_error.clone(),
+            install_progress: None,
+            provenance: None,
+            skip_reason: None,
+            project_command_unapproved: false,
         }
     }
 

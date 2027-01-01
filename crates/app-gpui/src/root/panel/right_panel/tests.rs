@@ -1064,14 +1064,21 @@ fn agy_swarm_tab_renders_live_state_fallback_and_toggle(cx: &mut gpui::TestAppCo
 
 #[gpui::test]
 fn lsp_tab_displays_status_dot_rss_mib_and_expands_stderr(cx: &mut gpui::TestAppContext) {
-    use hisyocode_core::lsp::{ServerDetection, ServerSourceKind, ServerState, ServerStatusSnapshot};
+    use hisyocode_core::lsp::{
+        InstallMethod, InstallProgress, InstallStage, LspProvenance, ServerDetection,
+        ServerSourceKind, ServerState, ServerStatusSnapshot,
+    };
 
     let project = tempfile::tempdir().unwrap();
     let cwd = project.path().to_path_buf();
+    let home = tempfile::tempdir().unwrap();
+    let home_path = home.path().to_path_buf();
     let (view, cx) = cx.add_window_view(move |_, _| {
         let mut s = session("lsp-tab", "LSP Tab", TurnStatus::Completed);
         s.cwd = Some(cwd.clone());
         let mut root = RootView::with_sessions(vec![s]);
+        root.term_base = Some(home_path.clone());
+        root.start_state_writer(home_path);
         root.list.select(0);
         root.right_panel.lsp.test_override = true;
         root.right_panel.lsp.source = Some(lsp_panel::LspPanelSource::Local {
@@ -1092,11 +1099,19 @@ fn lsp_tab_displays_status_dot_rss_mib_and_expands_stderr(cx: &mut gpui::TestApp
                 source_kind: ServerSourceKind::SystemPath,
                 stderr_tail: vec!["warning: sample stderr line".into()],
                 last_error: None,
+                install_progress: None,
+                provenance: Some(LspProvenance::External {
+                    path: PathBuf::from("/home/u/.rustup/toolchains/stable/bin/rust-analyzer"),
+                    manager: Some("rustup".into()),
+                    version: Some("1.85.0".into()),
+                }),
+                skip_reason: None,
+                project_command_unapproved: false,
             },
             ServerStatusSnapshot {
                 server_id: "gopls".into(),
                 display_name: "gopls".into(),
-                root: cwd,
+                root: cwd.clone(),
                 location: Location::Native,
                 state: ServerState::Failed,
                 progress_title: None,
@@ -1106,6 +1121,37 @@ fn lsp_tab_displays_status_dot_rss_mib_and_expands_stderr(cx: &mut gpui::TestApp
                 source_kind: ServerSourceKind::NotFound,
                 stderr_tail: vec!["boom".into()],
                 last_error: Some("起動に失敗しました".into()),
+                install_progress: None,
+                provenance: None,
+                skip_reason: Some("go が必要".into()),
+                project_command_unapproved: false,
+            },
+            ServerStatusSnapshot {
+                server_id: "pyright".into(),
+                display_name: "pyright".into(),
+                root: cwd,
+                location: Location::Native,
+                state: ServerState::Installing,
+                progress_title: None,
+                progress_percent: None,
+                rss_bytes: None,
+                resolved_path: None,
+                source_kind: ServerSourceKind::Managed,
+                stderr_tail: Vec::new(),
+                last_error: None,
+                install_progress: Some(InstallProgress {
+                    server_id: "pyright".into(),
+                    stage: InstallStage::Downloading,
+                    percent: Some(42),
+                    message: Some("取得中".into()),
+                }),
+                provenance: Some(LspProvenance::Managed {
+                    path: PathBuf::from("/home/u/.hisyocode/lsp/bin/pyright-langserver"),
+                    version: None,
+                    method: InstallMethod::Npm,
+                }),
+                skip_reason: None,
+                project_command_unapproved: false,
             },
         ];
         root.right_panel.lsp.detected = vec![ServerDetection {
@@ -1119,6 +1165,13 @@ fn lsp_tab_displays_status_dot_rss_mib_and_expands_stderr(cx: &mut gpui::TestApp
             can_install: true,
             can_remove: false,
             enabled: true,
+            provenance: Some(LspProvenance::External {
+                path: PathBuf::from("/home/u/.rustup/toolchains/stable/bin/rust-analyzer"),
+                manager: Some("rustup".into()),
+                version: Some("1.85.0".into()),
+            }),
+            skip_reason: None,
+            update_available: None,
         }];
         root.show_panel_tab(PanelTab::Lsp);
         root
@@ -1128,20 +1181,74 @@ fn lsp_tab_displays_status_dot_rss_mib_and_expands_stderr(cx: &mut gpui::TestApp
     cx.update(crate::ui_diagnostics::draw_for_bounds);
 
     assert!(cx.debug_bounds("right-panel-lsp-scroll").is_some());
+    assert!(cx.debug_bounds("lsp-panel-summary").is_some());
+    assert!(cx.debug_bounds("lsp-panel-stop-all").is_some());
     assert!(cx.debug_bounds("lsp-server-rust-analyzer").is_some());
     assert!(cx.debug_bounds("lsp-dot-rust-analyzer").is_some());
     assert!(cx.debug_bounds("lsp-rss-rust-analyzer").is_some());
+    assert!(cx.debug_bounds("lsp-prov-rust-analyzer").is_some());
+    assert!(cx.debug_bounds("lsp-project-toggle-rust-analyzer").is_some());
     assert!(cx.debug_bounds("lsp-server-gopls").is_some());
+    assert!(cx.debug_bounds("lsp-cancel-pyright").is_some());
     assert!(cx.debug_bounds("lsp-stderr-body-rust-analyzer").is_none());
 
-    // Expand stderr tail via expandable_panel_row.
+    // Expand stderr tail via expandable_panel_row and confirm copy button appears.
     let toggle = cx.debug_bounds("lsp-stderr-toggle-rust-analyzer").unwrap().center();
     cx.simulate_click(toggle, gpui::Modifiers::default());
     cx.update(crate::ui_diagnostics::draw_for_bounds);
     assert!(cx.debug_bounds("lsp-stderr-body-rust-analyzer").is_some());
+    assert!(cx.debug_bounds("lsp-stderr-copy-rust-analyzer").is_some());
 
-    // Verify helper formatters.
+    // Folder-level switch persists to disabled_project_servers.
+    let folder_toggle = cx
+        .debug_bounds("lsp-project-toggle-rust-analyzer")
+        .unwrap()
+        .center();
+    cx.simulate_click(folder_toggle, gpui::Modifiers::default());
+    view.read_with(cx, |root, _| {
+        let key = project.path().to_string_lossy().into_owned();
+        assert_eq!(
+            root.fill.prefs.lsp.disabled_project_servers.get(&key),
+            Some(&vec!["rust-analyzer".to_string()])
+        );
+    });
+
+    // Verify helper formatters and Installing label/tone.
     assert_eq!(lsp_panel::format_rss_mib(128 * 1024 * 1024), "128.0 MiB");
+    assert_eq!(
+        lsp_panel::server_state_label(ServerState::Installing, Some(42), false),
+        "導入中 42%"
+    );
+    assert_eq!(
+        lsp_panel::server_state_label(ServerState::Indexing, Some(65), true),
+        "読込中 65%"
+    );
+    assert_eq!(
+        lsp_panel::server_state_label(ServerState::Stopped, None, true),
+        "待機"
+    );
+    assert_eq!(
+        lsp_panel::provenance_badge(
+            Some(&LspProvenance::ProjectLocal {
+                path: PathBuf::from("/proj/.venv/bin/pyright"),
+            }),
+            ServerSourceKind::ProjectLocal,
+            None
+        )
+        .0,
+        ".venv"
+    );
+    assert_eq!(
+        lsp_panel::provenance_badge(
+            Some(&LspProvenance::ProjectLocal {
+                path: PathBuf::from("/proj/node_modules/.bin/typescript-language-server"),
+            }),
+            ServerSourceKind::ProjectLocal,
+            None
+        )
+        .0,
+        "node_modules"
+    );
     view.read_with(cx, |root, _| {
         assert_eq!(root.panel_tab(), Some(PanelTab::Lsp));
     });

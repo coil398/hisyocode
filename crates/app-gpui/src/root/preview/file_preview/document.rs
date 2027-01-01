@@ -305,7 +305,7 @@ fn button(
         .when(enabled, |button| {
             button.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                 root.last_error = action(root).err();
-                root.ensure_focus(cx).focus(window);
+                root.ensure_focus_for_window(window, cx).focus(window);
                 cx.notify();
             }))
         })
@@ -731,7 +731,7 @@ impl RootView {
                 }
                 let line = &preview.text[preview.lines.index.ranges[index].clone()];
                 root.request_file_revision(Position::Line(index + 1), line);
-                root.ensure_focus(cx).focus(window);
+                root.ensure_focus_for_window(window, cx).focus(window);
                 cx.notify();
             })
         })
@@ -892,7 +892,7 @@ impl RootView {
                             .on_click(cx.listener(move |root, _, window, cx| {
                                 root.last_error = None;
                                 root.discard_file_edit(action);
-                                root.ensure_focus(cx).focus(window);
+                                root.ensure_focus_for_window(window, cx).focus(window);
                                 cx.notify();
                             })),
                         ),
@@ -1024,7 +1024,7 @@ impl RootView {
                             number.cursor_pointer().tooltip(theme::tooltip(tr(ASK))).on_click(move |_, window, cx| {
                                 view.update(cx, |root, cx| {
                                     root.request_file_revision(Position::Line(line), &source[range.clone()]);
-                                    root.ensure_focus(cx).focus(window);
+                                    root.ensure_focus_for_window(window, cx).focus(window);
                                     cx.notify();
                                 })
                             })
@@ -1084,7 +1084,7 @@ impl RootView {
                                             },
                                             &value,
                                         );
-                                        root.ensure_focus(cx).focus(window);
+                                        root.ensure_focus_for_window(window, cx).focus(window);
                                         cx.notify();
                                     })
                                 })
@@ -1398,7 +1398,7 @@ impl RootView {
                                 move |_, window, cx| {
                                     view.update(cx, |root, cx| {
                                         root.last_error = root.select_archive_entry(index).err();
-                                        root.ensure_focus(cx).focus(window);
+                                        root.ensure_focus_for_window(window, cx).focus(window);
                                         cx.notify();
                                     })
                                 },

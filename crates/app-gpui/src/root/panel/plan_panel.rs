@@ -433,7 +433,7 @@ fn plan_button(
         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
             if enabled {
                 root.last_error = action(root).err();
-                root.ensure_focus(cx).focus(window);
+                root.ensure_focus_for_window(window, cx).focus(window);
                 cx.notify();
             }
         }))

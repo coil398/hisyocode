@@ -489,6 +489,7 @@ fn binding_category(command: &str) -> &'static str {
         "terminal" => "端末",
         "file" | "files" => "ファイル",
         "reader" => "コードリーダー",
+        "lsp" => "LSP",
         "panel" => "パネル",
         "palette" => "パレット",
         "cursor" | "focus" => "移動",

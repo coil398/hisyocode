@@ -455,6 +455,7 @@ pub(super) fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_di
                     let drafts = root.flush_conversation_drafts(cx);
                     root.settings.shutdown_serve();
                     let webview = root.plugins.webview.borrow_mut().shutdown(cx);
+                    let lsp_pool = root.right_panel.lsp.backend.pool_if_running().cloned();
                     let state = root.state_writer.take();
                     let sidebar = root.sidebar.take_writer();
                     let mut speech = std::mem::take(&mut root.fill.screen_reader);
@@ -466,6 +467,9 @@ pub(super) fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_di
                         speech.stop();
                     });
                     async move {
+                        if let Some(pool) = lsp_pool {
+                            pool.stop_all().await;
+                        }
                         webview.await;
                         saves.await;
                     }
@@ -707,6 +711,7 @@ pub(super) fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>
                         root.sync_agy_swarm(cx);
                         root.sync_shell_subagents(cx);
                     }
+                    root.sync_lsp_panel(cx);
                     let _span = ui_diagnostics::span("refresh.tick.github");
                     root.sync_github(cx);
                 }
