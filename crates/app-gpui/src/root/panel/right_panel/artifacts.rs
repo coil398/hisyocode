@@ -261,7 +261,7 @@ impl RootView {
                             root.right_panel.artifacts.port_failures = 0;
                             root.right_panel.port_read_at = None;
                             root.sync_browser_ports(cx);
-                            cx.notify();
+                            root.notify_right_panel(cx);
                         }))));
             }
         }
@@ -346,7 +346,7 @@ impl RootView {
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                                 root.focus = Focus::BrowserAddress;
                                 root.ensure_focus(cx).focus(window);
-                                cx.notify();
+                                root.notify_right_panel(cx);
                             })),
                     )
                     .when(in_app, |bar| bar.child(
@@ -355,7 +355,7 @@ impl RootView {
                                 let url = root.right_panel.address.clone();
                                 root.last_error = root.open_development_preview(&url).err();
                                 root.right_panel.artifacts.port_failures = 0;
-                                cx.notify();
+                                root.notify_right_panel(cx);
                             })),
                     ))
                     .child(
@@ -363,7 +363,7 @@ impl RootView {
                             .tooltip(theme::tooltip("URL を開く"))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.last_error = root.open_browser_address().err();
-                                cx.notify();
+                                root.notify_right_panel(cx);
                             })),
                     ),
             )
@@ -471,7 +471,12 @@ impl RootView {
                             return;
                         }
                         root.last_error = if git { root.open_diff_file(&path) } else { root.load_file_view(&path) }.err();
-                        cx.notify();
+                        if !git && root.popout_open() {
+                            root.sync_file_preview(cx);
+                            root.notify_right_panel(cx);
+                        } else {
+                            cx.notify();
+                        }
                     }));
             }
             list = list.child(item);
@@ -513,7 +518,7 @@ fn browser_link(
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                     root.last_error = root.open_development_preview(&preview_url).err();
                     root.right_panel.artifacts.port_failures = 0;
-                    cx.notify();
+                    root.notify_right_panel(cx);
                 })),
         ))
         .child(
@@ -521,7 +526,7 @@ fn browser_link(
                 .tooltip(theme::tooltip("システムブラウザで開く")).on_click(
                 cx.listener(move |root, _: &ClickEvent, _, cx| {
                     root.open_external_url(open.clone());
-                    cx.notify();
+                    root.notify_right_panel(cx);
                 }),
             ),
         )
@@ -530,7 +535,7 @@ fn browser_link(
                 cx.listener(move |root, _: &ClickEvent, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                     root.fill.note("URL をコピーしました");
-                    cx.notify();
+                    root.notify_right_panel(cx);
                 }),
             ),
         );

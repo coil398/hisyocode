@@ -528,7 +528,7 @@ fn input_field_with_id(
                         return;
                     }
                     let root = entity.read(cx);
-                    let Some(focus) = root.focus_handle.as_ref().filter(|focus| focus.is_focused(window)) else {
+                    let Some(focus) = root.focused_input_handle(window) else {
                         return;
                     };
                     window.handle_input(focus, ElementInputHandler::new(bounds, entity.clone()), cx);

@@ -6,6 +6,7 @@ impl Render for RootView {
             return ui_diagnostics::TimedElement(self.render_companion(window, cx).into_element());
         }
         self.run_conversation_requests(window, cx);
+        self.run_popout_requests(window, cx);
         self.refresh_app_control_ui(cx);
         let _span = ui_diagnostics::span("render.root");
         #[cfg(any(target_os = "macos", test))]
@@ -78,7 +79,7 @@ impl Render for RootView {
         let closing_right_panel = self.panel_tab().is_none() && self.rendered_right_panel_tab().is_some();
         self.sync_right_panel_content(window, cx);
         self.sync_diff_actions(cx);
-        if (!self.desktop_services || window.is_window_active()) && !self.settings.open && !self.usage_page.open {
+        if (!self.desktop_services || self.is_any_window_active(window, cx)) && !self.settings.open && !self.usage_page.open {
             self.sync_project_git(cx);
             self.sync_scoped_diff(cx);
             self.sync_diff_review(cx);
@@ -127,7 +128,7 @@ impl Render for RootView {
         self.init_window_regions(cx);
         let viewport_height = window.viewport_size().height;
         let widths = self.window_widths(window);
-        if widths.panel == 0. && self.preview_visible() {
+        if widths.panel == 0. && !self.popout_open() && self.preview_visible() {
             self.plugins.webview.borrow_mut().hide_all();
         }
         let content_width = self.conversation_content_width(&widths);
@@ -144,7 +145,7 @@ impl Render for RootView {
         let wide_info = (widths.conversation - widths.content) * 0.5
             >= THREAD_INFO_WIDTH + f32::from(crate::theme::SP_4 + crate::theme::SP_2);
         self.thread_info_card_wide = wide_info;
-        self.refresh_usage_on_render(window.is_window_active(), cx);
+        self.refresh_usage_on_render(self.is_any_window_active(window, cx), cx);
         let sidebar_layout = self.cached_sidebar_layout();
         self.set_window_title(window, pane_title.as_deref(), pane_status);
         let views = self.window_regions.as_ref().unwrap().clone();

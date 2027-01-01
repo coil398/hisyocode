@@ -750,7 +750,7 @@ fn disclosure(
             if !toggled.remove(&key) {
                 toggled.insert(key.clone());
             }
-            cx.notify();
+            root.notify_right_panel(cx);
         }))
 }
 

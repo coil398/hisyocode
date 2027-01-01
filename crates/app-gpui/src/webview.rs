@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui::{px, App, Bounds, Pixels, Point, Size, Task, WeakEntity, Window};
+use gpui::{px, AnyWindowHandle, App, Bounds, Pixels, Point, Size, Task, WeakEntity, Window};
 #[cfg(all(target_os = "linux", not(test)))]
 use gtk::prelude::*;
 use hisyocode_core::{desktop::browser_automation as browser, dlog, settings::sidebar_plugins};
@@ -66,6 +66,7 @@ struct Placement {
     url: String,
     bounds: WebBounds,
     bg_color: u32,
+    window: Option<AnyWindowHandle>,
 }
 
 enum Command {
@@ -199,6 +200,7 @@ struct WebViews {
     preview_context: Option<wry::WebContext>,
     #[cfg(all(windows, not(test)))]
     clipped_hwnd: Option<isize>,
+    last_window: Option<AnyWindowHandle>,
     #[cfg(test)]
     last_focus_reason: Option<FocusReason>,
 }
@@ -294,6 +296,30 @@ impl WebViewHost {
     pub(crate) fn place(
         &mut self, id: &str, url: &str, bounds: Bounds<Pixels>, viewport: Size<Pixels>, bg_color: u32,
     ) {
+        self.place_inner(id, url, bounds, viewport, bg_color, None);
+    }
+
+    pub(crate) fn place_in_window(
+        &mut self,
+        id: &str,
+        url: &str,
+        bounds: Bounds<Pixels>,
+        viewport: Size<Pixels>,
+        bg_color: u32,
+        window: AnyWindowHandle,
+    ) {
+        self.place_inner(id, url, bounds, viewport, bg_color, Some(window));
+    }
+
+    fn place_inner(
+        &mut self,
+        id: &str,
+        url: &str,
+        bounds: Bounds<Pixels>,
+        viewport: Size<Pixels>,
+        bg_color: u32,
+        window: Option<AnyWindowHandle>,
+    ) {
         let viewport = Bounds::new(Point::default(), viewport);
         self.pending.place(
             (bounds.size.width > px(1.) && bounds.size.height > px(1.) && bounds.intersects(&viewport)).then(|| Placement {
@@ -301,6 +327,7 @@ impl WebViewHost {
                 url: url.to_owned(),
                 bounds: WebBounds::from_gpui(bounds),
                 bg_color,
+                window,
             }),
         );
     }
@@ -503,10 +530,11 @@ impl WebViewHost {
                     if host.borrow().pending.placement.as_ref() != Some(p) {
                         return None;
                     }
-                    let parent = window
+                    let target_window = p.window.unwrap_or(window);
+                    let parent = target_window
                         .update(&mut app, |_, window, cx| {
                             let root = root.upgrade()?;
-                            (!cx.has_active_drag() && root.read(cx).can_place_webview(&p.id, window))
+                            (!cx.has_active_drag() && root.read(cx).can_place_webview(&p.id, window, cx))
                                 .then(|| native_parent(window))
                         })
                         .ok()
@@ -516,10 +544,14 @@ impl WebViewHost {
                     }
                     parent
                 });
+                if let Some(p) = placement.as_ref() {
+                    views.last_window = Some(p.window.unwrap_or(window));
+                }
 
                 let browser_work = host.borrow_mut().browser_work.take();
                 if let Some(work) = browser_work.filter(BrowserWork::current) {
-                    let still_owned = window.update(&mut app, |_, _, cx| {
+                    let target_window = placement.as_ref().and_then(|p| p.window).or(views.last_window).unwrap_or(window);
+                    let still_owned = target_window.update(&mut app, |_, _, cx| {
                         root.upgrade().is_some_and(|root| root.read(cx).can_show_development_preview())
                     }).unwrap_or(false);
                     let work = if still_owned {
@@ -531,8 +563,9 @@ impl WebViewHost {
                 }
 
                 if let Some(reason) = focus_parent {
+                    let target_window = placement.as_ref().and_then(|p| p.window).or(views.last_window).unwrap_or(window);
                     // SetFocus and makeFirstResponder can dispatch native callbacks synchronously.
-                    if let Ok(parent) = window.update(&mut app, |_, window, _| native_parent(window)) {
+                    if let Ok(parent) = target_window.update(&mut app, |_, window, _| native_parent(window)) {
                         #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
                         match parent.as_ref().map_err(ToString::to_string).and_then(|p| p.focus()) {
                             Ok(true) => dlog::kv("webview.focus_parent", &[("reason", reason.as_str())]),

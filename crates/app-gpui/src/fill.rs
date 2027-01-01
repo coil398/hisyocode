@@ -393,6 +393,10 @@ impl RootView {
             "instance.remove" => self.remove_instance(),
             "file.openEditor" => self.open_in_editor(),
             "file.reveal" => self.reveal_file(),
+            "panel.popout" => {
+                self.request_toggle_popout();
+                Ok(())
+            }
             "job.add" => self.add_job(),
             "job.assign" => self.assign_job(),
             "job.done" => self.done_job(),
@@ -1078,17 +1082,27 @@ impl RootView {
 
     fn open_in_editor(&mut self) -> Result<(), String> {
         let raw = query(self);
-        let path = if raw.trim().is_empty() {
-            if self.remote_file_preview() {
-                return Err("つないだ PC のファイルは読み取り専用".into());
+        let (path, line, col) = if raw.trim().is_empty() {
+            if let Some((path, line, col)) = self.active_popout_editor_location() {
+                (path, line, col)
+            } else {
+                if self.remote_file_preview() {
+                    return Err("つないだ PC のファイルは読み取り専用".into());
+                }
+                let (path, line, col) = self
+                    .active_editor_location()
+                    .ok_or("ファイルがありません")?;
+                (path, line, col)
             }
-            self.file_view()
-                .map(|file| file.path.clone())
-                .ok_or("ファイルがありません")?
         } else {
-            PathBuf::from(raw.trim())
+            (PathBuf::from(raw.trim()), None, None)
         };
-        let text = hisyocode_core::text::file_view::open_in_editor(&path, &self.fill.prefs.editor)?;
+        let text = hisyocode_core::text::file_view::open_in_editor_at(
+            &path,
+            line,
+            col,
+            &self.fill.prefs.editor,
+        )?;
         self.fill.note(text);
         Ok(())
     }

@@ -58,7 +58,11 @@ impl DevelopmentPreview {
         }
     }
 
-    fn clear_selection(&mut self) {
+    pub(in crate::root) fn current_page_url(&self) -> Option<&str> {
+        self.page.as_ref().map(|(_, url)| url.as_str())
+    }
+
+    pub(in crate::root) fn clear_selection(&mut self) {
         self.token += 1;
         self.picking = false;
         self.target = None;
@@ -355,7 +359,7 @@ impl RootView {
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         let browser = root.browser_session();
                         browser.set_takeover(!browser.state().takeover);
-                        cx.notify();
+                        root.notify_right_panel(cx);
                     })),
             )
             .child(
@@ -363,7 +367,7 @@ impl RootView {
                     .debug_selector(|| "browser-history".into())
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.right_panel.preview.history_open ^= true;
-                        cx.notify();
+                        root.notify_right_panel(cx);
                     })),
             );
         if let Some(origin) = page_origin {
@@ -372,7 +376,7 @@ impl RootView {
                     .debug_selector(|| "browser-allow-site".into())
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.last_error = root.update_browser_origin(&origin, Some(!allowed)).err();
-                        cx.notify();
+                        root.notify_right_panel(cx);
                     })),
             );
         }
@@ -419,12 +423,14 @@ impl RootView {
                     .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                         if root.preview_draft_unavailable() {
                             root.last_error = Some("この会話の下書きに追加できませんでした".into());
+                            root.notify_right_panel(cx);
                         } else {
                             root.insert_diff_prompt(text.clone(), root.label("検証結果を下書きに追加しました"));
                             root.ensure_focus(cx).focus(window);
                             root.focus_webview_parent(crate::webview::FocusReason::TextInput, window, cx);
+                            root.notify_composer(cx);
+                            root.notify_right_panel(cx);
                         }
-                        cx.notify();
                     })),
             ));
         }
@@ -434,7 +440,7 @@ impl RootView {
                 preview_button("browser-clear-history", self.label("ブラウザ履歴を消す"), true, theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.browser_session().clear_history();
-                        cx.notify();
+                        root.notify_right_panel(cx);
                     })),
             )
     }
@@ -587,7 +593,7 @@ impl RootView {
                     .on_click(cx.listener(
                         move |root, _: &ClickEvent, _, cx| {
                             root.pick_preview_target(theme);
-                            cx.notify();
+                            root.notify_right_panel(cx);
                         },
                     )),
                 )
@@ -608,7 +614,7 @@ impl RootView {
                                     .map(|(_, url)| url.clone())
                             }) {
                                 root.last_error = root.open_development_preview(&address).err();
-                                cx.notify();
+                                root.notify_right_panel(cx);
                             }
                         })),
                 )
@@ -616,7 +622,7 @@ impl RootView {
                     preview_button("preview-close", self.label("閉じる"), true, theme).on_click(
                         cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.close_development_preview();
-                            cx.notify();
+                            root.notify_right_panel(cx);
                         }),
                     ),
                 ),
@@ -659,7 +665,7 @@ impl RootView {
                                 .on_click(cx.listener(
                                     |root, _: &ClickEvent, _, cx| {
                                         root.trial_preview_style(false);
-                                        cx.notify();
+                                        root.notify_right_panel(cx);
                                     },
                                 )),
                             )
@@ -673,7 +679,7 @@ impl RootView {
                                 .on_click(cx.listener(
                                     |root, _: &ClickEvent, _, cx| {
                                         root.trial_preview_style(true);
-                                        cx.notify();
+                                        root.notify_right_panel(cx);
                                     },
                                 )),
                             ),
@@ -694,8 +700,9 @@ impl RootView {
                                 window,
                                 cx,
                             );
+                            root.notify_composer(cx);
                         }
-                        cx.notify();
+                        root.notify_right_panel(cx);
                     }),
                 ),
             );
@@ -730,12 +737,13 @@ impl RootView {
                     .child(
                         gpui::canvas(
                             move |bounds, window, cx| {
-                                webview.borrow_mut().place(
+                                webview.borrow_mut().place_in_window(
                                     protocol::ID,
                                     &url,
                                     bounds,
                                     window.viewport_size(),
                                     bg,
+                                    window.window_handle(),
                                 );
                                 WebViewHost::schedule(&webview, root, window, cx);
                             },

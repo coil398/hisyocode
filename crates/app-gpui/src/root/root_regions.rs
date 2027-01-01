@@ -269,7 +269,10 @@ impl RootView {
             if (right_panel_open || right_panel_was_open)
                 && (mask & REGION_RIGHT_PANEL != 0 || right_panel_open != right_panel_was_open)
             {
-                App::notify(cx, views.right_panel.entity_id());
+                let target = root
+                    .popout_sidebar_id()
+                    .unwrap_or_else(|| views.right_panel.entity_id());
+                App::notify(cx, target);
             }
             right_panel_was_open = right_panel_open;
             if mask & REGION_TERMINAL != 0 {
@@ -331,9 +334,16 @@ impl RootView {
         let split = self.conversation_split_shown();
         let side_allowed = self.side_session_shown()
             && (!split || chat - side_min >= f32::from(crate::theme::SIDE_FLOW_MIN_W));
-        let wanted_panel = self.right_panel_width(chat);
-        let panel_overlay = available <= f32::from(crate::theme::NARROW_W)
-            || split && chat - wanted_panel - (if side_allowed { side_min } else { 0. }) < f32::from(crate::theme::SIDE_FLOW_MIN_W);
+        let wanted_panel = if self.popout_open() {
+            0.
+        } else {
+            self.right_panel_width(chat)
+        };
+        let panel_overlay = !self.popout_open()
+            && (available <= f32::from(crate::theme::NARROW_W)
+                || split
+                    && chat - wanted_panel - (if side_allowed { side_min } else { 0. })
+                        < f32::from(crate::theme::SIDE_FLOW_MIN_W));
         // サイドセッションを開いている間は、会話に最小幅を残せない右パネルを畳む。
         let panel = if side_allowed && (panel_overlay || chat - wanted_panel - side_min < f32::from(crate::theme::SIDE_FLOW_MIN_W)) {
             0.
@@ -381,6 +391,26 @@ impl RootView {
         field: Option<InputField>,
         cx: &Context<Self>,
     ) -> gpui::EntityId {
+        if let Some(sidebar_id) = self.popout_sidebar_id() {
+            if matches!(
+                field,
+                Some(
+                    InputField::FileFilter
+                        | InputField::DiffSearch
+                        | InputField::CommitMessage
+                        | InputField::PlanEditor
+                        | InputField::FileEditor
+                        | InputField::FileRevision
+                        | InputField::BrowserAddress
+                        | InputField::Preview(_)
+                        | InputField::DeviceText
+                        | InputField::IssueSearch
+                        | InputField::GithubDraft(_)
+                )
+            ) {
+                return sidebar_id;
+            }
+        }
         if let Some(views) = &self.window_regions {
             match (field, self.focus) {
                 (Some(InputField::Composer | InputField::Model), Focus::Composer) => return views.composer.entity_id(),
@@ -431,7 +461,9 @@ impl RootView {
     }
 
     pub(crate) fn notify_right_panel(&self, cx: &mut Context<Self>) {
-        if let Some(views) = &self.window_regions {
+        if let Some(id) = self.popout_sidebar_id() {
+            App::notify(cx, id);
+        } else if let Some(views) = &self.window_regions {
             App::notify(cx, views.right_panel.entity_id());
         } else {
             cx.notify();

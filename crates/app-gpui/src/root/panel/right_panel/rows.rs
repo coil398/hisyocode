@@ -80,7 +80,7 @@ pub(super) fn expandable_panel_row(
         if !root.right_panel.expanded.remove(&key) {
             root.right_panel.expanded.insert(key.clone());
         }
-        cx.notify();
+        root.notify_right_panel(cx);
     }))
 }
 

@@ -261,15 +261,26 @@ impl RootView {
             && !self.web_plugin_obstructed()
     }
 
-    pub(crate) fn can_place_webview(&self, id: &str, window: &gpui::Window) -> bool {
-        self.can_show_webview(id)
-            && (id != crate::webview::preview_protocol::ID || self.window_widths(window).panel > 0.)
+    pub(crate) fn can_place_webview(&self, id: &str, window: &gpui::Window, cx: &gpui::App) -> bool {
+        if !self.can_show_webview(id) {
+            return false;
+        }
+        if id != crate::webview::preview_protocol::ID {
+            return true;
+        }
+        if self.popout_open() {
+            self.popout_sidebar_visible(cx)
+        } else {
+            self.window_widths(window).panel > 0.
+        }
     }
 
     pub(crate) fn sync_webview_state(&mut self, window: &gpui::Window, cx: &Context<Self>) {
         self.sync_webview_nav_updates();
         self.sync_development_preview();
-        if !(self.can_show_development_preview()
+        let keep_preview = self.can_show_development_preview()
+            && (!self.popout_open() || self.popout_sidebar_visible(cx));
+        if !(keep_preview
             || self.displaying_web_plugin() && !self.web_plugin_obstructed())
             || cx.has_active_drag() {
             self.plugins.webview.borrow_mut().hide_all();

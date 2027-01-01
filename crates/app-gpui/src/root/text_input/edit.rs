@@ -109,16 +109,16 @@ impl RootView {
     }
 
     pub(in crate::root) fn platform_input_target(&self, window: &Window) -> Option<InputField> {
-        let focus = self.focus_handle.as_ref()?;
-        if !focus.is_focused(window) {
-            return None;
-        }
+        let _ = self.focused_input_handle(window)?;
         self.input_target().filter(|&field| self.input_editable(field))
     }
 
     pub(in crate::root) fn sync_text_input(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let target = self.platform_input_target(window);
         let active = window.is_window_active();
+        if !active && self.popout_is_active(cx) {
+            return;
+        }
+        let target = self.platform_input_target(window);
         #[cfg(windows)]
         self.sync_windows_ime(window, target);
         let filter = match target {

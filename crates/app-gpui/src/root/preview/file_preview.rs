@@ -47,6 +47,19 @@ pub(in crate::root) struct FileTabs {
 }
 
 impl FileTabs {
+    #[cfg(test)]
+    pub(in crate::root) fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::root) fn active_path_and_scroll(
+        &self,
+    ) -> Option<(PathBuf, UniformListScrollHandle)> {
+        let tab = self.files.get(self.active?)?;
+        Some((tab.file.path.clone(), tab.lines.code_scroll.clone()))
+    }
+
     pub(in crate::root) fn remeasure_prose(&self, scale_change: f32) {
         for preview in &self.files {
             if let Some(prose) = &preview.lines.prose {
@@ -77,6 +90,8 @@ impl FileTabs {
 struct FileTab {
     preview: Rc<FilePreview>,
     state: DocumentState,
+    highlights: Option<super::code_reader::HighlightedLines>,
+    highlight_generation: u64,
 }
 
 impl std::ops::Deref for FileTab {
@@ -310,6 +325,22 @@ impl RootView {
         self.active_file_preview().map(|preview| &preview.file)
     }
 
+    pub(crate) fn active_editor_location(&self) -> Option<(PathBuf, Option<usize>, Option<usize>)> {
+        let preview = self.active_file_preview()?;
+        Some((preview.file.path.clone(), preview.lines.target.map(|line| line + 1), None))
+    }
+
+    pub(crate) fn active_popout_editor_location(&self) -> Option<(PathBuf, Option<usize>, Option<usize>)> {
+        if !self.popout_open() {
+            return None;
+        }
+        self.right_panel.popout.active_location.borrow().clone()
+    }
+
+    pub(crate) fn request_toggle_popout(&mut self) {
+        self.right_panel.popout.toggle_pending = true;
+    }
+
     pub(crate) fn remote_file_preview(&self) -> bool {
         self.active_file_preview().is_some_and(|preview| preview.remote)
     }
@@ -442,7 +473,9 @@ impl RootView {
     }
 
     pub(in crate::root) fn file_preview_visible(&self) -> bool {
-        (self.file_preview_pending() || self.file_view().is_some()) && !self.archived_worktree_in_panel()
+        !self.popout_open()
+            && (self.file_preview_pending() || self.file_view().is_some())
+            && !self.archived_worktree_in_panel()
     }
 
     pub(in crate::root) fn sync_file_preview(&mut self, cx: &mut Context<Self>) {
@@ -551,8 +584,32 @@ impl RootView {
                                 }
                                 match preview {
                                     Some(PreviewTarget::File(preview)) => {
-                                        root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), snapshot_label);
-                                        None
+                                        if let Some(handle) = root.right_panel.popout.active.clone().filter(|_| !archive_preview) {
+                                            let LoadedPreview { file, text, index, editable, .. } = preview;
+                                            let mut tab = super::code_reader::ReaderTab::from_text(
+                                                file.path,
+                                                text,
+                                                file.kind,
+                                                editable,
+                                                remote.is_some(),
+                                                snapshot_label,
+                                            );
+                                            tab.line_ranges = index.ranges;
+                                            tab.widest_line = index.widest;
+                                            handle.reader.update(cx, |store, cx| {
+                                                let pane_id = store.active_pane;
+                                                store.open_tab_immediate(pane_id, tab, line, None, true, cx);
+                                            });
+                                            let win = handle.window;
+                                            let _ = win.update(cx, |_, window, _| window.activate_window());
+                                            None
+                                        } else {
+                                            root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), snapshot_label);
+                                            if let Some(index) = root.file_tabs.get(&scope).and_then(|tabs| tabs.active) {
+                                                root.spawn_file_tab_highlight(scope.clone(), index, cx);
+                                            }
+                                            None
+                                        }
                                     }
                                     Some(PreviewTarget::Browser(url)) => root.open_html_preview(url).err(),
                                     _ => None,
@@ -561,15 +618,177 @@ impl RootView {
                             Err(error) => Some(error),
                         };
                     }
+                    let popped_out = root.popout_open();
                     root.sync_file_preview(cx);
                     if archive_preview { root.notify_right_panel(cx); }
-                    cx.notify();
+                    if !popped_out {
+                        cx.notify();
+                    }
                 }
             });
         }));
     }
 
-    fn apply_file_preview(&mut self, scope: FileTabScope, loaded: LoadedPreview, line: Option<usize>, remote: bool, snapshot_label: Option<&'static str>) {
+    fn spawn_file_tab_highlight(&mut self, scope: FileTabScope, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.file_tabs.get_mut(&scope).and_then(|tabs| tabs.files.get_mut(index)) else {
+            return;
+        };
+        if tab.file.kind != Kind::Text || is_prose(&tab.file) {
+            return;
+        }
+        let generation = tab.highlight_generation.wrapping_add(1).max(1);
+        tab.highlight_generation = generation;
+        tab.highlights = None;
+        let path = tab.file.path.clone();
+        let text = tab.text.clone();
+        let ranges = tab.lines.index.ranges.clone();
+        cx.spawn(async move |root, cx| {
+            let hl_path = path.clone();
+            let hl_text = text.clone();
+            let highlighted = cx
+                .background_executor()
+                .spawn(async move {
+                    super::code_reader::highlight_document(&hl_path, &hl_text, &ranges)
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                let Some(tabs) = root.file_tabs.get_mut(&scope) else {
+                    return;
+                };
+                let Some(tab) = tabs
+                    .files
+                    .iter_mut()
+                    .find(|tab| tab.file.path == path && tab.highlight_generation == generation)
+                else {
+                    return;
+                };
+                tab.highlights = Some(highlighted);
+                if !root.popout_open() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::root) fn export_active_scope_to_reader(
+        &mut self,
+    ) -> (Vec<super::code_reader::ReaderTab>, Option<usize>) {
+        let scope = self.file_tab_scope();
+        let Some(tabs) = self.file_tabs.get(&scope) else {
+            return (Vec::new(), None);
+        };
+        let exported = tabs
+            .files
+            .iter()
+            .map(|tab| super::code_reader::ReaderTab {
+                path: tab.file.path.clone(),
+                text: tab.text.clone(),
+                line_ranges: tab.lines.index.ranges.clone(),
+                widest_line: tab.lines.index.widest,
+                scroll: tab.lines.code_scroll.clone(),
+                target: tab.lines.target,
+                target_col: None,
+                highlights: tab.highlights.clone(),
+                highlight_generation: tab.highlight_generation,
+                remote: tab.remote,
+                snapshot_label: tab.snapshot_label,
+                kind: tab.file.kind,
+                editable: tab.editable,
+            })
+            .collect();
+        (exported, tabs.active)
+    }
+
+    pub(in crate::root) fn import_tabs_from_reader(
+        &mut self,
+        reader_tabs: Vec<super::code_reader::ReaderTab>,
+        active: Option<usize>,
+    ) {
+        if reader_tabs.is_empty() {
+            return;
+        }
+        let scope = self.file_tab_scope();
+        let tabs = self.file_tabs.entry(scope).or_default();
+        let mut next_files = Vec::with_capacity(reader_tabs.len());
+        for rt in reader_tabs {
+            let existing = tabs.files.iter().position(|old| {
+                old.remote == rt.remote
+                    && old.snapshot_label == rt.snapshot_label
+                    && old.file.path == rt.path
+                    && Arc::ptr_eq(&old.text, &rt.text)
+            });
+            if let Some(pos) = existing {
+                let mut old = tabs.files.remove(pos);
+                if old.highlights.is_none() {
+                    old.highlights = rt.highlights;
+                }
+                if let Some(preview) = Rc::get_mut(&mut old.preview) {
+                    preview.lines.code_scroll = rt.scroll;
+                    preview.lines.target = rt.target;
+                } else {
+                    let fp = FilePreview {
+                        remote: old.remote,
+                        editable: old.editable,
+                        document: Document::Plain,
+                        snapshot_label: old.snapshot_label,
+                        file: old.file.clone(),
+                        text: old.text.clone(),
+                        lines: PreviewLines {
+                            index: LineIndex::new(&old.text, markdown_path(&old.file.path)),
+                            prose: is_prose(&old.file)
+                                .then(|| ListState::new(rt.line_ranges.len(), ListAlignment::Top, px(200.))),
+                            code_scroll: rt.scroll,
+                            target: rt.target,
+                        },
+                    };
+                    old.preview = Rc::new(fp);
+                }
+                next_files.push(old);
+            } else {
+                let file = file_view::TextFile::from_source(rt.path, rt.kind, rt.text.to_string());
+                let document = Document::parse(&file);
+                let prose = is_prose(&file)
+                    .then(|| ListState::new(rt.line_ranges.len(), ListAlignment::Top, px(200.)));
+                let preview = Rc::new(FilePreview {
+                    remote: rt.remote,
+                    editable: rt.editable,
+                    document,
+                    snapshot_label: rt.snapshot_label,
+                    file,
+                    text: rt.text,
+                    lines: PreviewLines {
+                        index: LineIndex {
+                            ranges: rt.line_ranges,
+                            widest: rt.widest_line,
+                            fenced: Vec::new(),
+                            fences: Vec::new(),
+                        },
+                        prose,
+                        code_scroll: rt.scroll,
+                        target: rt.target,
+                    },
+                });
+                next_files.push(FileTab {
+                    preview,
+                    state: DocumentState::new(false, None),
+                    highlights: rt.highlights,
+                    highlight_generation: rt.highlight_generation,
+                });
+            }
+        }
+        tabs.files = next_files;
+        tabs.select(active.filter(|&i| i < tabs.files.len()));
+    }
+
+    fn apply_file_preview(
+        &mut self,
+        scope: FileTabScope,
+        loaded: LoadedPreview,
+        line: Option<usize>,
+        remote: bool,
+        snapshot_label: Option<&'static str>,
+    ) {
         let LoadedPreview { file, text, index, editable, document } = loaded;
         let target = line.map(|line| line.saturating_sub(1).min(index.ranges.len() - 1));
         let prose = is_prose(&file).then(|| ListState::new(index.ranges.len(), ListAlignment::Top, px(200.)));
@@ -590,7 +809,12 @@ impl RootView {
         };
         let source = target.is_some() && document.has_source();
         let preview = Rc::new(FilePreview { remote, editable, document, snapshot_label, text, file, lines });
-        let tab = FileTab { preview, state: DocumentState::new(source, draft) };
+        let tab = FileTab {
+            preview,
+            state: DocumentState::new(source, draft),
+            highlights: None,
+            highlight_generation: 0,
+        };
         let index = existing.unwrap_or(tabs.files.len());
         if existing.is_none() {
             tabs.files.push(tab);
@@ -883,11 +1107,11 @@ impl RootView {
             }
             Kind::Text | Kind::Html | Kind::Table => {
                 let digits = lines.index.ranges.len().to_string().len();
-                let syntax = if file.kind == Kind::Text {
-                    Syntax::for_path(&file.path)
-                } else {
-                    None
-                };
+                let cached_highlights = self
+                    .file_tabs
+                    .get(&self.file_tab_scope())
+                    .and_then(|tabs| tabs.active.and_then(|idx| tabs.files.get(idx)))
+                    .and_then(|tab| tab.highlights.clone());
                 let preview = preview.clone();
                 let selection = selection.clone();
                 let (blame, ai_marks, view) = (blame.clone(), ai_marks.clone(), view.clone());
@@ -896,9 +1120,20 @@ impl RootView {
                     let range = lines.index.ranges.get(index)?.clone();
                     let line = preview.text.get(range.clone())?;
                     let display = line.replace('\t', "    ");
-                    let highlight = syntax.map_or_else(Vec::new, |syntax| {
-                        syntax.highlights(&display, theme)
-                    });
+                    let highlight = if preview.file.kind == Kind::Text {
+                        match &cached_highlights {
+                            Some(hl) => hl
+                                .get(index)
+                                .map(|tokens| super::code_reader::line_token_highlights(line, tokens, &theme))
+                                .unwrap_or_default(),
+                            None => {
+                                let tokens = super::code_reader::fast_fallback_line(&preview.file.path, line);
+                                super::code_reader::line_token_highlights(line, &tokens, &theme)
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
                     Some(
                         div()
                             .flex()

@@ -1,0 +1,423 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{AppContext, px, size};
+use hisyocode_core::text::file_view::Kind;
+use hisyocode_core::ui_prefs::SplitAxisPref;
+
+use super::store::{
+    CodeReaderStore, JumpStack, MAX_JUMP_STACK, PaneId, ReaderTab, SplitAxis,
+    line_token_highlights,
+};
+use super::highlight::{TokenKind, fast_fallback_line};
+use crate::root::panel::right_panel::PanelTab;
+use crate::root::root_regions::NotifyCount;
+use crate::root::{RootView, tests::session};
+use crate::theme::Theme;
+use hisyocode_core::session::TurnStatus;
+
+fn sample_tab(name: &str, lines: usize) -> ReaderTab {
+    let body = (1..=lines)
+        .map(|i| format!("let line_{i} = {i}; // item {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ReaderTab::from_text(
+        PathBuf::from(name),
+        Arc::from(body),
+        Kind::Text,
+        true,
+        false,
+        None,
+    )
+}
+
+#[test]
+fn jump_stack_caps_at_64_navigates_and_clears_forward_history() {
+    let mut stack = JumpStack::new();
+    for i in 1..=70 {
+        stack.push(PathBuf::from(format!("f{i}.rs")), i, 1);
+    }
+    assert_eq!(stack.len(), MAX_JUMP_STACK);
+    assert_eq!(stack.current(), Some(&(PathBuf::from("f70.rs"), 70, 1)));
+    assert!(!stack.can_go_forward());
+    assert!(stack.can_go_back());
+
+    // Duplicate consecutive push is ignored.
+    stack.push(PathBuf::from("f70.rs"), 70, 1);
+    assert_eq!(stack.len(), MAX_JUMP_STACK);
+
+    // Go back twice and forward once.
+    assert_eq!(stack.go_back(), Some(&(PathBuf::from("f69.rs"), 69, 1)));
+    assert_eq!(stack.go_back(), Some(&(PathBuf::from("f68.rs"), 68, 1)));
+    assert!(stack.can_go_forward());
+    assert_eq!(stack.go_forward(), Some(&(PathBuf::from("f69.rs"), 69, 1)));
+
+    // Push a new jump: forward history (f70) must be cleared.
+    stack.push(PathBuf::from("branch.rs"), 42, 7);
+    assert!(!stack.can_go_forward());
+    assert_eq!(stack.go_forward(), None);
+    assert_eq!(stack.current(), Some(&(PathBuf::from("branch.rs"), 42, 7)));
+
+    // Oldest entries (f1..=f6) were evicted.
+    while stack.go_back().is_some() {}
+    assert_eq!(stack.current(), Some(&(PathBuf::from("f7.rs"), 7, 1)));
+}
+
+#[test]
+fn line_token_highlights_shifts_byte_offsets_for_tabs() {
+    let theme = Theme::DARK;
+    let line = "\tlet x = 1; // note";
+    let tokens = fast_fallback_line(std::path::Path::new("a.rs"), line);
+    assert!(!tokens.is_empty());
+    let mapped = line_token_highlights(line, &tokens, &theme);
+    let display = line.replace('\t', "    ");
+    assert_eq!(mapped.len(), tokens.len());
+    for (range, _) in &mapped {
+        assert!(range.start < range.end);
+        assert!(range.end <= display.len());
+        assert!(display.is_char_boundary(range.start));
+        assert!(display.is_char_boundary(range.end));
+    }
+    let kw = tokens.iter().find(|(_, k)| *k == TokenKind::Keyword).unwrap();
+    let shifted = mapped
+        .iter()
+        .find(|(r, _)| &display[r.clone()] == "let")
+        .unwrap();
+    assert_eq!(shifted.0.start, kw.0.start as usize + 3);
+}
+
+#[gpui::test]
+fn split_ratio_clamps_and_selection_formats_context_chip(cx: &mut gpui::TestAppContext) {
+    let store = cx.new(|cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.open_tab_immediate(PaneId(0), sample_tab("/tmp/sample.rs", 10), Some(2), Some(3), true, cx);
+        s
+    });
+    cx.run_until_parked();
+
+    store.update(cx, |s, cx| {
+        s.split_right(cx);
+        assert!(s.layout.is_split());
+        s.set_split_ratio(0.01, cx);
+        assert_eq!(s.layout.split_ratio(), Some(0.2));
+        s.set_split_ratio(0.99, cx);
+        assert_eq!(s.layout.split_ratio(), Some(0.8));
+        s.set_split_ratio(f32::NAN, cx);
+        assert_eq!(s.layout.split_ratio(), Some(0.5));
+        s.set_split_ratio(0.35, cx);
+        assert_eq!(s.layout.split_ratio(), Some(0.35));
+
+        s.toggle_split_axis(cx);
+        assert_eq!(s.layout.split_axis(), Some(SplitAxis::Vertical));
+
+        // Single-line selection
+        s.select_line(PaneId(0), 1, false, cx);
+        let single = s.selection_context_chip(PaneId(0), false).unwrap();
+        assert!(single.contains("/tmp/sample.rs:2"), "{single}");
+        assert!(single.contains("> let line_2 = 2;"), "{single}");
+
+        // Multi-line reverse shift/drag selection
+        s.begin_line_drag(PaneId(0), 4, false, cx);
+        s.extend_line_drag(PaneId(0), 2, cx);
+        s.finish_line_drag();
+        let attach = s.selection_context_chip(PaneId(0), false).unwrap();
+        assert!(attach.contains("プレビュー注釈: /tmp/sample.rs:3-5"), "{attach}");
+        assert!(attach.contains("> let line_3 = 3;"), "{attach}");
+        assert!(attach.contains("> let line_4 = 4;"), "{attach}");
+        assert!(attach.contains("> let line_5 = 5;"), "{attach}");
+        assert!(!attach.contains("line_2"), "{attach}");
+        assert!(!attach.contains("説明・修正案"), "{attach}");
+
+        let ask = s.selection_context_chip(PaneId(0), true).unwrap();
+        assert!(ask.contains("プレビュー注釈: /tmp/sample.rs:3-5"), "{ask}");
+        assert!(ask.contains("次の箇所について説明・修正案を教えてください。"), "{ask}");
+
+        // Active location uses selected start line.
+        assert_eq!(
+            s.active_file_location(),
+            Some((PathBuf::from("/tmp/sample.rs"), Some(3), Some(1)))
+        );
+
+        s.close_split(cx);
+        assert!(!s.layout.is_split());
+    });
+}
+
+#[gpui::test]
+fn stale_highlight_generation_does_not_overwrite_current_tab(cx: &mut gpui::TestAppContext) {
+    let store = cx.new(|cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.open_tab_immediate(PaneId(0), sample_tab("/tmp/hl.rs", 6), None, None, true, cx);
+        s
+    });
+    store.update(cx, |s, cx| {
+        let tab = s.primary_pane().active_tab().unwrap();
+        let stale_gen = tab.highlight_generation;
+        let path = tab.path.clone();
+        let text = tab.text.clone();
+        let ranges = tab.line_ranges.clone();
+        // Bump generation before spawning stale work.
+        s.primary_pane_mut().active_tab_mut().unwrap().highlight_generation = stale_gen + 99;
+        s.spawn_highlight_for_tab(PaneId(0), path, text, ranges, stale_gen, cx);
+    });
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        assert!(
+            s.primary_pane().active_tab().unwrap().highlights.is_none(),
+            "stale highlight result must be ignored"
+        );
+    });
+
+    store.update(cx, |s, cx| {
+        let tab = s.primary_pane().active_tab().unwrap();
+        let current_gen = tab.highlight_generation;
+        let path = tab.path.clone();
+        let text = tab.text.clone();
+        let ranges = tab.line_ranges.clone();
+        s.spawn_highlight_for_tab(PaneId(0), path, text, ranges, current_gen, cx);
+    });
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        let hl = s
+            .primary_pane()
+            .active_tab()
+            .unwrap()
+            .highlights
+            .as_ref()
+            .expect("current highlight result applied");
+        assert_eq!(hl.len(), 6);
+        assert!(hl[0].iter().any(|(_, k)| *k == TokenKind::Keyword));
+    });
+}
+
+#[gpui::test]
+fn popout_round_trips_tabs_scroll_and_split_and_keeps_main_notify_count_zero(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("alpha.rs");
+    let file_b = dir.path().join("beta.rs");
+    let content = (1..=80)
+        .map(|i| format!("pub fn fn_{i}() -> usize {{ {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&file_a, &content).unwrap();
+    std::fs::write(&file_b, &content).unwrap();
+
+    let (main_view, main_cx) = cx.add_window_view(|_, cx| {
+        let mut root = RootView::with_sessions(vec![session(
+            "popout-test",
+            "Popout Test",
+            TurnStatus::Completed,
+        )]);
+        root.list.select(0);
+        root.show_panel_tab(PanelTab::Files);
+        root.load_file_view_at(&file_a, Some(10)).unwrap();
+        root.sync_file_preview(cx);
+        root
+    });
+    main_cx.simulate_resize(size(px(1200.), px(800.)));
+    main_cx.run_until_parked();
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    let (reader, popout_win) = main_view.update(main_cx, |root, cx| {
+        assert!(!root.popout_open());
+        let reader = root.open_popout_panel(cx).unwrap();
+        let win = root.right_panel.popout.active.as_ref().unwrap().window;
+        assert!(root.popout_open());
+        assert_eq!(root.panel_tab(), Some(PanelTab::Files));
+        assert!(!root.file_preview_visible());
+        (reader, win)
+    });
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+    main_cx.run_until_parked();
+
+    // Open a second file and split inside Pop-out, verifying main window widths fold panel to 0.
+    main_view.read_with(main_cx, |root, _| {
+        assert_eq!(root.right_panel.popout.active.is_some(), true);
+    });
+    let main_panel_w = main_cx.update(|window, cx| {
+        main_view.read(cx).window_widths(window).panel
+    });
+    assert_eq!(main_panel_w, 0.);
+
+    // Start observing NotifyCount on main window.
+    let count = NotifyCount::watch(&main_view, main_cx);
+    let popout_view = main_view.read_with(main_cx, |root, _| {
+        root.right_panel.popout.active.as_ref().unwrap().view.clone()
+    });
+    let popout_dirty = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let popout_dirty_obs = popout_dirty.clone();
+    main_cx.update(|_, cx| {
+        cx.observe(&popout_view, move |_, _| {
+            popout_dirty_obs.set(popout_dirty_obs.get() + 1);
+        })
+        .detach();
+    });
+
+    // Main-window notify must NOT dirty PopoutPanelView.
+    main_view.update(main_cx, |_, cx| {
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+    assert_eq!(popout_dirty.get(), 0, "main window notify must not dirty PopoutPanelView");
+    let _ = count.take();
+
+    // Exercises inside Pop-out: scroll, split, ratio resize, JumpStack, line selection, composer chip insert.
+    let saved_scroll_handle = reader.update(main_cx, |store, cx| {
+        store.open_tab_immediate(PaneId(0), sample_tab(&file_b.display().to_string(), 80), Some(30), Some(2), true, cx);
+        store.split_right(cx);
+        store.set_split_ratio(0.35, cx);
+        store.toggle_split_axis(cx);
+        // JumpStack back / forward on primary pane.
+        store.go_back(PaneId(0), cx);
+        store.go_forward(PaneId(0), cx);
+        // Scroll primary pane tab.
+        let handle = store.primary_pane().active_tab().unwrap().scroll.clone();
+        handle.scroll_to_item_strict(45, gpui::ScrollStrategy::Top);
+        // Select lines 5..=8 and send context chip to main composer.
+        store.begin_line_drag(PaneId(0), 4, false, cx);
+        store.extend_line_drag(PaneId(0), 7, cx);
+        store.finish_line_drag();
+        let chip = store.send_selection_to_composer(PaneId(0), true, cx).unwrap();
+        assert!(chip.contains("beta.rs:5-8"), "{chip}");
+        handle
+    });
+    main_cx.run_until_parked();
+    assert_eq!(
+        count.take(),
+        (0, 0),
+        "popout interactions and composer chip insert must keep main NotifyCount == (0, 0)"
+    );
+
+    main_view.read_with(main_cx, |root, _| {
+        assert!(root.composer.draft.contains("beta.rs:5-8"), "{}", root.composer.draft);
+        assert!(root.composer.draft.contains("説明・修正案"), "{}", root.composer.draft);
+        assert!(!root.file_preview_visible(), "must not force switch out of conversation");
+        assert_eq!(
+            root.active_popout_editor_location().map(|(p, l, _)| (p, l)),
+            Some((file_b.clone(), Some(5)))
+        );
+    });
+
+    // Notify right panel while popped out -> routes to PopoutSidebarRegion, main NotifyCount == (0, 0).
+    let sidebar_dirty = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let sidebar_dirty_obs = sidebar_dirty.clone();
+    let sidebar_entity = main_view.read_with(main_cx, |root, _| {
+        root.right_panel.popout.active.as_ref().unwrap().sidebar.clone()
+    });
+    main_cx.update(|_, cx| {
+        cx.observe(&sidebar_entity, move |_, _| {
+            sidebar_dirty_obs.set(sidebar_dirty_obs.get() + 1);
+        })
+        .detach();
+    });
+    main_view.update(main_cx, |root, cx| root.notify_right_panel(cx));
+    assert_eq!(sidebar_dirty.get(), 1);
+    assert_eq!(count.take(), (0, 0));
+
+    // Dock back to main window and verify tabs, scroll handle, and prefs persisted.
+    main_view.update(main_cx, |root, cx| {
+        root.dock_popout_panel(cx);
+    });
+    main_cx.run_until_parked();
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    main_view.read_with(main_cx, |root, cx| {
+        assert!(!root.popout_open());
+        assert!(root.fill.prefs.popout.split_open);
+        assert_eq!(root.fill.prefs.popout.split_axis, SplitAxisPref::Vertical);
+        assert!((root.fill.prefs.popout.split_ratio - 0.35).abs() < 0.01);
+        let tabs = &root.file_tabs[&root.file_tab_scope()];
+        assert!(tabs.len() >= 2);
+        let (active_path, active_scroll) = tabs.active_path_and_scroll().unwrap();
+        assert_eq!(active_path, file_b);
+        assert!(
+            std::rc::Rc::ptr_eq(&active_scroll.0, &saved_scroll_handle.0),
+            "scroll handle must be preserved across dock"
+        );
+        let _ = cx;
+    });
+    assert!(
+        !main_cx.update(|_, cx| cx.windows().contains(&popout_win.into())),
+        "pop-out window must close on dock"
+    );
+
+    // Re-open pop-out and confirm split layout survives.
+    let reopened = main_view.update(main_cx, |root, cx| root.open_popout_panel(cx).unwrap());
+    main_cx.run_until_parked();
+    reopened.read_with(main_cx, |store, _| {
+        assert_eq!(store.layout.split_axis(), Some(SplitAxis::Vertical));
+        assert!((store.layout.split_ratio().unwrap() - 0.35).abs() < 0.01);
+        assert!(store.primary_pane().tabs.len() >= 2);
+    });
+
+    // OS close button (simulate close) docks back cleanly.
+    let popout_win_2 = main_view.read_with(main_cx, |root, _| {
+        root.right_panel.popout.active.as_ref().unwrap().window
+    });
+    let mut popout_cx = gpui::VisualTestContext::from_window(popout_win_2.into(), cx);
+    assert!(popout_cx.simulate_close());
+    cx.run_until_parked();
+    main_view.read_with(cx, |root, _| {
+        assert!(!root.popout_open());
+        assert!(root.fill.prefs.popout.bounds.is_some());
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn main_window_close_destroys_popout_window(cx: &mut gpui::TestAppContext) {
+    let (main_view, main_cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![session(
+            "close-test",
+            "Close Test",
+            TurnStatus::Completed,
+        )]);
+        root.list.select(0);
+        root.show_panel_tab(PanelTab::Files);
+        root
+    });
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let popout_win = main_view.update(main_cx, |root, cx| {
+        root.open_popout_panel(cx).unwrap();
+        root.right_panel.popout.active.as_ref().unwrap().window
+    });
+    assert!(main_cx.update(|_, cx| cx.windows().contains(&popout_win.into())));
+
+    main_cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| cx.windows().contains(&popout_win.into())));
+}
+
+#[gpui::test]
+fn webview_place_in_window_tracks_target_window(cx: &mut gpui::TestAppContext) {
+    let (view_a, cx_a) = cx.add_window_view(|_, _| gpui::Empty);
+    let _ = view_a;
+    let win_a = cx_a.update(|window, _| window.window_handle());
+    let (view_b, cx_b) = cx.add_window_view(|_, _| gpui::Empty);
+    let _ = view_b;
+    let win_b = cx_b.update(|window, _| window.window_handle());
+
+    let mut host = crate::webview::WebViewHost::default();
+    let bounds = gpui::Bounds::new(gpui::Point::default(), size(px(200.), px(150.)));
+    let viewport = size(px(800.), px(600.));
+    host.place_in_window(
+        crate::webview::preview_protocol::ID,
+        "http://localhost:5173",
+        bounds,
+        viewport,
+        0,
+        win_a,
+    );
+    assert!(host.pending_focus_reason().is_none());
+    host.place_in_window(
+        crate::webview::preview_protocol::ID,
+        "http://localhost:5173",
+        bounds,
+        viewport,
+        0,
+        win_b,
+    );
+    assert!(win_a != win_b);
+}

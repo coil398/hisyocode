@@ -565,6 +565,194 @@ impl RemoteAgent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LspInstallAction {
+    Install,
+    Update,
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct LspLocationsResult {
+    pub(crate) locations: Vec<hisyocode_core::lsp::LspLocation>,
+    pub(crate) fallback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct LspStatusResult {
+    pub(crate) servers: Vec<hisyocode_core::lsp::ServerStatusSnapshot>,
+    pub(crate) detected: Vec<hisyocode_core::lsp::ServerDetection>,
+}
+
+impl RemoteAgent {
+    pub(crate) fn lsp_definition(
+        &self,
+        cwd: &Path,
+        location: &Location,
+        path: &str,
+        line: u32,
+        character: u32,
+        symbol: Option<&str>,
+        language_id: Option<&str>,
+    ) -> Result<LspLocationsResult, String> {
+        self.call_with_timeout(
+            "lsp.definition",
+            json!({
+                "cwd": cwd,
+                "location": location,
+                "path": path,
+                "line": line,
+                "character": character,
+                "symbol": symbol,
+                "languageId": language_id,
+            }),
+            Duration::from_secs(30),
+        )
+    }
+
+    pub(crate) fn lsp_references(
+        &self,
+        cwd: &Path,
+        location: &Location,
+        path: &str,
+        line: u32,
+        character: u32,
+        include_declaration: bool,
+        symbol: Option<&str>,
+    ) -> Result<LspLocationsResult, String> {
+        self.call_with_timeout(
+            "lsp.references",
+            json!({
+                "cwd": cwd,
+                "location": location,
+                "path": path,
+                "line": line,
+                "character": character,
+                "includeDeclaration": include_declaration,
+                "symbol": symbol,
+            }),
+            Duration::from_secs(30),
+        )
+    }
+
+    pub(crate) fn lsp_hover(
+        &self,
+        cwd: &Path,
+        location: &Location,
+        path: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Option<hisyocode_core::lsp::LspHover>, String> {
+        #[derive(serde::Deserialize)]
+        struct HoverResponse {
+            hover: Option<hisyocode_core::lsp::LspHover>,
+        }
+        let res: HoverResponse = self.call_with_timeout(
+            "lsp.hover",
+            json!({
+                "cwd": cwd,
+                "location": location,
+                "path": path,
+                "line": line,
+                "character": character,
+            }),
+            Duration::from_secs(30),
+        )?;
+        Ok(res.hover)
+    }
+
+    pub(crate) fn lsp_symbols(
+        &self,
+        cwd: &Path,
+        location: &Location,
+        path: &str,
+    ) -> Result<Vec<hisyocode_core::lsp::LspSymbol>, String> {
+        #[derive(serde::Deserialize)]
+        struct SymbolsResponse {
+            symbols: Vec<hisyocode_core::lsp::LspSymbol>,
+        }
+        let res: SymbolsResponse = self.call_with_timeout(
+            "lsp.symbols",
+            json!({
+                "cwd": cwd,
+                "location": location,
+                "path": path,
+            }),
+            Duration::from_secs(30),
+        )?;
+        Ok(res.symbols)
+    }
+
+    pub(crate) fn lsp_status(
+        &self,
+        cwd: &Path,
+        location: &Location,
+        include_versions: bool,
+    ) -> Result<LspStatusResult, String> {
+        self.call_with_timeout(
+            "lsp.status",
+            json!({
+                "cwd": cwd,
+                "location": location,
+                "includeVersions": include_versions,
+            }),
+            Duration::from_secs(30),
+        )
+    }
+
+    pub(crate) fn lsp_control(
+        &self,
+        cwd: &Path,
+        location: &Location,
+        server_id: &str,
+        action: hisyocode_core::lsp::ServerAction,
+    ) -> Result<Vec<hisyocode_core::lsp::ServerStatusSnapshot>, String> {
+        #[derive(serde::Deserialize)]
+        struct ControlResponse {
+            servers: Vec<hisyocode_core::lsp::ServerStatusSnapshot>,
+        }
+        let action = match action {
+            hisyocode_core::lsp::ServerAction::Start => "start",
+            hisyocode_core::lsp::ServerAction::Restart => "restart",
+            hisyocode_core::lsp::ServerAction::Stop => "stop",
+        };
+        let res: ControlResponse = self.call_with_timeout(
+            "lsp.control",
+            json!({
+                "cwd": cwd,
+                "location": location,
+                "serverId": server_id,
+                "action": action,
+            }),
+            Duration::from_secs(60),
+        )?;
+        Ok(res.servers)
+    }
+
+    pub(crate) fn lsp_install(
+        &self,
+        location: &Location,
+        server_id: &str,
+        action: LspInstallAction,
+    ) -> Result<String, String> {
+        #[derive(serde::Deserialize)]
+        struct InstallResponse {
+            message: String,
+        }
+        let res: InstallResponse = self.call_with_timeout(
+            "lsp.install",
+            json!({
+                "location": location,
+                "serverId": server_id,
+                "action": action,
+            }),
+            Duration::from_secs(120),
+        )?;
+        Ok(res.message)
+    }
+}
+
 impl RemoteAgent {
     pub(crate) fn steer_thread(&self, id: &ThreadId, parts: &[PromptPart]) -> Result<(), String> {
         self.send_remote_prompt(id, parts, &Default::default(), Some("steer"))

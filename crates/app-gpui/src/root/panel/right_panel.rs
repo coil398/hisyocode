@@ -86,6 +86,7 @@ const TABS: [(PanelTab, &str); 15] = [
 pub(in crate::root) struct RightPanel {
     pub(in crate::root) address: String,
     pub(in crate::root) preview: DevelopmentPreview,
+    pub(in crate::root) popout: crate::root::preview::popout::PopoutState,
     browser_actions: Vec<(PathBuf, project_actions::ProjectAction)>,
     pub(in crate::root) overflow_open: bool,
     tab_widths: RefCell<Option<TabWidths>>,
@@ -349,7 +350,7 @@ impl RootView {
         self.sync_session_hooks(cx);
         self.sync_session_prompts(cx);
         self.sync_devices(window, cx);
-        if !self.desktop_services || window.is_window_active() {
+        if !self.desktop_services || self.is_any_window_active(window, cx) {
             if !self.settings.open && !self.usage_page.open {
                 self.sync_browser_ports(cx);
                 self.sync_agy_subagents(cx);
@@ -431,7 +432,9 @@ impl RootView {
         }
         let sizes = &widths.as_ref().unwrap().sizes;
         let control = theme::CONTROL_SM_H.to_pixels(rem);
-        let available = px(width) - theme::SP_2 * 2. - control - theme::SP_1 - px(1.);
+        let popout_button = !self.popout_open();
+        let reserved = control + if popout_button { control + theme::SP_1 } else { px(0.) };
+        let available = px(width) - theme::SP_2 * 2. - reserved - theme::SP_1 - px(1.);
         let (visible, overflow) = panel_tab_layout(&choices, sizes, tab, available, control);
         let strip = ui::tabs("right-panel-tabs", theme);
         let tabs = visible.into_iter().map(|index| {
@@ -442,7 +445,7 @@ impl RootView {
                 .debug_selector(move || selector.clone())
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                     root.select_right_panel_tab(item);
-                    cx.notify();
+                    root.notify_right_panel(cx);
                 }))
         });
         let tabs = strip.row(tabs).flex_1().min_w_0();
@@ -454,7 +457,7 @@ impl RootView {
                 .tab_index(0)
                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                     root.right_panel.overflow_open = !root.right_panel.overflow_open;
-                    cx.notify();
+                    root.notify_right_panel(cx);
                 }))
                 .when(open, |trigger| trigger.child(ui::trigger_popover(
                     gpui::Corner::TopRight,
@@ -471,7 +474,7 @@ impl RootView {
                                     cx.stop_propagation();
                                     root.select_right_panel_tab(item);
                                     root.ensure_focus(cx).focus(window);
-                                    cx.notify();
+                                    root.notify_right_panel(cx);
                                 }))
                         })),
                     None,
@@ -521,6 +524,23 @@ impl RootView {
                     .border_color(rgb(theme.line))
                     .child(tabs)
                     .children(other)
+                    .when(popout_button, |bar| {
+                        bar.child(
+                            icon_button(
+                                "right-panel-popout",
+                                Icon::ExternalLink,
+                                "別ウィンドウで開く",
+                                ButtonVariant::Ghost,
+                                false,
+                                true,
+                                theme,
+                            )
+                            .debug_selector(|| "right-panel-popout".into())
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, _| {
+                                root.request_toggle_popout();
+                            })),
+                        )
+                    })
                     .child(
                         crate::ui::icon_close_button("right-panel-close", "パネルを閉じる", theme)
                             .debug_selector(|| "right-panel-close".into())

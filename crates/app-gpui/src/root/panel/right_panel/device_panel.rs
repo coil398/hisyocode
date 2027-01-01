@@ -217,7 +217,7 @@ impl RootView {
                 if let Err(error) = result {
                     root.last_error = Some(error);
                 }
-                cx.notify();
+                root.notify_right_panel(cx);
             });
         })
         .detach();
@@ -233,7 +233,7 @@ impl RootView {
             if let Err(error) = result {
                 let _ = root.update(cx, |root, cx| {
                     root.last_error = Some(error);
-                    cx.notify();
+                    root.notify_right_panel(cx);
                 });
             }
         })
@@ -321,7 +321,7 @@ impl RootView {
                 .when(device.booted, |row| {
                     row.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.right_panel.devices.select(Some(id.clone()));
-                        cx.notify();
+                        root.notify_right_panel(cx);
                     }))
                 })
                 .child(
@@ -351,7 +351,7 @@ impl RootView {
                     )
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.boot_device(boot.clone(), cx);
-                        cx.notify();
+                        root.notify_right_panel(cx);
                     })),
                 )
             };
@@ -390,7 +390,8 @@ impl RootView {
             ui::compact_button("device-attach", "画面を添付", ButtonVariant::Secondary, false, state.frame.is_some(), theme)
                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                     root.attach_device_screen(cx);
-                    cx.notify();
+                    root.notify_composer(cx);
+                    root.notify_right_panel(cx);
                 })),
         );
         div()
@@ -460,7 +461,7 @@ impl RootView {
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                                 root.focus = Focus::DeviceText;
                                 root.ensure_focus(cx).focus(window);
-                                cx.notify();
+                                root.notify_right_panel(cx);
                             })),
                     )
                     .child(
@@ -469,7 +470,7 @@ impl RootView {
                                 if let Some(text) = root.take_device_text() {
                                     root.send_to_device(Input::Text(text), cx);
                                 }
-                                cx.notify();
+                                root.notify_right_panel(cx);
                             })),
                     ),
             )
