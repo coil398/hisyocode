@@ -418,6 +418,13 @@ fn version_probe_cache() -> &'static Mutex<HashMap<(PathBuf, Option<SystemTime>,
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn is_file_or_symlink(path: &Path) -> bool {
+    path.is_file()
+        || path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
 #[cfg(any(windows, test))]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -545,7 +552,8 @@ fn fetch_wsl_batch_probe(distro: &str, specs: &[ServerSpec]) -> Option<WslBatchP
     }
 
     let script = build_wsl_batch_detect_script(&commands, &managed_rels);
-    let login_path = location::wsl_login_path_cached(distro);
+    let login_path = location::wsl_login_path_cached(distro)
+        .or_else(|| location::try_wsl_login_path(distro).ok().flatten());
     let mut args = vec!["-d".to_owned(), distro.to_owned(), "--exec".to_owned()];
     if let Some(path) = login_path {
         args.push("env".to_owned());
@@ -916,7 +924,9 @@ fn resolve_managed_wsl(
     for rel in wsl_managed_rels(spec) {
         let linux = format!("{wsl_managed}/{rel}");
         if let Ok(view) = location::windows_view(&linux, distro) {
-            if Path::new(&view).is_file() {
+            // Windows 9P UNC (`\\wsl.localhost\...`) reports `is_file() == false` for Linux
+            // relative symlinks created by npm (`node_modules/.bin/* -> ../pkg/...`).
+            if is_file_or_symlink(Path::new(&view)) {
                 let path = PathBuf::from(linux);
                 return Some(ResolvedBinary {
                     path: Some(path.clone()),
@@ -982,7 +992,7 @@ fn resolve_binary_wsl(
         if let Some(root_view) = root_view {
             for dir in project_local_dirs(&root_view) {
                 let candidate = dir.join(&spec.command);
-                if candidate.is_file() {
+                if is_file_or_symlink(&candidate) {
                     if let Ok(linux) = location::to_location_path(
                         &candidate.to_string_lossy(),
                         &Location::Wsl {
@@ -1632,6 +1642,8 @@ fn install_or_update_wsl(
     let base = format!("{}/.hisyocode/lsp", wsl_home.trim_end_matches('/'));
     let go_bin_dir = format!("{base}/go/bin");
     let npm_dir = format!("{base}/npm/{}", spec.id);
+    let uv_tools_dir = format!("{base}/uv/tools");
+    let uv_bin_dir = format!("{base}/uv/bin");
 
     let script = match &spec.install {
         InstallRecipe::RustupComponent { component, .. } => {
@@ -1647,7 +1659,24 @@ fn install_or_update_wsl(
                 .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
                 .collect::<Vec<_>>()
                 .join(" ");
-            format!("mkdir -p '{npm_dir}' && npm install --prefix '{npm_dir}' --no-audit --no-fund {pkgs}")
+            if is_basedpyright_spec(spec) {
+                let first_pkg = packages
+                    .first()
+                    .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
+                    .unwrap_or_else(|| "'basedpyright'".to_owned());
+                let uv_upgrade = if update { " --upgrade" } else { "" };
+                format!(
+                    "if command -v npm >/dev/null 2>&1; then \
+                       mkdir -p '{npm_dir}' && npm install --prefix '{npm_dir}' --no-audit --no-fund {pkgs}; \
+                     elif command -v uv >/dev/null 2>&1; then \
+                       mkdir -p '{uv_tools_dir}' '{uv_bin_dir}' && UV_TOOL_DIR='{uv_tools_dir}' UV_TOOL_BIN_DIR='{uv_bin_dir}' uv tool install{uv_upgrade} {first_pkg}; \
+                     else \
+                       echo 'npm または uv が必要です' >&2; exit 1; \
+                     fi"
+                )
+            } else {
+                format!("mkdir -p '{npm_dir}' && npm install --prefix '{npm_dir}' --no-audit --no-fund {pkgs}")
+            }
         }
         InstallRecipe::GoInstall { target } => {
             format!("mkdir -p '{go_bin_dir}' && GOBIN='{go_bin_dir}' go install '{target}'")
@@ -1681,7 +1710,12 @@ fn install_or_update_wsl(
     let probe = fetch_wsl_batch_probe(distro, std::slice::from_ref(spec));
     resolve_binary_wsl(spec, None, distro, true, probe.as_ref())
         .path
-        .ok_or_else(|| LspError::NotFound(spec.command.clone()))
+        .ok_or_else(|| {
+            LspError::NotFound(format!(
+                "{} を導入しましたが実行ファイル {} が見つかりませんでした",
+                spec.display_name, spec.command
+            ))
+        })
 }
 
 pub fn remove_managed_server(
@@ -2822,5 +2856,45 @@ mod tests {
         let zls = detected.iter().find(|d| d.server_id == "zls").unwrap();
         assert_eq!(zls.version.as_deref(), Some("0.15.0"));
         assert!(!counter.exists(), "manifest version must skip --version spawn");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wsl_batch_detect_script_and_is_file_or_symlink_handle_npm_bin_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir
+            .path()
+            .join(".hisyocode/lsp/npm/basedpyright-langserver/node_modules/basedpyright");
+        let bin_dir = dir
+            .path()
+            .join(".hisyocode/lsp/npm/basedpyright-langserver/node_modules/.bin");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let target = pkg_dir.join("langserver.index.js");
+        std::fs::write(&target, "#!/usr/bin/env node\n").unwrap();
+        let link = bin_dir.join("basedpyright-langserver");
+        symlink("../basedpyright/langserver.index.js", &link).unwrap();
+
+        assert!(is_file_or_symlink(&link));
+        // Even a broken symlink (mimicking Windows 9P failing to dereference a Linux symlink)
+        // must be recognized by `is_file_or_symlink`.
+        let broken = bin_dir.join("broken-ls");
+        symlink("../nonexistent/entry.js", &broken).unwrap();
+        assert!(!broken.is_file());
+        assert!(is_file_or_symlink(&broken));
+
+        let rel = "npm/basedpyright-langserver/node_modules/.bin/basedpyright-langserver".to_owned();
+        let script = build_wsl_batch_detect_script(&[], std::slice::from_ref(&rel));
+        let out = crate::sys::cmd("/bin/sh")
+            .env("HOME", dir.path())
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let (_home, _ext, managed) =
+            parse_wsl_batch_detect_output(&String::from_utf8_lossy(&out.stdout));
+        assert!(managed.contains(&rel));
     }
 }
