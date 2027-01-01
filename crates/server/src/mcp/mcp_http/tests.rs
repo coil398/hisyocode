@@ -769,7 +769,7 @@ fn settings_tools_inventory_validation_and_permissions() {
     })).ok(200).json()["result"].clone();
     let list = rpc(&read, "hisyocode_settings_list", json!({}));
     let values = &list["structuredContent"];
-    assert_eq!(values["categories"].as_array().unwrap().len(), 11);
+    assert_eq!(values["categories"].as_array().unwrap().len(), 12);
     let settings = values["settings"].as_array().unwrap();
     for page in hisyocode_core::settings_catalog::Page::ALL {
         for group in page.groups() {
