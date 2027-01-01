@@ -455,7 +455,7 @@ fn build(source: Arc<str>) -> Arc<Message> {
 fn prepare_message(source: Arc<str>, claude_user: bool) -> Arc<Message> {
     use hisyocode_core::scan::{decode_message_entities, injected_user_turn};
     let _span = hisyocode_core::dlog::slow("markdown.parse");
-    let document = transcript_markdown::parse(&source);
+    let document = transcript_markdown::parse_message(&source);
     let short = matches!(document.blocks.as_slice(),
         [transcript_markdown::Block::Text { heading: 0, lines }] if lines.len() == 1)
         && crate::session_list::is_short_message(&source);

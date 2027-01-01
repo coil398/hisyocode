@@ -13,6 +13,7 @@ pub(in crate::root) struct GuestUi {
     pending: Vec<PendingGuestReply>,
     next_poll: Option<Instant>,
     pending_thread: Option<ThreadKey>,
+    poll: Option<gpui::Task<()>>,
 }
 
 pub(in crate::root) struct ShareDialog {
@@ -105,28 +106,44 @@ impl RootView {
         Ok(())
     }
 
-    pub(in crate::root) fn poll_guest_replies(&mut self, now: Instant) -> bool {
+    pub(in crate::root) fn poll_guest_replies(&mut self, now: Instant, cx: &mut Context<Self>) {
         let thread = self
             .displayed_key()
             .filter(|key| self.can_share_guest(key))
             .map(|key| self.provider_switch.store.resolve_anchor(&key));
-        if thread == self.guest.pending_thread
-            && self.guest.next_poll.is_some_and(|next| now < next)
-        {
-            return false;
+        if thread != self.guest.pending_thread {
+            self.guest.poll = None;
+            self.guest.pending_thread = thread.clone();
+            if !self.guest.pending.is_empty() {
+                self.guest.pending.clear();
+                cx.notify();
+            }
+        } else if self.guest.poll.is_some() || self.guest.next_poll.is_some_and(|next| now < next) {
+            return;
         }
         self.guest.next_poll = Some(now + Duration::from_secs(2));
-        let mut pending = Vec::new();
-        if let Some(thread) = &thread {
-            match guest_links::list_pending_replies(&self.worktree_home(), &thread.0) {
-                Ok(replies) => pending = replies,
-                Err(error) => hisyocode_core::dlog::err("guest.replies", error),
-            }
+        if self.guest.dialog.is_some() {
+            cx.notify();
         }
-        let changed = self.guest.pending != pending;
-        self.guest.pending = pending;
-        self.guest.pending_thread = thread;
-        changed || self.guest.dialog.is_some()
+        let Some(thread) = thread else { return };
+        let home = self.worktree_home();
+        self.guest.poll = Some(cx.spawn(async move |root, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let _span = hisyocode_core::dlog::slow("guest.replies");
+                guest_links::list_pending_replies(&home, &thread.0)
+            }).await;
+            let _ = root.update(cx, |root, cx| {
+                root.guest.poll = None;
+                match result {
+                    Ok(replies) if replies != root.guest.pending => {
+                        root.guest.pending = replies;
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(error) => hisyocode_core::dlog::err("guest.replies", error),
+                }
+            });
+        }));
     }
 
     fn decide_guest_reply(
@@ -200,6 +217,8 @@ impl RootView {
                 ("status", if approve { "approved" } else { "rejected" }),
             ],
         );
+        // A read started before the decision can still contain this reply.
+        self.guest.poll = None;
         self.guest.pending.retain(|pending| pending.id != reply.id);
         Ok(())
     }
@@ -700,9 +719,9 @@ mod tests {
         send_reply("Reject me");
         let refresh = |cx: &mut gpui::VisualTestContext, seconds| {
             view.update(cx, |root, cx| {
-                assert!(root.poll_guest_replies(Instant::now() + Duration::from_secs(seconds)));
-                cx.notify();
+                root.poll_guest_replies(Instant::now() + Duration::from_secs(seconds), cx);
             });
+            cx.run_until_parked();
             draw(cx);
         };
         cx.simulate_resize(gpui::size(px(1100.), px(1200.)));

@@ -72,7 +72,7 @@ pub(crate) fn render_rows(
                 ));
                 append_turn_item(container, turn.index, index, key, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit.is_some_and(|hit| row.matches(session, hit)), find_query, expanded, interrupted_message_index(turn) == Some(index),
-                    session, &markdown, document.as_deref(), false, tool_view::compaction_running(session.compacting_since, turn, index),
+                    session, &markdown, document.as_deref(), None, tool_view::compaction_running(session.compacting_since, turn, index),
                     auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), lang, approval_review_thread, previews, cx)
             }
             TranscriptRow::Pending(id) => {
@@ -88,13 +88,7 @@ pub(crate) fn render_rows(
                 div().debug_selector(|| "pending-user-message".into())
                     .child(append_turn_item(
                         div(), u32::MAX, *id, key, &prompt.item, &attachments, theme, false, None,
-                        expanded, false, session, &markdown, document.as_deref(), true, false, None, lang, None, previews, cx,
-                    ))
-                    .when(prompt.receipt_unconfirmed, |row| row.child(
-                        div().debug_selector(|| "unconfirmed-user-message".into())
-                            .w_full().text_right()
-                            .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-                            .child(hisyocode_core::i18n::ui_label(lang, "受け取りを確認できません")),
+                        expanded, false, session, &markdown, document.as_deref(), Some(prompt), false, None, lang, None, previews, cx,
                     ))
             }
             TranscriptRow::Attachments { turn, range } => {
@@ -280,7 +274,7 @@ fn append_turn_item<E: ParentElement>(
     session: &Session,
     markdown: &crate::transcript::view::MarkdownView<'_>,
     message: Option<&crate::transcript::cache::Message>,
-    pending: bool,
+    pending_prompt: Option<&crate::root::PendingPrompt>,
     compacting: bool,
     auto_resume: Option<(&AutoResume, u64)>,
     lang: hisyocode_core::ui_prefs::UiLanguage,
@@ -291,6 +285,7 @@ fn append_turn_item<E: ParentElement>(
     match item {
         TurnItem::UserMessage { text } | TurnItem::AssistantMessage { text } => {
             let mine = matches!(item, TurnItem::UserMessage { .. });
+            let pending = pending_prompt.is_some();
             let key = (turn, item_index);
             if let Some((summary, decoded)) = message.and_then(|model| model.system_note.as_ref()) {
                 let expanded = hit || expanded.contains(&key);
@@ -336,12 +331,25 @@ fn append_turn_item<E: ParentElement>(
                         .child(rendered)
                 }
             };
+            // Use the existing footer so the message stays put when the receipt arrives.
+            let footer = message_footer(
+                Some(Arc::<str>::from(text.as_str())), message.map(|m| m.source.clone()), turn, item_index, editable, interrupted,
+                (!pending).then(|| message_meta(session, turn, item_index, mine)).flatten(), theme, cx,
+            ).when_some(pending_prompt, |footer, prompt| {
+                let (selector, label) = if prompt.receipt_unconfirmed {
+                    ("unconfirmed-user-message", "受け取りを確認できません")
+                } else {
+                    ("sending-user-message", "送信中")
+                };
+                footer.child(div().debug_selector(|| selector.into()).min_w_0().truncate()
+                    .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                    .child(hisyocode_core::i18n::ui_label(lang, label)))
+            });
             let bubble = message_bubble(
                 mine,
                 short,
                 format!("transcript-message-{turn}-{item_index}"),
-                message_footer(Some(Arc::<str>::from(text.as_str())), message.map(|m| m.source.clone()), turn, item_index, editable, interrupted,
-                    (!pending).then(|| message_meta(session, turn, item_index, mine)).flatten(), theme, cx),
+                footer,
                 mark_hit(content, hit, theme),
                 theme,
                 pending,

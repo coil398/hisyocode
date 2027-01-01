@@ -84,6 +84,14 @@ pub(super) struct PaintMotion {
 }
 
 impl PaintMotion {
+    pub(super) fn retains_image(&self, tile: &crate::AtlasTile) -> bool {
+        self.leaving.iter().any(|surface| {
+            surface.operations.iter().any(|op| {
+                matches!(op, PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)) if sprite.tile == *tile)
+            })
+        })
+    }
+
     pub(super) fn clear(&mut self) {
         self.leaving.clear();
         self.scratch.clear();

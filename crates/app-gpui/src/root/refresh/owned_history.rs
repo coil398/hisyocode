@@ -853,14 +853,14 @@ impl RootView {
                     let prior = shown.as_ref().map(|history| history.source.as_ref());
                     let (session, stubs, process_started_seq, image_scan) = history.snapshot_desktop(prior);
                     let usage = (need_replay_usage && session.parent.is_none()).then(|| history.thread_usage());
-                    Ok::<_, String>((session, stubs, process_started_seq, archived_hits, usage, hooks, image_scan))
+                    Ok::<_, String>((session, stubs, process_started_seq, archived_hits, usage, hooks, image_scan, history.reconnecting()))
                 }));
                 if read.is_err() {
                     replay.history = None;
                 }
                 release_replay(&histories, &thread, replay);
                 histories.lock().unwrap().trim(OWNED_HISTORY_CACHE);
-                let (mut session, stubs, process_started_seq, archived_hits, usage, hooks, image_scan) = match read {
+                let (mut session, stubs, process_started_seq, archived_hits, usage, hooks, image_scan, reconnecting) = match read {
                     Ok(Ok(loaded)) => loaded,
                     Ok(Err(error)) => {
                         hisyocode_core::dlog::err("app.owned.window", &error);
@@ -873,7 +873,8 @@ impl RootView {
                 };
                 hisyocode_core::event_replay::finish_live(home.as_path(), supervisor.as_ref(), &thread, &mut session, process_started_seq);
                 let (session, _) = session_list::finish_owned_thread(&home, &thread, session);
-                let progress = session.turns.last().filter(|turn| turn.status.is_active()).map(TurnProgress::from_turn);
+                let progress = session.turns.last().filter(|turn| turn.status.is_active())
+                    .map(|turn| TurnProgress { reconnecting, ..TurnProgress::from_turn(turn) });
                 let plan = session_list::TranscriptPlan::prepare(&session, Some(&stubs));
                 let rows = plan.prepare_rows(&session, shown.as_ref().map(|shown| &shown.rows));
                 let images = plan.measure_images(&session, &rows, shown.as_ref().map(|shown| &shown.images));

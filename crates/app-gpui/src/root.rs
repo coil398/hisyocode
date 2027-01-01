@@ -295,6 +295,7 @@ pub(crate) struct TurnProgress {
     commands: usize,
     activity: SharedString,
     activity_monospace: bool,
+    reconnecting: bool,
 }
 
 impl TurnProgress {
@@ -303,7 +304,7 @@ impl TurnProgress {
         let _span = hisyocode_core::dlog::slow("transcript.progress");
         let (files, commands) = activity_counts(turn);
         let activity = turn_activity(turn);
-        Self { files, commands, activity: activity.text.into(), activity_monospace: activity.monospace }
+        Self { files, commands, activity: activity.text.into(), activity_monospace: activity.monospace, reconnecting: false }
     }
 }
 

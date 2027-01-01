@@ -23,6 +23,49 @@ fn append(path: &Path, records: &[ThreadEvent]) {
 }
 
 #[test]
+fn codex_retries_show_progress_without_leaving_failure_rows() {
+    let (home, path, mut history) = fixture();
+    save_meta(home.path(), &ThreadMeta {
+        side_session: false, account_profile: None, thread_id: ID.into(), agent: "codex".into(),
+        cwd: None, location: None, title: None, native_session_id: None, model: None, parent: None,
+    }).unwrap();
+    let event = |seq, event| ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq, event };
+    let retry = |seq| event(seq, AgentEvent::Error {
+        message: format!("Reconnecting... {seq}/5"), fatal: false,
+    });
+    append(&path, &[
+        event(1, AgentEvent::TurnStarted { turn_id: "turn".into() }),
+        retry(2), retry(3), retry(4), retry(5),
+    ]);
+    history.set_window(0..1).unwrap();
+    assert!(history.reconnecting());
+    let (before, ..) = history.snapshot_raw();
+    assert!(before.turns[0].status.is_active());
+    assert!(before.turns[0].items.is_empty());
+    append(&path, &[event(6, AgentEvent::Item {
+        turn_id: "turn".into(), item_id: "answer".into(), phase: ItemPhase::Completed,
+        kind: ItemKind::AgentMessage, text: "continued".into(), exit_code: None, outcome: None,
+    })]);
+    history.refresh().unwrap();
+    assert!(!history.reconnecting());
+    assert!(matches!(replay(home.path(), ID).unwrap().turns[0].items.as_slice(),
+        [TurnItem::AssistantMessage { text }] if text == "continued"));
+    append(&path, &[
+        event(7, AgentEvent::Error { message: "other warning".into(), fatal: false }),
+        event(8, AgentEvent::Error { message: "Reconnecting... 5/5".into(), fatal: true }),
+    ]);
+    history.refresh().unwrap();
+    let (ended, ..) = history.snapshot_raw();
+    assert!(!history.reconnecting());
+    assert!(matches!(ended.turns[0].status, TurnStatus::Failed(_)));
+    assert!(matches!(ended.turns[0].items.as_slice(), [
+        TurnItem::AssistantMessage { text },
+        TurnItem::Error { message: warning, .. },
+        TurnItem::Error { message: failure, .. },
+    ] if text == "continued" && warning == "other warning" && failure == "Reconnecting... 5/5"));
+}
+
+#[test]
 fn initial_summary_requests_full_replay_when_a_revert_is_in_the_sample() {
     let (_home, path, mut full) = fixture();
     let event = |seq, at_ms, event| ThreadEvent { thread_id: crate::agent::ThreadId(ID.into()), seq, at_ms, event };
