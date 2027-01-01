@@ -10,6 +10,7 @@ pub enum Page {
     Providers,
     Plugins,
     Mcp,
+    Lsp,
     Keys,
     Connection,
     Sharing,
@@ -20,13 +21,14 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
         Self::Project,
         Self::Keys,
         Self::Providers,
         Self::Mcp,
         Self::Plugins,
+        Self::Lsp,
         Self::Connection,
         Self::Sharing,
         Self::Data,
@@ -41,6 +43,7 @@ impl Page {
             Self::Providers => "providers",
             Self::Plugins => "plugins",
             Self::Mcp => "agent-mcp",
+            Self::Lsp => "lsp",
             Self::Keys => "keys",
             Self::Connection => "connection",
             Self::Sharing => "sharing",
@@ -53,7 +56,7 @@ impl Page {
     pub fn nav_group(self) -> &'static str {
         match self {
             Self::General | Self::Project | Self::Keys => "基本",
-            Self::Providers | Self::Mcp | Self::Plugins => "AI と拡張",
+            Self::Providers | Self::Mcp | Self::Plugins | Self::Lsp => "AI と拡張",
             Self::Connection | Self::Sharing => "端末と外部連携",
             Self::Data | Self::Resources | Self::About => "管理",
         }
@@ -66,6 +69,7 @@ impl Page {
             Self::Providers => "プロバイダー",
             Self::Plugins => "プラグイン",
             Self::Mcp => "AI が使う MCP",
+            Self::Lsp => "LSP",
             Self::Keys => "ショートカット",
             Self::Connection => "スマホ・他の PC",
             Self::Sharing => "外部アプリ連携",
@@ -247,6 +251,7 @@ impl Page {
                 ),
             ],
             Self::Mcp => &[Group::Settings("", &[Row("agent-mcp", "AI が使う MCP", "")])],
+            Self::Lsp => &[Group::Settings("", &[Row("lsp", "LSP", "")])],
             Self::Sharing => &[Group::Settings(
                 "",
                 &[Row("mcp", "外部アプリ連携 (MCP)", "")],

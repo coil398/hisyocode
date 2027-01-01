@@ -76,7 +76,7 @@ fn cpu_total(line: &str) -> Option<u64> {
     (0..8).try_fold(0u64, |sum, _| sum.checked_add(fields.next()?.parse().ok()?))
 }
 
-fn kilobytes(line: &str, label: &str) -> Option<u64> {
+pub(super) fn kilobytes(line: &str, label: &str) -> Option<u64> {
     let mut fields = line.strip_prefix(label)?.split_ascii_whitespace();
     let value: u64 = fields.next()?.parse().ok()?;
     (fields.next() == Some("kB"))
@@ -95,6 +95,14 @@ fn memory(meminfo: &str) -> (Option<u64>, Option<u64>) {
         .zip(available)
         .and_then(|(total, available)| total.checked_sub(available));
     (used, total)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn process_rss_bytes(pid: u32) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| kilobytes(line, "VmRSS:"))
 }
 
 #[cfg(target_os = "linux")]

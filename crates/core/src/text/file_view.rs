@@ -531,6 +531,16 @@ pub fn open_external(path: &Path) -> Result<String, String> {
 
 /// 選んだエディタで開く。選んでいなければ `HISYOCODE_EDITOR` を使う。
 pub fn open_in_editor(path: &Path, chosen: &str) -> Result<String, String> {
+    open_in_editor_at(path, None, None, chosen)
+}
+
+/// 選んだエディタで指定した行・列を開く。選んでいなければ `HISYOCODE_EDITOR` を使う。
+pub fn open_in_editor_at(
+    path: &Path,
+    line: Option<usize>,
+    col: Option<usize>,
+    chosen: &str,
+) -> Result<String, String> {
     if !path.exists() {
         return Err("ファイルがありません".into());
     }
@@ -540,8 +550,9 @@ pub fn open_in_editor(path: &Path, chosen: &str) -> Result<String, String> {
         .filter(|value| !value.is_empty())
         .ok_or("エディタが設定されていません")?;
     let program = crate::providers::provider_login::program_path(&bin).unwrap_or_else(|| PathBuf::from(&bin));
+    let args = editor_args(&bin, path, line, col);
     match crate::sys::cmd(&program)
-        .arg(path)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -550,6 +561,46 @@ pub fn open_in_editor(path: &Path, chosen: &str) -> Result<String, String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("エディタがありません".into()),
         Err(err) => Err(err.to_string()),
         Ok(_) => Ok(format!("エディタで開きました: {}", path.display())),
+    }
+}
+
+fn editor_basename(program: &str) -> String {
+    let base = program
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .unwrap_or(&base)
+        .to_owned()
+}
+
+fn format_path_location(path: &Path, line: usize, col: Option<usize>) -> std::ffi::OsString {
+    match col.filter(|&c| c > 0) {
+        Some(col) => format!("{}:{line}:{col}", path.display()).into(),
+        None => format!("{}:{line}", path.display()).into(),
+    }
+}
+
+fn editor_args(
+    program: &str,
+    path: &Path,
+    line: Option<usize>,
+    col: Option<usize>,
+) -> Vec<std::ffi::OsString> {
+    let Some(line) = line.filter(|&l| l > 0) else {
+        return vec![path.as_os_str().to_owned()];
+    };
+    match editor_basename(program).as_str() {
+        "nvim" | "vim" | "vi" | "gvim" | "mvim" => {
+            vec![format!("+{line}").into(), path.as_os_str().to_owned()]
+        }
+        "code" | "code-insiders" | "codium" | "cursor" | "windsurf" | "antigravity" => {
+            vec!["--goto".into(), format_path_location(path, line, col)]
+        }
+        "zed" => vec![format_path_location(path, line, col)],
+        _ => vec![path.as_os_str().to_owned()],
     }
 }
 
@@ -738,5 +789,39 @@ mod tests {
             None => unsafe { std::env::remove_var("HISYOCODE_OPEN") },
         }
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn editor_args_format_line_and_column_per_editor() {
+        let p = Path::new("/tmp/src/main.rs");
+        let s = |v: Vec<std::ffi::OsString>| {
+            v.into_iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        for bin in ["nvim", "/usr/bin/vim", "vi", "gvim", "mvim", r"C:\tools\NVIM.EXE"] {
+            assert_eq!(s(editor_args(bin, p, Some(42), Some(7))), vec!["+42", "/tmp/src/main.rs"]);
+            assert_eq!(s(editor_args(bin, p, None, Some(7))), vec!["/tmp/src/main.rs"]);
+        }
+        for bin in [
+            "code",
+            "code-insiders",
+            "codium",
+            "cursor",
+            "windsurf",
+            "antigravity",
+            r"C:\Users\me\Code.cmd",
+        ] {
+            assert_eq!(
+                s(editor_args(bin, p, Some(12), Some(3))),
+                vec!["--goto", "/tmp/src/main.rs:12:3"]
+            );
+            assert_eq!(
+                s(editor_args(bin, p, Some(12), None)),
+                vec!["--goto", "/tmp/src/main.rs:12"]
+            );
+            assert_eq!(s(editor_args(bin, p, Some(0), Some(3))), vec!["/tmp/src/main.rs"]);
+        }
+        assert_eq!(s(editor_args("zed", p, Some(9), Some(4))), vec!["/tmp/src/main.rs:9:4"]);
+        assert_eq!(s(editor_args("zed", p, Some(9), None)), vec!["/tmp/src/main.rs:9"]);
+        assert_eq!(s(editor_args("subl", p, Some(9), Some(4))), vec!["/tmp/src/main.rs"]);
     }
 }

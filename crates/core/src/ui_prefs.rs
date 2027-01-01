@@ -77,7 +77,111 @@ pub enum PanelTab {
     Tracker,
     Hermes,
     Mcp,
+    Lsp,
     Devices,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowBoundsPref {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitAxisPref {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+fn default_popout_sidebar_width() -> u32 { 300 }
+fn default_split_ratio() -> f32 { 0.5 }
+
+pub fn clamp_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(0.2, 0.8)
+    } else {
+        0.5
+    }
+}
+
+fn deserialize_split_ratio<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f32::deserialize(deserializer)?;
+    Ok(clamp_split_ratio(value))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PopoutPrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<WindowBoundsPref>,
+    #[serde(default = "default_popout_sidebar_width")]
+    pub sidebar_width: u32,
+    pub split_open: bool,
+    pub split_axis: SplitAxisPref,
+    #[serde(default = "default_split_ratio", deserialize_with = "deserialize_split_ratio")]
+    pub split_ratio: f32,
+}
+
+impl Default for PopoutPrefs {
+    fn default() -> Self {
+        Self {
+            bounds: None,
+            sidebar_width: default_popout_sidebar_width(),
+            split_open: false,
+            split_axis: SplitAxisPref::Horizontal,
+            split_ratio: default_split_ratio(),
+        }
+    }
+}
+
+impl PopoutPrefs {
+    pub fn clamped_split_ratio(&self) -> f32 {
+        clamp_split_ratio(self.split_ratio)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LspStartMode {
+    #[default]
+    OnDemand,
+    OnOpen,
+    Manual,
+}
+
+fn default_lsp_idle_timeout_minutes() -> u32 { 10 }
+fn default_lsp_max_running() -> usize { 3 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspPrefs {
+    pub start_mode: LspStartMode,
+    #[serde(default = "default_lsp_idle_timeout_minutes")]
+    pub idle_timeout_minutes: u32,
+    #[serde(default = "default_lsp_max_running")]
+    pub max_running: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_servers: Vec<String>,
+}
+
+impl Default for LspPrefs {
+    fn default() -> Self {
+        Self {
+            start_mode: LspStartMode::OnDemand,
+            idle_timeout_minutes: default_lsp_idle_timeout_minutes(),
+            max_running: default_lsp_max_running(),
+            disabled_servers: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,7 +457,7 @@ impl Default for WorktreeCleanupPrefs {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
     #[serde(default)]
@@ -446,6 +550,10 @@ pub struct UiPrefs {
     pub last_permissions: BTreeMap<String, crate::session::PermissionMode>,
     #[serde(default)]
     pub right_panel: RightPanel,
+    #[serde(default)]
+    pub popout: PopoutPrefs,
+    #[serde(default)]
+    pub lsp: LspPrefs,
     /// ファイル一覧に `.` で始まる名前と除外フォルダも出す。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_hidden_files: bool,
@@ -503,6 +611,8 @@ impl Default for UiPrefs {
             side: SideChoice::default(),
             last_permissions: BTreeMap::new(),
             right_panel: RightPanel::default(),
+            popout: PopoutPrefs::default(),
+            lsp: LspPrefs::default(),
             show_hidden_files: false,
             editor: String::new(),
             diff_split: false,

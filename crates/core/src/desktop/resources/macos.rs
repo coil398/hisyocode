@@ -167,6 +167,22 @@ pub(super) fn sample(
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn process_rss_bytes(pid: u32) -> Option<u64> {
+    let mut info = MaybeUninit::<libc::proc_taskallinfo>::uninit();
+    let size = size_of::<libc::proc_taskallinfo>() as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTASKALLINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    (read == size).then(|| unsafe { info.assume_init().ptinfo.pti_resident_size })
+}
+
+#[cfg(target_os = "macos")]
 fn process_footprint(pid: u32) -> Option<u64> {
     let mut usage = MaybeUninit::<libc::rusage_info_v2>::uninit();
     let result = unsafe {

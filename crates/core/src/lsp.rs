@@ -1,0 +1,73 @@
+//! Read-only LSP engine, server catalog, and managed installation helpers.
+
+pub mod catalog;
+pub mod client;
+pub mod manager;
+pub mod pool;
+pub mod protocol;
+pub mod transport;
+
+pub use catalog::{
+    InstallRecipe, ServerSpec, candidates_for_path, find_project_root, language_id_for_path,
+    load_catalog, load_catalog_toml, presets,
+};
+pub use client::{CancelToken, LspClient};
+pub use manager::{
+    ResolvedBinary, ServerDetection, detect_servers, detect_servers_with_versions,
+    ensure_servers_toml_template, install_server, managed_dir, probe_server_version,
+    remove_managed_server, resolve_binary, servers_toml_path, update_server,
+};
+pub use pool::{
+    LspPool, LspPoolConfig, ServerAction, fallback_symbol_search,
+};
+pub use protocol::{
+    LspHover, LspLocation, LspRange, LspSymbol, PositionEncoding, ServerSourceKind, ServerState,
+    ServerStatusSnapshot, byte_to_lsp_col, client_capabilities, lsp_col_to_byte, path_to_uri,
+    uri_to_path, utf16_col_to_utf8_byte, utf8_byte_to_utf16_col,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspError {
+    NotFound(String),
+    NotRunning(String),
+    Disabled(String),
+    Timeout,
+    Cancelled,
+    Closed,
+    InvalidUri(String),
+    Protocol(String),
+    Rpc { code: i64, message: String },
+    Spawn(String),
+    Io(String),
+    Unsupported(String),
+}
+
+impl std::fmt::Display for LspError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(msg) => write!(f, "LSP サーバーが見つかりません: {msg}"),
+            Self::NotRunning(msg) => write!(f, "LSP サーバーは起動していません: {msg}"),
+            Self::Disabled(msg) => write!(f, "LSP サーバーは無効です: {msg}"),
+            Self::Timeout => write!(f, "LSP の応答がタイムアウトしました"),
+            Self::Cancelled => write!(f, "LSP の要求を取り消しました"),
+            Self::Closed => write!(f, "LSP サーバーとの接続が閉じました"),
+            Self::InvalidUri(msg) => write!(f, "URI を変換できませんでした: {msg}"),
+            Self::Protocol(msg) => write!(f, "LSP プロトコルエラー: {msg}"),
+            Self::Rpc { code, message } => write!(f, "LSP エラー ({code}): {message}"),
+            Self::Spawn(msg) => write!(f, "LSP サーバーを起動できませんでした: {msg}"),
+            Self::Io(msg) => write!(f, "LSP 入出力エラー: {msg}"),
+            Self::Unsupported(msg) => write!(f, "未対応です: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for LspError {}
+
+impl From<std::io::Error> for LspError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests;

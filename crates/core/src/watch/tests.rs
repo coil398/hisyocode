@@ -36,6 +36,28 @@ fn claude_subagent_metadata_is_a_session_event() {
 }
 
 #[test]
+fn project_pending_tracks_paths_and_sets_overflow_after_limit() {
+    use notify::event::ModifyKind;
+    let mut pending = ProjectPending::default();
+    for i in 0..=MAX_CHANGED_PATHS {
+        pending.record(
+            Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(PathBuf::from(format!("/tmp/file-{i}.rs"))),
+        );
+    }
+    assert!(pending.take_if_ready(Duration::from_millis(350)).is_none());
+    let drained = pending.take_if_ready(Duration::ZERO).unwrap();
+    assert_eq!(drained.paths.len(), MAX_CHANGED_PATHS);
+    assert!(drained.overflowed);
+    assert!(pending.take_if_ready(Duration::ZERO).is_none());
+
+    pending.record(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(PathBuf::from("/tmp/a.rs")));
+    let single = pending.take_if_ready(Duration::ZERO).unwrap();
+    assert_eq!(single.paths, vec![PathBuf::from("/tmp/a.rs")]);
+    assert!(!single.overflowed);
+}
+
+#[test]
 fn register_skips_noise_dirs() {
     let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
     let home = TestHome::new();

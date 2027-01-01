@@ -234,6 +234,10 @@ fn process_table() -> ProcessTable {
     table
 }
 
+pub(super) fn process_rss_bytes(pid: u32) -> Option<u64> {
+    process_usage(pid).1.memory
+}
+
 fn process_usage(pid: u32) -> (Option<(u64, u64)>, Usage) {
     fn ticks(time: FILETIME) -> u64 {
         u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)

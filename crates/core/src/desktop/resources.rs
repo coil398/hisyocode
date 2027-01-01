@@ -86,6 +86,61 @@ pub struct Sample {
     pub guests: Vec<std::sync::Arc<Domain>>,
 }
 
+/// Read the resident set size (bytes) of a single local process.
+pub fn process_rss_bytes(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return procfs::process_rss_bytes(pid);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos::process_rss_bytes(pid);
+    }
+    #[cfg(windows)]
+    {
+        return windows::process_rss_bytes(pid);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
+/// Read the resident set size (bytes) of a Linux process inside a WSL2 distribution.
+pub fn wsl_process_rss_bytes(distro: &str, linux_pid: u32) -> Option<u64> {
+    if linux_pid == 0 || crate::agent::location::validate_distro(distro).is_err() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let args = [
+            "--distribution".into(),
+            distro.into(),
+            "--exec".into(),
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"awk '/^VmRSS:/ {print; exit}' "/proc/$1/status" 2>/dev/null"#.into(),
+            "rss".into(),
+            linux_pid.to_string(),
+        ];
+        let output = crate::agent::location::capture_wsl_with_timeout(
+            &args,
+            std::time::Duration::from_secs(2),
+        )
+        .ok()?;
+        let text = crate::agent::location::decode_wsl_text(&output);
+        return text.lines().find_map(|line| procfs::kilobytes(line.trim(), "VmRSS:"));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = distro;
+        None
+    }
+}
+
 /// Return free heap pages on Linux and macOS after releasing rebuildable caches.
 pub fn release_unused_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -462,5 +517,13 @@ mod tests {
             [1, 2, 3, 4]
         );
         assert!(matches!(&rows[3].1, Owner::Agent(agent) if agent.pid == 3));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn process_rss_bytes_reports_current_process() {
+        assert_eq!(process_rss_bytes(0), None);
+        assert!(process_rss_bytes(std::process::id()).is_some_and(|b| b > 0));
+        assert_eq!(wsl_process_rss_bytes("Ubuntu", 0), None);
     }
 }

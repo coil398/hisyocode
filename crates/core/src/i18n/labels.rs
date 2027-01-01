@@ -1124,6 +1124,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "CPU・メモリ" => "CPU and memory",
         "プロバイダー" => "Providers",
         "プラグイン" => "Plugins",
+        "LSP" => "LSP",
         "ショートカット" => "Shortcuts",
         "スマホ・他の PC" => "Phones and other PCs",
         "外部アプリ連携" => "External app integrations",

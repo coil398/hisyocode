@@ -78,6 +78,41 @@ fn screen_reader_announce_defaults_off_and_round_trips() {
 }
 
 #[test]
+fn popout_and_lsp_prefs_default_clamp_and_round_trip() {
+    let mut prefs: UiPrefs = serde_json::from_str(r#"{"right_panel":{"tab":"lsp"},"popout":{"split_ratio":0.95}}"#).unwrap();
+    assert_eq!(prefs.right_panel.tab, PanelTab::Lsp);
+    assert_eq!(prefs.popout.sidebar_width, 300);
+    assert!(!prefs.popout.split_open);
+    assert_eq!(prefs.popout.split_axis, SplitAxisPref::Horizontal);
+    assert_eq!(prefs.popout.split_ratio, 0.8);
+    assert_eq!(clamp_split_ratio(0.05), 0.2);
+    assert_eq!(clamp_split_ratio(f32::NAN), 0.5);
+
+    assert_eq!(prefs.lsp.start_mode, LspStartMode::OnDemand);
+    assert_eq!(prefs.lsp.idle_timeout_minutes, 10);
+    assert_eq!(prefs.lsp.max_running, 3);
+    assert!(prefs.lsp.disabled_servers.is_empty());
+
+    prefs.popout.bounds = Some(WindowBoundsPref {
+        x: 10.0,
+        y: 20.0,
+        width: 1000.0,
+        height: 700.0,
+        display_id: Some(2),
+    });
+    prefs.popout.split_open = true;
+    prefs.popout.split_axis = SplitAxisPref::Vertical;
+    prefs.popout.split_ratio = 0.4;
+    prefs.lsp.start_mode = LspStartMode::OnOpen;
+    prefs.lsp.idle_timeout_minutes = 0;
+    prefs.lsp.max_running = 5;
+    prefs.lsp.disabled_servers = vec!["pyright".into()];
+
+    let raw = serde_json::to_string(&prefs).unwrap();
+    assert_eq!(serde_json::from_str::<UiPrefs>(&raw).unwrap(), prefs);
+}
+
+#[test]
 fn text_size_defaults_to_standard_and_round_trips() {
     let home = tmp();
     save(&home, &UiPrefs::default()).unwrap();

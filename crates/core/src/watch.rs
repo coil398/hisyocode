@@ -23,25 +23,68 @@ enum Message {
 
 pub struct ScanWatcher(Sender<Message>);
 
+const MAX_CHANGED_PATHS: usize = 1024;
+const PROJECT_DEBOUNCE: Duration = Duration::from_millis(350);
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChangedPaths {
+    pub paths: Vec<PathBuf>,
+    pub overflowed: bool,
+}
+
+#[derive(Default)]
+struct ProjectPending {
+    since: Option<Instant>,
+    paths: HashSet<PathBuf>,
+    need_rescan: bool,
+}
+
+impl ProjectPending {
+    fn record(&mut self, event: Event) {
+        if matches!(event.kind, EventKind::Access(_)) {
+            return;
+        }
+        self.since.get_or_insert_with(Instant::now);
+        if event.need_rescan() || event.paths.is_empty() {
+            self.need_rescan = true;
+        }
+        for path in event.paths {
+            if self.paths.len() < MAX_CHANGED_PATHS || self.paths.contains(&path) {
+                self.paths.insert(path);
+            } else {
+                self.need_rescan = true;
+            }
+        }
+    }
+
+    fn take_if_ready(&mut self, debounce: Duration) -> Option<ChangedPaths> {
+        if self.since.is_some_and(|since| since.elapsed() >= debounce) {
+            self.since = None;
+            let mut paths: Vec<PathBuf> = self.paths.drain().collect();
+            paths.sort();
+            let overflowed = std::mem::take(&mut self.need_rescan);
+            return Some(ChangedPaths { paths, overflowed });
+        }
+        None
+    }
+}
+
 /// Watch only the directories the file panel has read. Linux recursive watches
 /// would enumerate the entire tree, including directories hidden by the panel.
 pub struct ProjectWatcher {
     watcher: RecommendedWatcher,
     paths: HashSet<PathBuf>,
-    changed: Arc<Mutex<Option<Instant>>>,
+    changed: Arc<Mutex<ProjectPending>>,
 }
 
 impl ProjectWatcher {
     pub fn new() -> notify::Result<Self> {
-        let changed = Arc::new(Mutex::new(None));
+        let changed = Arc::new(Mutex::new(ProjectPending::default()));
         let pending = changed.clone();
         let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
             match result {
-                Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
-                    pending.lock().unwrap().get_or_insert_with(Instant::now);
-                }
+                Ok(event) => pending.lock().unwrap().record(event),
                 Err(err) => crate::dlog::err("watch.project.event", &err.to_string()),
-                _ => {}
             }
         })?;
         Ok(Self { watcher, paths: HashSet::new(), changed })
@@ -64,12 +107,11 @@ impl ProjectWatcher {
     }
 
     pub fn take_changes(&self) -> bool {
-        let mut pending = self.changed.lock().unwrap();
-        if pending.is_some_and(|since| since.elapsed() >= Duration::from_millis(350)) {
-            *pending = None;
-            return true;
-        }
-        false
+        self.take_changed_paths().is_some()
+    }
+
+    pub fn take_changed_paths(&self) -> Option<ChangedPaths> {
+        self.changed.lock().unwrap().take_if_ready(PROJECT_DEBOUNCE)
     }
 }
 

@@ -40,6 +40,7 @@ pub mod watch;
 pub mod terminal_history;
 pub mod context_chips;
 pub mod i18n;
+pub mod lsp;
 pub mod ui_prefs;
 pub mod usage;
 pub mod storage;
