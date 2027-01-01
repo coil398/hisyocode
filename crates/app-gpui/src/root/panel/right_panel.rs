@@ -494,6 +494,7 @@ impl RootView {
             PanelTab::Tracker => self.render_tracker_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions | PanelTab::Projects => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
+            PanelTab::Lsp => div().into_any_element(),
         };
         div()
             .id("right-panel")
