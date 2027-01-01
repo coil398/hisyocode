@@ -232,11 +232,15 @@ impl Source {
             .then(|| scan::detail(&self.scan_id))
             .flatten()
             .or_else(|| scan::read_transcript(&self.path, &self.provider))?;
-        let mut session = crate::session::from_agent(&agent);
+        Some(self.session(&agent))
+    }
+
+    fn session(&self, agent: &Agent) -> Session {
+        let mut session = crate::session::from_agent(agent);
         if self.provider == "agy" {
-            super::agy::read_shell_session(&agent, &mut session);
+            super::agy::read_shell_session(agent, &mut session);
         }
-        Some(session)
+        session
     }
 }
 
@@ -244,6 +248,8 @@ impl Source {
 struct Candidate {
     id: String,
     source: Source,
+    // agy の一覧にある概要を使い、子の表示時に同じ DB を WSL へ問い合わせ直さない。
+    agy_summary: Option<Box<Agent>>,
     started: Timestamp,
     updated: Timestamp,
     native_child: bool,
@@ -259,6 +265,8 @@ impl Candidate {
                 path: PathBuf::from(&agent.path),
                 provider: agent.runtime.clone(),
             },
+            agy_summary: (agent.runtime == "agy" && agent.path.ends_with(".db"))
+                .then(|| Box::new(agent.clone())),
             started: agent.started_at,
             updated: agent.last_beat_at,
             native_child: scan::is_spawned_sub(agent),
@@ -634,6 +642,7 @@ impl Reader {
                     let candidate = Candidate {
                         id: id.to_owned(),
                         source: Source { scan_id: String::new(), path, provider: "claude".into() },
+                        agy_summary: None,
                         started: 0,
                         updated: 0,
                         native_child: true,
@@ -737,6 +746,7 @@ impl Reader {
                 path,
                 provider: launch.provider.clone(),
             },
+            agy_summary: None,
             started,
             updated: 0,
             native_child: false,
@@ -764,7 +774,10 @@ impl Reader {
         {
             return Some(cached.row.clone());
         }
-        let session = candidate.source.read()?;
+        let session = match &candidate.agy_summary {
+            Some(agent) => candidate.source.session(agent),
+            None => candidate.source.read()?,
+        };
         let last_turn = session.turns.last();
         let status = match last_turn.map(|turn| &turn.status) {
             Some(TurnStatus::Running | TurnStatus::WaitingApproval) => Status::Running,

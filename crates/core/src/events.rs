@@ -181,6 +181,20 @@ pub(crate) fn find_from_log_end<T>(
     Ok(find_from_log_end_since(&mut file, len, 0, find)?.0)
 }
 
+/// 末尾から指定バイト数に収まる行だけを調べる。先頭の行の境界を確かめるため 1 バイト余分に読む。
+pub(crate) fn find_in_log_tail<T>(
+    mut file: File, limit: u64, mut find: impl FnMut(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(limit);
+    let mut end = len;
+    Ok(find_from_log_end_since(&mut file, len, start.saturating_sub(1), |line| {
+        let pos = end - line.len() as u64;
+        end = pos.saturating_sub(1);
+        if pos < start { None } else { find(line) }
+    })?.0)
+}
+
 pub(crate) fn find_from_log_end_since<T>(
     file: &mut File, len: u64, stop: u64, mut find: impl FnMut(&[u8]) -> Option<T>,
 ) -> std::io::Result<(Option<T>, u64)> {
@@ -198,16 +212,22 @@ pub(crate) fn find_from_log_end_since<T>(
         let mut fragments = block[..size].rsplit(|byte| *byte == b'\n').peekable();
         while let Some(fragment) = fragments.next() {
             cursor -= fragment.len() as u64;
-            // A line can span several blocks. Keep its fragments in reverse byte order.
-            line.extend(fragment.iter().rev());
             if fragments.peek().is_some() {
                 complete_len.get_or_insert(cursor);
                 cursor -= 1;
             } else if offset > stop {
+                // Only lines crossing block boundaries need to be copied.
+                line.extend(fragment.iter().rev());
                 break;
             }
-            line.reverse();
-            if let Some(result) = find(&line) {
+            let bytes = if line.is_empty() {
+                fragment
+            } else {
+                line.extend(fragment.iter().rev());
+                line.reverse();
+                &line
+            };
+            if let Some(result) = find(bytes) {
                 return Ok((Some(result), complete_len.unwrap_or(stop)));
             }
             line.clear();
@@ -220,33 +240,13 @@ pub(crate) fn find_from_log_end_since<T>(
 pub fn last_turn_error(base: &Path, thread_id: &str) -> Option<String> {
     const TAIL_BYTES: u64 = 256 * 1024;
     let path = log_path(base, thread_id).ok()?;
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_BYTES);
-    let begins_mid_line = if start > 0 {
-        file.seek(SeekFrom::Start(start - 1)).ok()?;
-        let mut previous = [0];
-        file.read_exact(&mut previous).ok()?;
-        previous[0] != b'\n'
-    } else {
-        false
-    };
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::with_capacity((len - start) as usize);
-    file.read_to_end(&mut bytes).ok()?;
-    if begins_mid_line {
-        let newline = bytes.iter().position(|byte| *byte == b'\n')?;
-        bytes.drain(..=newline);
-    }
-
-    let mut outcome = None;
-    for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
-        let Ok(event) = serde_json::from_slice::<ThreadEvent>(line) else { continue };
-        if let AgentEvent::TurnCompleted { outcome: turn, .. } = event.event {
-            outcome = Some(turn);
+    let outcome = find_in_log_tail(File::open(path).ok()?, TAIL_BYTES, |line| {
+        match serde_json::from_slice::<ThreadEvent>(line).ok()?.event {
+            AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
+            _ => None,
         }
-    }
-    match outcome? {
+    }).ok()??;
+    match outcome {
         crate::agent::TurnOutcome::Failed { message } => Some(message),
         crate::agent::TurnOutcome::Completed | crate::agent::TurnOutcome::Interrupted => None,
     }

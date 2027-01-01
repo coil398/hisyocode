@@ -10,7 +10,7 @@ fn recent_message_preview_follows_selection_and_yields_to_loaded_detail(cx: &mut
     ];
     let user_text: Vec<_> = threads.iter().map(|(_, label)| format!("{label}{}", format!(" {label}").repeat(600))).collect();
     let assistant_text: Vec<_> = threads.iter().map(|(_, label)| {
-        format!("BEGIN {label}\n{}\nLATEST TAIL VISIBLE", format!("reply to {label} with a wrapped line\n").repeat(120))
+        format!("BEGIN {label}\n{}\nLATEST TAIL VISIBLE", format!("reply to {label} with a wrapped line\n").repeat(22))
     }).collect();
     for (index, (id, _)) in threads.iter().enumerate() {
         let thread_id = ThreadId((*id).into());
@@ -71,8 +71,8 @@ fn recent_message_preview_follows_selection_and_yields_to_loaded_detail(cx: &mut
         loop {
             cx.run_until_parked();
             let loaded = view.read_with(cx, |root, _| {
-                root.refresh.recent_message_preview.as_ref().is_some_and(|(key, messages)| {
-                    key == &ThreadKey::of(root.list.selected_session().unwrap()) && messages.as_ref().is_some_and(|messages| !messages.is_empty())
+                root.refresh.recent_message_preview.as_ref().is_some_and(|(key, preview)| {
+                    key == &ThreadKey::of(root.list.selected_session().unwrap()) && preview.as_ref().is_some_and(|preview| !preview.items.is_empty())
                 })
             });
             if loaded { break; }
@@ -97,23 +97,46 @@ fn recent_message_preview_follows_selection_and_yields_to_loaded_detail(cx: &mut
 
     load_selected_preview(&view, cx);
     cx.update(crate::ui_diagnostics::draw_for_bounds);
-    let preview_bounds = cx.debug_bounds("recent-message-preview").expect("preview content is drawn");
     let latest_message_bounds = cx.debug_bounds("recent-message-1").expect("latest message is drawn");
-    assert!(cx.debug_bounds("recent-message-0").is_none(), "older preview messages are skipped");
-    let detail_bounds = cx.debug_bounds("detail").expect("detail viewport is drawn");
-    let (offset, max_offset, scroll_bounds) = view.read_with(cx, |root, _| (
-        root.detail_scroll.offset().y,
-        root.detail_scroll.max_offset().height,
-        root.detail_scroll.bounds(),
-    ));
-    assert!(max_offset > px(0.), "preview scroll content exceeds its viewport: detail={detail_bounds:?}, scroll={scroll_bounds:?}, preview={preview_bounds:?}, max_offset={max_offset:?}");
-    assert!((offset + max_offset).abs() <= px(1.), "latest message is visible at the bottom: {offset:?} / {max_offset:?}");
-    assert!(latest_message_bounds.bottom() <= scroll_bounds.bottom() && latest_message_bounds.bottom() > scroll_bounds.top(),
-        "the latest multi-line message is visible in the first frame: message={latest_message_bounds:?}, scroll={scroll_bounds:?}");
-
+    assert!(cx.debug_bounds("recent-message-0").is_none(), "offscreen messages are skipped");
     let (shown_key, shown) = view.read_with(cx, |root, _| root.refresh.recent_message_preview.clone().unwrap());
     assert_eq!(shown_key, second_key);
-    assert_eq!(shown, Some(recent_second));
+    let shown = shown.expect("loaded preview");
+    assert_eq!(shown.items.as_ref(), recent_second.as_slice());
+    let scroll_bounds = shown.list.viewport_bounds();
+    assert_eq!(shown.list.logical_scroll_top().item_ix, shown.list.item_count());
+    assert!(latest_message_bounds.size.height < px(400.),
+        "a 260px window must not lay out the entire multiline reply: {latest_message_bounds:?}");
+    assert!(latest_message_bounds.top() < scroll_bounds.top()
+        && latest_message_bounds.bottom() <= scroll_bounds.bottom()
+        && latest_message_bounds.bottom() > scroll_bounds.top(),
+        "the tail of the long reply is visible in the first frame: message={latest_message_bounds:?}, scroll={scroll_bounds:?}");
+
+    view.update(cx, |root, cx| {
+        let items = (0..32).map(|index| if index % 2 == 0 {
+            TurnItem::UserMessage { text: format!("質問 {index}") }
+        } else {
+            TurnItem::AssistantMessage { text: format!("回答 {index}") }
+        }).collect();
+        root.refresh.recent_message_preview = Some((second_key, Some(session_list::RecentMessagePreview::new(items))));
+        cx.notify();
+    });
+    let selectors: Vec<&'static str> = (0..32).map(|i| &*format!("recent-message-{i}").leak()).collect();
+    let visible_rows = |cx: &mut gpui::VisualTestContext, height| {
+        cx.simulate_resize(gpui::size(px(960.), px(height)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let viewport = cx.debug_bounds("recent-message-preview").unwrap();
+        let latest = cx.debug_bounds("recent-message-31").unwrap();
+        assert!((viewport.bottom() - latest.bottom()).abs() <= crate::theme::SP_4 + px(1.));
+        let rows: Vec<_> = selectors.iter().filter_map(|selector| cx.debug_bounds(selector)).collect();
+        assert!(rows[0].top() <= viewport.top() + crate::theme::SP_4 + px(1.));
+        assert!(rows.len() < 32, "do not lay out the whole history");
+        rows.len()
+    };
+    let short = visible_rows(cx, 640.);
+    assert!(short > 4);
+    assert!(visible_rows(cx, 1000.) > short);
+
     view.update(cx, |root, cx| {
         root.list.set_detail(formal_second);
         root.refresh.detail_busy = false;
@@ -1076,6 +1099,11 @@ fn stored_images_reserve_their_height_before_decoding(cx: &mut gpui::TestAppCont
     select_thread(&view, cx, 1400.);
     let mut tops = None;
     each_frame(cx, |cx| {
+        if cx.debug_bounds("recent-message-preview").is_some() {
+            assert!(tops.is_none(), "the text preview replaced the loaded transcript");
+            assert!(cx.debug_bounds("transcript-image-thumbnail").is_none());
+            return;
+        }
         let Some(bounds) = cx.debug_bounds("assistant-message") else { return };
         let image = cx.debug_bounds("transcript-image-thumbnail").unwrap();
         assert_eq!(*tops.get_or_insert((bounds, image)), (bounds, image), "decoding an image moved the transcript");

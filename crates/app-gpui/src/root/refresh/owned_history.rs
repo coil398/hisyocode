@@ -214,7 +214,7 @@ impl RootView {
                 self.last_error = Some("一覧を読み直せません".into());
                 cx.notify();
             }
-            Err(mpsc::TryRecvError::Empty) if self.refresh.revision > 0 => {}
+            Err(mpsc::TryRecvError::Empty) if self.refresh.revision > 0 => return,
             Err(mpsc::TryRecvError::Empty) => {
                 let mut preview_changed = false;
                 while let Ok(session) = watcher.results.previews.try_recv() {
@@ -226,11 +226,16 @@ impl RootView {
                         preview_changed = true;
                     }
                 }
-                if preview_changed {
-                    self.list.sidebar_revision += 1;
-                    self.notify_sidebar(cx);
+                if !preview_changed {
+                    return;
                 }
+                self.list.sidebar_revision += 1;
+                self.notify_sidebar(cx);
             }
+        }
+        // 起動時のリンクは、対象のタイトルが届いた時点で開く。次の定期更新を待たない。
+        if matches!(self.pending_deep_link, Some((DeepLink::Thread(_), _))) {
+            self.resolve_pending_deep_link(cx);
         }
     }
 
@@ -773,19 +778,16 @@ impl RootView {
             let _ = this.update(cx, |root, cx| {
                 if root.refresh.recent_message_preview.as_ref().is_some_and(|(loaded, _)| loaded == &key) {
                     if root.selected_key().as_ref() == Some(&key) && root.list.selected_detail().is_none() {
-                        match messages {
-                            Ok(messages) => {
-                                root.refresh.recent_message_preview = Some((key, Some(messages)));
-                            }
-                            Err(error) => {
-                                root.refresh.recent_message_preview = Some((key, Some(Vec::new())));
-                                hisyocode_core::dlog::err("app.owned.recent-messages", &error);
-                            }
-                        }
+                        let messages = messages.unwrap_or_else(|error| {
+                            hisyocode_core::dlog::err("app.owned.recent-messages", &error);
+                            Vec::new()
+                        });
+                        let preview = session_list::RecentMessagePreview::new(messages);
+                        root.refresh.recent_message_preview = Some((key, Some(preview)));
+                        root.notify_regions(root_regions::REGION_TRANSCRIPT, cx);
                     } else {
                         root.refresh.recent_message_preview = None;
                     }
-                    cx.notify();
                 }
             });
         }).detach();

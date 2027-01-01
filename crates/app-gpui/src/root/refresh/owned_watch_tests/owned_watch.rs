@@ -53,10 +53,25 @@ fn owned_title_previews_open_detail_before_the_initial_list_is_ready(cx: &mut gp
         root
     });
 
+    view.update(cx, |root, _| {
+        root.open_deep_link(&deep_link::thread_url(&ThreadKey::of(&first))).unwrap();
+        assert!(root.pending_deep_link.is_some());
+    });
+    preview_tx.send(second.clone()).unwrap();
+    view.update(cx, |root, cx| root.poll_owned_list(cx));
+    view.read_with(cx, |root, _| {
+        assert!(root.pending_deep_link.is_some(), "another title must not consume the link");
+        assert!(root.refresh.owned_previews.contains_key(&ThreadKey::of(&second)));
+    });
+    let log = hisyocode_core::events::log_path(home.path(), id).unwrap();
+    let owner = std::fs::OpenOptions::new().read(true).write(true).create(true).open(log.with_extension("lease")).unwrap();
+    owner.lock().unwrap();
     preview_tx.send(first.clone()).unwrap();
     view.update(cx, |root, cx| root.poll_owned_list(cx));
     view.read_with(cx, |root, _| {
         let key = ThreadKey::of(&first);
+        assert!(root.pending_deep_link.is_none(), "the title must open the link without a refresh tick");
+        assert_eq!(root.selected_key(), Some(key.clone()));
         assert_eq!(first.title.as_deref(), Some(id));
         assert_eq!(root.refresh.revision, 0, "the complete list must still be pending");
         assert!(root.refresh.owned_previews.contains_key(&key));
@@ -64,17 +79,6 @@ fn owned_title_previews_open_detail_before_the_initial_list_is_ready(cx: &mut gp
         assert!(sidebar.layout.0.iter().flat_map(|(_, _, keys)| keys).any(|sidebar_key| sidebar_key == &key),
             "the preview must be present under its actual sidebar key");
     });
-    preview_tx.send(second.clone()).unwrap();
-    view.update(cx, |root, cx| root.poll_owned_list(cx));
-    view.read_with(cx, |root, _| {
-        assert_eq!(root.refresh.revision, 0);
-        assert!(root.refresh.owned_previews.contains_key(&ThreadKey::of(&first)));
-        assert!(root.refresh.owned_previews.contains_key(&ThreadKey::of(&second)));
-    });
-    let log = hisyocode_core::events::log_path(home.path(), id).unwrap();
-    let owner = std::fs::OpenOptions::new().read(true).write(true).create(true).open(log.with_extension("lease")).unwrap();
-    owner.lock().unwrap();
-    view.update(cx, |root, _| root.select_key(&ThreadKey::of(&first)));
     view.update(cx, |root, _| {
         let selected = root.selected_key();
         assert!(root.external_writer_active_for(&ThreadKey::of(&first)));

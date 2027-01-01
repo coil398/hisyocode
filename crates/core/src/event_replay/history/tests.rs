@@ -275,7 +275,7 @@ fn recent_messages_uses_a_bounded_tail_and_applies_rewinds() {
 }
 
 #[test]
-fn recent_messages_leaves_short_logs_to_the_detail_reader() {
+fn recent_messages_shows_short_logs_while_detail_is_pending() {
     let (home, path, _) = fixture();
     append(&path, &[
         ThreadEvent { thread_id: ThreadId(ID.into()), seq: 1, at_ms: 10,
@@ -286,7 +286,48 @@ fn recent_messages_leaves_short_logs_to_the_detail_reader() {
                 kind: ItemKind::UserMessage, text: "短い履歴の発言".into(), exit_code: None, outcome: None,
             } },
     ]);
-    assert!(History::recent_messages(home.path(), ID).unwrap().is_empty());
+    assert_eq!(History::recent_messages(home.path(), ID).unwrap(), [
+        TurnItem::UserMessage { text: "短い履歴の発言".into() },
+    ]);
+}
+
+#[test]
+fn recent_messages_collects_short_replies_across_turns_and_tool_results() {
+    let (home, path, _) = fixture();
+    let mut records = Vec::new();
+    for index in 0..20 {
+        let turn_id = format!("turn-{index}");
+        let item = |id, kind, text| AgentEvent::Item {
+            turn_id: turn_id.clone(), item_id: format!("{id}-{index}"), phase: ItemPhase::Completed,
+            kind, text, exit_code: None, outcome: None,
+        };
+        for event in [
+            AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+            item("user", ItemKind::UserMessage, format!("質問 {index}")),
+            item("cmd", ItemKind::Command, "x".repeat(72 * 1024)),
+            item("reply", ItemKind::AgentMessage, format!("回答 {index}")),
+            AgentEvent::TurnCompleted { turn_id: turn_id.clone(), outcome: crate::agent::TurnOutcome::Completed },
+        ] {
+            let seq = records.len() as u64 + 1;
+            records.push(ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq, event });
+        }
+    }
+    append(&path, &records);
+    let expected: Vec<_> = (4..20).flat_map(|index| [
+        TurnItem::UserMessage { text: format!("質問 {index}") },
+        TurnItem::AssistantMessage { text: format!("回答 {index}") },
+    ]).collect();
+    assert_eq!(History::recent_messages(home.path(), ID).unwrap(), expected);
+
+    let text = "一画面を超える長い回答\n".repeat(60);
+    append(&path, &[ThreadEvent {
+        thread_id: ThreadId(ID.into()), seq: 101, at_ms: 101,
+        event: AgentEvent::Item {
+            turn_id: "last".into(), item_id: "long".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::AgentMessage, text: text.clone(), exit_code: None, outcome: None,
+        },
+    }]);
+    assert_eq!(History::recent_messages(home.path(), ID).unwrap(), [TurnItem::AssistantMessage { text }]);
 }
 
 #[test]

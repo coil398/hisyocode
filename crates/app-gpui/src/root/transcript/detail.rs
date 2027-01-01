@@ -363,33 +363,16 @@ impl RootView {
             && self.local_detail_session().is_some_and(|session| self.owned_history_target(session).is_some())
         {
             let key = self.local_detail_session().map(ThreadKey::of);
-            let messages = self.refresh.recent_message_preview.as_ref()
+            let preview = self.refresh.recent_message_preview.as_ref()
                 .filter(|(loaded, _)| Some(loaded) == key.as_ref())
-                .and_then(|(_, messages)| messages.as_deref())
-                .filter(|messages| !messages.is_empty());
-            if let Some(messages) = messages {
-                let offset: f32 = self.detail_scroll.offset().y.into();
-                let max: f32 = self.detail_scroll.max_offset().height.into();
-                if self.detail_follow.step(key.as_ref().map(|key| key.0.clone()), offset, max) {
-                    self.detail_scroll.scroll_to_bottom();
-                }
-                let scroll = div().id("transcript-scroll")
-                    .flex().flex_col().flex_1().items_center()
-                    .w_full().min_w_0().min_h_0().overflow_x_hidden().overflow_y_scroll()
-                    .track_scroll(&self.detail_scroll).px(crate::theme::SP_4)
-                    .on_scroll_wheel(cx.listener(|root, _, _, cx| {
-                        root.message_jump = None;
-                        cx.notify();
-                    }));
+                .and_then(|(_, preview)| preview.as_ref())
+                .filter(|preview| !preview.items.is_empty());
+            if let Some(preview) = preview {
                 return div().id("detail").debug_selector(|| "detail".into())
                     .tab_group()
                     .flex().flex_col().flex_1().items_center().relative()
                     .size_full().min_w_0().min_h_0()
-                    .child(scroll.child(
-                        div().flex().flex_col().flex_shrink_0().w(content_width).min_w_0()
-                            .min_h_full().justify_end().pt_3().pb_4()
-                            .child(session_list::render_recent_message_preview(messages, content_width)),
-                    ))
+                    .child(preview.render(content_width))
                     .into_any_element();
             }
             return div().id("detail").debug_selector(|| "detail".into())

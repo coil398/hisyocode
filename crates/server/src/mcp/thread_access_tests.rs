@@ -479,8 +479,12 @@ fn stopped_threads_are_listed_from_the_latest() {
         log.set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * (age as u64 + 1))).unwrap();
     }
     let after = Supervisor::new(Vec::new());
-    let rows = call(&after, home.path(), Scope::Read, "thread_list", json!({"limit":1}), || true, None).unwrap();
-    assert_eq!(rows["threads"][0]["thread_id"], ids[2]);
+    for limit in 1..=ids.len() {
+        let rows = call(&after, home.path(), Scope::Read, "thread_list", json!({"limit":limit}), || true, None).unwrap();
+        let listed: Vec<_> = rows["threads"].as_array().unwrap().iter()
+            .map(|row| row["thread_id"].as_str().unwrap()).collect();
+        assert_eq!(listed, ids.iter().rev().take(limit).map(String::as_str).collect::<Vec<_>>());
+    }
 }
 
 #[test]

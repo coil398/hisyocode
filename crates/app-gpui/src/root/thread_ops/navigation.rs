@@ -264,7 +264,7 @@ impl RootView {
                         if !remote.panel.threads.iter().any(|thread| remote.key(&thread.thread_id) == key) {
                             return if remote.has_history { Err(NOT_FOUND.into()) } else { Ok(false) };
                         }
-                    } else if self.list.index_of(&key).is_none() {
+                    } else if self.sidebar_session(&key).is_none() {
                         return if self.refresh.revision == 0 { Ok(false) } else { Err(NOT_FOUND.into()) };
                     }
                     self.select_key(&key);

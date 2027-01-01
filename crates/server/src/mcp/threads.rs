@@ -257,7 +257,7 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
     let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
     let mut live = supervisor.list();
     live.sort_by_key(|info| std::cmp::Reverse(info.started_at_ms));
-    let mut rows = Vec::new();
+    let mut jobs = Vec::new();
     let limit = args.limit.unwrap_or(50).clamp(1, 200);
     let mut append = |meta: ThreadMeta, info: Option<&ThreadInfo>| {
         let mut key = event_replay::session_from_events(&meta.thread_id, Some(&meta), &[]);
@@ -289,20 +289,22 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
             let last_error = resolved.last_error;
             let state = state_with_error(status, last_error.is_some());
             if args.state.is_none_or(|s| s == state) {
-                let title = event_replay::presented_title(home, &meta.thread_id, &mut key, saved)
-                    .or(meta.title.clone());
-                let settings = thread_settings(supervisor, home, &meta, saved);
-                rows.push(json!({
-                    "thread_id":meta.thread_id,"provider":meta.agent,"title":title,"folder":meta.cwd,
-                    "model":settings.model,"effort":settings.effort,"speed":saved.and_then(|meta| meta.service_tier),
-                    "account":settings.account,"account_name":settings.account_name,
-                    "location":meta.location,"workspace":workspace,"state":state,"status":status,
-                    "project":project.map(|project| &project.id),"project_name":project.map(|project| &project.name),
-                    "last_error":last_error,"pinned":pinned,"archived":archived
-                }));
+                jobs.push(move || {
+                    let title = event_replay::presented_title(home, &meta.thread_id, &mut key, saved)
+                        .or(meta.title.clone());
+                    let settings = thread_settings(supervisor, home, &meta, saved);
+                    json!({
+                        "thread_id":meta.thread_id,"provider":meta.agent,"title":title,"folder":meta.cwd,
+                        "model":settings.model,"effort":settings.effort,"speed":saved.and_then(|meta| meta.service_tier),
+                        "account":settings.account,"account_name":settings.account_name,
+                        "location":meta.location,"workspace":workspace,"state":state,"status":status,
+                        "project":project.map(|project| &project.id),"project_name":project.map(|project| &project.name),
+                        "last_error":last_error,"pinned":pinned,"archived":archived
+                    })
+                });
             }
         }
-        rows.len() >= limit
+        jobs.len() >= limit
     };
     let mut stopped: Vec<_> = event_replay::list_thread_ids(home)
         .into_iter()
@@ -325,6 +327,20 @@ pub(super) fn list(supervisor: &Supervisor, home: &Path, args: List, caller: Opt
             break;
         }
     }
+    // 対象と並び順を確定してから、WSL などへの照会を最大 4 件ずつ進める。
+    let workers = jobs.len().min(4);
+    let mut rows = vec![Value::Null; jobs.len()];
+    let pending = std::sync::Mutex::new(jobs.into_iter().zip(&mut rows));
+    std::thread::scope(|scope| {
+        let read = || loop {
+            let Some((mut load, row)) = pending.lock().unwrap().next() else { break };
+            *row = load();
+        };
+        for _ in 1..workers {
+            scope.spawn(read);
+        }
+        read();
+    });
     Ok(json!({"threads":rows}))
 }
 

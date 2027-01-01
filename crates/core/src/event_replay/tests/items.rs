@@ -227,6 +227,9 @@ fn claude_notes_between_tools_replay_as_replies() {
     for event in &events {
         append(&base, event).unwrap();
     }
+    assert_eq!(History::recent_messages(&base, "h-1").unwrap(), [
+        items[0].clone(), items[1].clone(), items[4].clone(),
+    ]);
     let mut history = History::new(&base, "h-1");
     history.refresh().unwrap();
     history.set_window(0..1).unwrap();

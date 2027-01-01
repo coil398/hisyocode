@@ -5,6 +5,21 @@ use super::{datetime_ms, walk_ms, Agent, RUNNING_MS};
 use rusqlite::Connection;
 use std::path::Path;
 
+const SUMMARIES: &str = "SELECT conversation_id,title,preview,last_modified_time,workspace_uris,\
+                        parent_conversation_id,not_fully_idle,killed FROM conversation_summaries";
+
+#[derive(serde::Deserialize)]
+struct Summary {
+    conversation_id: String,
+    title: String,
+    preview: String,
+    last_modified_time: String,
+    workspace_uris: String,
+    parent_conversation_id: String,
+    not_fully_idle: i64,
+    killed: i64,
+}
+
 pub(super) fn collect(root: &Path, now: u128) -> Vec<Agent> {
     let db = root.join("conversation_summaries.db");
     if !db.is_file() {
@@ -27,35 +42,30 @@ pub(super) fn transcript_agent(path: &Path) -> Option<Agent> {
 }
 
 fn read_summaries(root: &Path, db: &Path, now: u128, id: Option<&str>) -> rusqlite::Result<Vec<Agent>> {
-    let conn = crate::scan::open_scan_db(db)?;
-    let query = "SELECT conversation_id,title,preview,last_modified_time,workspace_uris,\
-                 parent_conversation_id,not_fully_idle,killed FROM conversation_summaries";
-    let mut stmt = if id.is_some() {
-        conn.prepare(&format!("{query} WHERE conversation_id=?1"))?
-    } else {
-        conn.prepare(query)?
+    let max_age = id.is_none().then(walk_ms);
+    #[cfg(windows)]
+    let wsl = super::wsl_linux_path(root);
+    #[cfg(not(windows))]
+    let wsl: Option<(String, String)> = None;
+    let remote = wsl.as_ref().and_then(|(distro, dir)| wsl_summaries(distro, dir, id));
+    let (rows, wsl) = match remote {
+        Some(rows) => (rows, wsl),
+        None => (local_summaries(db, id)?, None),
     };
-    let mut rows = stmt.query(rusqlite::params_from_iter(id))?;
-    let specific = id.is_some();
     let mut agents = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
+    for row in rows {
+        let id = row.conversation_id;
         if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             continue;
         }
-        let Some(updated_at) = datetime_ms(row.get_ref(3)?.as_str()?) else {
+        let Some(updated_at) = datetime_ms(&row.last_modified_time) else {
             continue;
         };
         let age = now.saturating_sub(u128::from(updated_at));
-        if !specific && age > walk_ms() {
+        if max_age.is_some_and(|limit| age > limit) {
             continue;
         }
-        let path = root.join("conversations").join(format!("{id}.db"));
-        let Some(started_at) = first_step_at(&path) else {
-            continue;
-        };
-        let workspace: String = row.get(4)?;
-        let cwd = serde_json::from_str::<Vec<String>>(&workspace)
+        let cwd = serde_json::from_str::<Vec<String>>(&row.workspace_uris)
             .ok()
             .and_then(|uris| {
                 uris.first()
@@ -63,16 +73,16 @@ fn read_summaries(root: &Path, db: &Path, now: u128, id: Option<&str>) -> rusqli
                     .map(super::urlencoding_decode)
             })
             .unwrap_or_default();
-        let parent_id: String = row.get(5)?;
-        let status = if row.get::<_, bool>(7)? {
+        let parent_id = row.parent_conversation_id;
+        let status = if row.killed != 0 {
             "interrupted"
-        } else if age < RUNNING_MS && row.get::<_, bool>(6)? {
+        } else if age < RUNNING_MS && row.not_fully_idle != 0 {
             "running"
         } else {
             "idle"
         };
-        let task: String = row.get(2)?;
-        let title: String = row.get(1)?;
+        let task = row.preview;
+        let title = row.title;
         agents.push(Agent {
             id: format!("agy:{id}"),
             session_id: id,
@@ -81,12 +91,10 @@ fn read_summaries(root: &Path, db: &Path, now: u128, id: Option<&str>) -> rusqli
             name: title,
             slug: super::basename(&cwd).unwrap_or_default(),
             status: status.into(),
-            started_at,
             last_beat_at: updated_at,
             task: super::clip(&task, 100),
             last_event: super::clip(&task, 100),
             cwd,
-            path: path.to_string_lossy().into_owned(),
             agent_kind: if parent_id.is_empty() {
                 String::new()
             } else {
@@ -96,7 +104,105 @@ fn read_summaries(root: &Path, db: &Path, now: u128, id: Option<&str>) -> rusqli
             ..Agent::default()
         });
     }
+    if let Some((distro, dir)) = wsl {
+        read_wsl_starts(&distro, &dir, &mut agents);
+    }
+    let conversations = root.join("conversations");
+    agents.retain_mut(|agent| {
+        let path = conversations.join(format!("{}.db", agent.session_id));
+        // ローカル、WSL に sqlite3 がない場合、バッチで読めなかった会話。
+        if agent.started_at == 0 {
+            let Some(started) = first_step_at(&path) else { return false };
+            agent.started_at = started;
+        }
+        agent.path = path.to_string_lossy().into_owned();
+        true
+    });
     Ok(agents)
+}
+
+fn local_summaries(db: &Path, id: Option<&str>) -> rusqlite::Result<Vec<Summary>> {
+    let conn = crate::scan::open_scan_db(db)?;
+    let mut stmt = if id.is_some() {
+        conn.prepare(&format!("{SUMMARIES} WHERE conversation_id=?1"))?
+    } else {
+        conn.prepare(SUMMARIES)?
+    };
+    let rows = stmt.query_map(rusqlite::params_from_iter(id), |row| {
+        Ok(Summary {
+            conversation_id: row.get(0)?,
+            title: row.get(1)?,
+            preview: row.get(2)?,
+            last_modified_time: row.get(3)?,
+            workspace_uris: row.get(4)?,
+            parent_conversation_id: row.get(5)?,
+            not_fully_idle: row.get(6)?,
+            killed: row.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn wsl_sqlite(distro: &str, dir: &str) -> Vec<String> {
+    ["-d", distro, "--cd", dir, "--exec", "sqlite3", "-batch", "-readonly", "-init", "/dev/null"]
+        .map(str::to_owned).into()
+}
+
+fn wsl_summaries(distro: &str, dir: &str, id: Option<&str>) -> Option<Vec<Summary>> {
+    let mut args = wsl_sqlite(distro, dir);
+    args.extend(["-json".into(), "conversation_summaries.db".into()]);
+    args.push(match id {
+        Some(id) if crate::subagents::agy::is_conversation_id(id) => {
+            format!("{SUMMARIES} WHERE conversation_id='{id}'")
+        }
+        Some(_) => return None,
+        None => SUMMARIES.to_owned(),
+    });
+    let out = crate::agent::location::capture_wsl(&args).ok()?;
+    if out.is_empty() {
+        return Some(Vec::new());
+    }
+    serde_json::from_slice(&out).ok()
+}
+
+// UNC 越しに全会話の DB と WAL をコピーせず、WSL 側で先頭の metadata だけ読む。
+fn read_wsl_starts(distro: &str, dir: &str, agents: &mut [Agent]) {
+    // Windows のコマンド行の上限に収める。-cmd は途中の DB がなくても次へ進む。
+    for batch in agents.chunks_mut(128) {
+        let mut args = wsl_sqlite(distro, &format!("{dir}/conversations"));
+        for (i, agent) in batch.iter().enumerate() {
+            args.extend([
+                "-cmd".into(),
+                format!(".open --readonly ./{}.db", agent.session_id),
+                "-cmd".into(),
+                format!("SELECT {i},hex(metadata) FROM steps ORDER BY idx LIMIT 1"),
+            ]);
+        }
+        args.push(":memory:".into());
+        let Ok(out) = crate::agent::location::capture_wsl(&args) else { break };
+        apply_wsl_starts(batch, &out);
+    }
+}
+
+fn apply_wsl_starts(batch: &mut [Agent], out: &[u8]) {
+    // 途中の会話が読めないと行が抜けるので、出力の順序ではなく SELECT の番号で照合する。
+    for (index, at) in String::from_utf8_lossy(out).lines().filter_map(start_row) {
+        if let Some(agent) = batch.get_mut(index) {
+            agent.started_at = at;
+        }
+    }
+}
+
+fn start_row(line: &str) -> Option<(usize, u64)> {
+    let (index, hex) = line.split_once('|')?;
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let bytes = pairs.iter().map(|pair| {
+        u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()
+    }).collect::<Option<Vec<_>>>()?;
+    Some((index.parse().ok()?, step_time(&bytes)?))
 }
 
 fn first_step_at(path: &Path) -> Option<u64> {
@@ -108,8 +214,12 @@ fn first_step_at(path: &Path) -> Option<u64> {
             |row| row.get(0),
         )
         .ok()?;
+    step_time(&metadata)
+}
+
+fn step_time(metadata: &[u8]) -> Option<u64> {
     // steps.metadata の created_at は google.protobuf.Timestamp。
-    let timestamp = fields(&metadata).find_map(|(n, _, bytes)| (n == 1).then_some(bytes))?;
+    let timestamp = fields(metadata).find_map(|(n, _, bytes)| (n == 1).then_some(bytes))?;
     let mut seconds = None;
     let mut nanos = 0;
     for (field, value, _) in fields(timestamp) {
@@ -180,6 +290,14 @@ fn fields(mut input: &[u8]) -> impl Iterator<Item = (u64, u64, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_incomplete_steps_do_not_shift_other_conversations() {
+        let mut agents = vec![Agent::default(); 5];
+        apply_wsl_starts(&mut agents, b"0|0A020801\n2|0A02080\n3|\n4|0A0C08B4C691D80610D0CBD8F701\n");
+        let last = datetime_ms("2026-11-23T16:00:52.519Z").unwrap();
+        assert_eq!(agents.iter().map(|row| row.started_at).collect::<Vec<_>>(), [1000, 0, 0, 0, last]);
+    }
 
     #[test]
     fn agy_conversation_ids_link_in_both_directions() {

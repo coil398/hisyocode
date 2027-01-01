@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::OptionalExtension;
@@ -234,10 +234,42 @@ struct ClaudeLog {
     title: ClaudeTitle,
 }
 
-static CLAUDE_LOGS: LazyLock<Mutex<HashMap<PathBuf, ClaudeLog>>> =
+static CLAUDE_LOGS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<ClaudeLog>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+const TITLE_ROW_LIMIT: usize = 256 * 1024;
+
+// 大きな WSL のログは初回だけ現地で絞る。末尾の書きかけの行は次回の追記に含める。
+#[cfg(windows)]
+fn wsl_claude_title(path: &Path, len: u64) -> Option<(ClaudeTitle, u64)> {
+    let (distro, linux) = crate::scan::wsl_linux_path(path)?;
+    // LC_ALL=C で length をバイト数にする。最後の行は読み終わった改行の直後の位置。
+    let filter = r#"{
+        end = offset + length + 1
+        if (end > bytes) exit
+        offset = end
+        if (length < limit && /"type"[[:space:]]*:[[:space:]]*"(custom-title|ai-title|summary)"/) print
+    }
+    END { printf "%.0f\n", offset }"#;
+    let out = crate::agent::location::capture_wsl(&[
+        "-d".into(), distro, "--exec".into(), "env".into(), "LC_ALL=C".into(),
+        "awk".into(), "-v".into(), format!("bytes={len}"), "-v".into(),
+        format!("limit={TITLE_ROW_LIMIT}"), filter.into(), linux,
+    ]).ok()?;
+    let mut rows = out.strip_suffix(b"\n")?.split(|&b| b == b'\n');
+    let offset = std::str::from_utf8(rows.next_back()?).ok()?.parse().ok()?;
+    let mut title = ClaudeTitle::default();
+    for row in rows {
+        if let Ok(value) = serde_json::from_slice::<Value>(row) {
+            title.observe(&value);
+        }
+    }
+    Some((title, offset))
+}
+
 fn claude_log_title(path: &Path) -> Option<String> {
+    let entry = CLAUDE_LOGS.lock().ok()?.entry(path.to_owned()).or_default().clone();
+    let mut log = entry.lock().ok()?;
     let file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     #[cfg(unix)]
@@ -245,8 +277,6 @@ fn claude_log_title(path: &Path) -> Option<String> {
     #[cfg(windows)]
     let identity = std::os::windows::fs::MetadataExt::creation_time(&meta);
     let modified = meta.modified().ok();
-    let mut logs = CLAUDE_LOGS.lock().ok()?;
-    let log = logs.entry(path.to_owned()).or_default();
     if log.identity != identity || meta.len() <= log.len {
         if log.identity == identity && log.modified == modified && log.len == meta.len() {
             return log.title.title().map(str::to_owned);
@@ -256,14 +286,25 @@ fn claude_log_title(path: &Path) -> Option<String> {
             ..ClaudeLog::default()
         };
     }
-    let mut reader = BufReader::new(file);
+    #[cfg(windows)]
+    if log.offset == 0 && meta.len() >= 4 * 1024 * 1024 {
+        if let Some((title, offset)) = wsl_claude_title(path, meta.len()) {
+            log.title = title;
+            log.offset = offset;
+            log.len = meta.len();
+            log.modified = modified;
+            return log.title.title().map(str::to_owned);
+        }
+    }
+    let capacity = meta.len().saturating_sub(log.offset).clamp(8192, 512 * 1024) as usize;
+    let mut reader = BufReader::with_capacity(capacity, file);
     reader.seek(SeekFrom::Start(log.offset)).ok()?;
     let mut row = Vec::new();
     while let Ok(1..) = reader.read_until(b'\n', &mut row) {
         if !row.ends_with(b"\n") {
             break;
         }
-        if row.len() <= 256 * 1024
+        if row.len() <= TITLE_ROW_LIMIT
             && std::str::from_utf8(&row).is_ok_and(|line| {
                 ["custom-title", "ai-title", "\"summary\""]
                     .iter()
@@ -416,6 +457,24 @@ mod tests {
         ).unwrap();
         assert_eq!(claude_desktop_title(home.path(), "cli-id").as_deref(), Some("Preferred"));
         assert_eq!(claude_desktop_title(home.path(), "desktop-id").as_deref(), Some("Fallback"));
+    }
+
+    #[test]
+    fn claude_title_resumes_at_an_unfinished_row_and_resets_on_truncation() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread.jsonl");
+        fs::write(&path, concat!(
+            "{\"type\":\"ai-title\",\"aiTitle\":\"先の題\"}\n",
+            "{\"type\":\"custom-title\",\"customTitle\":\"書き",
+        )).unwrap();
+        assert_eq!(claude_log_title(&path).as_deref(), Some("先の題"));
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all("かけの題\"}\n".as_bytes()).unwrap();
+        drop(file);
+        assert_eq!(claude_log_title(&path).as_deref(), Some("書きかけの題"));
+        fs::write(&path, "{\"type\":\"summary\",\"summary\":\"別の題\"}\n").unwrap();
+        assert_eq!(claude_log_title(&path).as_deref(), Some("別の題"));
     }
 
     #[test]

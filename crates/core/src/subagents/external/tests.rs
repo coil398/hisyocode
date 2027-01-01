@@ -182,6 +182,30 @@ fn plain_launches_claim_distinct_nearest_children_by_tool_time_and_cwd() {
 }
 
 #[test]
+fn agy_child_reads_the_transcript_with_the_already_indexed_summary() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let parent = claude(home, &[(START, "cd /child && timeout 11400 agy --print fixture")], None);
+    let logs = home.join("brain").join(CHILD).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("transcript.jsonl"), json!({
+        "step_index":1, "type":"PLANNER_RESPONSE", "content":"Latest reply"
+    }).to_string() + "\n").unwrap();
+    // The watcher has already read the databases. Only the transcript is available here.
+    let index = Index::new(&[Agent {
+        id: format!("agy:{CHILD}"), session_id: CHILD.into(), runtime: "agy".into(),
+        path: home.join(format!("conversations/{CHILD}.db")).to_string_lossy().into_owned(),
+        cwd: "/child".into(), started_at: START + 1, last_beat_at: START + 2,
+        status: "idle".into(), name: "Indexed title".into(), ..Agent::default()
+    }]);
+    let rows = link(&mut Reader::default(), home, &parent, &index);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, CHILD);
+    assert_eq!(rows[0].title, "Indexed title");
+    assert_eq!(rows[0].preview.as_deref(), Some("Latest reply"));
+}
+
+#[test]
 fn timeout_wrapped_agent_launch_uses_the_cd_working_directory() {
     let home = Path::new("/home/tester");
     let command = concat!(

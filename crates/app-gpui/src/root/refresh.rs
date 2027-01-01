@@ -67,7 +67,7 @@ pub(super) struct RefreshState {
     pub(super) home: Option<PathBuf>,
     pub(super) detail_busy: bool,
     pub(super) detail: Option<(ThreadKey, u64)>,
-    pub(super) recent_message_preview: Option<(ThreadKey, Option<Vec<hisyocode_core::session::TurnItem>>)>,
+    pub(super) recent_message_preview: Option<(ThreadKey, Option<session_list::RecentMessagePreview>)>,
     detail_source_revision: u64,
     detail_failed: Option<(ThreadKey, u64)>,
     usage_busy: bool,

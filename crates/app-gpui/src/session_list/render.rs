@@ -480,6 +480,8 @@ pub(crate) fn is_short_message(text: &str) -> bool {
         && text.chars().count() <= 40
 }
 
+const MESSAGE_LINE_HEIGHT: f32 = 1.6;
+
 /// 自分の発言は右寄せの吹き出し、相手の発言は左寄せの本文。
 fn message_bubble(
     mine: bool,
@@ -502,7 +504,7 @@ fn message_bubble(
         .py(crate::theme::SP_2)
         .rounded(crate::theme::R_LG)
         .text_size(crate::theme::TEXT_BASE)
-        .line_height(gpui::relative(1.6))
+        .line_height(gpui::relative(MESSAGE_LINE_HEIGHT))
         .child(content);
     // 相手の発言は囲まずに本文として置く（カードを重ねない）。自分の発言だけ控えめな面に載せる。
     let bubble = if mine {
@@ -532,27 +534,48 @@ fn message_bubble(
         .child(footer)
 }
 
-pub(crate) fn render_recent_message_preview(items: &[TurnItem], content_width: gpui::Pixels) -> gpui::Div {
-    let theme = crate::theme::Theme::current();
-    const PREVIEW_TAIL_CHARS: usize = 1_200;
-    let Some((index, mine, text)) = items.iter().enumerate().rev().find_map(|(index, item)| match item {
-        TurnItem::UserMessage { text } => Some((index, true, text.as_str())),
-        TurnItem::AssistantMessage { text } => Some((index, false, text.as_str())),
-        _ => None,
-    }) else {
-        return div().debug_selector(|| "recent-message-preview".into());
-    };
-    let tail_start = text.char_indices().rev().take(PREVIEW_TAIL_CHARS).last().map_or(0, |(start, _)| start);
-    let (tail, omitted) = (&text[tail_start..], tail_start > 0);
-    let preview_text = if omitted {
-        format!("（前の内容を省略）\n{tail}")
-    } else {
-        tail.to_owned()
-    };
-    let content = div().w_full().min_w(px(0.)).whitespace_normal().child(preview_text.clone());
-    div().debug_selector(|| "recent-message-preview".into()).flex().flex_col().flex_shrink_0().w(content_width).min_w(px(0.))
-        .child(message_bubble(mine, is_short_message(&preview_text), format!("recent-message-{index}"), div(), content, theme, false)
-            .debug_selector(move || format!("recent-message-{index}")))
+#[derive(Clone)]
+pub(crate) struct RecentMessagePreview {
+    pub(crate) items: Arc<[TurnItem]>,
+    pub(crate) list: gpui::ListState,
+}
+
+impl RecentMessagePreview {
+    pub(crate) fn new(items: Vec<TurnItem>) -> Self {
+        // 画面の下端から折り返し後の高さを測り、表示領域が埋まったところで止める。
+        let list = gpui::ListState::new(items.len(), gpui::ListAlignment::Bottom, px(0.));
+        Self { items: items.into(), list }
+    }
+
+    pub(crate) fn render(&self, content_width: gpui::Pixels) -> gpui::AnyElement {
+        let items = self.items.clone();
+        div().id("transcript-scroll").debug_selector(|| "recent-message-preview".into())
+            .flex().flex_col().flex_1().w_full().min_w_0().min_h_0()
+            .child(gpui::list(self.list.clone(), move |index, window, _| {
+                let (mine, text) = match &items[index] {
+                    TurnItem::UserMessage { text } => (true, text.as_str()),
+                    TurnItem::AssistantMessage { text } => (false, text.as_str()),
+                    _ => return div().into_any_element(),
+                };
+                // 長い 1 件のうち画面外に出る行も組版しない。改行がなくても全角で一画面を目安にする。
+                let font = crate::theme::TEXT_BASE.to_pixels(window.rem_size());
+                let lines = (window.viewport_size().height / (font * MESSAGE_LINE_HEIGHT)).ceil().max(1.) as usize;
+                let columns = (content_width / font).ceil().max(1.) as usize;
+                let offset = text.floor_char_boundary(text.len().saturating_sub(lines * columns * 3));
+                let start = text[offset..].rmatch_indices('\n').nth(lines - 1)
+                    .map_or(offset, |(at, _)| offset + at + 1);
+                let text = if start == 0 { text.to_owned() } else { format!("（前の内容を省略）\n{}", &text[start..]) };
+                let short = is_short_message(&text);
+                let content = div().w_full().min_w_0().whitespace_normal().child(text);
+                let bubble = message_bubble(mine, short, format!("recent-message-{index}"),
+                    div(), content, crate::theme::Theme::current(), false);
+                div().w_full().px(crate::theme::SP_4)
+                    .child(div().w(content_width).mx_auto().pt(crate::theme::SP_4)
+                        .child(bubble.debug_selector(move || format!("recent-message-{index}"))))
+                    .into_any_element()
+            }).flex_1().w_full().min_h_0().pb(crate::theme::SP_4))
+            .into_any_element()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

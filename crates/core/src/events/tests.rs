@@ -109,6 +109,30 @@ fn load_after_stops_at_cursor_and_joins_long_lines() {
 }
 
 #[test]
+fn bounded_tail_respects_the_first_line_boundary_and_stops_at_a_match() {
+    let tmp = Tmp::new("bounded-tail");
+    let path = tmp.0.join("lines");
+    let long = "先".repeat(12_000);
+    for suffix in ["\n最後", "\n最後\n"] {
+        let tail = format!("{long}{suffix}");
+        fs::write(&path, format!("old\n{tail}")).unwrap();
+        let read = |limit: usize| {
+            let mut visited = Vec::new();
+            find_in_log_tail(File::open(&path).unwrap(), limit as u64, |line| {
+                if !line.is_empty() {
+                    visited.push(std::str::from_utf8(line).unwrap().to_owned());
+                }
+                (line == long.as_bytes()).then_some(())
+            }).unwrap();
+            visited
+        };
+        assert_eq!(read(tail.len() + 4), ["最後", long.as_str()]);
+        assert_eq!(read(tail.len()), ["最後", long.as_str()]);
+        assert_eq!(read(tail.len() - 1), ["最後"]);
+    }
+}
+
+#[test]
 fn last_turn_error_uses_the_last_turn_outcome() {
     let tmp = Tmp::new("last-turn-error");
     append(tmp.0.as_path(), &turn_event("failed", 1, crate::agent::TurnOutcome::Failed { message: "broken".into() })).unwrap();

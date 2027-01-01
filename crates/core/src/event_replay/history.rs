@@ -942,76 +942,54 @@ impl History {
         self.page_of(&self.replay, &self.stubs.keys().copied().collect(), before, limit)
     }
 
-    /// 短い履歴は詳細表示に任せ、長い履歴だけ末尾から読む。
+    /// 詳細表示やプロバイダーの照会を待たず、末尾から先行表示用の発言を集める。
     pub fn recent_messages(base: &Path, id: &str) -> Result<Vec<TurnItem>, String> {
-        const MIN_LOG_BYTES: u64 = 256 * 1024;
-        // Command-list rows do not consume the 1 MiB conversation budget; physical tail reads stop at 16 MiB.
+        const MAX_MESSAGES: usize = 32;
+        // 読む範囲は折り返しと改行から見積もる。実際の表示範囲は画面側で測る。
+        const TARGET_LINES: usize = 48;
+        // ツールは発言の区切りとして残す。出力の長さは本文の上限に含めない。
         const CONTENT_BYTES: u64 = 1024 * 1024;
         const MAX_SCAN_BYTES: u64 = 16 * 1024 * 1024;
         let path = log_path(base, id).map_err(str::to_owned)?;
-        let mut file = File::open(path).map_err(|error| error.to_string())?;
-        let len = file.metadata().map_err(|error| error.to_string())?.len();
-        if len <= MIN_LOG_BYTES {
-            return Ok(Vec::new());
-        }
-        let start = len.saturating_sub(MAX_SCAN_BYTES);
-        let skip_oldest_fragment = if start == 0 {
-            false
-        } else {
-            file.seek(SeekFrom::Start(start - 1)).map_err(|error| error.to_string())?;
-            let mut previous = [0; 1];
-            file.read_exact(&mut previous).map_err(|error| error.to_string())?;
-            previous[0] != b'\n'
-        };
+        let file = File::open(path).map_err(|error| error.to_string())?;
         let mut scanned = Vec::new();
-        let mut scanned_bytes = 0u64;
-        let window_bytes = len - start;
         let mut content_bytes = 0u64;
         let mut complete_messages = std::collections::BTreeSet::new();
         let mut saw_rewind = false;
-        let mut latest_text_turn = None;
-        let mut latest_complete = false;
+        let mut lines = 0;
         let meta = load_meta(base, id);
-        crate::events::find_from_log_end_since(&mut file, len, start, |line| {
-            scanned_bytes = scanned_bytes.saturating_add(line.len() as u64 + 1);
-            if skip_oldest_fragment && scanned_bytes > window_bytes {
-                return Some(());
-            }
+        crate::events::find_in_log_tail(file, MAX_SCAN_BYTES, |line| {
             let event = serde_json::from_slice::<ThreadEvent>(line).ok()?;
-            if matches!(&event.event, AgentEvent::AvailableCommands { .. }) {
-                return None;
-            }
-            content_bytes = content_bytes.saturating_add(line.len() as u64 + 1);
-            if content_bytes > CONTENT_BYTES {
-                return Some(());
-            }
-            match &event.event {
-                AgentEvent::TurnReverted { .. } => saw_rewind = true,
-                AgentEvent::Item { turn_id, item_id, phase: ItemPhase::Completed,
-                    kind: ItemKind::AgentMessage | ItemKind::UserMessage, text, .. }
-                    if !text.trim().is_empty()
-                        && (!matches!(&event.event, AgentEvent::Item { kind: ItemKind::UserMessage, .. })
-                            || crate::scan::injected_user_turn(text).is_none()) => {
-                    if latest_text_turn.is_none() {
-                        latest_complete = true;
+            let counts_as_content = match &event.event {
+                AgentEvent::AvailableCommands { .. } => return None,
+                AgentEvent::TurnReverted { .. } => {
+                    saw_rewind = true;
+                    true
+                }
+                AgentEvent::Item { turn_id, item_id, phase, kind, text, .. } => {
+                    let kind = shown_kind(kind, item_id, text);
+                    let message = matches!(kind, ItemKind::AgentMessage | ItemKind::UserMessage);
+                    if message && *phase == ItemPhase::Completed && !text.trim().is_empty()
+                        && (!matches!(kind, ItemKind::UserMessage) || crate::scan::injected_user_turn(text).is_none())
+                        && complete_messages.insert((turn_id.clone(), item_id.clone()))
+                    {
+                        lines += text.lines().map(|line| line.len().div_ceil(128).max(1)).sum::<usize>();
                     }
-                    complete_messages.insert((turn_id.clone(), item_id.clone()));
-                    latest_text_turn.get_or_insert_with(|| turn_id.clone());
+                    message
                 }
-                AgentEvent::Delta { turn_id, stream: DeltaStream::Message | DeltaStream::UserMessage, text, .. }
-                    if !text.trim().is_empty() && crate::scan::injected_user_turn(text).is_none() => {
-                    latest_text_turn.get_or_insert_with(|| turn_id.clone());
+                AgentEvent::Delta { item_id, stream, .. } => matches!(
+                    shown_stream(*stream, item_id), DeltaStream::Message | DeltaStream::UserMessage
+                ),
+                _ => true,
+            };
+            if counts_as_content {
+                content_bytes = content_bytes.saturating_add(line.len() as u64 + 1);
+                if content_bytes > CONTENT_BYTES {
+                    return Some(());
                 }
-                _ => {}
             }
-            let reached_latest_turn_start = matches!(
-                &event.event,
-                AgentEvent::TurnStarted { turn_id } if latest_text_turn.as_deref() == Some(turn_id.as_str())
-            );
             scanned.push(event);
-            if !saw_rewind && (complete_messages.len() >= 4 || reached_latest_turn_start
-                || (latest_complete && content_bytes >= 16 * 1024))
-            {
+            if !saw_rewind && (complete_messages.len() >= MAX_MESSAGES || lines >= TARGET_LINES) {
                 return Some(());
             }
             None
@@ -1029,17 +1007,15 @@ impl History {
             }
             replay.apply(event, None, None);
         }
-        let session = replay.session;
-        let mut messages: Vec<_> = session.turns.iter().flat_map(|turn| turn.items.iter()).filter_map(|item| {
-            match item {
-                TurnItem::UserMessage { text }
-                    if !text.trim().is_empty() && crate::scan::injected_user_turn(text).is_none() => Some(item.clone()),
-                TurnItem::AssistantMessage { text } if !text.trim().is_empty() => Some(item.clone()),
-                _ => None,
-            }
-        }).collect();
-        let first = messages.len().saturating_sub(4);
-        messages.drain(..first);
+        let mut messages: Vec<_> = replay.session.turns.into_iter().flat_map(|turn| turn.items).rev()
+            .filter(|item| match item {
+                TurnItem::UserMessage { text } => !text.trim().is_empty() && crate::scan::injected_user_turn(text).is_none(),
+                TurnItem::AssistantMessage { text } => !text.trim().is_empty(),
+                _ => false,
+            })
+            .take(MAX_MESSAGES)
+            .collect();
+        messages.reverse();
         Ok(messages)
     }
 

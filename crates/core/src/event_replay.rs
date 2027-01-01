@@ -420,6 +420,10 @@ pub fn presented_title(
     session: &mut Session,
     meta: Option<&crate::threads::ThreadMeta>,
 ) -> Option<String> {
+    // 手動のタイトルが最優先。プロバイダーの履歴を開く必要はない。
+    if let Some(title) = meta.and_then(|meta| meta.title.as_ref()) {
+        return (!title.trim().is_empty()).then(|| title.clone());
+    }
     if session.id.0 == thread_id {
         if let Some(native_id) = native_session_id(base, thread_id) {
             session.id = SessionId(native_id);
