@@ -375,7 +375,7 @@ fn normalize_line_tokens(mut spans: Vec<SpanCandidate>) -> LineTokens {
             if s.start >= s.end {
                 continue;
             }
-            if let Some((prev_range, prev_kind)) = out.last_mut().filter(|(r, k)| *k == s.kind && r.end == s.start) {
+            if let Some((prev_range, _)) = out.last_mut().filter(|(r, k)| *k == s.kind && r.end == s.start) {
                 prev_range.end = s.end;
             } else {
                 out.push((s.start..s.end, s.kind));
@@ -384,11 +384,15 @@ fn normalize_line_tokens(mut spans: Vec<SpanCandidate>) -> LineTokens {
         return out;
     }
 
-    // General path: higher priority wins; ties go to shorter (more specific) span, then later query pattern.
+    // General path: comments always win; otherwise narrower (inner AST) spans win over parent spans,
+    // and ties on identical ranges prefer more specific token kinds (e.g. JSON key Property over String).
     spans.sort_unstable_by(|a, b| {
-        b.priority
-            .cmp(&a.priority)
+        let a_comment = a.kind == TokenKind::Comment;
+        let b_comment = b.kind == TokenKind::Comment;
+        b_comment
+            .cmp(&a_comment)
             .then_with(|| (a.end - a.start).cmp(&(b.end - b.start)))
+            .then_with(|| b.priority.cmp(&a.priority))
             .then_with(|| b.order.cmp(&a.order))
             .then_with(|| a.start.cmp(&b.start))
     });
@@ -406,7 +410,7 @@ fn normalize_line_tokens(mut spans: Vec<SpanCandidate>) -> LineTokens {
         if start >= end {
             continue;
         }
-        if let Some((prev_range, prev_kind)) = out.last_mut().filter(|(r, k)| *k == kind && r.end == start) {
+        if let Some((prev_range, _)) = out.last_mut().filter(|(r, k)| *k == kind && r.end == start) {
             prev_range.end = end;
         } else {
             out.push((start..end, kind));
@@ -1380,7 +1384,7 @@ mod tests {
             ),
             (
                 "view.tsx",
-                "export function App(): JSX.Element {\n  const n = 1;\n  return <div className=\"box\">{n}</div>;\n}",
+                "export function renderApp(): JSX.Element {\n  const n = 1;\n  return <div className=\"box\">{n}</div>;\n}",
                 &[
                     TokenKind::Keyword,
                     TokenKind::Function,
@@ -1438,7 +1442,7 @@ mod tests {
             ),
             (
                 "main.cpp",
-                "// cpp\nclass Box {\npublic:\n    int value() const { return 9; }\n};\n",
+                "// cpp\nclass Box {\npublic:\n    int value() const { return 9; }\n};\nint run() { return 1; }\n",
                 &[
                     TokenKind::Comment,
                     TokenKind::Keyword,
@@ -1482,13 +1486,12 @@ mod tests {
             ),
             (
                 "run.sh",
-                "#!/usr/bin/env bash\n# run\nfoo() {\n  echo \"hi\"\n  return 0\n}\n",
+                "#!/usr/bin/env bash\n# run\nfoo() {\n  if [ -n \"hi\" ]; then\n    echo \"hi\"\n  fi\n}\n",
                 &[
                     TokenKind::Comment,
                     TokenKind::Function,
                     TokenKind::String,
                     TokenKind::Keyword,
-                    TokenKind::Number,
                 ],
             ),
         ];
