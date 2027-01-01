@@ -771,21 +771,42 @@ pub(super) fn start_terminal_wakeup(root: &mut RootView, cx: &mut Context<RootVi
     }).detach();
 }
 
-fn start_agent_job_wakeup(root: &mut RootView, cx: &mut Context<RootView>) {
+pub(super) fn start_agent_job_wakeup(root: &mut RootView, cx: &mut Context<RootView>) {
     let wakeup = Arc::new(terminal_worker::Wakeup::default());
     root.refresh.agent_job_wakeup = Some(refresh::AgentJobWakeup::new(wakeup.clone()));
+    // The first send can return before the supervisor has applied TurnStarted.
+    let (started, turns) = mpsc::channel();
+    let subscription = root.live.supervisor_handle().map(|supervisor| {
+        let wake = wakeup.clone();
+        let id = supervisor.subscribe(Arc::new(move |event| {
+            if matches!(event.event, hisyocode_core::agent::AgentEvent::TurnStarted { .. }) {
+                let _ = started.send(event.thread_id.clone());
+                wake.signal(false);
+            }
+        }));
+        (supervisor, id)
+    });
     cx.spawn(async move |this, cx| {
         while wakeup.wait().await {
             if this.update(cx, |root, cx| {
                 let jobs = root.poll_agent_jobs();
+                let mut sending = false;
+                for thread in turns.try_iter() {
+                    sending |= root.send_codex_followup(&thread);
+                }
                 root.poll_state_save(cx);
                 if jobs {
                     root.refresh_live(cx);
+                }
+                if jobs || sending {
                     cx.notify();
                 }
             }).is_err() {
                 break;
             }
+        }
+        if let Some((supervisor, id)) = subscription {
+            supervisor.unsubscribe(id);
         }
     }).detach();
 }

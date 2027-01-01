@@ -749,6 +749,15 @@ fn codex_queue_send_now_is_available_while_fresh_launch_is_starting(cx: &mut gpu
 
 #[gpui::test]
 fn fresh_launch_send_now_survives_completion_and_steers_once(cx: &mut gpui::TestAppContext) {
+    check_fresh_send_now(cx, false);
+}
+
+#[gpui::test]
+fn fresh_launch_send_now_wakes_when_turn_starts_after_launch_returns(cx: &mut gpui::TestAppContext) {
+    check_fresh_send_now(cx, true);
+}
+
+fn check_fresh_send_now(cx: &mut gpui::TestAppContext, late_turn: bool) {
     use hisyocode_core::agent::{AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule, FakeScript, SessionStatus, TurnOutcome};
     use hisyocode_core::session::TurnStatus;
     use std::sync::{Arc, mpsc};
@@ -756,7 +765,7 @@ fn fresh_launch_send_now_survives_completion_and_steers_once(cx: &mut gpui::Test
     let home = tempfile::tempdir().unwrap();
     let other = super::super::super::test_session("h-other", "別の会話", TurnStatus::Completed);
     let other_key = ThreadKey::of(&other);
-    let (view, cx) = cx.add_window_view(|_, _| {
+    let (view, cx) = cx.add_window_view(|_, cx| {
         let mut script = FakeScript::new("fresh-launch-send-now-race");
         script.provider_id = Some("codex".into());
         script.rules.push(FakeRule {
@@ -774,6 +783,7 @@ fn fresh_launch_send_now_survives_completion_and_steers_once(cx: &mut gpui::Test
         root.live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![
             Arc::new(FakeAdapter::new(script)),
         ])));
+        crate::root::startup::start_agent_job_wakeup(&mut root, cx);
         root.term_base = Some(home.path().to_owned());
         root.refresh.home = Some(home.path().to_owned());
         root.open_new_thread().unwrap();
@@ -807,9 +817,15 @@ fn fresh_launch_send_now_survives_completion_and_steers_once(cx: &mut gpui::Test
     });
 
     let (event_tx, event_rx) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
     let (start, supervisor) = view.update(cx, |root, _| {
         let supervisor = root.live.supervisor_handle().unwrap();
         supervisor.subscribe(Arc::new(move |record| {
+            // The adapter can return before the pump has applied TurnStarted.
+            if late_turn && matches!(record.event, AgentEvent::Item { .. }) {
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
             if matches!(record.event, AgentEvent::Approval { .. } | AgentEvent::Item { .. } | AgentEvent::Warning { .. } | AgentEvent::TurnCompleted { .. }) {
                 let _ = event_tx.send(record.event.clone());
             }
@@ -817,20 +833,26 @@ fn fresh_launch_send_now_survives_completion_and_steers_once(cx: &mut gpui::Test
         let job = root.local_jobs.pop().unwrap().1;
         (job, supervisor)
     });
-    let finish = start().unwrap();
-    view.update(cx, |root, _| finish(root).unwrap());
+    let mut finish = Some(start().unwrap());
+    if late_turn {
+        view.update(cx, |root, _| finish.take().unwrap()(root).unwrap());
+        assert_eq!(supervisor.status(&initial_id), Some(SessionStatus::Idle));
+        release.send(()).unwrap();
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         assert!(std::time::Instant::now() < deadline, "initial turn did not reach its approval");
         if matches!(event_rx.recv_timeout(Duration::from_millis(50)), Ok(AgentEvent::Approval { .. })) { break; }
     }
     view.update(cx, |root, cx| {
+        if let Some(finish) = finish { finish(root).unwrap(); }
         assert!(root.fresh_launches[&key].sent());
         root.live.refresh();
         assert_eq!(root.displayed_key().as_ref(), Some(&other_key));
         assert_eq!(root.composer.draft, "移動後の下書き");
         cx.notify();
     });
+    cx.run_until_parked();
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut steered = 0;
     while steered == 0 {

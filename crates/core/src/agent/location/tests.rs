@@ -542,25 +542,49 @@ fn wsl_program_probes_only_the_paths_it_needs() {
     let found = Some("/bin/test-agent".to_owned());
     assert_eq!(
         resolve_wsl_program(
-            || Ok("/bin".into()), || panic!("interactive probe"), || panic!("terminal probe"),
+            || Ok("/bin".into()), || panic!("interactive probe"), |_| panic!("terminal probe"),
             |_| Ok(found.clone()),
         ),
         Ok(found.clone()),
     );
     assert_eq!(
         resolve_wsl_program(
-            || Ok("/bin".into()), || Ok("/interactive/bin".into()), || panic!("terminal probe"),
+            || Ok("/bin".into()), || Ok("/interactive/bin".into()), |_| panic!("terminal probe"),
             |path| Ok(if path == "/interactive/bin" { found.clone() } else { None }),
         ),
         Ok(found.clone()),
     );
     assert_eq!(
         resolve_wsl_program(
-            || Ok("/bin".into()), || Err(LocationError::Timeout), || Ok("/tty/bin".into()),
+            || Ok("/bin".into()), || Err(LocationError::Timeout), |_| Ok("/tty/bin".into()),
             |path| Ok(if path == "/tty/bin" { found.clone() } else { None }),
         ),
         Ok(found),
     );
+}
+
+#[test]
+fn wsl_catalog_does_not_reopen_a_blocked_optional_terminal_for_each_missing_program() {
+    for available in [true, false] {
+        let terminal = WslProbe::default();
+        let resolve = |interactive, probe: fn() -> Result<String, LocationError>| {
+            resolve_wsl_program(
+                || Ok("/bin".into()),
+                || interactive,
+                |ttl| terminal.get(None, ttl, probe),
+                |path| Ok((path == "/tty").then(|| "/tty/agent".into())),
+            )
+        };
+        let shell = || if available { Ok("/interactive".into()) } else { Err(LocationError::Timeout) };
+        let first = resolve(shell(), || Err(LocationError::Spawn("login waited for input".into())));
+        assert_eq!(first, shell().map(|_| None));
+        terminal.0.lock().unwrap().as_mut().unwrap().at -= WSL_PATH_RETRY_AFTER;
+        if available {
+            assert_eq!(resolve(shell(), || panic!("repeated optional login")), Ok(None));
+            terminal.clear_failure();
+        }
+        assert_eq!(resolve(shell(), || Ok("/tty".into())), Ok(Some("/tty/agent".into())));
+    }
 }
 
 #[test]
@@ -810,7 +834,7 @@ fn wsl_timeout_on_non_interactive_short_circuits_program_and_path_probes() {
         resolve_wsl_program(
             || Err(LocationError::Timeout),
             || panic!("interactive probe after timeout"),
-            || panic!("terminal probe after timeout"),
+            |_| panic!("terminal probe after timeout"),
             |_| panic!("check after timeout"),
         ),
         Err(LocationError::Timeout),
@@ -978,7 +1002,7 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
     let resolve = |program| resolve_wsl_program(
         || Ok(path.clone()),
         || Ok(interactive.clone()),
-        || terminal.get(None, Some(WSL_PATH_RETRY_AFTER), || {
+        |ttl| terminal.get(None, ttl, || {
             tty_probes.set(tty_probes.get() + 1);
             Ok(login_path("tty"))
         }),

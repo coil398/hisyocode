@@ -332,21 +332,8 @@ impl RootView {
                     root.live.refresh();
                 }
                 root.refresh_provisional_owned();
-                let running = root.live.supervisor_handle().and_then(|supervisor| supervisor.status(&id))
-                    .is_some_and(|status| matches!(status,
-                        hisyocode_core::agent::SessionStatus::Running | hisyocode_core::agent::SessionStatus::WaitingApproval));
-                if root.queue.threads.get(&key).and_then(|queue| queue.items.iter().find(|item| {
-                    root.queue_explicit_front.contains(&(key.clone(), item.id.clone()))
-                }))
-                    .is_some_and(|item| codex && running && item.front && item.scheduled.is_none()
-                        && hisyocode_core::agent::parse_slash(&item.text).is_none())
-                {
-                    if let Err(error) = root.try_start_queue_send(&key) {
-                        hisyocode_core::dlog::kv("queue.flush", &[
-                            ("thread", &key.0), ("reason", "fresh_launch_send_now"), ("result", "failed"),
-                        ]);
-                        hisyocode_core::dlog::err("queue.flush", &error);
-                    }
+                if codex {
+                    root.send_codex_followup(&id);
                 }
                 if let Some(batch) = batch {
                     root.complete_diff_prompt_send(batch)?;
@@ -365,6 +352,26 @@ impl RootView {
             Ok(())
         } else {
             job()?(self)
+        }
+    }
+
+    pub(in crate::root) fn send_codex_followup(&mut self, id: &ThreadId) -> bool {
+        if self.queue_explicit_front.is_empty() { return false; }
+        let key = ThreadKey::for_runtime("codex", id.as_str());
+        if !self.next_queued_prompt(&key, ThreadState::Busy).is_some_and(|item| {
+            item.scheduled.is_none() && self.queue_explicit_front.contains(&(key.clone(), item.id))
+        }) || !self.live.supervisor_handle().and_then(|supervisor| supervisor.status(id)).is_some_and(queue_thread_busy) {
+            return false;
+        }
+        match self.try_start_queue_send(&key) {
+            Ok(started) => started,
+            Err(error) => {
+                hisyocode_core::dlog::kv("queue.flush", &[
+                    ("thread", &key.0), ("reason", "codex_send_now"), ("result", "failed"),
+                ]);
+                hisyocode_core::dlog::err("queue.flush", &error);
+                true
+            }
         }
     }
 

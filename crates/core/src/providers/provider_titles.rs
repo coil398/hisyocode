@@ -230,7 +230,7 @@ fn database_title(path: &Path, query: &str, id: &str) -> Option<String> {
 
 #[derive(Default)]
 struct ClaudeLog {
-    identity: u64,
+    identity: (u64, u64),
     modified: Option<SystemTime>,
     len: u64,
     offset: u64,
@@ -275,10 +275,8 @@ fn claude_log_title(path: &Path) -> Option<String> {
     let mut log = entry.lock().ok()?;
     let file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    #[cfg(unix)]
-    let identity = std::os::unix::fs::MetadataExt::ino(&meta);
-    #[cfg(windows)]
-    let identity = std::os::windows::fs::MetadataExt::creation_time(&meta);
+    // WSL can report a new Windows creation time on every append.
+    let identity = crate::event_replay::file_identity(&file, &meta).ok()?;
     let modified = meta.modified().ok();
     if log.identity != identity || meta.len() <= log.len {
         if log.identity == identity && log.modified == modified && log.len == meta.len() {
@@ -478,6 +476,25 @@ mod tests {
         assert_eq!(claude_log_title(&path).as_deref(), Some("書きかけの題"));
         fs::write(&path, "{\"type\":\"summary\",\"summary\":\"別の題\"}\n").unwrap();
         assert_eq!(claude_log_title(&path).as_deref(), Some("別の題"));
+    }
+
+    #[test]
+    fn claude_title_resets_when_a_longer_log_replaces_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread.jsonl");
+        let next = dir.path().join("next.jsonl");
+        fs::write(&path, "{\"type\":\"custom-title\",\"customTitle\":\"旧題\"}\n").unwrap();
+        assert_eq!(claude_log_title(&path).as_deref(), Some("旧題"));
+        fs::write(&next, "{\"type\":\"ai-title\",\"aiTitle\":\"別の会話の新しい題\"}\n").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTimesExt;
+            let created = fs::metadata(&path).unwrap().created().unwrap();
+            fs::OpenOptions::new().write(true).open(&next).unwrap()
+                .set_times(fs::FileTimes::new().set_created(created)).unwrap();
+        }
+        fs::rename(&next, &path).unwrap();
+        assert_eq!(claude_log_title(&path).as_deref(), Some("別の会話の新しい題"));
     }
 
     #[test]

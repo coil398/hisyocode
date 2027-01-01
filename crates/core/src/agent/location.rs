@@ -1059,7 +1059,7 @@ pub(crate) fn wsl_program_path(distro: &str, program: &str) -> Result<Option<Str
             resolve_wsl_program(
                 || paths.non_interactive(distro, Some(WSL_PATH_RETRY_AFTER), false),
                 || paths.interactive(distro, Some(WSL_PATH_RETRY_AFTER), false),
-                || paths.terminal(distro, Some(WSL_PATH_RETRY_AFTER), false),
+                |failure_ttl| paths.terminal(distro, failure_ttl, false),
                 check,
             )
         })
@@ -1074,7 +1074,7 @@ pub(crate) fn wsl_program_path(distro: &str, program: &str) -> Result<Option<Str
 fn resolve_wsl_program(
     non_interactive: impl FnOnce() -> Result<String, LocationError>,
     interactive: impl FnOnce() -> Result<String, LocationError>,
-    terminal: impl FnOnce() -> Result<String, LocationError>,
+    terminal: impl FnOnce(Option<Duration>) -> Result<String, LocationError>,
     check: impl Fn(&str) -> Result<Option<String>, LocationError>,
 ) -> Result<Option<String>, LocationError> {
     let primary = match non_interactive() {
@@ -1095,7 +1095,10 @@ fn resolve_wsl_program(
             }
         }
     }
-    match terminal() {
+    // A terminal login can wait for input. Once both normal shells work, keep
+    // its failure until a missing program at launch invalidates the shell probes.
+    let failure_ttl = (primary.is_none() || interactive.is_err()).then_some(WSL_PATH_RETRY_AFTER);
+    match terminal(failure_ttl) {
         Ok(path) if primary.as_deref() == Some(&path) || interactive.as_deref().ok() == Some(&path) => Ok(None),
         Ok(path) => check(&path),
         Err(_) => interactive.map(|_| None),

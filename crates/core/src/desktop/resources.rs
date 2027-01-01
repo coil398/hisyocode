@@ -10,7 +10,7 @@ use crate::agent::{ProviderId, ThreadId};
 mod gpu;
 #[cfg(target_os = "linux")]
 mod linux_gpu;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, test))]
 mod procfs;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
