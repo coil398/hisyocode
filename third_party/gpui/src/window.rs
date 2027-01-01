@@ -925,6 +925,7 @@ pub struct Window {
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     display_id: Option<DisplayId>,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    pending_image_removals: FxHashMap<crate::AtlasKey, crate::AtlasTile>,
     text_system: Arc<WindowTextSystem>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -1322,6 +1323,7 @@ impl Window {
             platform_window,
             display_id,
             sprite_atlas,
+            pending_image_removals: FxHashMap::default(),
             text_system,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -2177,6 +2179,7 @@ impl Window {
             (&self.rendered_frame.scene, false)
         };
         self.platform_window.draw(scene);
+        self.release_unused_images();
         self.needs_present.set(moving);
         profiling::finish_frame!();
     }
@@ -3428,18 +3431,37 @@ impl Window {
         });
     }
 
-    /// Removes an image from the sprite atlas.
+    /// Remove an image once the current frame and fading surfaces stop using its tiles.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {
-            let params = RenderImageParams {
+            let key = RenderImageParams {
                 image_id: data.id,
                 frame_index,
-            };
-
-            self.sprite_atlas.remove(&params.clone().into());
+            }.into();
+            if let Some(tile) = self.sprite_atlas.get_or_insert_with(&key, &mut || Ok(None))? {
+                self.pending_image_removals.insert(key, tile);
+            }
         }
-
+        self.release_unused_images();
         Ok(())
+    }
+
+    fn release_unused_images(&mut self) {
+        if self.pending_image_removals.is_empty() {
+            return;
+        }
+        self.pending_image_removals.retain(|key, tile| {
+            // Retained paint operations refer to atlas slots even after the view's cache is gone.
+            if self.rendered_frame.scene.polychrome_sprites.iter()
+                .chain(&self.next_frame.scene.polychrome_sprites)
+                .any(|sprite| sprite.tile == *tile)
+                || self.paint_motion.retains_image(tile)
+            {
+                return true;
+            }
+            self.sprite_atlas.remove(key);
+            false
+        });
     }
 
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
@@ -5348,6 +5370,62 @@ pub fn outline(
         border_widths: (1.).into(),
         border_color: border_color.into(),
         border_style,
+    }
+}
+
+#[cfg(test)]
+mod image_lifetime_tests {
+    use super::*;
+
+    struct Panel(Option<Arc<RenderImage>>);
+
+    impl Render for Panel {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            window.set_paint_motion_enabled(true);
+            let image = self.0.clone();
+            crate::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    if let Some(image) = image {
+                        window.paint_fading_surface(
+                            &GlobalElementId::default(), cx.background_executor().now(),
+                            Duration::ZERO, Duration::from_millis(100), |t| t, |t| t,
+                            Point::default(), |window| {
+                                window.paint_image(bounds, Corners::default(), image, 0, false).unwrap();
+                            },
+                        );
+                    }
+                },
+            ).size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn closing_panel_keeps_its_image_tile_until_the_last_presentation(cx: &mut crate::TestAppContext) {
+        let image = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(4, 4))]));
+        let key = RenderImageParams { image_id: image.id, frame_index: 0 }.into();
+        let (panel, cx) = cx.add_window_view(|_, _| Panel(Some(image.clone())));
+        let lookup = |window: &Window| window.sprite_atlas.get_or_insert_with(&key, &mut || Ok(None)).unwrap();
+        let tile = cx.update(|window, cx| {
+            window.draw(cx).clear();
+            lookup(window).expect("painted panel image")
+        });
+        panel.update(cx, |panel, cx| {
+            panel.0 = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear();
+            window.drop_image(image).unwrap();
+            let now = cx.background_executor().now();
+            window.active.set(true);
+            window.present(now + Duration::from_millis(50));
+            assert!(window.needs_present.get());
+            assert_eq!(lookup(window), Some(tile));
+            window.present(now + Duration::from_millis(100));
+            assert!(!window.needs_present.get());
+            assert_eq!(lookup(window), None);
+        });
     }
 }
 

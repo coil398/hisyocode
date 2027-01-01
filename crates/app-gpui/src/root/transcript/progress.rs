@@ -50,12 +50,16 @@ impl RootView {
             self.clear_shimmer_label("turn-progress-activity");
             return None;
         };
-        let TurnProgress { files, commands, activity, activity_monospace } = self.displaying_hermes().then(|| self.hermes.progress()).flatten()
+        let TurnProgress { files, commands, activity, activity_monospace, reconnecting } = self.displaying_hermes().then(|| self.hermes.progress()).flatten()
             .or_else(|| self.selected_remote()
                 .and_then(|(remote, thread)| remote.progress(thread)))
             .or_else(|| self.displayed_key().and_then(|key| self.refresh.progress_for(&key)))
             .unwrap_or_else(|| self.turn_progress_cache.get_or_init(|| TurnProgress::from_turn(turn)));
-        let status = hisyocode_core::session::tool_view::turn_activity_status(turn);
+        let status = if *reconnecting {
+            Some(hisyocode_core::i18n::ui_label(self.fill.prefs.language, "再接続中"))
+        } else {
+            hisyocode_core::session::tool_view::turn_activity_status(turn)
+        };
         // While the agent sleeps, the clock counts the pause named in the label.
         Some(progress_row(hisyocode_core::session::tool_view::sleeping_since(turn).or(turn.started_at))
             .child(div().flex_1().min_w_0().overflow_hidden()

@@ -819,7 +819,8 @@ pub(super) fn start_terminal_tick(root: &mut RootView, window: &mut Window, moni
                 }
                 root.drive_worktree_checks();
                 root.poll_state_save(cx);
-                if root.poll_guest_replies(Instant::now()) | root.settings.poll_server() {
+                root.poll_guest_replies(Instant::now(), cx);
+                if root.settings.poll_server() {
                     cx.notify();
                 }
                 if root.settings.poll_phone(Instant::now()) | root.unread.phone_changed() | root.apply_phone_sidebar_edits() {

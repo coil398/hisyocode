@@ -216,6 +216,7 @@ fn composer_send_to_first_bubble(cx: &mut gpui::TestAppContext) {
         start.elapsed().as_secs_f64() * 1000.);
     assert!(first_frame);
     let pending_bounds = cx.debug_bounds("pending-user-message").unwrap();
+    assert!(cx.debug_bounds("sending-user-message").is_some());
     let pending_progress = cx.debug_bounds("turn-progress").map_or(px(0.), |bounds| bounds.size.height);
     while view.read_with(cx, |root, _| root.pending_prompts.contains_key(&key)) {
         assert!(start.elapsed() < Duration::from_secs(30), "pending prompt was not replaced");
@@ -228,6 +229,7 @@ fn composer_send_to_first_bubble(cx: &mut gpui::TestAppContext) {
         draw(cx);
     }
     let confirmed_bounds = cx.debug_bounds("user-message-bubble").unwrap();
+    assert!(cx.debug_bounds("sending-user-message").is_none());
     let confirmed_progress = cx.debug_bounds("turn-progress").map_or(px(0.), |bounds| bounds.size.height);
     assert_eq!(pending_bounds.origin.y + pending_progress,
         confirmed_bounds.origin.y + confirmed_progress);

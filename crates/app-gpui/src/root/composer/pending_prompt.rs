@@ -266,7 +266,19 @@ pub(in crate::root) fn reconcile_prompts(
             }
             Some((row_index, position, complete))
         });
-        if let Some((row_index, next, complete)) = user_echo.or(attachment_echo) {
+        let echo = user_echo.or(attachment_echo);
+        // Codex can report consecutive image-only sends as one row, then echo empty
+        // user messages. Consume the actual attachment positions, one send at a time.
+        if text.is_empty() && prompt.send_id.is_none() && !prompt.images.is_empty() {
+            if let Some(next) = image_receipt(session, prompt) {
+                if let Some((row_index, _, true)) = echo {
+                    confirmed(prompt.id, &rows[row_index]);
+                }
+                from = next;
+                return false;
+            }
+        }
+        if let Some((row_index, next, complete)) = echo {
             from = next;
             if complete {
                 confirmed(prompt.id, &rows[row_index]);
@@ -281,6 +293,22 @@ pub(in crate::root) fn reconcile_prompts(
         }
         true
     });
+}
+
+fn image_receipt(session: &Session, prompt: &PendingPrompt) -> Option<(u32, usize)> {
+    let (first_turn, first_item) = prompt.from;
+    session.turns.iter().filter(|turn| turn.index >= first_turn).find_map(|turn| {
+        let start = if turn.index == first_turn { first_item } else { 0 };
+        let mut items = turn.items.iter().enumerate().skip(start);
+        let mut next = start;
+        for image in &prompt.images {
+            let (index, _) = items.find(|(_, item)| {
+                matches!(item, TurnItem::Attachment { path } if path == image)
+            })?;
+            next = index + 1;
+        }
+        Some((turn.index, next))
+    })
 }
 
 fn user_text_matches(actual: &str, text: &str) -> bool {
@@ -549,6 +577,40 @@ mod tests {
             }
             assert_eq!(prompts.len(), pending.len() - index - 1);
         }
+    }
+
+    #[test]
+    fn consecutive_image_sends_are_confirmed_even_when_history_groups_them() {
+        let mut session = super::super::test_session("images", "images", TurnStatus::Running);
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session.clone()]);
+        let images = ["first.png", "second.png"].map(PathBuf::from);
+        for path in &images {
+            root.show_pending_prompt(&key, "", std::slice::from_ref(path), false).unwrap();
+        }
+        let original = root.pending_prompts.get_mut(&key).unwrap();
+        let project = |session: &Session, prompts: &mut Vec<PendingPrompt>| {
+            let mut rows = crate::session_list::transcript_rows(session, TranscriptDetail::Replies, None, None);
+            reconcile_prompts(session, prompts, &mut rows, |_, _| {});
+            rows
+        };
+        session.turns[0].items.push(TurnItem::Attachment { path: images[0].clone() });
+        project(&session, original);
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].images, [images[1].clone()]);
+        session.turns[0].items.push(TurnItem::Attachment { path: images[1].clone() });
+        assert_eq!(project(&session, original), [TranscriptRow::Attachments { turn: 0, range: 0..2 }]);
+        assert!(original.is_empty());
+
+        // The first refresh may arrive after both empty messages as well.
+        for path in &images {
+            root.show_pending_prompt(&key, "", std::slice::from_ref(path), false).unwrap();
+            session.turns[0].items.push(TurnItem::UserMessage { text: String::new() });
+        }
+        let prompts = root.pending_prompts.get_mut(&key).unwrap();
+        let rows = project(&session, prompts);
+        assert!(prompts.is_empty(), "{rows:?}");
+        assert!(!rows.iter().any(|row| matches!(row, TranscriptRow::Pending(_))));
     }
 
     #[test]

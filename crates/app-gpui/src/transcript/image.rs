@@ -72,7 +72,8 @@ pub(crate) fn file_thumbnail(path: PathBuf) -> impl IntoElement + Styled {
             }
             let image = cache.provide(window, cx).load(&resource, window, cx)?.ok()?;
             let id = ("file-thumbnail", image.id.0);
-            let mut picture = preview_image(img(image).size_full().object_fit(ObjectFit::Contain), id, window, cx);
+            let bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+            let mut picture = preview_image(img(image).w(bounds.size.width).h(bounds.size.height), id, window, cx);
             picture.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
             Some(picture)
         },

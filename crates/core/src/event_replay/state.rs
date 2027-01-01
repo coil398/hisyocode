@@ -32,6 +32,7 @@ pub(super) struct ReplayState {
     pub(super) pending_details: Vec<(TurnItem, Option<Record>, Timestamp)>,
     pub(super) pending_attachments: Vec<(TurnItem, Option<Record>, Timestamp)>,
     pub(super) fatal_status: Option<(usize, TurnStatus)>,
+    pub(super) reconnecting: bool,
     pub(super) index: usize,
 }
 
@@ -88,6 +89,7 @@ impl ReplayState {
             pending_details: Vec::new(),
             pending_attachments: Vec::new(),
             fatal_status: None,
+            reconnecting: false,
             index: 0,
         }
     }
@@ -247,7 +249,7 @@ impl ReplayState {
         let Self {
             session, native, pending, approval_items, turn_index, items, stream_prefixes,
             last_started, process_started_seq, revert_index, legacy_claude_turn, subagent_items, pending_details,
-            pending_attachments, fatal_status, native_from_event, native_seed_used,
+            pending_attachments, fatal_status, reconnecting, native_from_event, native_seed_used,
             title_from_event, prompt_title, model_from_event, hook_runs, hook_preamble, cache_compacting, ..
         } = self;
         let Session {
@@ -259,6 +261,13 @@ impl ReplayState {
 
         let prev_turns = turns.len();
         *updated_at = Some(ev.at_ms);
+        if *reconnecting && matches!(ev.event,
+            AgentEvent::Started { .. } | AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
+            | AgentEvent::Item { .. } | AgentEvent::Delta { .. } | AgentEvent::Error { .. }
+            | AgentEvent::Exited { .. } | AgentEvent::Status { status: crate::agent::RunStatus::Idle }
+        ) {
+            *reconnecting = false;
+        }
         if let Some((pos, status)) = fatal_status.take() {
             if matches!(ev.event, AgentEvent::Exited { .. }) {
                 turns[pos].status = status;
@@ -835,6 +844,12 @@ impl ReplayState {
                 });
                 push_event_item(&mut turns[pos], ev, pushed_item(ev).unwrap());
                 record!(pos, Change::Push);
+            }
+            // Codex emits retry progress as nonfatal errors, including in saved event logs.
+            AgentEvent::Error { message, fatal: false }
+                if *agent == AgentKind::Codex && message.starts_with("Reconnecting... ") =>
+            {
+                *reconnecting = true;
             }
             AgentEvent::Error { message, fatal } => {
                 let pos = turns.len().checked_sub(1);

@@ -345,9 +345,6 @@ impl RootView {
         };
         self.composer.take_sent()?;
         let pending = self.show_pending_prompt(&key, &text, &images, false);
-        if let Some(id) = pending {
-            self.watch_pending_receipt(key.clone(), id);
-        }
         let error_key = key.clone();
         let complete = move |root: &mut Self, result: Result<bool, hisyocode_core::agent::AgentError>| -> Result<(), String> {
             let selected = root.displayed_key().as_ref() == Some(&key);

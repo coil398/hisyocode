@@ -714,6 +714,10 @@ impl History {
         self.activity
     }
 
+    pub fn reconnecting(&self) -> bool {
+        self.replay.reconnecting
+    }
+
     pub fn shell_calls(session: &Session, stubs: &BTreeMap<usize, TurnStub>) -> Arc<[crate::subagents::external::Call]> {
         let mut calls = Vec::new();
         for (pos, turn) in session.turns.iter().enumerate() {

@@ -458,8 +458,8 @@ impl RootView {
                 .when_some(row.thumb.clone(), |row, path| {
                     let image = crate::transcript::image::ImageTarget::file(&path);
                     row.child(image.attach(
-                        div().image_cache(crate::ui::file_image_cache(&path)).w_full().h(theme::SP_12 * 2.)
-                            .child(img(path).size_full().object_fit(gpui::ObjectFit::Contain)),
+                        div().w_full().h(theme::SP_12 * 2.).flex_shrink_0().overflow_hidden()
+                            .child(crate::transcript::image::file_thumbnail(path).size_full()),
                         cx.weak_entity(),
                     ))
                 });
@@ -546,11 +546,11 @@ fn artifact_row(
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
     ui::menu_row_shell(id, enabled, theme)
-        .h_auto().min_h(theme::CONTROL_H)
+        .h_auto().min_h(theme::CONTROL_H).min_w_0()
         .flex_col().items_start()
         .tooltip(theme::tooltip(detail))
         .child(
-            div().h(theme::CONTROL_H).flex().items_center().gap(theme::SP_2)
+            div().w_full().h(theme::CONTROL_H).flex_shrink_0().flex().items_center().gap(theme::SP_2)
                 .child(ui::icon(glyph, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
                 .child(single_line(label).flex_1().min_w_0().text_color(rgb(theme.fg[0]))),
         )

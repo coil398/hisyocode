@@ -19,6 +19,7 @@ use hisyocode_core::threads::{AutoSettle, Placement, ThreadKey};
 use hisyocode_core::session::tool_view;
 
 use super::{PendingConfirm, RootView, SidebarContext, Theme, keys, projects};
+use crate::transcript::markdown::without_attachment_refs;
 
 type MenuAction = (&'static str, &'static str);
 
@@ -1018,22 +1019,6 @@ fn append_export_code(text: &mut String, value: &str) {
         text.push_str(line);
         text.push('\n');
     }
-}
-
-// The composer appends a section per attachment type, separated by blank lines.
-fn without_attachment_refs(mut message: &str) -> &str {
-    loop {
-        let (body, section) = message.rsplit_once("\n\n").unwrap_or(("", message));
-        let Some((heading, paths)) = section.split_once('\n') else { break };
-        if !matches!(heading, "添付:" | "添付画像:") || paths.is_empty()
-            || !paths.lines().all(|path| path.starts_with('/') || path.starts_with("\\\\")
-                || matches!(path.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', b'/' | b'\\', ..]))
-        {
-            break;
-        }
-        message = body;
-    }
-    message
 }
 
 fn save_thread_markdown(dir: &Path, text: &str) -> std::io::Result<PathBuf> {

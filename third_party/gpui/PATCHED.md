@@ -5,6 +5,9 @@ translates `VK_PROCESSKEY` directly through IMM, before application key dispatch
 For a combined `GCS_RESULTSTR | GCS_COMPSTR` message it commits the result first,
 then marks the new composition.
 
+Image tiles stay in the window's sprite atlas while the current frame or a fading
+surface can still present them. The window releases them after the last use.
+
 The macOS renderer allocates its path intermediate textures only while drawing a scene with paths,
 and releases them on path-free frames to avoid holding full-window render textures unnecessarily.
 

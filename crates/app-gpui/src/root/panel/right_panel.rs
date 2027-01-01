@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, CursorStyle, Font, MouseButton,
+    div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, CursorStyle, Font, MouseButton,
     MouseDownEvent, Pixels, Window,
 };
 use hisyocode_core::{

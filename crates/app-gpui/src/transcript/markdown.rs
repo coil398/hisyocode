@@ -68,7 +68,32 @@ struct Span {
     image: Option<ConversationImage>,
 }
 
+// The composer appends a section per attachment type, separated by blank lines.
+pub(crate) fn without_attachment_refs(mut message: &str) -> &str {
+    loop {
+        let (body, section) = message.rsplit_once("\n\n").unwrap_or(("", message));
+        let Some((heading, paths)) = section.split_once('\n') else { break };
+        if !matches!(heading, "添付:" | "添付画像:") || paths.is_empty()
+            || !paths.lines().all(|path| path.starts_with('/') || path.starts_with("\\\\")
+                || matches!(path.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', b'/' | b'\\', ..]))
+        {
+            break;
+        }
+        message = body;
+    }
+    message
+}
+
+pub(crate) fn parse_message(source: &str) -> Document {
+    let body = without_attachment_refs(source);
+    parse_with_attachments(body, source[body.len()..].trim_start_matches('\n'))
+}
+
 pub(crate) fn parse(source: &str) -> Document {
+    parse_with_attachments(source, "")
+}
+
+fn parse_with_attachments(source: &str, attachments: &str) -> Document {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -76,6 +101,19 @@ pub(crate) fn parse(source: &str) -> Document {
     let source = latex_delimiters(source, options);
     let mut parser = Parser::new_ext(&source, options);
     let (mut blocks, _) = blocks(&mut parser, None, 0);
+    // A path is one literal link. Markdown would consume the separator before a dot in Windows paths.
+    for section in attachments.split_terminator("\n\n") {
+        let mut paths = section.lines();
+        let Some(heading) = paths.next() else { continue };
+        let mut lines = vec![Arc::new(Line { text: heading.into(), ..Default::default() })];
+        for path in paths {
+            let target = Target::File { path: path.into(), line: None };
+            let mut line = Line::default();
+            append(&mut line, &target.label(""), Style::default(), Some(target));
+            lines.push(Arc::new(line));
+        }
+        blocks.push(Block::Text { heading: 0, lines });
+    }
     let mut plain = String::new();
     index_blocks(&mut blocks, &mut plain);
     Document {
@@ -611,6 +649,21 @@ fn index_blocks(blocks: &mut [Block], plain: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_files_keep_their_exact_paths_and_separate_links() {
+        let first = r"C:\Users\A B\.hisyocode\attachments\text-1-111\貼り付け.txt";
+        let second = r"C:\Users\A B\.hisyocode\attachments\text-1-222\貼り付け.txt";
+        let source = format!("添付:\n{first}\n{second}");
+        let doc = parse_message(&source);
+        let [Block::Text { lines, .. }] = doc.blocks.as_slice() else { panic!() };
+        assert_eq!(doc.plain.as_ref(), "添付:\n貼り付け.txt\n貼り付け.txt\n");
+        for (line, path) in lines[1..].iter().zip([first, second]) {
+            assert_eq!(line.links, vec![(0..line.text.len(), Target::File { path: path.into(), line: None })]);
+        }
+        let with_body = format!("**確認**\n\n{source}\n\n添付画像:\n/tmp/a [1].png");
+        assert_eq!(parse_message(&with_body).plain.as_ref(), "確認\n添付:\n貼り付け.txt\n貼り付け.txt\n添付画像:\na [1].png\n");
+    }
 
     #[test]
     fn parses_headings_paragraphs_styles_links_and_rule() {
