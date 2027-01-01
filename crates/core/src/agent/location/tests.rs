@@ -3,6 +3,38 @@ use crate::agent::StartParams;
 use crate::session::PermissionMode;
 use std::ffi::OsStr;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn wsl_monitor_reaps_only_the_matching_guest_before_provider_start() {
+    use crate::agent::session_lease::{native_start, ProcessIdentity};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let literal = "path with spaces; $(false)";
+    let spec = build_launch(&wsl("Ubuntu"), &CommandSpec {
+        program: "/bin/echo".into(), args: vec![literal.into()], cwd: None, env: Vec::new(),
+    }, HostOs::Windows).unwrap();
+    let mut old = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let pid = old.id();
+    let start = native_start(pid).unwrap().unwrap();
+    for (expected, started) in [("gone", "other:1".to_owned()), ("killed", start)] {
+        let identity = ProcessIdentity { pid, started };
+        let launch = wsl_agent_launch(&spec, include_str!("../watch_agent.bash"), Some(&identity)).unwrap();
+        let offset = launch.args.iter().position(|arg| arg == LOGIN_EXEC).unwrap() + 1;
+        let mut child = Command::new(&launch.args[offset]).args(&launch.args[offset + 1..])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(output.next().unwrap().unwrap(), format!("__hisyocode_reaped__ {expected} {pid}"));
+        assert!(output.next().unwrap().unwrap().starts_with("__hisyocode_agent__ "));
+        assert_eq!(old.try_wait().unwrap().is_some(), expected == "killed");
+        writeln!(child.stdin.as_mut().unwrap(), "start").unwrap();
+        assert!(output.next().unwrap().unwrap().starts_with("__hisyocode_provider_pid__ "));
+        assert_eq!(output.next().unwrap().unwrap(), literal);
+        assert!(child.wait().unwrap().success());
+    }
+    old.wait().unwrap();
+}
+
 fn wsl(distro: &str) -> Location {
     Location::Wsl { distro: distro.to_string() }
 }
@@ -544,6 +576,24 @@ fn wsl_probe_shares_negative_lookups_and_retries_failures_after_cooldown() {
     let home = WslProbe::<String>::default();
     assert_eq!(home.get(Some(ttl), Some(Duration::ZERO), || Err(LocationError::Timeout)), Err(LocationError::Timeout));
     assert_eq!(home.get(Some(ttl), Some(Duration::ZERO), || Ok("/home/test".into())), Ok("/home/test".into()));
+}
+
+#[test]
+fn ready_interactive_path_does_not_wait_for_a_background_terminal_lookup() {
+    let terminal = WslProbe::<String>::default();
+    let collect = || collect_wsl_login_path_result(
+        Ok("/bin".into()),
+        |_| Some("/usr/bin".into()),
+        |probe, _| {
+            assert!(!probe);
+            terminal.cached_success()
+        },
+    ).unwrap().unwrap();
+    let busy = terminal.0.lock().unwrap();
+    assert_eq!(collect(), "/usr/bin:/bin");
+    drop(busy);
+    terminal.get(None, None, || Ok("/tty/bin".into())).unwrap();
+    assert_eq!(collect(), "/usr/bin:/tty/bin:/bin");
 }
 
 #[test]

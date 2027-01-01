@@ -595,6 +595,9 @@ fn changed_background_thread_invalidates_its_cached_usage(cx: &mut gpui::TestApp
     });
     view.update(cx, |root, _| {
         root.list.select(index(root, b_id));
+        // A delayed file notification may arrive before the first read of B.
+        let notify = root.refresh.owned_watcher.as_ref().unwrap()._watcher.change_notifier();
+        notify(hisyocode_core::watch::OwnedChanges { ids: BTreeSet::from([b_id.into()]), full: false });
     });
     let revision = view.read_with(cx, |root, _| root.refresh.detail_source_revision);
 

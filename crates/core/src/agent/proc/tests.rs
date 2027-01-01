@@ -497,7 +497,7 @@ fn spawn_raw_proc(script: &str, wsl: bool) -> (ChildProc, std::sync::mpsc::Recei
 fn monitor_ready_timeout_stops_alive_child_without_stall() {
     let (wsl_proc, wsl_rx) = spawn_raw_proc("exec sleep 30", true);
     let started = Instant::now();
-    let err = monitor_ready_with(&wsl_rx, &wsl_proc, Duration::from_millis(150)).unwrap_err();
+    let err = monitor_ready(&wsl_rx, &wsl_proc, Duration::from_millis(150), None).unwrap_err();
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_millis(1500), "stalled on alive child: {elapsed:?}");
     assert!(!wsl_proc.is_alive());
@@ -505,7 +505,7 @@ fn monitor_ready_timeout_stops_alive_child_without_stall() {
 
     let (native_proc, native_rx) = spawn_raw_proc("exec sleep 30", false);
     let started = Instant::now();
-    let err = monitor_ready_with(&native_rx, &native_proc, Duration::from_millis(150)).unwrap_err();
+    let err = monitor_ready(&native_rx, &native_proc, Duration::from_millis(150), None).unwrap_err();
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_millis(1500), "stalled on alive child: {elapsed:?}");
     assert!(!native_proc.is_alive());
@@ -516,7 +516,7 @@ fn monitor_ready_timeout_stops_alive_child_without_stall() {
 #[test]
 fn monitor_ready_early_exit_waits_for_stderr_tail() {
     let (proc, rx) = spawn_raw_proc("exec 1>&-; sleep 0.08; printf 'boom stderr\\n' >&2; exit 7", false);
-    let err = monitor_ready_with(&rx, &proc, Duration::from_secs(5)).unwrap_err();
+    let err = monitor_ready(&rx, &proc, Duration::from_secs(5), None).unwrap_err();
     assert_eq!(err.to_string(), "boom stderr");
 }
 
@@ -524,7 +524,7 @@ fn monitor_ready_early_exit_waits_for_stderr_tail() {
 #[test]
 fn monitor_ready_early_exit_without_output_reports_exit_code() {
     let (proc, rx) = spawn_raw_proc("exit 42", false);
-    let err = monitor_ready_with(&rx, &proc, Duration::from_secs(5)).unwrap_err();
+    let err = monitor_ready(&rx, &proc, Duration::from_secs(5), None).unwrap_err();
     assert_eq!(err.to_string(), "エージェントの監視を開始できません（終了コード: 42）");
 }
 
@@ -537,12 +537,12 @@ fn monitor_ready_early_exit_decodes_wsl_utf16le_stdout_when_stderr_is_empty() {
     std::fs::write(&payload_path, encode_utf16le(&format!("{expected}\r\n"), false)).unwrap();
     let script = format!("cat '{}'; exit 1", payload_path.display());
     let (proc, rx) = spawn_raw_proc(&script, true);
-    let err = monitor_ready_with(&rx, &proc, Duration::from_secs(5)).unwrap_err();
+    let err = monitor_ready(&rx, &proc, Duration::from_secs(5), None).unwrap_err();
     assert_eq!(err.to_string(), expected);
 
     // Non-WSL early exit also preserves pre-ready stdout when stderr is empty.
     let (native_proc, native_rx) = spawn_raw_proc("printf 'plain stdout error\\n'; exit 1", false);
-    let err = monitor_ready_with(&native_rx, &native_proc, Duration::from_secs(5)).unwrap_err();
+    let err = monitor_ready(&native_rx, &native_proc, Duration::from_secs(5), None).unwrap_err();
     assert_eq!(err.to_string(), "plain stdout error");
 }
 
@@ -551,7 +551,7 @@ fn monitor_ready_early_exit_decodes_wsl_utf16le_stdout_when_stderr_is_empty() {
 fn monitor_ready_malformed_and_oversize_stop_child_and_report_reason() {
     let (malformed_proc, malformed_rx) = spawn_raw_proc("printf '__hisyocode_agent__ broken\\n'; exec sleep 30", false);
     let started = Instant::now();
-    let err = monitor_ready_with(&malformed_rx, &malformed_proc, Duration::from_secs(5)).unwrap_err();
+    let err = monitor_ready(&malformed_rx, &malformed_proc, Duration::from_secs(5), None).unwrap_err();
     assert!(started.elapsed() < Duration::from_millis(1500));
     assert!(!malformed_proc.is_alive());
     assert_eq!(err.to_string(), "エージェントの監視応答が不正です: __hisyocode_agent__ broken");
@@ -560,7 +560,7 @@ fn monitor_ready_malformed_and_oversize_stop_child_and_report_reason() {
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send(ProcLine::Oversize { bytes: 999 }).unwrap();
     let started = Instant::now();
-    let err = monitor_ready_with(&rx, &oversize_proc, Duration::from_secs(5)).unwrap_err();
+    let err = monitor_ready(&rx, &oversize_proc, Duration::from_secs(5), None).unwrap_err();
     assert!(started.elapsed() < Duration::from_millis(1500));
     assert!(!oversize_proc.is_alive());
     assert_eq!(err.to_string(), "エージェントの監視応答が大きすぎます（999バイト）");
@@ -572,7 +572,7 @@ fn monitor_ready_clears_pre_ready_raw_on_success() {
     let pid = std::process::id();
     let script = format!("printf 'noise\\n__hisyocode_agent__ {pid} 1:2\\n'; exec sleep 30");
     let (proc, rx) = spawn_raw_proc(&script, true);
-    let identity = monitor_ready_with(&rx, &proc, Duration::from_secs(5)).unwrap();
+    let identity = monitor_ready(&rx, &proc, Duration::from_secs(5), None).unwrap();
     assert_eq!(identity.pid, pid);
     assert!(lock(&proc.shared.pre_ready_raw).is_none());
     let _ = proc.stop(Duration::ZERO);

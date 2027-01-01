@@ -97,6 +97,20 @@ fn desktop_replaces_server_missing_supervisor_even_with_idle_shutdown() {
 #[test]
 fn local_send_supervisor_calls_wait_for_a_delayed_single_reply() {
     use hisyocode_core::agent::supervisor_rpc::SupervisorCall;
+    delayed_supervisor_reply(SupervisorCall::SteerPrompt {
+        thread: ThreadId("local".into()),
+        parts: vec![PromptPart::Text("continue".into())],
+    }, "steerPrompt");
+}
+
+#[test]
+fn local_provider_scan_waits_for_a_delayed_single_reply() {
+    use hisyocode_core::agent::supervisor_rpc::SupervisorCall;
+    delayed_supervisor_reply(SupervisorCall::Snapshot { probe_providers: true }, "snapshot");
+    assert!(!super::agent::supervisor_call_waits_until_closed(&SupervisorCall::Snapshot { probe_providers: false }));
+}
+
+fn delayed_supervisor_reply(call: hisyocode_core::agent::supervisor_rpc::SupervisorCall, op: &'static str) {
     use hisyocode_server::http;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -108,7 +122,7 @@ fn local_send_supervisor_calls_wait_for_a_delayed_single_reply() {
         let request = http::read_request(&mut stream).unwrap();
         let rpc: hisyocode_server::RpcRequest = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(rpc.method, "supervisor.call");
-        assert_eq!(rpc.body["op"], "steerPrompt");
+        assert_eq!(rpc.body["op"], op);
         std::thread::sleep(Duration::from_millis(180));
         let body = json!({"id": rpc.id, "body": {"ok": true}}).to_string();
         http::write_response(&mut stream, 200, "OK", "application/json", body.as_bytes()).unwrap();
@@ -116,13 +130,7 @@ fn local_send_supervisor_calls_wait_for_a_delayed_single_reply() {
         listener.set_nonblocking(true).unwrap();
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     });
-    let result = agent.supervisor_call(
-        SupervisorCall::SteerPrompt {
-            thread: ThreadId("local".into()),
-            parts: vec![PromptPart::Text("continue".into())],
-        },
-        Duration::from_millis(60),
-    );
+    let result = agent.supervisor_call(call, Duration::from_millis(60));
     assert_eq!(result.unwrap(), json!({"ok": true}));
     checked.send(()).unwrap();
     server.join().unwrap();
@@ -158,7 +166,7 @@ fn local_send_supervisor_call_disconnect_is_uncertain_without_retry() {
 }
 
 #[test]
-fn only_local_prompt_delivery_calls_wait_until_the_connection_closes() {
+fn local_prompt_delivery_waits_but_listing_and_polling_keep_their_timeouts() {
     use hisyocode_core::agent::{QueuedTurnAction, supervisor_rpc::SupervisorCall};
 
     let thread = ThreadId("local".into());

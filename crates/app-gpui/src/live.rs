@@ -20,6 +20,34 @@ use hisyocode_core::session::ContextWindow;
 
 pub(super) const CACHE_COMPACTION_HISTORY_CHANGED: &str = "履歴が更新されたため圧縮の完了を確認できませんでした";
 
+pub(crate) enum ResumeAttempt<T = ThreadId> {
+    Connected(T),
+    WslTimeout { distro: String, error: String },
+}
+
+impl ResumeAttempt {
+    pub(crate) fn from_result(
+        result: Result<ThreadId, hisyocode_core::agent::AgentError>, location: Option<&Location>,
+    ) -> Result<Self, String> {
+        match (result, location) {
+            (Ok(id), _) => Ok(Self::Connected(id)),
+            (Err(error), Some(Location::Wsl { distro })) if error.is_wsl_launch_timeout() => {
+                Ok(Self::WslTimeout { distro: distro.clone(), error: error.to_string() })
+            }
+            (Err(error), _) => Err(error.to_string()),
+        }
+    }
+}
+
+impl<T> ResumeAttempt<T> {
+    pub(crate) fn connected(self) -> Result<T, String> {
+        match self {
+            Self::Connected(thread) => Ok(thread),
+            Self::WslTimeout { error, .. } => Err(error),
+        }
+    }
+}
+
 pub(super) struct CacheCompactionProgress {
     pub(super) cursor: u64,
     turn: Option<String>,
@@ -703,9 +731,16 @@ impl LivePanel {
         client: &dyn AgentClient, home: &std::path::Path, session: &hisyocode_core::session::Session,
         options: &hisyocode_core::agent::TurnOptions, permission: PermissionMode,
     ) -> Result<ThreadId, String> {
+        Self::try_resume_session(client, home, session, options, permission)?.connected()
+    }
+
+    pub(crate) fn try_resume_session(
+        client: &dyn AgentClient, home: &std::path::Path, session: &hisyocode_core::session::Session,
+        options: &hisyocode_core::agent::TurnOptions, permission: PermissionMode,
+    ) -> Result<ResumeAttempt, String> {
         let id = ThreadId(session.id.0.clone());
         let supervisor = client.supervisor_handle().ok_or("スレッドを再開できません")?;
-        supervisor.resume_saved(home, id, session, permission, options).map_err(|error| error.to_string())
+        ResumeAttempt::from_result(supervisor.resume_saved(home, id, session, permission, options), session.location.as_ref())
     }
 
     pub(crate) fn restart_session(

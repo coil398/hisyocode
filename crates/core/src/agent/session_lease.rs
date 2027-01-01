@@ -46,6 +46,7 @@ pub(super) struct SessionLease {
     /// 別のアプリが同じ会話を持っているときは None。送信は止めず、相手のプロセスにも触らない。
     lock: Option<File>,
     wsl_claude: bool,
+    pub(super) previous_wsl: Option<ProcessIdentity>,
 }
 
 impl SessionLease {
@@ -68,18 +69,12 @@ impl SessionLease {
         Ok(lease)
     }
 
-    pub(super) fn acquire_for_spawn(provider: &str, location: &Location, id: &str) -> Result<Self, AgentError> {
-        let lease = Self::acquire(provider, location, id, true)?;
-        Self::check_spawn_owner(lease)
+    pub(super) fn acquire_for_spawn(provider: &str, location: &Location, id: &str, wsl_monitor: bool) -> Result<Self, AgentError> {
+        Self::acquire_for_spawn_in(&crate::sys::home_dir().join(".hisyocode/agent-processes"), provider, location, id, wsl_monitor)
     }
 
-    #[cfg(test)]
-    fn acquire_for_spawn_in(dir: &Path, provider: &str, location: &Location, id: &str) -> Result<Self, AgentError> {
-        let lease = Self::acquire_in(dir, provider, location, id, true)?;
-        Self::check_spawn_owner(lease)
-    }
-
-    fn check_spawn_owner(lease: Self) -> Result<Self, AgentError> {
+    fn acquire_for_spawn_in(dir: &Path, provider: &str, location: &Location, id: &str, wsl_monitor: bool) -> Result<Self, AgentError> {
+        let lease = Self::acquire_inner(dir, provider, location, id, true, wsl_monitor)?;
         if REQUIRE_OWNED_RESUME.with(Cell::get) && !lease.owns() {
             return Err(AgentError::Rejected { message: crate::agent::HISTORY_IN_USE.into() });
         }
@@ -115,6 +110,12 @@ impl SessionLease {
         id: &str,
         resume: bool,
     ) -> Result<Self, AgentError> {
+        Self::acquire_inner(dir, provider, location, id, resume, false)
+    }
+
+    fn acquire_inner(
+        dir: &Path, provider: &str, location: &Location, id: &str, resume: bool, wsl_monitor: bool,
+    ) -> Result<Self, AgentError> {
         fs::create_dir_all(dir).map_err(io_error)?;
         let place = location_key(location);
         let key = Self::key(&place, provider, id)?;
@@ -143,6 +144,7 @@ impl SessionLease {
                     record,
                     lock: None,
                     wsl_claude,
+                    previous_wsl: None,
                 });
             }
             Err(TryLockError::Error(error)) => return Err(io_error(error)),
@@ -151,6 +153,11 @@ impl SessionLease {
         let check_legacy = wsl_claude && resume && (saved.is_some()
             || !CHECKED_WSL_SESSIONS.lock().unwrap_or_else(|err| err.into_inner()).contains(&record));
         let legacy = check_legacy.then_some(id);
+        // The monitor checks this identity before reporting ready. Keep the old record
+        // under the exclusive lock until the new monitor has taken its place.
+        if wsl_monitor && !check_legacy && matches!(location, Location::Wsl { .. }) && saved.is_some() {
+            return Ok(Self { id: id.into(), record, lock: Some(lock), wsl_claude, previous_wsl: saved });
+        }
         let result = match location {
             Location::Native => saved
                 .as_ref()
@@ -201,6 +208,7 @@ impl SessionLease {
             record,
             lock: Some(lock),
             wsl_claude: wsl_claude && busy.is_none(),
+            previous_wsl: None,
         };
         if legacy.is_some() && busy.is_none() {
             lease.finish_reaped().map_err(io_error)?;
@@ -213,6 +221,17 @@ impl SessionLease {
             }
         }
         Ok(lease)
+    }
+
+    pub(super) fn confirm_previous_wsl(&self, location: &Location, line: &str) -> Result<(), AgentError> {
+        let Some(previous) = self.previous_wsl.as_ref() else { return Ok(()) };
+        let (killed, _) = parse_reaped_wsl(line, Some(previous), None)?;
+        let place = location_key(location);
+        log("agent.resume.guard", &self.id, &place, Some(previous.pid), if killed { "killed" } else { "gone" });
+        if killed {
+            log("agent.orphan.killed", &self.id, &place, Some(previous.pid), "killed");
+        }
+        Ok(())
     }
 
     /// Clear a checked WSL Claude lease while it is still exclusively held.
@@ -379,6 +398,27 @@ mod reap_args_tests {
     }
 
     #[test]
+    fn wsl_monitor_keeps_the_previous_identity_until_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = Location::Wsl { distro: "Ubuntu".into() };
+        let owner = SessionLease::acquire_in(dir.path(), "codex", &location, "saved", false).unwrap();
+        owner.publish(&ProcessIdentity { pid: 7, started: "1:2".into() }).unwrap();
+        let acquire = || SessionLease::acquire_for_spawn_in(dir.path(), "codex", &location, "saved", true).unwrap();
+        let shared = acquire();
+        assert!(!shared.owns() && shared.previous_wsl.is_none());
+        drop(owner);
+        let failed = acquire();
+        assert_eq!(failed.previous_wsl.as_ref().unwrap().pid, 7);
+        assert!(failed.confirm_previous_wsl(&location, "gone 8").is_err());
+        drop(failed);
+        let resumed = acquire();
+        assert_eq!(read_identity(&resumed.record).unwrap().unwrap().pid, 7);
+        resumed.confirm_previous_wsl(&location, "gone 7").unwrap();
+        resumed.publish(&ProcessIdentity { pid: 8, started: "1:3".into() }).unwrap();
+        assert_eq!(read_identity(&resumed.record).unwrap().unwrap().pid, 8);
+    }
+
+    #[test]
     fn restored_codex_rejects_native_lease_before_adapter_start() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".hisyocode/agent-processes");
@@ -410,11 +450,11 @@ mod reap_args_tests {
             &home.path().join(".hisyocode/agent-processes"), "codex", &location, "late-owner", false,
         ).unwrap();
         let shared = with_owned_resume(|| SessionLease::acquire_for_spawn_in(
-            &home.path().join(".hisyocode/agent-processes"), "codex", &location, "late-owner",
+            &home.path().join(".hisyocode/agent-processes"), "codex", &location, "late-owner", false,
         ));
         assert!(matches!(shared, Err(AgentError::Rejected { message }) if message == crate::agent::HISTORY_IN_USE));
         assert!(!SessionLease::acquire_for_spawn_in(
-            &home.path().join(".hisyocode/agent-processes"), "codex", &location, "late-owner",
+            &home.path().join(".hisyocode/agent-processes"), "codex", &location, "late-owner", false,
         ).unwrap().owns());
     }
 
@@ -457,7 +497,12 @@ fn reap_wsl(
     validate_distro(distro).map_err(io_error)?;
     let output = capture_wsl(&reap_wsl_args(distro, process, legacy))
     .map_err(io_error)?;
-    let output = decode_wsl_text(&output);
+    parse_reaped_wsl(&decode_wsl_text(&output), process, legacy)
+}
+
+fn parse_reaped_wsl(
+    output: &str, process: Option<&ProcessIdentity>, legacy: Option<&str>,
+) -> Result<(bool, Option<u32>), AgentError> {
     let mut lines = output.lines();
     let invalid = || io_error("WSL のプロセス確認に失敗");
     let killed = if let Some(process) = process {

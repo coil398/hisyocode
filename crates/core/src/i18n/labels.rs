@@ -252,6 +252,8 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "SSH 踏み台経由" => "SSH via jump host",
         "接続中" => "Connected",
         "再接続中" => "Reconnecting",
+        "再接続中…" => "Reconnecting…",
+        "WSL の応答待ち…" => "Waiting for WSL…",
         "更新中" => "Updating",
         "URL を入力" => "Enter URL",
         "つなぐ" => "Connect",

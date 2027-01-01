@@ -74,7 +74,7 @@ impl RootView {
             return None;
         }
         let key = self.selected_key()?;
-        let reconnecting = self.refresh.reconnecting.contains_key(&key);
+        let reconnecting = self.local_reconnecting(&key);
         if !reconnecting && !self.can_reconnect_acp(&key) {
             return None;
         }
@@ -82,7 +82,8 @@ impl RootView {
         let row = div().id("acp-reconnect-row").flex().items_center().py_1()
             .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]));
         if reconnecting {
-            Some(row.child(self.shimmer_label("acp-reconnect", "再接続中…", theme)))
+            let label = if self.refresh.waiting_for_wsl.contains_key(&key) { "WSL の応答待ち…" } else { "再接続中…" };
+            Some(row.child(self.shimmer_label("acp-reconnect", hisyocode_core::i18n::ui_label(self.fill.prefs.language, label), theme)))
         } else {
             self.clear_shimmer_label("acp-reconnect");
             None

@@ -386,8 +386,7 @@ impl RootView {
     }
 
     pub(in crate::root) fn local_reconnecting(&self, key: &ThreadKey) -> bool {
-        self.desktop_services && self.refresh.reconnecting.contains_key(key)
-            && self.list.index_of(key).is_some()
+        self.desktop_services && self.refresh.reconnecting(key) && self.list.index_of(key).is_some()
     }
 
     pub(in crate::root) fn fresh_launch_failed(&self, key: &ThreadKey) -> bool {

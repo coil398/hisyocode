@@ -724,6 +724,11 @@ impl std::fmt::Display for AgentError {
 impl std::error::Error for AgentError {}
 
 impl AgentError {
+    pub fn is_wsl_launch_timeout(&self) -> bool {
+        matches!(self, Self::Launch { detail, .. } if detail == "wsl.exe timed out"
+            || detail.starts_with("wsl.exe timed out (") || location::wsl_service_timed_out(detail))
+    }
+
     pub(crate) fn for_launch(self, provider: &ProviderId, params: &StartParams) -> Self {
         use location::Location;
 

@@ -370,7 +370,7 @@ fn poll_agent_jobs_drives_the_next_queued_send_on_completion() {
             "reconnect" => {
                 let (done, completed) = mpsc::channel();
                 root.refresh.reconnecting.insert(key.clone(), ThreadJob(completed));
-                done.send(Ok(thread)).unwrap();
+                done.send(Ok(ResumeAttempt::Connected(thread))).unwrap();
             }
             "interrupt" => {
                 let (done, completed) = mpsc::channel();
@@ -1047,7 +1047,7 @@ fn composer_send_with_a_mid_turn_provider_and_earlier_queued_prompt() {
         assert!(root.queue_interrupt_item.is_empty(), "{mode}, {state}");
         match state {
             "sending" => done.send(Ok(QueueDelivery::Sent(None))).unwrap(),
-            "reconnecting" => connected.send(Ok(thread.clone())).unwrap(),
+            "reconnecting" => connected.send(Ok(ResumeAttempt::Connected(thread.clone()))).unwrap(),
             _ => {}
         }
         wait_agent_jobs(&mut root);
