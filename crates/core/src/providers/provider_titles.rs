@@ -171,10 +171,13 @@ pub(crate) fn owned_title(home: &Path, session: &Session) -> Option<String> {
             if provider.eq_ignore_ascii_case("agy")
                 || provider.eq_ignore_ascii_case("antigravity") =>
         {
+            let root = paths.home.join(".gemini/antigravity-cli");
+            #[cfg(windows)]
+            if let Some(titles) = crate::scan::agy_wsl_titles(&root) {
+                return usable(titles.get(id)?).map(str::to_owned);
+            }
             database_title(
-                &paths
-                    .home
-                    .join(".gemini/antigravity-cli/conversation_summaries.db"),
+                &root.join("conversation_summaries.db"),
                 "SELECT title FROM conversation_summaries WHERE conversation_id=?1",
                 id,
             )

@@ -1,6 +1,8 @@
 //! Antigravity CLI の会話 DB から一覧と親子照合に必要な tool の記録を読む。
 
 use super::{datetime_ms, walk_ms, Agent, RUNNING_MS};
+#[cfg(any(windows, test))]
+use super::{db::ScanDbStamp, Arc, HashMap, Mutex, PathBuf};
 #[cfg(test)]
 use rusqlite::Connection;
 use std::path::Path;
@@ -149,20 +151,64 @@ fn wsl_sqlite(distro: &str, dir: &str) -> Vec<String> {
 }
 
 fn wsl_summaries(distro: &str, dir: &str, id: Option<&str>) -> Option<Vec<Summary>> {
-    let mut args = wsl_sqlite(distro, dir);
-    args.extend(["-json".into(), "conversation_summaries.db".into()]);
-    args.push(match id {
+    wsl_rows(distro, dir, match id {
         Some(id) if crate::subagents::agy::is_conversation_id(id) => {
             format!("{SUMMARIES} WHERE conversation_id='{id}'")
         }
         Some(_) => return None,
         None => SUMMARIES.to_owned(),
-    });
+    })
+}
+
+fn wsl_rows<T: serde::de::DeserializeOwned>(distro: &str, dir: &str, sql: String) -> Option<Vec<T>> {
+    let mut args = wsl_sqlite(distro, dir);
+    args.extend(["-json".into(), "conversation_summaries.db".into(), sql]);
     let out = crate::agent::location::capture_wsl(&args).ok()?;
     if out.is_empty() {
         return Some(Vec::new());
     }
     serde_json::from_slice(&out).ok()
+}
+
+#[cfg(any(windows, test))]
+const TITLES: &str = "SELECT conversation_id,title FROM conversation_summaries WHERE title IS NOT NULL";
+
+#[cfg(windows)]
+pub(crate) fn wsl_titles(root: &Path) -> Option<Arc<HashMap<String, String>>> {
+    #[derive(serde::Deserialize)]
+    struct Title {
+        conversation_id: String,
+        title: String,
+    }
+    let (distro, dir) = super::wsl_linux_path(root)?;
+    cached_titles(&root.join("conversation_summaries.db"), || {
+        let rows = wsl_rows::<Title>(&distro, &dir, TITLES.into())?;
+        Some(rows.into_iter().map(|row| (row.conversation_id, row.title)).collect())
+    })
+}
+
+// 一覧の並列読み込みでも、同じ DB のタイトルは WAL を含む更新ごとに 1 回だけ取得する。
+#[cfg(any(windows, test))]
+fn cached_titles(
+    db: &Path, read: impl FnOnce() -> Option<HashMap<String, String>>,
+) -> Option<Arc<HashMap<String, String>>> {
+    use std::sync::LazyLock;
+    struct Index {
+        stamp: ScanDbStamp,
+        titles: Arc<HashMap<String, String>>,
+    }
+    type Entry = Arc<Mutex<Option<Index>>>;
+    static INDEXES: LazyLock<Mutex<HashMap<PathBuf, Entry>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let entry = INDEXES.lock().ok()?.entry(db.to_owned()).or_default().clone();
+    let mut index = entry.lock().ok()?;
+    let stamp = ScanDbStamp::read(db).ok()?;
+    if let Some(current) = index.as_ref().filter(|current| current.stamp == stamp) {
+        return Some(current.titles.clone());
+    }
+    let titles = Arc::new(read()?);
+    *index = Some(Index { stamp, titles: titles.clone() });
+    Some(titles)
 }
 
 // UNC 越しに全会話の DB と WAL をコピーせず、WSL 側で先頭の metadata だけ読む。
@@ -290,6 +336,30 @@ fn fields(mut input: &[u8]) -> impl Iterator<Item = (u64, u64, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_titles_follow_changes_in_the_wal_without_copying_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("conversation_summaries.db");
+        let writer = Connection::open(&db).unwrap();
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE conversation_summaries(conversation_id, title);
+             INSERT INTO conversation_summaries VALUES ('a','最初'),('b','別の会話'),('c',NULL);",
+        ).unwrap();
+        let read = || {
+            let mut stmt = writer.prepare(TITLES).unwrap();
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            Some(rows.collect::<rusqlite::Result<HashMap<String, String>>>().unwrap())
+        };
+        let first = cached_titles(&db, read).unwrap();
+        assert_eq!(first["a"], "最初");
+        assert!(!first.contains_key("c"));
+        assert_eq!(cached_titles(&db, || panic!("余分な読み込み")).unwrap()["b"], "別の会話");
+        writer.execute("UPDATE conversation_summaries SET title='更新後' WHERE conversation_id='a'", []).unwrap();
+        assert!(cached_titles(&db, || None).is_none());
+        assert_eq!(cached_titles(&db, read).unwrap()["a"], "更新後");
+    }
 
     #[test]
     fn missing_or_incomplete_steps_do_not_shift_other_conversations() {

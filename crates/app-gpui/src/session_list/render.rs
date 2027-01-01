@@ -334,7 +334,7 @@ fn append_turn_item<E: ParentElement>(
             // Use the existing footer so the message stays put when the receipt arrives.
             let footer = message_footer(
                 Some(Arc::<str>::from(text.as_str())), message.map(|m| m.source.clone()), turn, item_index, editable, interrupted,
-                (!pending).then(|| message_meta(session, turn, item_index, mine)).flatten(), theme, cx,
+                (!pending).then(|| message_meta(session, turn, item_index, mine, cx)).flatten(), theme, cx,
             ).when_some(pending_prompt, |footer, prompt| {
                 let (selector, label) = if prompt.receipt_unconfirmed {
                     ("unconfirmed-user-message", "受け取りを確認できません")
@@ -1016,7 +1016,9 @@ pub(super) struct MessageMeta {
 }
 
 /// ユーザーの発言はターンの開始時刻、ターン最後の返答は完了時刻とトークン・費用を出す。
-fn message_meta(session: &Session, turn: u32, item_index: usize, mine: bool) -> Option<MessageMeta> {
+fn message_meta(
+    session: &Session, turn: u32, item_index: usize, mine: bool, cx: &mut Context<crate::root::RootView>,
+) -> Option<MessageMeta> {
     use hisyocode_core::usage::{format_tokens, format_usage_usd};
     let turn = session.turns.iter().find(|candidate| candidate.index == turn)?;
     let last_reply = !mine && turn.items.iter()
@@ -1043,7 +1045,7 @@ fn message_meta(session: &Session, turn: u32, item_index: usize, mine: bool) -> 
             parts.push(format!("入力 {}", format_tokens(usage.input)));
             parts.push(format!("出力 {}", format_tokens(usage.output)));
             let mut lines = vec![token_usage_text(usage)];
-            if let Some(cost) = crate::usage_pricing::turn_cost(session, turn) {
+            if let Some(cost) = crate::usage_pricing::turn_cost(session, turn, cx) {
                 parts.push(format_usage_usd(cost));
                 lines.push(format!("費用 {}", format_usage_usd(cost)));
             }

@@ -926,24 +926,25 @@ async fn auto_install_queue_serializes_caches_failures_and_guards_official_prese
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    let _env_guard = manager::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Only this test needs zls and taplo absent. Other tests run rustc and git concurrently.
+    const CHILD: &str = "HISYOCODE_TEST_LSP_EMPTY_PATH";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(module_path!(), "::auto_install_queue_serializes_caches_failures_and_guards_official_presets")
+            .trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::"));
+        let output = crate::sys::cmd(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("main.zig");
     std::fs::write(&file, "pub fn main() void {}\n").unwrap();
-
-    // Ensure zls and taplo are NOT found on PATH during this test.
-    struct RestorePath(Option<std::ffi::OsString>);
-    impl Drop for RestorePath {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(p) => unsafe { std::env::set_var("PATH", p) },
-                None => unsafe { std::env::remove_var("PATH") },
-            }
-        }
-    }
-    let _restore_path = RestorePath(std::env::var_os("PATH"));
-    unsafe { std::env::set_var("PATH", "") };
 
     let active = Arc::new(AtomicUsize::new(0));
     let max_concurrent = Arc::new(AtomicUsize::new(0));

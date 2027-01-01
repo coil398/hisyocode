@@ -53,7 +53,8 @@ fn owned_title_previews_open_detail_before_the_initial_list_is_ready(cx: &mut gp
         root
     });
 
-    view.update(cx, |root, _| {
+    view.update(cx, |root, cx| {
+        root.init_window_regions(cx);
         root.open_deep_link(&deep_link::thread_url(&ThreadKey::of(&first))).unwrap();
         assert!(root.pending_deep_link.is_some());
     });
@@ -88,9 +89,7 @@ fn owned_title_previews_open_detail_before_the_initial_list_is_ready(cx: &mut gp
         assert!(root.sidebar.store.threads[&ThreadKey::of(&second)].pin.is_some());
     });
 
-    view.update(cx, |root, cx| {
-        root.refresh_detail(cx);
-    });
+    // Selection must start loading without a window draw or periodic refresh.
     cx.run_until_parked();
     view.read_with(cx, |root, _| {
         assert_eq!(root.list.selected_session().unwrap().id.0, id);
@@ -516,6 +515,53 @@ fn failed_owned_detail_does_not_retry_until_selection_or_revision_changes(cx: &m
     view.read_with(cx, |root, _| {
         assert_eq!(root.list.selected_detail().unwrap().id.0, "h-other");
         assert!(root.refresh.detail_failed.is_none());
+    });
+}
+
+#[gpui::test]
+fn selected_reply_arrives_while_another_history_holds_up_the_list(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let (selected, other) = ("h-open", "h-busy");
+    for id in [selected, other] {
+        seed_owned_thread(home.path(), id);
+    }
+    let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+    let initial = watcher.results.recv_timeout(Duration::from_secs(30)).unwrap();
+    let busy = watcher.histories.lock().unwrap().shared_replay(other).unwrap();
+    let notify = watcher._watcher.change_notifier();
+    let mut root = RootView::with_sessions(initial.sessions);
+    root.list.select(root.list.sessions.iter().position(|session| session.id.0 == selected).unwrap());
+    root.desktop_services = true;
+    root.refresh.revision = 1;
+    root.refresh.home = Some(home.path().to_owned());
+    root.refresh.owned_watcher = Some(watcher);
+    let view = cx.new(|_| root);
+    view.update(cx, |root, cx| root.refresh_detail(cx));
+    cx.run_until_parked();
+
+    let held = busy.lock().unwrap();
+    for id in [other, selected] {
+        event_replay::append(home.path(), &owned_event(id, 2, AgentEvent::Item {
+            turn_id: "turn".into(), item_id: "reply".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::AgentMessage, text: id.into(), exit_code: None, outcome: None,
+        })).unwrap();
+        notify(hisyocode_core::watch::OwnedChanges { ids: BTreeSet::from([id.to_owned()]), full: false });
+    }
+    view.update(cx, |root, cx| {
+        root.poll_owned_list(cx);
+        root.refresh_detail(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |root, _| {
+        let detail = root.list.selected_detail().unwrap();
+        assert_eq!(detail.turns[0].items, [TurnItem::AssistantMessage { text: selected.into() }]);
+        assert_eq!(root.refresh.revision, 1);
+    });
+    drop(held);
+    view.read_with(cx, |root, _| {
+        let results = &root.refresh.owned_watcher.as_ref().unwrap().results;
+        let list = results.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(list.sessions.iter().find(|session| session.id.0 == other).unwrap().updated_at, Some(2));
     });
 }
 

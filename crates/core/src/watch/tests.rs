@@ -223,6 +223,21 @@ fn owned_event_watcher_publishes_only_the_appended_thread_id() {
 }
 
 #[test]
+fn selected_detail_can_drain_changes_while_the_list_holds_the_batch_lock() {
+    let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
+    let home = TestHome::new();
+    let watcher = start_owned_changes(home.0.clone(), |_| (true, None)).unwrap();
+    let notify = watcher.change_notifier();
+    let ids = BTreeSet::from(["opened".to_owned()]);
+    for _ in 0..2 {
+        notify(OwnedChanges { ids: ids.clone(), full: false });
+    }
+    let _held = watcher.pending.lock().unwrap();
+    assert_eq!(watcher.take_recent_ids(), ids);
+    assert!(watcher.take_recent_ids().is_empty());
+}
+
+#[test]
 fn owned_event_watcher_publishes_metadata_changes() {
     let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
     let home = TestHome::new();

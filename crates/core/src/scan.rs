@@ -1030,6 +1030,8 @@ fn touch_status(agent: &mut Agent, now: u128) {
 }
 
 mod agy_scan;
+#[cfg(windows)]
+pub(crate) use agy_scan::wsl_titles as agy_wsl_titles;
 
 /// テストだけがパーサを呼ぶ。本番の走査順・判定は変えない。
 #[cfg(test)]

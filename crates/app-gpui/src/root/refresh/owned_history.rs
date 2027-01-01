@@ -204,7 +204,16 @@ impl RootView {
             }
         }
         let Some(watcher) = self.refresh.owned_watcher.as_ref() else { return };
-        match watcher.results.try_recv() {
+        let recent = watcher._watcher.take_recent_ids();
+        let result = watcher.results.try_recv();
+        // New replies need not wait for unrelated histories in the same list update.
+        if !recent.is_empty() && self.local_detail_session().is_some_and(|session| {
+            recent.contains(&session.id.0)
+                && !result.as_ref().is_ok_and(|update| update.changed.contains(&ThreadKey::of(session)))
+        }) {
+            self.refresh.detail_source_revision += 1;
+        }
+        match result {
             Ok(OwnedUpdate { list, changed }) => {
                 watcher.results.previews.try_iter().for_each(drop);
                 self.apply_owned_list(list, changed, cx);
@@ -771,10 +780,13 @@ impl RootView {
             return;
         }
         self.refresh.recent_message_preview = Some((key.clone(), None));
+        // Start the tail read now, even if the foreground is still drawing the first frame.
+        let read = cx.background_executor().spawn(async move {
+            let _span = hisyocode_core::dlog::slow("events.history.preview");
+            History::recent_messages(&home, &thread)
+        });
         cx.spawn(async move |this, cx| {
-            let messages = cx.background_executor().spawn(async move {
-                History::recent_messages(&home, &thread)
-            }).await;
+            let messages = read.await;
             let _ = this.update(cx, |root, cx| {
                 if root.refresh.recent_message_preview.as_ref().is_some_and(|(loaded, _)| loaded == &key) {
                     if root.selected_key().as_ref() == Some(&key) && root.list.selected_detail().is_none() {

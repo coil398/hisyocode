@@ -3,7 +3,7 @@
 use hisyocode_core::sys::now_ms;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use hisyocode_core::providers::model_prefs::ModelPrefs;
 use hisyocode_core::session::Session;
@@ -112,33 +112,58 @@ impl PriceMemo {
     }
 }
 
-static PREFS: Mutex<Option<(std::time::Instant, Option<SystemTime>, Arc<ModelPrefs>)>> = Mutex::new(None);
+#[derive(Default)]
+struct TurnPrices {
+    current: Option<(Option<CacheFingerprint>, Arc<ModelPrefs>)>,
+    checked: Option<Instant>,
+    loading: bool,
+}
 
-/// 設定ファイルは1秒に1回だけ見て、変わるまで読み直さない価格設定。
-fn prefs() -> Arc<ModelPrefs> {
-    let home = hisyocode_core::sys::home_dir();
-    let mut cache = PREFS.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((_, _, prefs)) = cache.as_ref().filter(|(checked, _, _)| checked.elapsed() < std::time::Duration::from_secs(1)) {
-        return prefs.clone();
+impl gpui::Global for TurnPrices {}
+
+/// 描画は最後に取得した価格を使い、初回は価格が届いてから費用を出す。
+fn prefs(home: &std::path::Path, cx: &mut gpui::Context<crate::root::RootView>) -> Option<Arc<ModelPrefs>> {
+    let now = cx.background_executor().now();
+    let cache = cx.default_global::<TurnPrices>();
+    let current = cache.current.as_ref().map(|(_, prefs)| prefs.clone());
+    if cache.loading || cache.checked.is_some_and(|checked| now - checked < Duration::from_secs(1)) {
+        return current;
     }
-    let modified = std::fs::metadata(hisyocode_core::providers::model_prefs::path(&home)).and_then(|meta| meta.modified()).ok();
-    if let Some((checked, _, prefs)) = cache.as_mut().filter(|(_, cached, _)| *cached == modified) {
-        *checked = std::time::Instant::now();
-        return prefs.clone();
-    }
-    let prefs = Arc::new(hisyocode_core::providers::model_prefs::load_from(&home));
-    *cache = Some((std::time::Instant::now(), modified, prefs.clone()));
-    prefs
+    cache.loading = true;
+    let previous = cache.current.as_ref().map(|(stamp, _)| *stamp);
+    let home = home.to_owned();
+    let read = cx.background_executor().spawn(async move {
+        let _span = hisyocode_core::dlog::slow("usage.turn_prices");
+        let stamp = cache_file_state(&hisyocode_core::providers::model_prefs::path(&home));
+        (previous != Some(stamp)).then(|| (stamp, Arc::new(hisyocode_core::providers::model_prefs::load_from(&home))))
+    });
+    let view = cx.entity_id();
+    cx.spawn(async move |_, cx| {
+        let update = read.await;
+        let _ = cx.update(|cx| {
+            let now = cx.background_executor().now();
+            let cache = cx.global_mut::<TurnPrices>();
+            cache.loading = false;
+            cache.checked = Some(now);
+            if let Some(update) = update {
+                cache.current = Some(update);
+                cx.notify(view);
+            }
+        });
+    }).detach();
+    current
 }
 
 /// ターンの費用（USD）。料金が分からないリクエストが一つでもあれば出さない。
-pub(crate) fn turn_cost(session: &Session, turn: &hisyocode_core::session::Turn) -> Option<f64> {
+pub(crate) fn turn_cost(
+    session: &Session, turn: &hisyocode_core::session::Turn, cx: &mut gpui::Context<crate::root::RootView>,
+) -> Option<f64> {
     let provider = crate::session_list::runtime_name(&session.agent);
     if hisyocode_core::usage::usage_history::is_agy(provider) {
         return None;
     }
     let rates = rates();
-    let prefs = prefs();
+    let prefs = prefs(&hisyocode_core::sys::home_dir(), cx)?;
     let thread_tier = session.model.service_tier.as_deref().filter(|tier| {
         matches!(*tier, "standard" | "default" | "fast" | "priority" | "ultrafast")
     });
@@ -228,6 +253,26 @@ mod tests {
     use hisyocode_core::agent::{AgentEvent, ThreadEvent, ThreadId};
     use hisyocode_core::event_replay::{self, History};
     use hisyocode_core::session::TokenUsage;
+
+    #[gpui::test]
+    fn message_prices_use_the_last_result_while_the_settings_file_is_loading(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        use hisyocode_core::providers::model_prefs::set_price;
+
+        let home = tempfile::tempdir().unwrap();
+        let view = cx.new(|_| crate::root::RootView::with_sessions(Vec::new()));
+        let prices = |cx: &mut gpui::TestAppContext| view.update(cx, |_, cx| prefs(home.path(), cx));
+        let first = set_price(home.path(), "example", "1", "2", None, None).unwrap();
+        assert!(prices(cx).is_none());
+        cx.run_until_parked();
+        assert_eq!(prices(cx).as_deref(), Some(&first));
+
+        let next = set_price(home.path(), "example", "100", "200", None, None).unwrap();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        assert_eq!(prices(cx).as_deref(), Some(&first));
+        cx.run_until_parked();
+        assert_eq!(prices(cx).as_deref(), Some(&next));
+    }
 
     #[test]
     fn rates_deserialization_keeps_only_prices_and_fast_multiplier() {

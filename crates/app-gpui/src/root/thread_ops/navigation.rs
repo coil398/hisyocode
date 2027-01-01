@@ -227,7 +227,10 @@ impl RootView {
         }
         self.refresh_find();
         if self.desktop_services {
-            self.wake_send_jobs(Self::drive_selected_reconnect);
+            self.wake_send_jobs(|root, cx| {
+                root.refresh_detail(cx);
+                root.drive_selected_reconnect(cx);
+            });
         }
     }
 

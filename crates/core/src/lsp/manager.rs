@@ -2110,9 +2110,6 @@ fn make_executable(path: &Path) -> Result<(), LspError> {
 }
 
 #[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2126,7 +2123,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolve_binary_follows_project_then_system_then_managed_and_prefer_managed() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let fake_sys = tempfile::tempdir().unwrap();

@@ -126,6 +126,8 @@ pub struct OwnedEventWatcher {
     stopped: Arc<AtomicBool>,
     root: PathBuf,
     pending: Arc<Mutex<OwnedChanges>>,
+    recent_tx: Sender<String>,
+    recent_rx: mpsc::Receiver<String>,
 }
 
 impl Drop for OwnedEventWatcher {
@@ -140,15 +142,25 @@ impl OwnedEventWatcher {
         &self.root
     }
 
+    /// The open conversation can consume these notifications even while the list is replaying.
+    pub fn take_recent_ids(&self) -> BTreeSet<String> {
+        self.recent_rx.try_iter().collect()
+    }
+
     pub fn change_notifier(&self) -> impl Fn(OwnedChanges) + Send + Sync + 'static {
         let pending = self.pending.clone();
+        let recent = self.recent_tx.clone();
         let wake = self.wake.clone();
         move |changes| {
+            if !changes.full && changes.ids.is_empty() { return; }
+            for id in &changes.ids {
+                let _ = recent.send(id.clone());
+            }
             let mut pending = pending.lock().unwrap();
             let was_empty = !pending.full && pending.ids.is_empty();
             pending.full |= changes.full;
             pending.ids.extend(changes.ids);
-            if was_empty && (pending.full || !pending.ids.is_empty()) {
+            if was_empty {
                 let _ = wake.try_send(());
             }
         }
@@ -173,21 +185,19 @@ pub fn start_owned_changes(
     let watched_root = root.canonicalize().unwrap_or_else(|_| root.clone());
     let event_root = watched_root.clone();
     let (wake, rx) = mpsc::sync_channel(1);
-    let events = wake.clone();
-    let pending = Arc::new(Mutex::new(OwnedChanges::default()));
-    let event_pending = pending.clone();
-    let stopped = Arc::new(AtomicBool::new(false));
-    let worker_stopped = stopped.clone();
+    let (recent_tx, recent_rx) = mpsc::channel();
+    let handle = OwnedEventWatcher {
+        wake, stopped: Arc::default(), root, pending: Arc::default(), recent_tx, recent_rx,
+    };
+    let events = handle.change_notifier();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-        let mut pending = event_pending.lock().unwrap();
-        let was_empty = !pending.full && pending.ids.is_empty();
-        collect_owned_changes(&event_root, result, &mut pending);
-        if was_empty && (pending.full || !pending.ids.is_empty()) {
-            let _ = events.try_send(());
-        }
+        let mut changes = OwnedChanges::default();
+        collect_owned_changes(&event_root, result, &mut changes);
+        events(changes);
     }).map_err(std::io::Error::other)?;
     watcher.watch(&watched_root, RecursiveMode::Recursive).map_err(std::io::Error::other)?;
-    let worker_pending = pending.clone();
+    let worker_pending = handle.pending.clone();
+    let worker_stopped = handle.stopped.clone();
     std::thread::Builder::new().name("hisyocode-watch-owned".into()).spawn(move || {
         const OWNED_THROTTLE: Duration = Duration::from_millis(200);
         const OWNED_LEADING_COALESCE: Duration = Duration::from_millis(10);
@@ -231,7 +241,7 @@ pub fn start_owned_changes(
             last_published = Some(Instant::now());
         }
     })?;
-    Ok(OwnedEventWatcher { wake, stopped, root, pending })
+    Ok(handle)
 }
 
 fn collect_owned_changes(root: &Path, result: notify::Result<Event>, pending: &mut OwnedChanges) {
