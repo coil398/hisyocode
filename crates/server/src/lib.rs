@@ -107,6 +107,13 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "workspace.worktree",
     "workspace.scratch",
     "workspace.remove",
+    "lsp.definition",
+    "lsp.references",
+    "lsp.hover",
+    "lsp.symbols",
+    "lsp.status",
+    "lsp.control",
+    "lsp.install",
     "app.version",
     "app.update",
     DESKTOP_SHUTDOWN_WHEN_IDLE,
@@ -135,11 +142,16 @@ pub struct RpcResponse {
 pub struct Loopback<B> {
     backend: B,
     panel_readers: rpc::agent_rpc::PanelReaders,
+    lsp_pool: std::sync::OnceLock<hisyocode_core::lsp::LspPool>,
 }
 
 impl<B> Loopback<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend, panel_readers: rpc::agent_rpc::PanelReaders::default() }
+        Self {
+            backend,
+            panel_readers: rpc::agent_rpc::PanelReaders::default(),
+            lsp_pool: std::sync::OnceLock::new(),
+        }
     }
 
     #[cfg(test)]
@@ -246,6 +258,19 @@ impl<B: Backend> Loopback<B> {
             "threads.handoff" => crate::rpc::handoff_rpc::dispatch(&self.backend, id, body),
             "workspace.worktree" | "workspace.scratch" | "workspace.remove" => {
                 crate::rpc::workspace_rpc::dispatch(&self.backend, id, &method, body)
+            }
+            "lsp.definition"
+            | "lsp.references"
+            | "lsp.hover"
+            | "lsp.symbols"
+            | "lsp.status"
+            | "lsp.control"
+            | "lsp.install" => {
+                let home = self
+                    .backend
+                    .phone_home()
+                    .unwrap_or_else(hisyocode_core::sys::home_dir);
+                crate::rpc::lsp_rpc::dispatch(&self.lsp_pool, &home, id, &method, body)
             }
             "pending.list" => crate::rpc::pending_rpc::list(&self.backend, id, body),
             "pending.enqueue" => crate::rpc::pending_rpc::enqueue(&mut self.backend, id, body),

@@ -418,6 +418,12 @@ where
         lock(&self.shared.pair).pairing.issue((self.shared.clock)(), ttl)
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_ticket_for_test(&self) -> Ticket {
+        let now = (self.shared.clock)();
+        lock(&self.shared.pair).pairing.one_shot_ticket_for_test(now, TokenScope::Read)
+    }
+
     pub fn redeem(&self, code: &PairingCode) -> Result<Ticket, RedeemError> {
         lock(&self.shared.pair).pairing.redeem(code, (self.shared.clock)())
     }
@@ -777,7 +783,7 @@ fn reject(status: StatusCode, body: &'static str) -> ErrorResponse {
     response
 }
 
-fn write_method(method: &str) -> bool {
+pub(crate) fn write_method(method: &str) -> bool {
     matches!(
         method,
         "send"
@@ -831,6 +837,8 @@ fn write_method(method: &str) -> bool {
             | "workspace.worktree"
             | "workspace.scratch"
             | "workspace.remove"
+            | "lsp.control"
+            | "lsp.install"
             | "app.update"
             | crate::DESKTOP_SHUTDOWN_WHEN_IDLE
             | crate::SUPERVISOR_CALL
