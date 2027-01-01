@@ -760,9 +760,15 @@ impl RootView {
         let send_root = weak_root.clone();
         let layout_root = weak_root.clone();
         let editor_root = weak_root.clone();
+        let installed_root = weak_root.clone();
         reader.update(cx, |store, cx| {
             store.set_lsp_context(lsp_ctx);
             store.on_open_lsp_panel = Some(on_open_lsp_panel);
+            store.on_lsp_installed = Some(Rc::new(move |cx| {
+                let _ = installed_root.update(cx, |root, cx| {
+                    root.force_refresh_lsp_panel(cx);
+                });
+            }));
             store.on_approve_project_command = Some(on_approve_project_command);
             store.set_lsp_badges(lsp_badges, cx);
             store.on_send_context = Some(Rc::new(move |chip, cx| {

@@ -497,13 +497,29 @@ fn fetch_wsl_batch_probe(distro: &str, specs: &[ServerSpec]) -> Option<WslBatchP
     let mut rel_set = HashSet::new();
     for spec in specs {
         let cmd_path = Path::new(&spec.command);
-        if cmd_path.is_absolute() || spec.command.contains('/') || spec.command.contains('\\') {
+        if spec.command.is_empty()
+            || cmd_path.is_absolute()
+            || spec.command.contains('/')
+            || spec.command.contains('\\')
+            || spec.command.chars().any(char::is_control)
+        {
             continue;
         }
         if cmd_set.insert(spec.command.clone()) {
             commands.push(spec.command.clone());
         }
+        if spec.id.is_empty()
+            || spec.id.contains('/')
+            || spec.id.contains('\\')
+            || spec.id.contains("..")
+            || spec.id.chars().any(char::is_control)
+        {
+            continue;
+        }
         for rel in wsl_managed_rels(spec) {
+            if rel.chars().any(char::is_control) {
+                continue;
+            }
             if rel_set.insert(rel.clone()) {
                 managed_rels.push(rel);
             }

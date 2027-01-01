@@ -1696,10 +1696,16 @@ impl CodeReaderStore {
                 })
                 .await;
             let _ = store.update(cx, |store, cx| {
+                let succeeded = res.is_ok();
                 store.lsp_state.notice = Some(match res {
                     Ok(msg) => msg,
                     Err(err) => format!("{server_id} を導入できませんでした: {err}"),
                 });
+                if succeeded {
+                    if let Some(cb) = store.on_lsp_installed.clone() {
+                        cx.defer(move |cx| cb(cx));
+                    }
+                }
                 cx.notify();
             });
         })

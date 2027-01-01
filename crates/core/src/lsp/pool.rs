@@ -2281,6 +2281,7 @@ impl PoolRuntime {
         let job = self.starting.remove(&key).unwrap();
         match result {
             Ok((client, provenance, root_markers)) => {
+                self.evict_for_limit(&key);
                 let now_ms = self.now_ms();
                 let active_requests = Arc::new(AtomicUsize::new(0));
                 let last_used_ms = Arc::new(AtomicU64::new(now_ms));

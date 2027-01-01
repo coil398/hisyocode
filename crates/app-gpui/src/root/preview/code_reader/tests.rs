@@ -1582,3 +1582,50 @@ fn popout_hidden_sidebar_is_not_notified_by_main_window(cx: &mut gpui::TestAppCo
     assert_eq!(dirty.get(), 1, "reopening the left column refreshes it once");
     main_view.read_with(main_cx, |root, _| assert!(root.popout_sidebar_id().is_some()));
 }
+
+#[gpui::test]
+fn file_preview_truncated_line_click_and_double_click_do_not_panic(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    // 4,098 bytes single line (no trailing newline): truncated at 4,096 bytes with 3-byte '…'.
+    let path = dir.path().join("long.rs");
+    let content = format!("let s = \"{}\";", "a".repeat(4087));
+    assert_eq!(content.len(), 4098);
+    std::fs::write(&path, &content).unwrap();
+
+    let (view, window_cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![session("trunc", "Trunc", TurnStatus::Completed)]);
+        root.list.select(0);
+        root
+    });
+    window_cx.simulate_resize(size(px(1100.), px(760.)));
+    view.update(window_cx, |root, cx| {
+        root.load_file_view(&path).unwrap();
+        root.sync_file_preview(cx);
+    });
+    window_cx.run_until_parked();
+    window_cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    // Click & double-click past the truncated line's trailing ellipsis / right edge.
+    let click_pt = gpui::point(px(1080.), px(150.));
+    window_cx.simulate_mouse_down(click_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    window_cx.simulate_mouse_up(click_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    window_cx.simulate_mouse_down(click_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    window_cx.simulate_mouse_up(click_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    window_cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    // Also verify a multibyte line > 4,096 bytes stays on valid UTF-8 boundaries.
+    let mb_path = dir.path().join("long_ja.txt");
+    let mb_content = "あ".repeat(1500); // 4,500 bytes
+    std::fs::write(&mb_path, &mb_content).unwrap();
+    view.update(window_cx, |root, cx| {
+        root.load_file_view(&mb_path).unwrap();
+        root.sync_file_preview(cx);
+    });
+    window_cx.run_until_parked();
+    window_cx.update(crate::ui_diagnostics::draw_for_bounds);
+    window_cx.simulate_mouse_down(click_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    window_cx.simulate_mouse_up(click_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    window_cx.update(crate::ui_diagnostics::draw_for_bounds);
+}

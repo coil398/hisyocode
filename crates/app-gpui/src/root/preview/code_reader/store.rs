@@ -519,6 +519,7 @@ pub(in crate::root) struct CodeReaderStore {
     pub(in crate::root) on_open_editor:
         Option<Rc<dyn Fn(PathBuf, Option<usize>, Option<usize>, &mut gpui::App)>>,
     pub(in crate::root) on_open_lsp_panel: Option<Rc<dyn Fn(&mut gpui::App)>>,
+    pub(in crate::root) on_lsp_installed: Option<Rc<dyn Fn(&mut gpui::App)>>,
     pub(in crate::root) on_approve_project_command:
         Option<Rc<dyn Fn(PathBuf, String, String, &mut gpui::App)>>,
     pub(in crate::root) lsp_ctx: Option<super::lsp_ui::LspQueryContext>,
@@ -552,6 +553,7 @@ impl CodeReaderStore {
             on_layout_change: None,
             on_open_editor: None,
             on_open_lsp_panel: None,
+            on_lsp_installed: None,
             on_approve_project_command: None,
             lsp_ctx: None,
             lsp_state: super::lsp_ui::LspUiState::default(),

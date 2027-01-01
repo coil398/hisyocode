@@ -524,11 +524,19 @@ impl SelectableSpan {
 
     pub(in crate::root) fn file_line(self, original: &str, display: String, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Div {
         let tabs = original.match_indices('\t').map(|(index, _)| index).collect::<Vec<_>>();
+        // Truncated display lines append a 3-byte `'…'` past `original`; clamp row byte ranges to
+        // the displayed slice of `original` so clicks on `'…'` or trailing whitespace never map
+        // past `original.len()` or into a multi-byte UTF-8 character boundary.
+        let shown_display_len = original.len() + tabs.len() * 3;
         let text = StyledText::new(display.clone()).with_highlights(highlights);
         let layout = text.layout().clone();
         div().relative().whitespace_nowrap().child(text)
             .child(canvas(|_, _, _| (), move |_, (), window, cx| {
-                let rows = TextRows::from_layout(&display, &layout);
+                let mut rows = TextRows::from_layout(&display, &layout);
+                for row in &mut rows.rows {
+                    row.range.start = row.range.start.min(shown_display_len);
+                    row.range.end = row.range.end.min(shown_display_len);
+                }
                 self.paint(layout.bounds(), Some(rows), tabs, window, cx);
             }).absolute().inset_0())
     }
