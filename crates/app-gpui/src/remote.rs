@@ -47,6 +47,7 @@ mod ssh_desktop;
 mod transport;
 
 pub use agent::RemoteAgent;
+pub(crate) use agent::LspInstallAction;
 pub(super) use agent::RemoteStartError;
 use panel::event_window;
 #[cfg(test)]

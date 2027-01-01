@@ -1051,6 +1051,7 @@ fn settings_ids_belong_to_exactly_one_page() {
             Page::Plugins,
             &["plugins-visibility", "plugins-position", "plugins-custom", crate::settings::bundle_settings::ROW],
         ),
+        (Page::Lsp, &["lsp"]),
         (Page::Connection, &[
             "listen-scope", "connection-autostart", "connection-details", "server", "listen-address",
             "login-startup", "phone-apns", "phone-pair", "phone-devices", "link-url", "linked-pcs",
@@ -1240,4 +1241,53 @@ fn theme_pref_round_trips_legacy_and_presets() {
         (ThemeMode::Light, ThemePreset::Codex)
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn settings_lsp_page_persists_execution_prefs_and_disabled_servers(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::lsp::{ServerDetection, ServerSourceKind};
+    use hisyocode_core::ui_prefs::LspStartMode;
+
+    let home = tempfile::tempdir().unwrap();
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::new();
+        root.set_worktree_test_home(home.path());
+        root.start_state_writer(home.path().to_owned());
+        root.settings.open = true;
+        root.settings.select_page(Page::Lsp);
+        root.settings.lsp.loaded_location = Some(Location::Native);
+        root.settings.lsp.detected = vec![ServerDetection {
+            server_id: "rust-analyzer".into(),
+            display_name: "rust-analyzer".into(),
+            languages: vec!["rust".into()],
+            installed: true,
+            resolved_path: Some(PathBuf::from("/usr/bin/rust-analyzer")),
+            source: ServerSourceKind::SystemPath,
+            version: Some("1.85.0".into()),
+            can_install: true,
+            can_remove: false,
+            enabled: true,
+        }];
+        root
+    });
+    cx.simulate_resize(gpui::size(px(1280.), px(1200.)));
+    let click = |cx: &mut gpui::VisualTestContext, selector| {
+        cx.update(|window, cx| window.draw(cx).clear());
+        let target = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}")).center();
+        cx.simulate_click(target, gpui::Modifiers::default());
+    };
+    click(cx, "settings-lsp-start-OnOpen");
+    click(cx, "settings-lsp-idle-30");
+    click(cx, "settings-lsp-max-5");
+    click(cx, "settings-lsp-toggle-rust-analyzer");
+    view.read_with(cx, |root, _| {
+        root.save_ui_preferences_before_launch().unwrap();
+        assert_eq!(root.fill.prefs.lsp.start_mode, LspStartMode::OnOpen);
+        assert_eq!(root.fill.prefs.lsp.idle_timeout_minutes, 30);
+        assert_eq!(root.fill.prefs.lsp.max_running, 5);
+        assert_eq!(root.fill.prefs.lsp.disabled_servers, vec!["rust-analyzer".to_string()]);
+        let saved = hisyocode_core::ui_prefs::load(home.path());
+        assert_eq!(saved.lsp, root.fill.prefs.lsp);
+    });
+    assert!(cx.debug_bounds("settings-lsp-open-toml").is_some());
 }

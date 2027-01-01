@@ -1,7 +1,6 @@
 //! Detached Pop-out window hosting the right-panel sidebar region and independent `CodeReaderStore`.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -378,6 +377,7 @@ pub(in crate::root) struct PopoutState {
     pub(in crate::root) reader_store: Option<Entity<CodeReaderStore>>,
     pub(in crate::root) active_location: ActiveLocationSlot,
     pub(in crate::root) toggle_pending: bool,
+    pub(in crate::root) pending_reader_command: Option<&'static str>,
     main_closed: Option<Subscription>,
     docking: bool,
 }
@@ -439,21 +439,88 @@ impl RootView {
             .filter(|f| f.is_focused(window))
     }
 
+    pub(crate) fn request_reader_command(&mut self, command: &str) {
+        self.right_panel.popout.pending_reader_command = match command {
+            "reader.splitRight" => Some("reader.splitRight"),
+            "reader.closeSplit" => Some("reader.closeSplit"),
+            "reader.gotoDefinition" => Some("reader.gotoDefinition"),
+            "reader.openDefinitionSplit" => Some("reader.openDefinitionSplit"),
+            "reader.findReferences" => Some("reader.findReferences"),
+            "reader.hover" => Some("reader.hover"),
+            "reader.symbols" => Some("reader.symbols"),
+            "reader.back" => Some("reader.back"),
+            "reader.forward" => Some("reader.forward"),
+            _ => None,
+        };
+    }
+
     pub(in crate::root) fn run_popout_requests(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         self.right_panel.popout.main_window = Some(window.window_handle());
-        if !std::mem::take(&mut self.right_panel.popout.toggle_pending) {
-            return;
-        }
-        let owner = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = owner.update(cx, |root, cx| {
-                root.last_error = root.toggle_popout_panel(cx).err();
+        if std::mem::take(&mut self.right_panel.popout.toggle_pending) {
+            let owner = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |root, cx| {
+                    root.last_error = root.toggle_popout_panel(cx).err();
+                });
             });
-        });
+        }
+        if let Some(command) = self.right_panel.popout.pending_reader_command.take() {
+            let owner = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |root, cx| {
+                    if command == "reader.closeSplit" && !root.popout_open() {
+                        if let Some(store) = root.right_panel.popout.reader_store.clone() {
+                            store.update(cx, |s, cx| s.close_split(cx));
+                        }
+                        return;
+                    }
+                    let reader = match root.open_popout_panel(cx) {
+                        Ok(reader) => reader,
+                        Err(err) => {
+                            root.last_error = Some(err);
+                            return;
+                        }
+                    };
+                    reader.update(cx, |store, cx| {
+                        let pane = store.active_pane;
+                        match command {
+                            "reader.splitRight" => {
+                                store.split_right(cx);
+                            }
+                            "reader.closeSplit" => {
+                                store.close_split(cx);
+                            }
+                            "reader.gotoDefinition" => {
+                                store.goto_definition(pane, false, cx);
+                            }
+                            "reader.openDefinitionSplit" => {
+                                store.goto_definition(pane, true, cx);
+                            }
+                            "reader.findReferences" => {
+                                store.find_references(pane, cx);
+                            }
+                            "reader.hover" => {
+                                store.request_hover(pane, cx);
+                            }
+                            "reader.symbols" => {
+                                store.open_symbols(pane, cx);
+                            }
+                            "reader.back" => {
+                                store.go_back(pane, cx);
+                            }
+                            "reader.forward" => {
+                                store.go_forward(pane, cx);
+                            }
+                            _ => {}
+                        }
+                    });
+                });
+            });
+        }
     }
 
     pub(in crate::root) fn toggle_popout_panel(
@@ -525,10 +592,16 @@ impl RootView {
         };
 
         // Wire callbacks without storing `Entity<RootView>` inside `CodeReaderStore`.
+        let lsp_ctx = self.lsp_query_context();
+        let on_open_lsp_panel = self.open_lsp_panel_callback(cx);
+        let lsp_badges = self.right_panel.lsp.badge_map();
         let send_root = weak_root.clone();
         let layout_root = weak_root.clone();
         let editor_root = weak_root.clone();
-        reader.update(cx, |store, _| {
+        reader.update(cx, |store, cx| {
+            store.set_lsp_context(lsp_ctx);
+            store.on_open_lsp_panel = Some(on_open_lsp_panel);
+            store.set_lsp_badges(lsp_badges, cx);
             store.on_send_context = Some(Rc::new(move |chip, cx| {
                 let _ = send_root.update(cx, |root, cx| {
                     if !root.composer.draft.is_empty() {
@@ -599,6 +672,7 @@ impl RootView {
                 let close_root = weak_root.clone();
                 let activate_webview = self.plugins.webview.clone();
                 let activate_root = weak_root.clone();
+                let activate_lsp = self.right_panel.lsp.backend.clone();
                 move |window, cx| {
                     window.on_window_should_close(cx, move |window, cx| {
                         let bounds = capture_window_bounds(window);
@@ -617,6 +691,7 @@ impl RootView {
                                     window,
                                     cx,
                                 );
+                                activate_lsp.refresh_open_files_mtime(cx);
                                 cx.notify();
                             }
                         })
@@ -757,31 +832,6 @@ impl RootView {
             if cx.windows().contains(&handle.window.into()) {
                 let _ = handle.window.update(cx, |_, window, _| window.remove_window());
             }
-        }
-    }
-
-    pub(in crate::root) fn route_file_to_popout(
-        &self,
-        path: PathBuf,
-        line: Option<usize>,
-        col: Option<usize>,
-        cx: &mut App,
-    ) -> bool {
-        let Some(handle) = self.right_panel.popout.active.as_ref() else {
-            return false;
-        };
-        handle.reader.update(cx, |store, cx| {
-            store.open_file(path, line, col, cx);
-        });
-        let win = handle.window;
-        let _ = win.update(cx, |_, window, _| window.activate_window());
-        true
-    }
-
-    pub(in crate::root) fn activate_popout_reader(&self, cx: &mut App) {
-        if let Some(handle) = self.right_panel.popout.active.as_ref() {
-            let win = handle.window;
-            let _ = win.update(cx, |_, window, _| window.activate_window());
         }
     }
 }

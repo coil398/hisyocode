@@ -397,6 +397,31 @@ impl RootView {
                 self.request_toggle_popout();
                 Ok(())
             }
+            "panel.lsp" => {
+                self.show_lsp_panel();
+                Ok(())
+            }
+            "reader.splitRight" => {
+                self.fill.prefs.popout.split_open = true;
+                self.fill.prefs.popout.split_axis = hisyocode_core::ui_prefs::SplitAxisPref::Horizontal;
+                self.request_reader_command("reader.splitRight");
+                Ok(())
+            }
+            "reader.closeSplit" => {
+                self.fill.prefs.popout.split_open = false;
+                self.request_reader_command("reader.closeSplit");
+                Ok(())
+            }
+            "reader.gotoDefinition"
+            | "reader.openDefinitionSplit"
+            | "reader.findReferences"
+            | "reader.hover"
+            | "reader.symbols"
+            | "reader.back"
+            | "reader.forward" => {
+                self.request_reader_command(command);
+                Ok(())
+            }
             "job.add" => self.add_job(),
             "job.assign" => self.assign_job(),
             "job.done" => self.done_job(),

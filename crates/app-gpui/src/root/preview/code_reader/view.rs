@@ -12,6 +12,7 @@ use crate::theme::{self, Theme};
 use crate::ui::{self, ButtonVariant, Icon};
 
 use super::highlight;
+use super::lsp_ui;
 use super::store::{
     CodeReaderStore, PaneId, ReaderLayout, SplitAxis, line_token_highlights,
 };
@@ -111,6 +112,15 @@ impl CodeReaderStore {
         });
 
         let active_body = pane.active_tab().cloned();
+        let lsp_badge = active_body
+            .as_ref()
+            .filter(|tab| !tab.snapshot_label.is_some() && tab.kind == hisyocode_core::text::file_view::Kind::Text)
+            .and_then(|tab| self.lsp_badge_for_path(&tab.path));
+        let lsp_notice = self.lsp_notice_banner(theme, cx);
+        let lsp_popover = self.render_lsp_popover(pane_id, theme, cx);
+        let has_active_text = active_body
+            .as_ref()
+            .is_some_and(|tab| tab.kind == hisyocode_core::text::file_view::Kind::Text);
 
         let strip = ui::tabs(("code-reader-tabs", pane_id.0), theme);
         let tab_strip = (!tab_items.is_empty()).then(|| {
@@ -233,6 +243,37 @@ impl CodeReaderStore {
                         )
                     }),
             )
+            .when_some(lsp_badge, |bar, badge| {
+                let click_badge = badge.clone();
+                bar.child(
+                    lsp_ui::render_lsp_badge(
+                        ("code-reader-lsp-badge", pane_id.0),
+                        format!("code-reader-lsp-badge-{}", pane_id.0),
+                        &badge,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |store, _, _, cx| {
+                        store.toggle_status_menu(pane_id, click_badge.clone(), cx);
+                    })),
+                )
+            })
+            .when(has_active_text, |bar| {
+                bar.child(
+                    ui::icon_button(
+                        ("code-reader-symbols", pane_id.0),
+                        Icon::ListOrdered,
+                        "シンボル一覧 (Ctrl+Shift+R)",
+                        ButtonVariant::Ghost,
+                        false,
+                        true,
+                        theme,
+                    )
+                    .debug_selector(move || format!("code-reader-symbols-{}", pane_id.0))
+                    .on_click(cx.listener(move |store, _, _, cx| {
+                        store.open_symbols(pane_id, cx);
+                    })),
+                )
+            })
             .when_some(
                 active_header_info
                     .as_ref()
@@ -402,6 +443,15 @@ impl CodeReaderStore {
                 };
                 let line_entity = entity.clone();
                 let move_entity = entity.clone();
+                let click_entity = entity.clone();
+                let hover_entity = entity.clone();
+                let orig_owned = original.to_owned();
+                let orig_for_hover = orig_owned.clone();
+                let tab_path = row_tab.path.clone();
+                let tab_path_hover = tab_path.clone();
+                let styled = StyledText::new(display).with_highlights(highlights);
+                let text_layout = styled.layout().clone();
+                let hover_layout = text_layout.clone();
                 let num_cell = div()
                     .id(("code-reader-line-num", pane_id.0 * 1_000_000 + index))
                     .debug_selector(move || {
@@ -442,8 +492,81 @@ impl CodeReaderStore {
                         .child(num_cell)
                         .child(
                             div()
+                                .id(("code-reader-text-line", pane_id.0 * 1_000_000 + index))
                                 .whitespace_nowrap()
-                                .child(StyledText::new(display).with_highlights(highlights)),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |event: &MouseDownEvent, _, cx| {
+                                        let disp_idx = text_layout
+                                            .index_for_position(event.position)
+                                            .unwrap_or(0);
+                                        let byte_col = lsp_ui::display_byte_to_original_byte(
+                                            &orig_owned,
+                                            disp_idx,
+                                        );
+                                        let jump_mod =
+                                            event.modifiers.control || event.modifiers.platform;
+                                        if jump_mod {
+                                            let split = event.modifiers.alt;
+                                            let (symbol, start_col) =
+                                                lsp_ui::word_at_byte(&orig_owned, byte_col)
+                                                    .map(|(w, s)| (Some(w), s))
+                                                    .unwrap_or((None, byte_col));
+                                            let target_path = tab_path.clone();
+                                            click_entity.update(cx, |store, cx| {
+                                                store.set_cursor_position(pane_id, index, start_col);
+                                                store.goto_definition_at(
+                                                    pane_id,
+                                                    target_path,
+                                                    index,
+                                                    start_col,
+                                                    symbol,
+                                                    split,
+                                                    cx,
+                                                );
+                                            });
+                                            cx.stop_propagation();
+                                        } else {
+                                            click_entity.update(cx, |store, _| {
+                                                store.set_cursor_position(pane_id, index, byte_col);
+                                            });
+                                        }
+                                    },
+                                )
+                                .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+                                    if event.dragging() {
+                                        return;
+                                    }
+                                    let Ok(disp_idx) =
+                                        hover_layout.index_for_position(event.position)
+                                    else {
+                                        return;
+                                    };
+                                    let byte_col = lsp_ui::display_byte_to_original_byte(
+                                        &orig_for_hover,
+                                        disp_idx,
+                                    );
+                                    if let Some((word, start_col)) =
+                                        lsp_ui::word_at_byte(&orig_for_hover, byte_col)
+                                    {
+                                        let target_path = tab_path_hover.clone();
+                                        hover_entity.update(cx, |store, cx| {
+                                            store.schedule_hover_at(
+                                                pane_id,
+                                                target_path,
+                                                index,
+                                                start_col,
+                                                word,
+                                                cx,
+                                            );
+                                        });
+                                    } else {
+                                        hover_entity.update(cx, |store, _| {
+                                            store.lsp_state.cancel_hover();
+                                        });
+                                    }
+                                })
+                                .child(styled),
                         ),
                 )
             };
@@ -484,6 +607,7 @@ impl CodeReaderStore {
             .id(("code-reader-pane", pane_id.0))
             .debug_selector(move || format!("code-reader-pane-{}", pane_id.0))
             .track_focus(&focus)
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -505,7 +629,14 @@ impl CodeReaderStore {
                 }),
             )
             .on_key_down(cx.listener(move |store, event: &KeyDownEvent, _, cx| {
-                if is_jump_back_key(event) {
+                if store.handle_reader_lsp_key(
+                    pane_id,
+                    event.keystroke.key.as_str(),
+                    event.keystroke.modifiers,
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                } else if is_jump_back_key(event) {
                     store.go_back(pane_id, cx);
                     cx.stop_propagation();
                 } else if is_jump_forward_key(event) {
@@ -518,6 +649,7 @@ impl CodeReaderStore {
             }))
             .children(tab_strip)
             .child(header)
+            .children(lsp_notice)
             .when_some(last_error, |el, error| {
                 el.child(
                     div()
@@ -527,6 +659,7 @@ impl CodeReaderStore {
             })
             .children(selection_bar)
             .child(body)
+            .children(lsp_popover)
             .into_any_element()
     }
 }

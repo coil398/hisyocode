@@ -604,9 +604,16 @@ impl RootView {
                                             let _ = win.update(cx, |_, window, _| window.activate_window());
                                             None
                                         } else {
+                                            let notify_open = (remote.is_none()
+                                                && snapshot_label.is_none()
+                                                && preview.file.kind == Kind::Text)
+                                                .then(|| (preview.file.path.clone(), preview.text.clone()));
                                             root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), snapshot_label);
                                             if let Some(index) = root.file_tabs.get(&scope).and_then(|tabs| tabs.active) {
                                                 root.spawn_file_tab_highlight(scope.clone(), index, cx);
+                                            }
+                                            if let Some((path, text)) = notify_open {
+                                                root.notify_lsp_on_open(&path, &text, cx);
                                             }
                                             None
                                         }
@@ -1017,6 +1024,10 @@ impl RootView {
         let can_comment = self.preview_comment_path(preview).is_some();
         let can_request = self.can_request_file_revision();
         let lang = self.fill.prefs.language;
+        let lsp_badge = (!head && file.kind == Kind::Text)
+            .then(|| self.lsp_badge_for_path(&file.path))
+            .flatten();
+        let lsp_badge_menu_open = self.right_panel.lsp.badge_menu_open;
         let override_body = self.render_document_override(preview, theme, cx);
         let use_line_selection = override_body.is_none() && file.kind.editable();
         let content = override_body.unwrap_or_else(|| match file.kind {
@@ -1226,6 +1237,146 @@ impl RootView {
                     .border_b_1()
                     .border_color(rgb(theme.line))
                     .child(preview_name)
+                    .when_some(lsp_badge, |header, badge| {
+                        let running = matches!(
+                            badge.state,
+                            hisyocode_core::lsp::ServerState::Starting
+                                | hisyocode_core::lsp::ServerState::Indexing
+                                | hisyocode_core::lsp::ServerState::Ready
+                        );
+                        let sid = badge.server_id.clone();
+                        header.child(
+                            super::code_reader::render_lsp_badge(
+                                "file-preview-lsp-badge",
+                                "file-preview-lsp-badge".into(),
+                                &badge,
+                                theme,
+                            )
+                            .relative()
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.right_panel.lsp.badge_menu_open =
+                                    !root.right_panel.lsp.badge_menu_open;
+                                cx.notify();
+                            }))
+                            .when(lsp_badge_menu_open, |trigger| {
+                                let s_restart = sid.clone();
+                                let s_stop = sid.clone();
+                                let s_start = sid.clone();
+                                let s_install = sid.clone();
+                                trigger.child(ui::trigger_popover(
+                                    gpui::Corner::TopRight,
+                                    ui::popover_surface(theme)
+                                        .id("file-preview-lsp-menu")
+                                        .debug_selector(|| "file-preview-lsp-menu".into())
+                                        .w(px(220.))
+                                        .p(theme::SP_1)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(theme::SP_HALF)
+                                        .when(running, |menu| {
+                                            menu.child(
+                                                ui::menu_row(
+                                                    "file-preview-lsp-restart",
+                                                    Some(ui::Icon::RefreshCw),
+                                                    "再起動",
+                                                    false,
+                                                    true,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    root.right_panel.lsp.badge_menu_open = false;
+                                                    root.control_lsp_server(
+                                                        s_restart.clone(),
+                                                        hisyocode_core::lsp::ServerAction::Restart,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                ui::menu_row(
+                                                    "file-preview-lsp-stop",
+                                                    Some(ui::Icon::CircleStop),
+                                                    "停止",
+                                                    false,
+                                                    true,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    root.right_panel.lsp.badge_menu_open = false;
+                                                    root.control_lsp_server(
+                                                        s_stop.clone(),
+                                                        hisyocode_core::lsp::ServerAction::Stop,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        })
+                                        .when(!running && badge.installed, |menu| {
+                                            menu.child(
+                                                ui::menu_row(
+                                                    "file-preview-lsp-start",
+                                                    Some(ui::Icon::Activity),
+                                                    "起動",
+                                                    false,
+                                                    true,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    root.right_panel.lsp.badge_menu_open = false;
+                                                    root.control_lsp_server(
+                                                        s_start.clone(),
+                                                        hisyocode_core::lsp::ServerAction::Start,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        })
+                                        .when(!badge.installed && badge.can_install, |menu| {
+                                            menu.child(
+                                                ui::menu_row(
+                                                    "file-preview-lsp-install",
+                                                    Some(ui::Icon::Download),
+                                                    "導入",
+                                                    false,
+                                                    true,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    root.right_panel.lsp.badge_menu_open = false;
+                                                    root.install_lsp_server_action(
+                                                        s_install.clone(),
+                                                        crate::remote::LspInstallAction::Install,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        })
+                                        .child(
+                                            ui::menu_row(
+                                                "file-preview-lsp-open-panel",
+                                                Some(ui::Icon::PanelRight),
+                                                "LSP パネルを開く",
+                                                false,
+                                                true,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                root.right_panel.lsp.badge_menu_open = false;
+                                                root.show_panel_tab(super::PanelTab::Lsp);
+                                                root.notify_right_panel(cx);
+                                                cx.notify();
+                                            })),
+                                        ),
+                                    None,
+                                ))
+                            }),
+                        )
+                    })
                     .child(self.render_document_toolbar(preview, theme, cx))
                     .when(!remote && !head && file.kind == Kind::Text, |header| header.child(
                         toolbar_button("file-blame", "作者", "行ごとの作者を表示", theme)

@@ -117,6 +117,12 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-alt-]", command: "thread.forward" },
         Binding { keys: "f2", command: "thread.renameInline" },
         Binding { keys: "alt-s", command: "panel.swarm" },
+        Binding { keys: "ctrl-alt-p", command: "panel.popout" },
+        Binding { keys: "cmd-alt-p", command: "panel.popout" },
+        Binding { keys: "f12", command: "reader.gotoDefinition" },
+        Binding { keys: "shift-f12", command: "reader.findReferences" },
+        Binding { keys: "ctrl-shift-r", command: "reader.symbols" },
+        Binding { keys: "cmd-shift-r", command: "reader.symbols" },
         Binding { keys: "tab", command: "focus.next" },
         Binding { keys: "shift-tab", command: "focus.prev" },
     ]
@@ -482,6 +488,8 @@ fn binding_category(command: &str) -> &'static str {
         "approval" => "承認",
         "terminal" => "端末",
         "file" | "files" => "ファイル",
+        "reader" => "コードリーダー",
+        "panel" => "パネル",
         "palette" => "パレット",
         "cursor" | "focus" => "移動",
         "find" => "検索",
@@ -617,6 +625,17 @@ mod tests {
         assert_eq!(lookup_default("cmd-comma"), Some("settings.open"));
         assert_eq!(lookup_default("ctrl-backspace"), Some("approval.deny"));
         assert_eq!(lookup_default("alt-s"), Some("panel.swarm"));
+        assert_eq!(lookup_default("ctrl-alt-p"), Some("panel.popout"));
+        assert_eq!(lookup_default("cmd-alt-p"), Some("panel.popout"));
+        assert_eq!(lookup_default("f12"), Some("reader.gotoDefinition"));
+        assert_eq!(lookup_default("shift-f12"), Some("reader.findReferences"));
+        assert_eq!(lookup_default("ctrl-shift-r"), Some("reader.symbols"));
+        assert_eq!(lookup_default("cmd-shift-r"), Some("reader.symbols"));
+        // Local code-reader chords must stay out of global bindings.
+        assert_eq!(lookup_default("g"), None);
+        assert_eq!(lookup_default("shift-k"), None);
+        assert_eq!(lookup_default("alt-left"), None);
+        assert_eq!(lookup_default("alt-right"), None);
     }
 
     #[test]

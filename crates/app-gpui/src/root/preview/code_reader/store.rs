@@ -163,13 +163,7 @@ impl ReaderLayout {
         }
     }
 
-    pub(in crate::root) fn secondary(&self) -> Option<PaneId> {
-        match self {
-            Self::Single(_) => None,
-            Self::Split { secondary, .. } => Some(*secondary),
-        }
-    }
-
+    #[cfg(test)]
     pub(in crate::root) fn is_split(&self) -> bool {
         matches!(self, Self::Split { .. })
     }
@@ -181,6 +175,7 @@ impl ReaderLayout {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::root) fn split_ratio(&self) -> Option<f32> {
         match self {
             Self::Single(_) => None,
@@ -353,13 +348,6 @@ impl ReaderTab {
         }
     }
 
-    pub(in crate::root) fn line_text(&self, index: usize) -> &str {
-        self.line_ranges
-            .get(index)
-            .and_then(|range| self.text.get(range.clone()))
-            .unwrap_or("")
-    }
-
     pub(in crate::root) fn scroll_to_line(&mut self, line: Option<usize>, col: Option<usize>) {
         let max_index = self.line_ranges.len().saturating_sub(1);
         self.target = line.map(|line| line.saturating_sub(1).min(max_index));
@@ -372,7 +360,6 @@ impl ReaderTab {
 }
 
 pub(in crate::root) struct ReaderPane {
-    pub(in crate::root) id: PaneId,
     pub(in crate::root) tabs: Vec<ReaderTab>,
     pub(in crate::root) active: Option<usize>,
     pub(in crate::root) tab_scroll: ScrollHandle,
@@ -385,9 +372,8 @@ pub(in crate::root) struct ReaderPane {
 }
 
 impl ReaderPane {
-    fn new(id: PaneId) -> Self {
+    fn new(_id: PaneId) -> Self {
         Self {
-            id,
             tabs: Vec::new(),
             active: None,
             tab_scroll: ScrollHandle::new(),
@@ -487,6 +473,9 @@ pub(in crate::root) struct CodeReaderStore {
         Option<Rc<dyn Fn(bool, SplitAxis, f32, &mut gpui::App)>>,
     pub(in crate::root) on_open_editor:
         Option<Rc<dyn Fn(PathBuf, Option<usize>, Option<usize>, &mut gpui::App)>>,
+    pub(in crate::root) on_open_lsp_panel: Option<Rc<dyn Fn(&mut gpui::App)>>,
+    pub(in crate::root) lsp_ctx: Option<super::lsp_ui::LspQueryContext>,
+    pub(in crate::root) lsp_state: super::lsp_ui::LspUiState,
 }
 
 impl Default for CodeReaderStore {
@@ -515,15 +504,14 @@ impl CodeReaderStore {
             on_send_context: None,
             on_layout_change: None,
             on_open_editor: None,
+            on_open_lsp_panel: None,
+            lsp_ctx: None,
+            lsp_state: super::lsp_ui::LspUiState::default(),
         }
     }
 
     pub(in crate::root) fn pane(&self, id: PaneId) -> Option<&ReaderPane> {
         self.panes.get(&id.0)
-    }
-
-    pub(in crate::root) fn pane_mut(&mut self, id: PaneId) -> Option<&mut ReaderPane> {
-        self.panes.get_mut(&id.0)
     }
 
     pub(in crate::root) fn primary_pane(&self) -> &ReaderPane {
@@ -532,6 +520,7 @@ impl CodeReaderStore {
             .expect("primary pane exists")
     }
 
+    #[cfg(test)]
     pub(in crate::root) fn primary_pane_mut(&mut self) -> &mut ReaderPane {
         let id = self.layout.primary();
         self.panes.get_mut(&id.0).expect("primary pane exists")
@@ -574,10 +563,6 @@ impl CodeReaderStore {
 
     pub(in crate::root) fn split_right(&mut self, cx: &mut Context<Self>) -> PaneId {
         self.split_with_axis(SplitAxis::Horizontal, cx)
-    }
-
-    pub(in crate::root) fn split_down(&mut self, cx: &mut Context<Self>) -> PaneId {
-        self.split_with_axis(SplitAxis::Vertical, cx)
     }
 
     pub(in crate::root) fn split_with_axis(
@@ -698,6 +683,7 @@ impl CodeReaderStore {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::root) fn other_pane(&self, current: PaneId) -> Option<PaneId> {
         match self.layout {
             ReaderLayout::Single(_) => None,
@@ -732,17 +718,6 @@ impl CodeReaderStore {
         };
         self.active_pane = target;
         self.open_file_in_pane(target, path, line, col, true, cx);
-    }
-
-    pub(in crate::root) fn open_file(
-        &mut self,
-        path: PathBuf,
-        line: Option<usize>,
-        col: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        let pane_id = self.active_pane;
-        self.open_file_in_pane(pane_id, path, line, col, true, cx);
     }
 
     pub(in crate::root) fn open_tab_immediate(
@@ -798,6 +773,8 @@ impl CodeReaderStore {
                 && existing.snapshot_label == tab.snapshot_label
                 && existing.path == tab.path
         });
+        let notify_open = (!tab.remote && tab.snapshot_label.is_none() && tab.kind == Kind::Text)
+            .then(|| (tab.path.clone(), tab.text.clone()));
         let index = match existing {
             Some(idx) => {
                 pane.tabs[idx] = tab;
@@ -820,6 +797,9 @@ impl CodeReaderStore {
         self.sync_active_location();
         if let Some((path, text, ranges, generation)) = highlight_args {
             self.spawn_highlight_for_tab(pane_id, path, text, ranges, generation, cx);
+        }
+        if let Some((path, text)) = notify_open {
+            self.maybe_notify_on_open(&path, &text, cx);
         }
         cx.notify();
     }
@@ -991,6 +971,15 @@ impl CodeReaderStore {
     ) {
         if let Some(pane) = self.panes.get_mut(&pane_id.0) {
             pane.select_tab(Some(index));
+            self.lsp_state.cancel_hover();
+            if self
+                .lsp_state
+                .popover
+                .as_ref()
+                .is_some_and(|p| p.pane_id() == pane_id)
+            {
+                self.lsp_state.popover = None;
+            }
             self.active_pane = pane_id;
             self.sync_active_location();
             cx.notify();
@@ -1005,6 +994,15 @@ impl CodeReaderStore {
     ) {
         if let Some(pane) = self.panes.get_mut(&pane_id.0) {
             pane.close_tab(index);
+            self.lsp_state.cancel_hover();
+            if self
+                .lsp_state
+                .popover
+                .as_ref()
+                .is_some_and(|p| p.pane_id() == pane_id)
+            {
+                self.lsp_state.popover = None;
+            }
             self.sync_active_location();
             cx.notify();
         }

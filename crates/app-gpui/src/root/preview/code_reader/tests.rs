@@ -421,3 +421,433 @@ fn webview_place_in_window_tracks_target_window(cx: &mut gpui::TestAppContext) {
     );
     assert!(win_a != win_b);
 }
+
+struct MockLsp {
+    defs: Vec<hisyocode_core::lsp::LspLocation>,
+    refs: Vec<hisyocode_core::lsp::LspLocation>,
+    hover: Option<hisyocode_core::lsp::LspHover>,
+    symbols: Vec<hisyocode_core::lsp::LspSymbol>,
+    hover_tokens: std::sync::Mutex<Vec<hisyocode_core::lsp::CancelToken>>,
+    fail_defs: bool,
+    fail_refs: bool,
+}
+
+impl super::lsp_ui::LspMockProvider for MockLsp {
+    fn definition(
+        &self,
+        _path: &std::path::Path,
+        _line: u32,
+        _byte_col: u32,
+        _symbol: Option<&str>,
+        _cancel: hisyocode_core::lsp::CancelToken,
+    ) -> Result<Vec<hisyocode_core::lsp::LspLocation>, String> {
+        if self.fail_defs {
+            Err("timeout".into())
+        } else {
+            Ok(self.defs.clone())
+        }
+    }
+
+    fn references(
+        &self,
+        _path: &std::path::Path,
+        _line: u32,
+        _byte_col: u32,
+        _symbol: Option<&str>,
+        _cancel: hisyocode_core::lsp::CancelToken,
+    ) -> Result<Vec<hisyocode_core::lsp::LspLocation>, String> {
+        if self.fail_refs {
+            Err("timeout".into())
+        } else {
+            Ok(self.refs.clone())
+        }
+    }
+
+    fn hover(
+        &self,
+        _path: &std::path::Path,
+        _line: u32,
+        _byte_col: u32,
+        cancel: hisyocode_core::lsp::CancelToken,
+    ) -> Result<Option<hisyocode_core::lsp::LspHover>, String> {
+        self.hover_tokens.lock().unwrap().push(cancel);
+        Ok(self.hover.clone())
+    }
+
+    fn symbols(
+        &self,
+        _path: &std::path::Path,
+        _cancel: hisyocode_core::lsp::CancelToken,
+    ) -> Result<Vec<hisyocode_core::lsp::LspSymbol>, String> {
+        Ok(self.symbols.clone())
+    }
+}
+
+fn mock_ctx(
+    root: PathBuf,
+    mock: Arc<MockLsp>,
+) -> super::lsp_ui::LspQueryContext {
+    super::lsp_ui::LspQueryContext {
+        backend: crate::root::panel::right_panel::lsp_panel::LspBackend::default(),
+        root,
+        location: hisyocode_core::agent::location::Location::Native,
+        remote: None,
+        mock: Some(mock),
+    }
+}
+
+#[test]
+fn lsp_ui_word_and_tab_byte_mapping() {
+    let line = "\tlet hello_world = 42;";
+    assert_eq!(super::lsp_ui::display_byte_to_original_byte(line, 0), 0);
+    assert_eq!(super::lsp_ui::display_byte_to_original_byte(line, 4), 1);
+    assert_eq!(
+        super::lsp_ui::word_at_byte(line, 7),
+        Some(("hello_world".into(), 5))
+    );
+    assert_eq!(super::lsp_ui::word_at_byte(line, 18), None);
+}
+
+#[gpui::test]
+fn lsp_definition_single_multi_split_and_references(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("alpha.rs");
+    let file_b = dir.path().join("beta.rs");
+    std::fs::write(&file_a, "fn caller() {\n    target_fn();\n}\n").unwrap();
+    std::fs::write(&file_b, "fn first() {}\nfn target_fn() {}\nfn third() {}\n").unwrap();
+
+    let single_mock = Arc::new(MockLsp {
+        defs: vec![hisyocode_core::lsp::LspLocation {
+            path: file_b.clone(),
+            line: 1,
+            character: 3,
+            end_line: 1,
+            end_character: 12,
+            preview: Some("fn target_fn() {}".into()),
+        }],
+        refs: vec![
+            hisyocode_core::lsp::LspLocation {
+                path: file_a.clone(),
+                line: 1,
+                character: 4,
+                end_line: 1,
+                end_character: 13,
+                preview: Some("target_fn();".into()),
+            },
+            hisyocode_core::lsp::LspLocation {
+                path: file_b.clone(),
+                line: 1,
+                character: 3,
+                end_line: 1,
+                end_character: 12,
+                preview: Some("fn target_fn() {}".into()),
+            },
+        ],
+        hover: None,
+        symbols: Vec::new(),
+        hover_tokens: std::sync::Mutex::new(Vec::new()),
+        fail_defs: false,
+        fail_refs: false,
+    });
+
+    let (store, cx) = cx.add_window_view(|_, cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.set_lsp_context(Some(mock_ctx(dir.path().to_path_buf(), single_mock.clone())));
+        let text: Arc<str> = Arc::from("fn caller() {\n    target_fn();\n}\n");
+        s.open_tab_immediate(
+            PaneId(0),
+            ReaderTab::from_text(file_a.clone(), text, Kind::Text, true, false, None),
+            Some(2),
+            Some(5),
+            true,
+            cx,
+        );
+        s
+    });
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    // 1. Single definition jumps immediately and pushes onto JumpStack.
+    store.update(cx, |s, cx| {
+        s.set_cursor_position(PaneId(0), 1, 5);
+        s.goto_definition(PaneId(0), false, cx);
+    });
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        let tab = s.pane(PaneId(0)).unwrap().active_tab().unwrap();
+        assert_eq!(tab.path, file_b);
+        assert_eq!(tab.target, Some(1));
+        assert!(s.pane(PaneId(0)).unwrap().jump_stack.can_go_back());
+    });
+
+    // 2. Split definition jump opens target in the other pane.
+    store.update(cx, |s, cx| {
+        s.open_file_in_pane(PaneId(0), file_a.clone(), Some(2), Some(5), true, cx);
+        s.set_cursor_position(PaneId(0), 1, 5);
+    });
+    cx.run_until_parked();
+    store.update(cx, |s, cx| {
+        s.goto_definition(PaneId(0), true, cx);
+    });
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        assert!(s.layout.is_split());
+        let other = s.other_pane(PaneId(0)).unwrap();
+        let tab = s.pane(other).unwrap().active_tab().unwrap();
+        assert_eq!(tab.path, file_b);
+        assert_eq!(tab.target, Some(1));
+    });
+
+    // 3. References popover lists candidates and click jumps.
+    store.update(cx, |s, cx| {
+        s.find_references(PaneId(0), cx);
+    });
+    cx.run_until_parked();
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    assert!(cx.debug_bounds("code-reader-lsp-popover-0").is_some());
+    assert!(cx.debug_bounds("code-reader-lsp-item-0-0").is_some());
+    assert!(cx.debug_bounds("code-reader-lsp-item-0-1").is_some());
+    let item = cx.debug_bounds("code-reader-lsp-item-0-1").unwrap().center();
+    cx.simulate_click(item, gpui::Modifiers::default());
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        assert!(s.lsp_state.popover.is_none());
+        assert_eq!(s.pane(PaneId(0)).unwrap().active_tab().unwrap().path, file_b);
+    });
+
+    // 4. Multiple definition candidates show popover instead of auto-jumping.
+    let multi_mock = Arc::new(MockLsp {
+        defs: single_mock.refs.clone(),
+        refs: Vec::new(),
+        hover: None,
+        symbols: Vec::new(),
+        hover_tokens: std::sync::Mutex::new(Vec::new()),
+        fail_defs: false,
+        fail_refs: false,
+    });
+    store.update(cx, |s, cx| {
+        s.set_lsp_context(Some(mock_ctx(dir.path().to_path_buf(), multi_mock)));
+        s.goto_definition(PaneId(0), false, cx);
+    });
+    cx.run_until_parked();
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    assert!(cx.debug_bounds("code-reader-lsp-popover-0").is_some());
+    store.read_with(cx, |s, _| match &s.lsp_state.popover {
+        Some(super::lsp_ui::LspPopover::Locations { title, fallback, items, .. }) => {
+            assert_eq!(title, "定義候補");
+            assert!(!fallback);
+            assert_eq!(items.len(), 2);
+        }
+        other => panic!("unexpected popover: {other:?}"),
+    });
+}
+
+#[gpui::test]
+fn lsp_hover_debounces_and_cancels_previous_request(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hover.rs");
+    std::fs::write(&file, "fn alpha() {}\nfn beta() {}\n").unwrap();
+    let mock = Arc::new(MockLsp {
+        defs: Vec::new(),
+        refs: Vec::new(),
+        hover: Some(hisyocode_core::lsp::LspHover {
+            markdown: "```rust\nfn beta()\n```\nDoc text.".into(),
+            range: None,
+        }),
+        symbols: Vec::new(),
+        hover_tokens: std::sync::Mutex::new(Vec::new()),
+        fail_defs: false,
+        fail_refs: false,
+    });
+
+    let clock = cx.executor();
+    let (store, cx) = cx.add_window_view(|_, cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.set_lsp_context(Some(mock_ctx(dir.path().to_path_buf(), mock.clone())));
+        let text: Arc<str> = Arc::from("fn alpha() {}\nfn beta() {}\n");
+        s.open_tab_immediate(
+            PaneId(0),
+            ReaderTab::from_text(file.clone(), text, Kind::Text, true, false, None),
+            Some(1),
+            Some(4),
+            true,
+            cx,
+        );
+        s
+    });
+    cx.simulate_resize(size(px(1000.), px(700.)));
+
+    let first_cancel = store.update(cx, |s, cx| {
+        s.schedule_hover_at(PaneId(0), file.clone(), 0, 3, "alpha".into(), cx);
+        s.lsp_state.hover_cancel.clone().unwrap()
+    });
+    // Move to another symbol before 180ms elapses -> previous cancel token must be cancelled.
+    clock.advance_clock(std::time::Duration::from_millis(80));
+    store.update(cx, |s, cx| {
+        s.schedule_hover_at(PaneId(0), file.clone(), 1, 3, "beta".into(), cx);
+    });
+    assert!(first_cancel.is_cancelled());
+
+    clock.advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    assert!(cx.debug_bounds("code-reader-lsp-hover-0").is_some());
+    store.read_with(cx, |s, _| match &s.lsp_state.popover {
+        Some(super::lsp_ui::LspPopover::Hover { symbol, markdown, .. }) => {
+            assert_eq!(symbol, "beta");
+            assert!(markdown.contains("fn beta()"));
+        }
+        other => panic!("unexpected popover: {other:?}"),
+    });
+}
+
+#[gpui::test]
+fn lsp_symbols_falls_back_to_tree_sitter_and_uninstalled_falls_back_to_grep(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lib.rs");
+    let src = "pub struct Widget {}\n\npub fn build_widget() -> Widget {\n    Widget {}\n}\n";
+    std::fs::write(&file, src).unwrap();
+
+    let (store, cx) = cx.add_window_view(|_, cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.set_lsp_context(Some(mock_ctx(
+            dir.path().to_path_buf(),
+            Arc::new(MockLsp {
+                defs: Vec::new(),
+                refs: Vec::new(),
+                hover: None,
+                symbols: Vec::new(),
+                hover_tokens: std::sync::Mutex::new(Vec::new()),
+                fail_defs: true,
+                fail_refs: true,
+            }),
+        )));
+        s.open_tab_immediate(
+            PaneId(0),
+            ReaderTab::from_text(file.clone(), Arc::from(src), Kind::Text, true, false, None),
+            Some(1),
+            Some(1),
+            true,
+            cx,
+        );
+        s
+    });
+    cx.simulate_resize(size(px(1000.), px(700.)));
+
+    // Tree-sitter fallback symbols.
+    store.update(cx, |s, cx| s.open_symbols(PaneId(0), cx));
+    cx.run_until_parked();
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    assert!(cx.debug_bounds("code-reader-lsp-symbols-0").is_some());
+    store.read_with(cx, |s, _| match &s.lsp_state.popover {
+        Some(super::lsp_ui::LspPopover::Symbols { fallback, items, .. }) => {
+            assert!(*fallback);
+            assert!(items.iter().any(|sym| sym.name == "Widget"));
+            assert!(items.iter().any(|sym| sym.name == "build_widget"));
+        }
+        other => panic!("unexpected popover: {other:?}"),
+    });
+
+    // Uninstalled / timed-out definition falls back to grep search candidates.
+    store.update(cx, |s, cx| {
+        s.set_cursor_position(PaneId(0), 2, 7);
+        s.goto_definition(PaneId(0), false, cx);
+    });
+    cx.run_until_parked();
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    assert!(cx.debug_bounds("code-reader-lsp-popover-0").is_some());
+    store.read_with(cx, |s, _| match &s.lsp_state.popover {
+        Some(super::lsp_ui::LspPopover::Locations { title, fallback, items, .. }) => {
+            assert_eq!(title, "検索候補");
+            assert!(*fallback);
+            assert!(!items.is_empty());
+        }
+        other => panic!("unexpected popover: {other:?}"),
+    });
+}
+
+#[gpui::test]
+fn popout_lsp_operations_keep_main_notify_count_zero(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("popout_lsp.rs");
+    let src = "pub fn demo_symbol() {}\nfn call() { demo_symbol(); }\n";
+    std::fs::write(&file, src).unwrap();
+
+    let (main_view, main_cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![session(
+            "lsp-iso",
+            "LSP Iso",
+            TurnStatus::Completed,
+        )]);
+        root.list.select(0);
+        root.show_panel_tab(PanelTab::Files);
+        root
+    });
+    main_cx.simulate_resize(size(px(1200.), px(800.)));
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let reader = main_view.update(main_cx, |root, cx| root.open_popout_panel(cx).unwrap());
+    main_cx.run_until_parked();
+
+    let mock = Arc::new(MockLsp {
+        defs: vec![hisyocode_core::lsp::LspLocation {
+            path: file.clone(),
+            line: 0,
+            character: 7,
+            end_line: 0,
+            end_character: 18,
+            preview: Some("pub fn demo_symbol() {}".into()),
+        }],
+        refs: vec![hisyocode_core::lsp::LspLocation {
+            path: file.clone(),
+            line: 1,
+            character: 12,
+            end_line: 1,
+            end_character: 23,
+            preview: Some("fn call() { demo_symbol(); }".into()),
+        }],
+        hover: Some(hisyocode_core::lsp::LspHover {
+            markdown: "```rust\npub fn demo_symbol()\n```".into(),
+            range: None,
+        }),
+        symbols: Vec::new(),
+        hover_tokens: std::sync::Mutex::new(Vec::new()),
+        fail_defs: false,
+        fail_refs: false,
+    });
+
+    let count = NotifyCount::watch(&main_view, main_cx);
+    reader.update(main_cx, |s, cx| {
+        s.set_lsp_context(Some(mock_ctx(dir.path().to_path_buf(), mock)));
+        s.open_tab_immediate(
+            PaneId(0),
+            ReaderTab::from_text(file.clone(), Arc::from(src), Kind::Text, true, false, None),
+            Some(2),
+            Some(13),
+            true,
+            cx,
+        );
+        s.set_cursor_position(PaneId(0), 1, 13);
+        s.goto_definition(PaneId(0), false, cx);
+    });
+    main_cx.run_until_parked();
+    reader.update(main_cx, |s, cx| s.find_references(PaneId(0), cx));
+    main_cx.run_until_parked();
+    reader.update(main_cx, |s, cx| s.request_hover(PaneId(0), cx));
+    main_cx.run_until_parked();
+    reader.update(main_cx, |s, cx| s.open_symbols(PaneId(0), cx));
+    main_cx.run_until_parked();
+    reader.update(main_cx, |s, cx| {
+        if let Some(badge) = s.lsp_badge_for_path(&file) {
+            s.toggle_status_menu(PaneId(0), badge, cx);
+        }
+    });
+    main_cx.run_until_parked();
+
+    assert_eq!(
+        count.take(),
+        (0, 0),
+        "LSP interactions inside pop-out must not notify main RootView"
+    );
+}

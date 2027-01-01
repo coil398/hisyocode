@@ -36,6 +36,7 @@ use crate::{session_list, theme::{self, single_line}, ui::{self, icon_button, Bu
 mod hooks;
 use hooks::{Disclosure, HookListItem, HookRow};
 
+pub(in crate::root) mod lsp_panel;
 mod mcp;
 
 mod device_panel;
@@ -64,7 +65,7 @@ use rows::{
 };
 pub(in crate::root) use rows::panel_scroll;
 
-const TABS: [(PanelTab, &str); 15] = [
+const TABS: [(PanelTab, &str); 16] = [
     (PanelTab::Files, "ファイル"),
     (PanelTab::Diff, "差分"),
     (PanelTab::Plan, "計画"),
@@ -79,6 +80,7 @@ const TABS: [(PanelTab, &str); 15] = [
     (PanelTab::Hooks, "フック"),
     (PanelTab::Prompts, "プロンプト"),
     (PanelTab::Mcp, "MCP"),
+    (PanelTab::Lsp, "LSP"),
     (PanelTab::Devices, "エミュレーター"),
 ];
 
@@ -105,6 +107,7 @@ pub(in crate::root) struct RightPanel {
     filesystems: session_hooks::Filesystems,
     hooks: HookPanel,
     mcp: mcp::McpPanel,
+    pub(in crate::root) lsp: lsp_panel::LspPanel,
     devices: device_panel::DevicePanel,
     prompts: PromptPanel,
     artifacts: Artifacts,
@@ -339,6 +342,7 @@ impl RootView {
     pub(in crate::root) fn sync_right_panel_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep the current tab's data until the clip reaches zero on close.
         self.sync_session_mcp(cx);
+        self.sync_lsp_panel(cx);
         if self.panel_tab().is_none() && self.right_panel.visible_tab.is_some() {
             if self.thread_context_breakdown_visible() {
                 self.sync_session_prompts(cx);
@@ -491,13 +495,13 @@ impl RootView {
             PanelTab::Hooks => self.render_hooks_tab(theme, cx),
             PanelTab::Prompts => self.render_prompts_tab(theme, cx),
             PanelTab::Mcp => self.render_mcp_tab(theme, cx),
+            PanelTab::Lsp => self.render_lsp_tab(theme, cx),
             PanelTab::Devices => self.render_devices_tab(theme, cx),
             PanelTab::Worker => self.render_agy_worker_tab(theme, cx),
             PanelTab::Swarm => self.render_swarm_tab(theme, cx),
             PanelTab::Tracker => self.render_tracker_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions | PanelTab::Projects => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
-            PanelTab::Lsp => div().into_any_element(),
         };
         div()
             .id("right-panel")

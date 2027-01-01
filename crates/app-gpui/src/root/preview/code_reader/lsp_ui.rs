@@ -1,0 +1,1756 @@
+//! Code reader LSP UI state, query dispatch, hover Markdown, popovers, and status badge.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, ClickEvent, Context, FontStyle, FontWeight, HighlightStyle, MouseButton,
+    SharedString, StyledText, div, px, rgb,
+};
+use hisyocode_core::agent::location::Location;
+use hisyocode_core::lsp::{
+    CancelToken, LspHover, LspLocation, LspSymbol, ServerAction, ServerSourceKind, ServerState,
+    catalog, fallback_symbol_search,
+};
+use hisyocode_core::ui_prefs::LspStartMode;
+
+use crate::remote::{LspInstallAction, RemoteAgent};
+use crate::root::panel::right_panel::lsp_panel::{
+    LspBackend, server_state_label, server_state_tone,
+};
+use crate::theme::{self, Theme};
+use crate::transcript::markdown::{self, Block};
+use crate::ui::{self, ButtonVariant, Icon};
+
+use super::highlight;
+use super::store::{CodeReaderStore, PaneId, line_token_highlights};
+
+pub(in crate::root) const HOVER_DEBOUNCE: Duration = Duration::from_millis(180);
+const CHORD_TIMEOUT: Duration = Duration::from_millis(600);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::root) struct LspBadgeInfo {
+    pub(in crate::root) server_id: String,
+    pub(in crate::root) display_name: String,
+    pub(in crate::root) state: ServerState,
+    pub(in crate::root) progress_percent: Option<u32>,
+    pub(in crate::root) installed: bool,
+    pub(in crate::root) can_install: bool,
+    pub(in crate::root) source: ServerSourceKind,
+    pub(in crate::root) last_error: Option<String>,
+}
+
+impl LspBadgeInfo {
+    pub(in crate::root) fn label(&self) -> String {
+        match self.state {
+            ServerState::Ready => self.display_name.clone(),
+            ServerState::Indexing | ServerState::Starting => {
+                server_state_label(self.state, self.progress_percent, self.installed)
+            }
+            ServerState::Failed => format!("{} エラー", self.display_name),
+            ServerState::Stopped => {
+                if self.installed {
+                    format!("{} 停止中", self.display_name)
+                } else {
+                    format!("{} 未導入", self.display_name)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::root) struct FlatSymbol {
+    pub(in crate::root) name: String,
+    pub(in crate::root) kind: String,
+    pub(in crate::root) detail: Option<String>,
+    pub(in crate::root) line: u32,
+    pub(in crate::root) character: u32,
+    pub(in crate::root) depth: usize,
+}
+
+pub(in crate::root) fn flatten_symbols(symbols: &[LspSymbol]) -> Vec<FlatSymbol> {
+    fn walk(items: &[LspSymbol], depth: usize, out: &mut Vec<FlatSymbol>) {
+        for sym in items {
+            out.push(FlatSymbol {
+                name: sym.name.clone(),
+                kind: sym.kind.clone(),
+                detail: sym.detail.clone(),
+                line: sym.line,
+                character: sym.character,
+                depth,
+            });
+            walk(&sym.children, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(symbols, 0, &mut out);
+    out
+}
+
+/// Test hook injected into `CodeReaderStore` so UI tests can exercise LSP popovers and cancellation
+/// deterministically without spawning real language servers.
+#[cfg(test)]
+pub(in crate::root) trait LspMockProvider: Send + Sync {
+    fn definition(
+        &self,
+        _path: &Path,
+        _line: u32,
+        _byte_col: u32,
+        _symbol: Option<&str>,
+        _cancel: CancelToken,
+    ) -> Result<Vec<LspLocation>, String> {
+        Ok(Vec::new())
+    }
+
+    fn references(
+        &self,
+        _path: &Path,
+        _line: u32,
+        _byte_col: u32,
+        _symbol: Option<&str>,
+        _cancel: CancelToken,
+    ) -> Result<Vec<LspLocation>, String> {
+        Ok(Vec::new())
+    }
+
+    fn hover(
+        &self,
+        _path: &Path,
+        _line: u32,
+        _byte_col: u32,
+        _cancel: CancelToken,
+    ) -> Result<Option<LspHover>, String> {
+        Ok(None)
+    }
+
+    fn symbols(&self, _path: &Path, _cancel: CancelToken) -> Result<Vec<LspSymbol>, String> {
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::root) struct LspQueryContext {
+    pub(in crate::root) backend: LspBackend,
+    pub(in crate::root) root: PathBuf,
+    pub(in crate::root) location: Location,
+    pub(in crate::root) remote: Option<(RemoteAgent, String)>,
+    #[cfg(test)]
+    pub(in crate::root) mock: Option<std::sync::Arc<dyn LspMockProvider>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::root) enum LspPopover {
+    Locations {
+        pane_id: PaneId,
+        title: String,
+        fallback: bool,
+        split: bool,
+        items: Vec<LspLocation>,
+        selected: usize,
+    },
+    Hover {
+        pane_id: PaneId,
+        symbol: String,
+        markdown: String,
+        line: usize,
+    },
+    Symbols {
+        pane_id: PaneId,
+        fallback: bool,
+        items: Vec<FlatSymbol>,
+        selected: usize,
+    },
+    StatusMenu {
+        pane_id: PaneId,
+        badge: LspBadgeInfo,
+    },
+}
+
+impl LspPopover {
+    pub(in crate::root) fn pane_id(&self) -> PaneId {
+        match self {
+            Self::Locations { pane_id, .. }
+            | Self::Hover { pane_id, .. }
+            | Self::Symbols { pane_id, .. }
+            | Self::StatusMenu { pane_id, .. } => *pane_id,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::root) struct LspUiState {
+    pub(in crate::root) popover: Option<LspPopover>,
+    pub(in crate::root) badges: BTreeMap<String, LspBadgeInfo>,
+    pub(in crate::root) hover_cancel: Option<CancelToken>,
+    pub(in crate::root) hover_generation: u64,
+    pub(in crate::root) hover_debounce: Option<gpui::Task<()>>,
+    pub(in crate::root) hover_target: Option<(PaneId, PathBuf, usize, usize)>,
+    pub(in crate::root) query_cancel: Option<CancelToken>,
+    pub(in crate::root) query_generation: u64,
+    pub(in crate::root) pending_g: Option<(PaneId, Instant)>,
+    pub(in crate::root) notice: Option<String>,
+    pub(in crate::root) cursor_by_pane: BTreeMap<usize, (usize, usize)>,
+}
+
+impl LspUiState {
+    pub(in crate::root) fn cancel_hover(&mut self) {
+        self.hover_generation = self.hover_generation.wrapping_add(1);
+        self.hover_debounce = None;
+        self.hover_target = None;
+        if let Some(token) = self.hover_cancel.take() {
+            token.cancel();
+        }
+    }
+
+    pub(in crate::root) fn cancel_query(&mut self) {
+        self.query_generation = self.query_generation.wrapping_add(1);
+        if let Some(token) = self.query_cancel.take() {
+            token.cancel();
+        }
+    }
+}
+
+/// Convert a UTF-8 byte offset inside `display` (tabs expanded to 4 spaces)
+/// back to a UTF-8 byte offset inside `original`.
+pub(in crate::root) fn display_byte_to_original_byte(original: &str, display_idx: usize) -> usize {
+    let mut disp = 0usize;
+    for (orig_idx, ch) in original.char_indices() {
+        let step = if ch == '\t' { 4 } else { ch.len_utf8() };
+        if disp + step > display_idx {
+            return orig_idx;
+        }
+        disp += step;
+    }
+    original.len()
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Extract the identifier word enclosing `byte_col` in `line`, returning `(word, start_byte)`.
+pub(in crate::root) fn word_at_byte(line: &str, byte_col: usize) -> Option<(String, usize)> {
+    if line.is_empty() {
+        return None;
+    }
+    let mut idx = byte_col.min(line.len());
+    while idx > 0 && !line.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    let probe = if idx < line.len()
+        && line[idx..].chars().next().is_some_and(is_ident_char)
+    {
+        idx
+    } else if idx > 0 {
+        let prev = line[..idx].chars().next_back()?;
+        if is_ident_char(prev) {
+            idx - prev.len_utf8()
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let mut start = probe;
+    for (i, ch) in line[..probe].char_indices().rev() {
+        if is_ident_char(ch) {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = probe;
+    for (i, ch) in line[probe..].char_indices() {
+        if is_ident_char(ch) {
+            end = probe + i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start < end).then(|| (line[start..end].to_owned(), start))
+}
+
+fn relative_or_name(path: &Path, root: Option<&Path>) -> String {
+    if let Some(root) = root {
+        if let Ok(rel) = path.strip_prefix(root) {
+            return rel.display().to_string();
+        }
+    }
+    path.file_name()
+        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+fn location_preview(loc: &LspLocation) -> Option<String> {
+    if let Some(preview) = loc.preview.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(preview.to_owned());
+    }
+    let content = std::fs::read_to_string(&loc.path).ok()?;
+    content
+        .lines()
+        .nth(loc.line as usize)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_server_for_path(
+    ctx: &LspQueryContext,
+    path: &Path,
+) -> Option<(PathBuf, String, String)> {
+    let home = ctx.backend.resolved_home();
+    let prefs = ctx.backend.current_prefs();
+    let specs = catalog::load_catalog(&home, Some(&ctx.root));
+    let spec = catalog::candidates_for_path(path, &specs)
+        .into_iter()
+        .find(|s| !prefs.disabled_servers.contains(&s.id))?;
+    let language_id = catalog::language_id_for_path(path, std::slice::from_ref(&spec))?;
+    let server_root = catalog::find_project_root(path, &spec).unwrap_or_else(|| ctx.root.clone());
+    Some((server_root, spec.id, language_id))
+}
+
+fn relative_remote_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+}
+
+pub(in crate::root) fn render_lsp_badge(
+    id: impl Into<gpui::ElementId>,
+    selector: String,
+    badge: &LspBadgeInfo,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let tone = server_state_tone(badge.state, badge.installed);
+    let label = badge.label();
+    ui::button_shell(id, ButtonVariant::Ghost, false, true, theme)
+        .debug_selector(move || selector.clone())
+        .h(theme::CONTROL_SM_H)
+        .px(theme::SP_1_5)
+        .gap(theme::SP_1)
+        .flex_shrink_0()
+        .tooltip(theme::tooltip(format!(
+            "{} — {}",
+            badge.display_name,
+            server_state_label(badge.state, badge.progress_percent, badge.installed)
+        )))
+        .child(theme::dot(theme.status_bar(tone)))
+        .child(
+            theme::single_line(label)
+                .text_size(theme::TEXT_MICRO)
+                .text_color(rgb(if badge.state == ServerState::Failed {
+                    theme.danger
+                } else {
+                    theme.fg[1]
+                })),
+        )
+}
+
+fn render_markdown_inline(line: &markdown::Line, theme: Theme) -> StyledText {
+    let spans: Vec<_> = line
+        .styles
+        .iter()
+        .filter_map(|(range, style)| {
+            if range.start >= range.end || range.end > line.text.len() {
+                return None;
+            }
+            let hs = HighlightStyle {
+                color: style.code.then(|| rgb(theme.accent).into()),
+                font_weight: style.bold.then_some(FontWeight::SEMIBOLD),
+                font_style: style.italic.then_some(FontStyle::Italic),
+                background_color: style.code.then(|| rgb(theme.bg[2]).into()),
+                ..Default::default()
+            };
+            Some((range.clone(), hs))
+        })
+        .collect();
+    StyledText::new(line.text.clone()).with_highlights(spans)
+}
+
+fn render_markdown_block(block: &Block, theme: Theme) -> AnyElement {
+    match block {
+        Block::Code { language, text, .. } => {
+            let ext = language.as_deref().unwrap_or("txt");
+            let fake_path = PathBuf::from(format!("hover.{ext}"));
+            let lines: Vec<_> = text
+                .lines()
+                .map(|raw| {
+                    let display = raw.replace('\t', "    ");
+                    let tokens = highlight::fast_fallback_line(&fake_path, raw);
+                    let spans = line_token_highlights(raw, &tokens, &theme);
+                    div()
+                        .font_family(theme::font_mono())
+                        .text_size(theme::TEXT_MICRO)
+                        .whitespace_nowrap()
+                        .child(StyledText::new(display).with_highlights(spans))
+                })
+                .collect();
+            div()
+                .w_full()
+                .min_w_0()
+                .p(theme::SP_2)
+                .rounded(theme::R_MD)
+                .bg(rgb(theme.log))
+                .border_1()
+                .border_color(rgb(theme.line))
+                .overflow_x_hidden()
+                .children(lines)
+                .into_any_element()
+        }
+        Block::Text { heading, lines } => {
+            let col = div()
+                .flex()
+                .flex_col()
+                .gap(theme::SP_HALF)
+                .min_w_0()
+                .when(*heading > 0, |el| {
+                    el.font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.fg[0]))
+                })
+                .when(*heading == 0, |el| el.text_color(rgb(theme.fg[1])))
+                .children(lines.iter().map(|line| {
+                    div()
+                        .min_w_0()
+                        .text_size(theme::TEXT_XS)
+                        .child(render_markdown_inline(line, theme))
+                }));
+            col.into_any_element()
+        }
+        Block::Quote(inner) => div()
+            .flex()
+            .flex_col()
+            .gap(theme::SP_1)
+            .pl(theme::SP_2)
+            .text_color(rgb(theme.fg[1]))
+            .children(inner.iter().map(|b| render_markdown_block(b, theme)))
+            .into_any_element(),
+        Block::List(items) => div()
+            .flex()
+            .flex_col()
+            .gap(theme::SP_HALF)
+            .children(items.iter().map(|item| {
+                div()
+                    .flex()
+                    .gap(theme::SP_1)
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(theme::TEXT_XS)
+                            .text_color(rgb(theme.fg[2]))
+                            .child(item.marker.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .children(item.blocks.iter().map(|b| render_markdown_block(b, theme))),
+                    )
+            }))
+            .into_any_element(),
+        Block::Rule => div()
+            .w_full()
+            .h(px(1.))
+            .bg(rgb(theme.line))
+            .into_any_element(),
+        Block::Math { text, .. } => div()
+            .font_family(theme::font_mono())
+            .text_size(theme::TEXT_MICRO)
+            .text_color(rgb(theme.fg[1]))
+            .child(text.clone())
+            .into_any_element(),
+        Block::Table { .. } | Block::Images(_) => div().into_any_element(),
+    }
+}
+
+pub(in crate::root) fn render_hover_markdown(raw: &str, theme: Theme) -> AnyElement {
+    let doc = markdown::parse(raw);
+    if doc.blocks.is_empty() {
+        return div()
+            .text_size(theme::TEXT_XS)
+            .text_color(rgb(theme.fg[1]))
+            .child(raw.to_owned())
+            .into_any_element();
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::SP_1_5)
+        .min_w_0()
+        .children(doc.blocks.iter().map(|b| render_markdown_block(b, theme)))
+        .into_any_element()
+}
+
+impl CodeReaderStore {
+    pub(in crate::root) fn set_lsp_context(&mut self, ctx: Option<LspQueryContext>) {
+        self.lsp_ctx = ctx;
+    }
+
+    pub(in crate::root) fn set_lsp_badges(
+        &mut self,
+        badges: BTreeMap<String, LspBadgeInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lsp_state.badges != badges {
+            self.lsp_state.badges = badges;
+            cx.notify();
+        }
+    }
+
+    pub(in crate::root) fn lsp_badge_for_path(&self, path: &Path) -> Option<LspBadgeInfo> {
+        let home = self
+            .lsp_ctx
+            .as_ref()
+            .map(|c| c.backend.resolved_home())
+            .unwrap_or_else(hisyocode_core::sys::home_dir);
+        let root = self.lsp_ctx.as_ref().map(|c| c.root.as_path());
+        let specs = catalog::load_catalog(&home, root);
+        let spec = catalog::candidates_for_path(path, &specs).into_iter().next()?;
+        if let Some(info) = self.lsp_state.badges.get(&spec.id) {
+            return Some(info.clone());
+        }
+        Some(LspBadgeInfo {
+            server_id: spec.id,
+            display_name: spec.display_name,
+            state: ServerState::Stopped,
+            progress_percent: None,
+            installed: false,
+            can_install: !matches!(spec.install, hisyocode_core::lsp::InstallRecipe::SystemOnly),
+            source: ServerSourceKind::NotFound,
+            last_error: None,
+        })
+    }
+
+    pub(in crate::root) fn set_cursor_position(&mut self, pane_id: PaneId, line: usize, byte_col: usize) {
+        self.lsp_state.cursor_by_pane.insert(pane_id.0, (line, byte_col));
+    }
+
+    fn active_cursor_for_pane(&self, pane_id: PaneId) -> Option<(PathBuf, Arc<str>, usize, usize)> {
+        let pane = self.pane(pane_id)?;
+        let tab = pane.active_tab()?;
+        let (line, col) = self
+            .lsp_state
+            .cursor_by_pane
+            .get(&pane_id.0)
+            .copied()
+            .unwrap_or_else(|| {
+                let l = pane
+                    .selection
+                    .map(|s| s.one_based_bounds().0.saturating_sub(1))
+                    .or(tab.target)
+                    .unwrap_or(0);
+                let c = tab.target_col.unwrap_or(1).saturating_sub(1);
+                (l, c)
+            });
+        Some((tab.path.clone(), tab.text.clone(), line, col))
+    }
+
+    pub(in crate::root) fn close_lsp_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        self.lsp_state.cancel_hover();
+        self.lsp_state.cancel_query();
+        self.lsp_state.pending_g = None;
+        if self.lsp_state.popover.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::root) fn move_popover_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let Some(popover) = self.lsp_state.popover.as_mut() else {
+            return false;
+        };
+        let (selected, len) = match popover {
+            LspPopover::Locations { selected, items, .. } => (selected, items.len()),
+            LspPopover::Symbols { selected, items, .. } => (selected, items.len()),
+            _ => return false,
+        };
+        if len == 0 {
+            return true;
+        }
+        let next = if delta < 0 {
+            selected.saturating_sub(delta.unsigned_abs())
+        } else {
+            selected.saturating_add(delta as usize).min(len - 1)
+        };
+        if *selected != next {
+            *selected = next;
+            cx.notify();
+        }
+        true
+    }
+
+    pub(in crate::root) fn confirm_popover_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let action = match &self.lsp_state.popover {
+            Some(LspPopover::Locations {
+                pane_id,
+                items,
+                selected,
+                split,
+                ..
+            }) => items
+                .get(*selected)
+                .map(|loc| (*pane_id, loc.path.clone(), loc.line as usize + 1, loc.character as usize + 1, *split)),
+            Some(LspPopover::Symbols {
+                pane_id,
+                items,
+                selected,
+                ..
+            }) => {
+                let path = self.pane(*pane_id).and_then(|p| p.active_tab()).map(|t| t.path.clone());
+                items
+                    .get(*selected)
+                    .zip(path)
+                    .map(|(sym, path)| (*pane_id, path, sym.line as usize + 1, sym.character as usize + 1, false))
+            }
+            _ => None,
+        };
+        let Some((pane_id, path, line, col, split)) = action else {
+            return false;
+        };
+        self.lsp_state.popover = None;
+        self.jump_to_location(pane_id, path, line, col, split, cx);
+        true
+    }
+
+    pub(in crate::root) fn jump_to_location(
+        &mut self,
+        pane_id: PaneId,
+        path: PathBuf,
+        line: usize,
+        col: usize,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_pane = pane_id;
+        if split {
+            self.open_in_other_pane(path, Some(line), Some(col), cx);
+        } else {
+            self.open_file_in_pane(pane_id, path, Some(line), Some(col), true, cx);
+        }
+    }
+
+    pub(in crate::root) fn maybe_notify_on_open(
+        &self,
+        path: &Path,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ctx) = self.lsp_ctx.as_ref() else {
+            return;
+        };
+        if ctx.remote.is_some() {
+            return;
+        }
+        if ctx.backend.current_prefs().start_mode != LspStartMode::OnOpen {
+            return;
+        }
+        let Some((server_root, server_id, language_id)) = resolve_server_for_path(ctx, path) else {
+            return;
+        };
+        let pool = ctx.backend.get_or_init_pool();
+        let location = ctx.location.clone();
+        let file_path = path.to_path_buf();
+        let text = text.to_owned();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = pool
+                    .ensure_open(&server_root, &location, &server_id, &file_path, &text, &language_id)
+                    .await;
+            })
+            .detach();
+    }
+
+    pub(in crate::root) fn handle_reader_lsp_key(
+        &mut self,
+        pane_id: PaneId,
+        key: &str,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.lsp_state.popover.is_some() {
+            match key {
+                "escape" => {
+                    self.close_lsp_popover(cx);
+                    return true;
+                }
+                "down" => return self.move_popover_selection(1, cx),
+                "up" => return self.move_popover_selection(-1, cx),
+                "enter" => return self.confirm_popover_selection(cx),
+                _ => {}
+            }
+        }
+        if key == "f12" && !modifiers.control && !modifiers.alt && !modifiers.platform {
+            if modifiers.shift {
+                self.find_references(pane_id, cx);
+            } else {
+                self.goto_definition(pane_id, false, cx);
+            }
+            return true;
+        }
+        if (modifiers.control || modifiers.platform)
+            && modifiers.shift
+            && !modifiers.alt
+            && key == "r"
+        {
+            self.open_symbols(pane_id, cx);
+            return true;
+        }
+        if !modifiers.control && !modifiers.alt && !modifiers.platform {
+            if modifiers.shift && key == "k" {
+                self.lsp_state.pending_g = None;
+                self.request_hover(pane_id, cx);
+                return true;
+            }
+            if !modifiers.shift && key == "g" {
+                self.lsp_state.pending_g = Some((pane_id, Instant::now()));
+                return true;
+            }
+            if !modifiers.shift {
+                if let Some((prev_pane, at)) = self.lsp_state.pending_g.take() {
+                    if prev_pane == pane_id && at.elapsed() <= CHORD_TIMEOUT {
+                        match key {
+                            "d" => {
+                                self.goto_definition(pane_id, false, cx);
+                                return true;
+                            }
+                            "r" => {
+                                self.find_references(pane_id, cx);
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(in crate::root) fn goto_definition(
+        &mut self,
+        pane_id: PaneId,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, text, line, col)) = self.active_cursor_for_pane(pane_id) else {
+            return;
+        };
+        let line_text = text.lines().nth(line).unwrap_or("");
+        let (symbol, start_col) = word_at_byte(line_text, col)
+            .map(|(w, s)| (Some(w), s))
+            .unwrap_or((None, col));
+        self.goto_definition_at(pane_id, path, line, start_col, symbol, split, cx);
+    }
+
+    pub(in crate::root) fn goto_definition_at(
+        &mut self,
+        pane_id: PaneId,
+        path: PathBuf,
+        line: usize,
+        byte_col: usize,
+        symbol: Option<String>,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_state.cancel_query();
+        self.lsp_state.cancel_hover();
+        let generation = self.lsp_state.query_generation;
+        let cancel = CancelToken::new();
+        self.lsp_state.query_cancel = Some(cancel.clone());
+        let ctx = self.lsp_ctx.clone();
+        let root_hint = ctx.as_ref().map(|c| c.root.clone()).or_else(|| path.parent().map(Path::to_path_buf));
+        let location_hint = ctx
+            .as_ref()
+            .map(|c| c.location.clone())
+            .unwrap_or(Location::Native);
+        let tab_text = self
+            .pane(pane_id)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.text.clone());
+
+        cx.spawn(async move |store, cx| {
+            let result: (Vec<LspLocation>, bool) = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(ctx) = ctx {
+                        #[cfg(test)]
+                        if let Some(mock) = &ctx.mock {
+                            match mock.definition(&path, line as u32, byte_col as u32, symbol.as_deref(), cancel.clone()) {
+                                Ok(locs) if !locs.is_empty() => return (locs, false),
+                                Ok(_) => {}
+                                Err(_) => {}
+                            }
+                            if let (Some(root), Some(sym)) = (&root_hint, symbol.as_deref()) {
+                                let fallback = fallback_symbol_search(root, sym, &location_hint);
+                                return (fallback, true);
+                            }
+                            return (Vec::new(), false);
+                        }
+                        if let Some((agent, _thread_id)) = ctx.remote.as_ref() {
+                            let rel = relative_remote_path(&ctx.root, &path);
+                            let lang_id = resolve_server_for_path(&ctx, &path).map(|(_, _, l)| l);
+                            if let Ok(res) = agent.lsp_definition(
+                                &ctx.root,
+                                &ctx.location,
+                                &rel,
+                                line as u32,
+                                byte_col as u32,
+                                symbol.as_deref(),
+                                lang_id.as_deref(),
+                            ) {
+                                return (res.locations, res.fallback);
+                            }
+                            return (Vec::new(), false);
+                        }
+                        if let Some((server_root, server_id, language_id)) =
+                            resolve_server_for_path(&ctx, &path)
+                        {
+                            let pool = ctx.backend.get_or_init_pool();
+                            if let Some(text) = tab_text.as_deref() {
+                                let _ = pool
+                                    .ensure_open(
+                                        &server_root,
+                                        &ctx.location,
+                                        &server_id,
+                                        &path,
+                                        text,
+                                        &language_id,
+                                    )
+                                    .await;
+                            }
+                            match pool
+                                .definition(
+                                    &server_root,
+                                    &ctx.location,
+                                    &server_id,
+                                    &path,
+                                    line as u32,
+                                    byte_col as u32,
+                                    Some(cancel.clone()),
+                                )
+                                .await
+                            {
+                                Ok(locs) if !locs.is_empty() => return (locs, false),
+                                Ok(_) => return (Vec::new(), false),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    if let (Some(root), Some(sym)) = (&root_hint, symbol.as_deref()) {
+                        return (fallback_symbol_search(root, sym, &location_hint), true);
+                    }
+                    (Vec::new(), false)
+                })
+                .await;
+            let _ = store.update(cx, |store, cx| {
+                if store.lsp_state.query_generation != generation {
+                    return;
+                }
+                store.lsp_state.query_cancel = None;
+                let (items, fallback) = result;
+                if items.is_empty() {
+                    store.lsp_state.notice = Some("定義が見つかりませんでした".into());
+                    cx.notify();
+                } else if items.len() == 1 && !fallback {
+                    let loc = &items[0];
+                    store.lsp_state.popover = None;
+                    store.lsp_state.notice = None;
+                    store.jump_to_location(
+                        pane_id,
+                        loc.path.clone(),
+                        loc.line as usize + 1,
+                        loc.character as usize + 1,
+                        split,
+                        cx,
+                    );
+                } else {
+                    store.lsp_state.notice = None;
+                    store.lsp_state.popover = Some(LspPopover::Locations {
+                        pane_id,
+                        title: if fallback { "検索候補".into() } else { "定義候補".into() },
+                        fallback,
+                        split,
+                        items,
+                        selected: 0,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::root) fn find_references(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some((path, text, line, col)) = self.active_cursor_for_pane(pane_id) else {
+            return;
+        };
+        let line_text = text.lines().nth(line).unwrap_or("");
+        let (symbol, byte_col) = word_at_byte(line_text, col)
+            .map(|(w, s)| (Some(w), s))
+            .unwrap_or((None, col));
+        self.lsp_state.cancel_query();
+        self.lsp_state.cancel_hover();
+        let generation = self.lsp_state.query_generation;
+        let cancel = CancelToken::new();
+        self.lsp_state.query_cancel = Some(cancel.clone());
+        let ctx = self.lsp_ctx.clone();
+        let root_hint = ctx.as_ref().map(|c| c.root.clone()).or_else(|| path.parent().map(Path::to_path_buf));
+        let location_hint = ctx
+            .as_ref()
+            .map(|c| c.location.clone())
+            .unwrap_or(Location::Native);
+        let tab_text = Some(text);
+
+        cx.spawn(async move |store, cx| {
+            let result: (Vec<LspLocation>, bool) = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(ctx) = ctx {
+                        #[cfg(test)]
+                        if let Some(mock) = &ctx.mock {
+                            match mock.references(&path, line as u32, byte_col as u32, symbol.as_deref(), cancel.clone()) {
+                                Ok(locs) if !locs.is_empty() => return (locs, false),
+                                Ok(_) => return (Vec::new(), false),
+                                Err(_) => {}
+                            }
+                            if let (Some(root), Some(sym)) = (&root_hint, symbol.as_deref()) {
+                                return (fallback_symbol_search(root, sym, &location_hint), true);
+                            }
+                            return (Vec::new(), false);
+                        }
+                        if let Some((agent, _)) = ctx.remote.as_ref() {
+                            let rel = relative_remote_path(&ctx.root, &path);
+                            if let Ok(res) = agent.lsp_references(
+                                &ctx.root,
+                                &ctx.location,
+                                &rel,
+                                line as u32,
+                                byte_col as u32,
+                                true,
+                                symbol.as_deref(),
+                            ) {
+                                return (res.locations, res.fallback);
+                            }
+                            return (Vec::new(), false);
+                        }
+                        if let Some((server_root, server_id, language_id)) =
+                            resolve_server_for_path(&ctx, &path)
+                        {
+                            let pool = ctx.backend.get_or_init_pool();
+                            if let Some(text) = tab_text.as_deref() {
+                                let _ = pool
+                                    .ensure_open(
+                                        &server_root,
+                                        &ctx.location,
+                                        &server_id,
+                                        &path,
+                                        text,
+                                        &language_id,
+                                    )
+                                    .await;
+                            }
+                            match pool
+                                .references(
+                                    &server_root,
+                                    &ctx.location,
+                                    &server_id,
+                                    &path,
+                                    line as u32,
+                                    byte_col as u32,
+                                    true,
+                                    Some(cancel.clone()),
+                                )
+                                .await
+                            {
+                                Ok(locs) if !locs.is_empty() => return (locs, false),
+                                Ok(_) => return (Vec::new(), false),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    if let (Some(root), Some(sym)) = (&root_hint, symbol.as_deref()) {
+                        return (fallback_symbol_search(root, sym, &location_hint), true);
+                    }
+                    (Vec::new(), false)
+                })
+                .await;
+            let _ = store.update(cx, |store, cx| {
+                if store.lsp_state.query_generation != generation {
+                    return;
+                }
+                store.lsp_state.query_cancel = None;
+                let (items, fallback) = result;
+                if items.is_empty() {
+                    store.lsp_state.notice = Some("参照が見つかりませんでした".into());
+                } else {
+                    store.lsp_state.notice = None;
+                    store.lsp_state.popover = Some(LspPopover::Locations {
+                        pane_id,
+                        title: if fallback { "検索候補".into() } else { "参照".into() },
+                        fallback,
+                        split: false,
+                        items,
+                        selected: 0,
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::root) fn request_hover(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some((path, text, line, col)) = self.active_cursor_for_pane(pane_id) else {
+            return;
+        };
+        let line_text = text.lines().nth(line).unwrap_or("");
+        let (symbol, byte_col) = word_at_byte(line_text, col)
+            .map(|(w, s)| (w, s))
+            .unwrap_or_else(|| (String::new(), col));
+        self.request_hover_at(pane_id, path, line, byte_col, symbol, false, cx);
+    }
+
+    pub(in crate::root) fn schedule_hover_at(
+        &mut self,
+        pane_id: PaneId,
+        path: PathBuf,
+        line: usize,
+        byte_col: usize,
+        symbol: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (pane_id, path.clone(), line, byte_col);
+        if self.lsp_state.hover_target.as_ref() == Some(&key) {
+            return;
+        }
+        self.request_hover_at(pane_id, path, line, byte_col, symbol, true, cx);
+    }
+
+    fn request_hover_at(
+        &mut self,
+        pane_id: PaneId,
+        path: PathBuf,
+        line: usize,
+        byte_col: usize,
+        symbol: String,
+        debounced: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_state.cancel_hover();
+        self.lsp_state.hover_target = Some((pane_id, path.clone(), line, byte_col));
+        let generation = self.lsp_state.hover_generation;
+        let cancel = CancelToken::new();
+        self.lsp_state.hover_cancel = Some(cancel.clone());
+        let ctx = self.lsp_ctx.clone();
+        let tab_text = self
+            .pane(pane_id)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.text.clone());
+
+        let task = cx.spawn(async move |store, cx| {
+            if debounced {
+                cx.background_executor().timer(HOVER_DEBOUNCE).await;
+                if cancel.is_cancelled() {
+                    return;
+                }
+            }
+            let hover: Option<LspHover> = cx
+                .background_executor()
+                .spawn(async move {
+                    let ctx = ctx?;
+                    #[cfg(test)]
+                    if let Some(mock) = &ctx.mock {
+                        return mock.hover(&path, line as u32, byte_col as u32, cancel.clone()).ok().flatten();
+                    }
+                    if let Some((agent, _)) = ctx.remote.as_ref() {
+                        let rel = relative_remote_path(&ctx.root, &path);
+                        return agent
+                            .lsp_hover(&ctx.root, &ctx.location, &rel, line as u32, byte_col as u32)
+                            .ok()
+                            .flatten();
+                    }
+                    let (server_root, server_id, language_id) =
+                        resolve_server_for_path(&ctx, &path)?;
+                    let pool = ctx.backend.get_or_init_pool();
+                    if let Some(text) = tab_text.as_deref() {
+                        let _ = pool
+                            .ensure_open(
+                                &server_root,
+                                &ctx.location,
+                                &server_id,
+                                &path,
+                                text,
+                                &language_id,
+                            )
+                            .await;
+                    }
+                    pool.hover(
+                        &server_root,
+                        &ctx.location,
+                        &server_id,
+                        &path,
+                        line as u32,
+                        byte_col as u32,
+                        Some(cancel),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                })
+                .await;
+            let _ = store.update(cx, |store, cx| {
+                if store.lsp_state.hover_generation != generation {
+                    return;
+                }
+                store.lsp_state.hover_cancel = None;
+                if let Some(h) = hover {
+                    store.lsp_state.popover = Some(LspPopover::Hover {
+                        pane_id,
+                        symbol,
+                        markdown: h.markdown,
+                        line,
+                    });
+                    cx.notify();
+                } else if !debounced {
+                    store.lsp_state.notice = Some("型情報を取得できませんでした".into());
+                    cx.notify();
+                }
+            });
+        });
+        if debounced {
+            self.lsp_state.hover_debounce = Some(task);
+        } else {
+            task.detach();
+        }
+    }
+
+    pub(in crate::root) fn open_symbols(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some(tab) = self.pane(pane_id).and_then(|p| p.active_tab()) else {
+            return;
+        };
+        let path = tab.path.clone();
+        let text = tab.text.clone();
+        self.lsp_state.cancel_query();
+        self.lsp_state.cancel_hover();
+        let generation = self.lsp_state.query_generation;
+        let cancel = CancelToken::new();
+        self.lsp_state.query_cancel = Some(cancel.clone());
+        let ctx = self.lsp_ctx.clone();
+
+        cx.spawn(async move |store, cx| {
+            let (symbols, fallback): (Vec<LspSymbol>, bool) = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(ctx) = ctx {
+                        #[cfg(test)]
+                        if let Some(mock) = &ctx.mock {
+                            if let Ok(syms) = mock.symbols(&path, cancel.clone()) {
+                                if !syms.is_empty() {
+                                    return (syms, false);
+                                }
+                            }
+                            return (highlight::extract_document_symbols(&path, &text), true);
+                        }
+                        if let Some((agent, _)) = ctx.remote.as_ref() {
+                            let rel = relative_remote_path(&ctx.root, &path);
+                            if let Ok(syms) = agent.lsp_symbols(&ctx.root, &ctx.location, &rel) {
+                                if !syms.is_empty() {
+                                    return (syms, false);
+                                }
+                            }
+                        } else if let Some((server_root, server_id, language_id)) =
+                            resolve_server_for_path(&ctx, &path)
+                        {
+                            let pool = ctx.backend.get_or_init_pool();
+                            let _ = pool
+                                .ensure_open(
+                                    &server_root,
+                                    &ctx.location,
+                                    &server_id,
+                                    &path,
+                                    &text,
+                                    &language_id,
+                                )
+                                .await;
+                            if let Ok(syms) = pool
+                                .document_symbol(
+                                    &server_root,
+                                    &ctx.location,
+                                    &server_id,
+                                    &path,
+                                    Some(cancel),
+                                )
+                                .await
+                            {
+                                if !syms.is_empty() {
+                                    return (syms, false);
+                                }
+                            }
+                        }
+                    }
+                    (highlight::extract_document_symbols(&path, &text), true)
+                })
+                .await;
+            let _ = store.update(cx, |store, cx| {
+                if store.lsp_state.query_generation != generation {
+                    return;
+                }
+                store.lsp_state.query_cancel = None;
+                let items = flatten_symbols(&symbols);
+                if items.is_empty() {
+                    store.lsp_state.notice = Some("シンボルが見つかりませんでした".into());
+                } else {
+                    store.lsp_state.notice = None;
+                    store.lsp_state.popover = Some(LspPopover::Symbols {
+                        pane_id,
+                        fallback,
+                        items,
+                        selected: 0,
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::root) fn toggle_status_menu(
+        &mut self,
+        pane_id: PaneId,
+        badge: LspBadgeInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            &self.lsp_state.popover,
+            Some(LspPopover::StatusMenu { pane_id: p, badge: b })
+                if *p == pane_id && b.server_id == badge.server_id
+        ) {
+            self.lsp_state.popover = None;
+        } else {
+            self.lsp_state.popover = Some(LspPopover::StatusMenu { pane_id, badge });
+        }
+        cx.notify();
+    }
+
+    fn control_from_badge(
+        &mut self,
+        server_id: String,
+        action: ServerAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_state.popover = None;
+        let Some(ctx) = self.lsp_ctx.clone() else {
+            return;
+        };
+        let label = match action {
+            ServerAction::Start => "起動",
+            ServerAction::Restart => "再起動",
+            ServerAction::Stop => "停止",
+        };
+        cx.spawn(async move |store, cx| {
+            let sid = server_id.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some((agent, _)) = ctx.remote.as_ref() {
+                        agent
+                            .lsp_control(&ctx.root, &ctx.location, &sid, action)
+                            .map(|_| ())
+                    } else {
+                        let pool = if action == ServerAction::Stop {
+                            match ctx.backend.pool_if_running() {
+                                Some(p) => p.clone(),
+                                None => return Ok(()),
+                            }
+                        } else {
+                            ctx.backend.get_or_init_pool()
+                        };
+                        pool.control(ctx.root, ctx.location, sid, action)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                })
+                .await;
+            let _ = store.update(cx, |store, cx| {
+                store.lsp_state.notice = Some(match res {
+                    Ok(()) => format!("{server_id} を{label}しました"),
+                    Err(err) => format!("{server_id} を{label}できませんでした: {err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_from_badge(&mut self, server_id: String, cx: &mut Context<Self>) {
+        self.lsp_state.popover = None;
+        let Some(ctx) = self.lsp_ctx.clone() else {
+            return;
+        };
+        cx.spawn(async move |store, cx| {
+            let sid = server_id.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some((agent, _)) = ctx.remote.as_ref() {
+                        agent.lsp_install(&ctx.location, &sid, LspInstallAction::Install)
+                    } else {
+                        let home = ctx.backend.resolved_home();
+                        hisyocode_core::lsp::manager::install_server(&sid, &home, &ctx.location)
+                            .map(|p| format!("{sid} を導入しました ({})", p.display()))
+                            .map_err(|e| e.to_string())
+                    }
+                })
+                .await;
+            let _ = store.update(cx, |store, cx| {
+                store.lsp_state.notice = Some(match res {
+                    Ok(msg) => msg,
+                    Err(err) => format!("{server_id} を導入できませんでした: {err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::root) fn render_lsp_popover(
+        &self,
+        pane_id: PaneId,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let popover = self.lsp_state.popover.as_ref()?;
+        if popover.pane_id() != pane_id {
+            return None;
+        }
+        let root_path = self.lsp_ctx.as_ref().map(|c| c.root.as_path());
+        let body: AnyElement = match popover {
+            LspPopover::Locations {
+                title,
+                fallback,
+                split,
+                items,
+                selected,
+                ..
+            } => {
+                let split = *split;
+                let selected = *selected;
+                let title_text = if *fallback {
+                    format!("{title}（テキスト検索）")
+                } else {
+                    title.clone()
+                };
+                ui::popover_surface(theme)
+                    .id(("code-reader-lsp-popover", pane_id.0))
+                    .debug_selector(move || format!("code-reader-lsp-popover-{}", pane_id.0))
+                    .w(px(440.))
+                    .max_h(px(300.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(theme::SP_2)
+                            .py(theme::SP_1_5)
+                            .border_b_1()
+                            .border_color(rgb(theme.line))
+                            .child(
+                                div()
+                                    .text_size(theme::TEXT_XS)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.fg[1]))
+                                    .child(title_text),
+                            )
+                            .child(
+                                ui::icon_close_button(
+                                    ("code-reader-lsp-close", pane_id.0),
+                                    "閉じる",
+                                    theme,
+                                )
+                                .on_click(cx.listener(|store, _, _, cx| {
+                                    store.close_lsp_popover(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("code-reader-lsp-list", pane_id.0))
+                            .flex()
+                            .flex_col()
+                            .p(theme::SP_1)
+                            .overflow_y_scroll()
+                            .children(items.iter().enumerate().map(|(idx, loc)| {
+                                let label = format!(
+                                    "{}:{}",
+                                    relative_or_name(&loc.path, root_path),
+                                    loc.line + 1
+                                );
+                                let preview = location_preview(loc);
+                                let target_path = loc.path.clone();
+                                let line = loc.line as usize + 1;
+                                let col = loc.character as usize + 1;
+                                ui::menu_row_shell(
+                                    ("code-reader-lsp-item", pane_id.0 * 1024 + idx),
+                                    true,
+                                    theme,
+                                )
+                                .debug_selector(move || {
+                                    format!("code-reader-lsp-item-{}-{idx}", pane_id.0)
+                                })
+                                .h_auto()
+                                .py(theme::SP_1)
+                                .px(theme::SP_2)
+                                .flex_col()
+                                .items_start()
+                                .gap(theme::SP_HALF)
+                                .when(idx == selected, |r| r.bg(rgb(theme.bg[2])))
+                                .child(
+                                    theme::single_line(label)
+                                        .text_size(theme::TEXT_XS)
+                                        .text_color(rgb(theme.fg[0])),
+                                )
+                                .when_some(preview, |r, p| {
+                                    r.child(
+                                        theme::single_line(p)
+                                            .font_family(theme::font_mono())
+                                            .text_size(theme::TEXT_MICRO)
+                                            .text_color(rgb(theme.fg[2])),
+                                    )
+                                })
+                                .on_click(cx.listener(move |store, _, _, cx| {
+                                    store.lsp_state.popover = None;
+                                    store.jump_to_location(
+                                        pane_id,
+                                        target_path.clone(),
+                                        line,
+                                        col,
+                                        split,
+                                        cx,
+                                    );
+                                }))
+                            })),
+                    )
+                    .into_any_element()
+            }
+            LspPopover::Hover {
+                symbol, markdown, ..
+            } => ui::popover_surface(theme)
+                .id(("code-reader-lsp-hover", pane_id.0))
+                .debug_selector(move || format!("code-reader-lsp-hover-{}", pane_id.0))
+                .w(px(460.))
+                .max_h(px(300.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(theme::SP_2)
+                        .py(theme::SP_1_5)
+                        .border_b_1()
+                        .border_color(rgb(theme.line))
+                        .child(
+                            theme::single_line(if symbol.is_empty() {
+                                "型情報".into()
+                            } else {
+                                symbol.clone()
+                            })
+                            .font_family(theme::font_mono())
+                            .text_size(theme::TEXT_XS)
+                            .text_color(rgb(theme.fg[1])),
+                        )
+                        .child(
+                            ui::icon_close_button(
+                                ("code-reader-lsp-hover-close", pane_id.0),
+                                "閉じる",
+                                theme,
+                            )
+                            .on_click(cx.listener(|store, _, _, cx| {
+                                store.close_lsp_popover(cx);
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("code-reader-lsp-hover-body", pane_id.0))
+                        .p(theme::SP_2)
+                        .overflow_y_scroll()
+                        .child(render_hover_markdown(markdown, theme)),
+                )
+                .into_any_element(),
+            LspPopover::Symbols {
+                fallback,
+                items,
+                selected,
+                ..
+            } => {
+                let selected = *selected;
+                let active_path = self
+                    .pane(pane_id)
+                    .and_then(|p| p.active_tab())
+                    .map(|t| t.path.clone());
+                ui::popover_surface(theme)
+                    .id(("code-reader-lsp-symbols", pane_id.0))
+                    .debug_selector(move || format!("code-reader-lsp-symbols-{}", pane_id.0))
+                    .w(px(420.))
+                    .max_h(px(320.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(theme::SP_2)
+                            .py(theme::SP_1_5)
+                            .border_b_1()
+                            .border_color(rgb(theme.line))
+                            .child(
+                                div()
+                                    .text_size(theme::TEXT_XS)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.fg[1]))
+                                    .child(if *fallback {
+                                        "シンボル（構文解析）"
+                                    } else {
+                                        "シンボル"
+                                    }),
+                            )
+                            .child(
+                                ui::icon_close_button(
+                                    ("code-reader-lsp-sym-close", pane_id.0),
+                                    "閉じる",
+                                    theme,
+                                )
+                                .on_click(cx.listener(|store, _, _, cx| {
+                                    store.close_lsp_popover(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("code-reader-lsp-sym-list", pane_id.0))
+                            .flex()
+                            .flex_col()
+                            .p(theme::SP_1)
+                            .overflow_y_scroll()
+                            .children(items.iter().enumerate().map(|(idx, sym)| {
+                                let target_path = active_path.clone();
+                                let line = sym.line as usize + 1;
+                                let col = sym.character as usize + 1;
+                                ui::menu_row_shell(
+                                    ("code-reader-lsp-sym", pane_id.0 * 1024 + idx),
+                                    true,
+                                    theme,
+                                )
+                                .debug_selector(move || {
+                                    format!("code-reader-lsp-sym-{}-{idx}", pane_id.0)
+                                })
+                                .px(theme::SP_2)
+                                .pl(px(8. + (sym.depth.min(4) as f32) * 12.))
+                                .gap(theme::SP_2)
+                                .when(idx == selected, |r| r.bg(rgb(theme.bg[2])))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(theme::TEXT_MICRO)
+                                        .text_color(rgb(theme.accent))
+                                        .child(sym.kind.clone()),
+                                )
+                                .child(
+                                    theme::single_line(sym.name.clone())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(theme::TEXT_XS)
+                                        .text_color(rgb(theme.fg[0])),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(theme::TEXT_MICRO)
+                                        .text_color(rgb(theme.fg[2]))
+                                        .child(format!(":{line}")),
+                                )
+                                .on_click(cx.listener(move |store, _, _, cx| {
+                                    store.lsp_state.popover = None;
+                                    if let Some(path) = target_path.clone() {
+                                        store.jump_to_location(pane_id, path, line, col, false, cx);
+                                    }
+                                }))
+                            })),
+                    )
+                    .into_any_element()
+            }
+            LspPopover::StatusMenu { badge, .. } => {
+                let running = matches!(
+                    badge.state,
+                    ServerState::Starting | ServerState::Indexing | ServerState::Ready
+                );
+                let sid = badge.server_id.clone();
+                let open_panel = self.on_open_lsp_panel.clone();
+                ui::popover_surface(theme)
+                    .id(("code-reader-lsp-status-menu", pane_id.0))
+                    .debug_selector(move || format!("code-reader-lsp-status-menu-{}", pane_id.0))
+                    .w(px(220.))
+                    .p(theme::SP_1)
+                    .flex()
+                    .flex_col()
+                    .gap(theme::SP_HALF)
+                    .child(
+                        div()
+                            .px(theme::SP_2)
+                            .py(theme::SP_1)
+                            .flex()
+                            .items_center()
+                            .gap(theme::SP_1_5)
+                            .child(theme::dot(
+                                theme.status_bar(server_state_tone(badge.state, badge.installed)),
+                            ))
+                            .child(
+                                theme::single_line(badge.display_name.clone())
+                                    .text_size(theme::TEXT_XS)
+                                    .text_color(rgb(theme.fg[0])),
+                            ),
+                    )
+                    .when(running, |menu| {
+                        let s1 = sid.clone();
+                        let s2 = sid.clone();
+                        menu.child(
+                            ui::menu_row(
+                                ("code-reader-lsp-restart", pane_id.0),
+                                Some(Icon::RefreshCw),
+                                "再起動",
+                                false,
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |store, _: &ClickEvent, _, cx| {
+                                store.control_from_badge(s1.clone(), ServerAction::Restart, cx);
+                            })),
+                        )
+                        .child(
+                            ui::menu_row(
+                                ("code-reader-lsp-stop", pane_id.0),
+                                Some(Icon::CircleStop),
+                                "停止",
+                                false,
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |store, _: &ClickEvent, _, cx| {
+                                store.control_from_badge(s2.clone(), ServerAction::Stop, cx);
+                            })),
+                        )
+                    })
+                    .when(!running && badge.installed, |menu| {
+                        let s = sid.clone();
+                        menu.child(
+                            ui::menu_row(
+                                ("code-reader-lsp-start", pane_id.0),
+                                Some(Icon::Activity),
+                                "起動",
+                                false,
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |store, _: &ClickEvent, _, cx| {
+                                store.control_from_badge(s.clone(), ServerAction::Start, cx);
+                            })),
+                        )
+                    })
+                    .when(!badge.installed && badge.can_install, |menu| {
+                        let s = sid.clone();
+                        menu.child(
+                            ui::menu_row(
+                                ("code-reader-lsp-install", pane_id.0),
+                                Some(Icon::Download),
+                                "導入",
+                                false,
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |store, _: &ClickEvent, _, cx| {
+                                store.install_from_badge(s.clone(), cx);
+                            })),
+                        )
+                    })
+                    .when_some(open_panel, |menu, cb| {
+                        menu.child(
+                            ui::menu_row(
+                                ("code-reader-lsp-open-panel", pane_id.0),
+                                Some(Icon::PanelRight),
+                                "LSP パネルを開く",
+                                false,
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |store, _: &ClickEvent, _, cx| {
+                                store.lsp_state.popover = None;
+                                cx.notify();
+                                let cb = cb.clone();
+                                cx.defer(move |cx| cb(cx));
+                            })),
+                        )
+                    })
+                    .into_any_element()
+            }
+        };
+
+        Some(
+            div()
+                .absolute()
+                .top(theme::TOPBAR_H)
+                .right(theme::SP_2)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
+    pub(in crate::root) fn lsp_notice_banner(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notice = self.lsp_state.notice.clone()?;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::SP_2)
+                .px(theme::SP_2)
+                .py(theme::SP_1)
+                .flex_shrink_0()
+                .bg(rgb(theme.bg[2]))
+                .border_b_1()
+                .border_color(rgb(theme.line))
+                .child(
+                    theme::single_line(notice)
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme::TEXT_XS)
+                        .text_color(rgb(theme.fg[1])),
+                )
+                .child(
+                    ui::icon_close_button("code-reader-lsp-notice-close", "閉じる", theme)
+                        .on_click(cx.listener(|store, _, _, cx| {
+                            store.lsp_state.notice = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[allow(dead_code)]
+fn _touch_shared_string(_: SharedString) {}

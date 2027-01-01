@@ -44,6 +44,7 @@ impl Render for RootView {
         self.drive_terminal_history(cx);
         crate::settings::agent_mcp_settings::sync(self, cx);
         crate::settings::bundle_settings::sync(self, cx);
+        crate::settings::lsp_settings::sync(self, cx);
         if self.settings.open && matches!(self.settings.page(), crate::settings::Page::Sharing | crate::settings::Page::Connection) {
             crate::settings::mcp_settings::check_tailnet(self, cx);
         }
@@ -78,6 +79,7 @@ impl Render for RootView {
         self.sync_right_panel_reveal(window, cx);
         let closing_right_panel = self.panel_tab().is_none() && self.rendered_right_panel_tab().is_some();
         self.sync_right_panel_content(window, cx);
+        self.refresh_lsp_on_focus_or_project_change(self.is_any_window_active(window, cx), cx);
         self.sync_diff_actions(cx);
         if (!self.desktop_services || self.is_any_window_active(window, cx)) && !self.settings.open && !self.usage_page.open {
             self.sync_project_git(cx);

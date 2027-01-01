@@ -168,6 +168,7 @@ use project_terminal::{LoginTerminal, PendingLogin, ProjectTerminals};
 use terminal_worker::{Started as TerminalStarted, Workers as TerminalWorkers};
 
 use right_panel::{PanelTab, RightPanel};
+pub(crate) use right_panel::lsp_panel::source_kind_label as lsp_source_kind_label;
 
 pub(crate) use link_menu::{DragLink, LinkItem};
 

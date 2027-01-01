@@ -9,6 +9,7 @@ pub(super) fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Conte
     if id == "resources" { return root.resource_page(theme, cx).into_any_element(); }
     if id == crate::settings::bundle_settings::ROW { return crate::settings::bundle_settings::element(root, theme, cx).into_any_element(); }
     if id == "agent-mcp" { return crate::settings::agent_mcp_settings::element(root, theme, cx).into_any_element(); }
+    if id == "lsp" { return crate::settings::lsp_settings::element(root, theme, cx).into_any_element(); }
     if id == "mcp" { return crate::settings::mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "plugins-visibility" { return root.render_plugins_visibility_settings(row, theme, cx); }
     if id == "plugins-position" { return root.render_plugins_position_settings(row, theme, cx); }

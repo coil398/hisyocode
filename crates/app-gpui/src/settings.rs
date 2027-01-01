@@ -37,6 +37,7 @@ pub(crate) use crate::ui::toggle_switch;
 
 pub(crate) mod agent_mcp_settings;
 pub(crate) mod bundle_settings;
+pub(crate) mod lsp_settings;
 pub(crate) mod mcp_settings;
 
 mod element;
@@ -110,6 +111,7 @@ pub struct Settings {
     pub(crate) mcp: crate::settings::mcp_settings::McpSettings,
     pub(crate) bundles: crate::settings::bundle_settings::State,
     pub(crate) agent_mcp: crate::settings::agent_mcp_settings::State,
+    pub(crate) lsp: crate::settings::lsp_settings::State,
     page: Page,
     pub(crate) return_focus: Focus,
     pub(crate) focus_nav: bool,
@@ -275,6 +277,7 @@ impl Settings {
             mcp: crate::settings::mcp_settings::McpSettings::new(),
             agent_mcp: Default::default(),
             bundles: Default::default(),
+            lsp: Default::default(),
             page: Page::General,
             return_focus: Focus::Composer,
             focus_nav: false,
