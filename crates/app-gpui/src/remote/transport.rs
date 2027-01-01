@@ -91,22 +91,35 @@ pub(super) fn connect(origin: &str, timeout: Duration, pinned: Option<SocketAddr
         return Ok((authority, Box::new(stream)));
     }
 
+    let config = cached_tls_config()?;
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| e.to_string())?;
+    let connection = rustls::ClientConnection::new(config, server_name)
+        .map_err(|e| e.to_string())?;
+    Ok((authority, Box::new(rustls::StreamOwned::new(connection, stream))))
+}
+
+fn cached_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static TLS_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
+        std::sync::OnceLock::new();
+    if let Some(config) = TLS_CONFIG.get() {
+        return Ok(Arc::clone(config));
+    }
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     if roots.is_empty() {
         return Err("証明書を読めません".into());
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|e| e.to_string())?;
-    let connection = rustls::ClientConnection::new(Arc::new(config), server_name)
-        .map_err(|e| e.to_string())?;
-    Ok((authority, Box::new(rustls::StreamOwned::new(connection, stream))))
+    let config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let _ = TLS_CONFIG.set(Arc::clone(&config));
+    Ok(config)
 }
 
 #[derive(Debug, PartialEq, Eq)]

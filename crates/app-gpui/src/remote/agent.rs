@@ -664,7 +664,7 @@ impl RemoteAgent {
             body["threadId"] = json!(tid);
         }
         let res: HoverResponse =
-            self.call_with_timeout("lsp.hover", body, Duration::from_secs(30))?;
+            self.call_with_timeout("lsp.hover", body, Duration::from_secs(5))?;
         Ok(res.hover)
     }
 

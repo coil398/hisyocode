@@ -845,6 +845,18 @@ impl RootView {
         }
     }
 
+    /// Redraw after a file-tree operation. While popped out the tree lives in the pop-out's
+    /// left column and the main-window layout is unchanged, so only that region redraws
+    /// (queued file opens are started here instead of by the main-window render).
+    fn notify_files_panel(&mut self, cx: &mut Context<Self>) {
+        if self.popout_open() {
+            self.sync_file_preview(cx);
+            self.notify_right_panel(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn show_file_menu(&mut self, path: PathBuf) {
         if let Some(tree) = &mut self.project_files.active {
             tree.menu = (tree.menu.as_ref() != Some(&path)).then(|| path.clone());
@@ -892,7 +904,7 @@ impl RootView {
             }
         }
         self.sync_project_file_rank(cx);
-        cx.notify();
+        self.notify_files_panel(cx);
     }
 
     pub(in crate::root) fn render_project_files(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -962,7 +974,7 @@ impl RootView {
                                 }
                                 this.sync_project_file_rank(cx);
                                 this.save_right_panel();
-                                cx.notify();
+                                this.notify_files_panel(cx);
                             })),
                         )
                         .when(!tree.query.is_empty(), |field| field.child(
@@ -971,7 +983,7 @@ impl RootView {
                                     this.set_project_file_query(String::new());
                                     this.focus_file_filter();
                                     this.ensure_focus_for_window(window, cx).focus(window);
-                                    cx.notify();
+                                    this.notify_files_panel(cx);
                                 })),
                         ))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1145,7 +1157,7 @@ impl RootView {
                             }
                             this.show_file_menu(path.clone());
                             this.ensure_focus_for_window(window, cx).focus(window);
-                            cx.notify();
+                            this.notify_files_panel(cx);
                         }
                     }))
                     .when(menu_open, |button| button.child(ui::trigger_popover(
@@ -1161,7 +1173,7 @@ impl RootView {
                     this.show_file_menu(path.clone());
                     this.ensure_focus_for_window(window, cx).focus(window);
                     cx.stop_propagation();
-                    cx.notify();
+                    this.notify_files_panel(cx);
                 }),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1170,7 +1182,7 @@ impl RootView {
                 }
                 this.last_error = this.activate_project_file(entry.clone()).err();
                 this.ensure_focus_for_window(window, cx).focus(window);
-                cx.notify();
+                this.notify_files_panel(cx);
             }))
     }
 
@@ -1218,7 +1230,7 @@ impl RootView {
                 }
                 this.last_error = this.open_project_file_hit(&hit.path, hit.line).err();
                 this.ensure_focus_for_window(window, cx).focus(window);
-                cx.notify();
+                this.notify_files_panel(cx);
             }))
     }
 
@@ -1258,7 +1270,7 @@ impl RootView {
                             } else {
                                 root.load_file_view(&path)
                             }.err();
-                            cx.notify();
+                            root.notify_files_panel(cx);
                         }))
                 }),
             ))
@@ -1272,7 +1284,7 @@ impl RootView {
                         if let Some(tree) = &mut root.project_files.active {
                             tree.menu = None;
                         }
-                        cx.notify();
+                        root.notify_files_panel(cx);
                     })),
             ))
             .children(

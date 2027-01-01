@@ -1,6 +1,6 @@
 //! Detached Pop-out window hosting the right-panel sidebar region and independent `CodeReaderStore`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -155,6 +155,8 @@ pub(in crate::root) struct PopoutPanelView {
     pub(in crate::root) focus_handle: FocusHandle,
     sidebar: AnyView,
     pub(in crate::root) sidebar_open: bool,
+    /// Mirror of `sidebar_open` readable by `RootView` without a `cx` (see `popout_sidebar_id`).
+    sidebar_visible: Rc<Cell<bool>>,
     pub(in crate::root) sidebar_width: f32,
     sidebar_drag: Option<(Pixels, f32)>,
 }
@@ -166,9 +168,11 @@ impl PopoutPanelView {
         sidebar_entity: Entity<PopoutSidebarRegion>,
         focus_handle: FocusHandle,
         sidebar_width: f32,
+        sidebar_visible: Rc<Cell<bool>>,
     ) -> Self {
         let sidebar_width = clamp_sidebar_width(sidebar_width);
         let sidebar = Self::wrap_sidebar(&sidebar_entity, sidebar_width);
+        sidebar_visible.set(true);
         Self {
             root,
             reader,
@@ -176,6 +180,7 @@ impl PopoutPanelView {
             focus_handle,
             sidebar,
             sidebar_open: true,
+            sidebar_visible,
             sidebar_width,
             sidebar_drag: None,
         }
@@ -213,7 +218,11 @@ impl PopoutPanelView {
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
-        if !self.sidebar_open {
+        self.sidebar_visible.set(self.sidebar_open);
+        if self.sidebar_open {
+            // Main-window updates were not forwarded while hidden: refresh once on reopen.
+            self.sidebar_entity.update(cx, |_, cx| cx.notify());
+        } else {
             let weak_root = self.root.clone();
             cx.defer(move |cx| {
                 let _ = weak_root.update(cx, |root, _| {
@@ -492,6 +501,7 @@ pub(in crate::root) struct PopoutHandle {
     pub(in crate::root) view: Entity<PopoutPanelView>,
     pub(in crate::root) sidebar: Entity<PopoutSidebarRegion>,
     pub(in crate::root) reader: Entity<CodeReaderStore>,
+    sidebar_visible: Rc<Cell<bool>>,
 }
 
 #[derive(Default)]
@@ -508,8 +518,12 @@ pub(in crate::root) struct PopoutState {
 }
 
 impl PopoutState {
+    /// Sidebar region to notify, only while the pop-out's left column is shown.
     pub(in crate::root) fn sidebar_id(&self) -> Option<EntityId> {
-        self.active.as_ref().map(|handle| handle.sidebar.entity_id())
+        self.active
+            .as_ref()
+            .filter(|handle| handle.sidebar_visible.get())
+            .map(|handle| handle.sidebar.entity_id())
     }
 }
 
@@ -715,6 +729,7 @@ impl RootView {
                         store.sync_active_location();
                         store.ensure_active_highlights(cx);
                     }
+                    store.refill_empty_secondary();
                 });
                 existing
             }
@@ -787,6 +802,7 @@ impl RootView {
 
         let sidebar_width = clamp_sidebar_width(prefs.sidebar_width as f32);
         let sidebar_entity = cx.new(|_| PopoutSidebarRegion::new(weak_root.clone(), sidebar_width));
+        let sidebar_visible = Rc::new(Cell::new(true));
         let view = cx.new(|cx| {
             PopoutPanelView::new(
                 weak_root.clone(),
@@ -794,6 +810,7 @@ impl RootView {
                 sidebar_entity.clone(),
                 cx.focus_handle(),
                 sidebar_width,
+                sidebar_visible.clone(),
             )
         });
 
@@ -841,8 +858,9 @@ impl RootView {
                                     window,
                                     cx,
                                 );
+                                // Activation changes nothing this view renders; the WebView is
+                                // repositioned by the scheduled host task above.
                                 activate_lsp.refresh_open_files_mtime(cx);
-                                cx.notify();
                             }
                         })
                         .detach();
@@ -871,6 +889,7 @@ impl RootView {
             view,
             sidebar: sidebar_entity.clone(),
             reader: reader.clone(),
+            sidebar_visible,
         });
 
         let sidebar_to_ready = sidebar_entity.clone();
@@ -940,9 +959,11 @@ impl RootView {
             hisyocode_core::ui_prefs::clamp_split_ratio(split_ratio);
         self.save_right_panel();
 
-        // Keep the reader store so re-opening pop-out preserves exact split state & tabs.
+        // Keep the reader store (split layout and jump history) for the next pop-out, but drop
+        // its tab copies: the main window now owns the tabs and `prefs.popout` the split state.
+        handle.reader.update(cx, |store, _| store.release_tabs_after_dock());
         self.right_panel.popout.reader_store = Some(handle.reader.clone());
-        self.import_tabs_from_reader(tabs, active);
+        self.import_tabs_from_reader(tabs, active, cx);
 
         let remount_browser = (self.panel_tab() == Some(PanelTab::Browser))
             .then(|| self.right_panel.preview.current_page_url().map(str::to_owned))

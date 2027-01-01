@@ -175,6 +175,7 @@ pub(crate) fn sync(root: &mut RootView, cx: &mut Context<RootView>) {
 fn save_lsp_prefs(root: &mut RootView, cx: &mut Context<RootView>) {
     root.sync_lsp_config();
     root.last_error = root.save_ui_preferences().err();
+    root.invalidate_lsp_cache();
     cx.notify();
 }
 
@@ -288,6 +289,7 @@ fn run_server_package_action(
                         state.updates.remove(&server_id);
                     }
                     state.loaded_location = None;
+                    root.invalidate_lsp_cache();
                 }
                 Err(err) => {
                     state.error = Some(format!("{server_id} を{verb}できませんでした: {err}"));
@@ -465,6 +467,7 @@ fn add_custom_server(root: &mut RootView, cx: &mut Context<RootView>) {
         install: hisyocode_core::lsp::InstallRecipe::SystemOnly,
     };
     let home = root.lsp_home();
+    let preview_path = root.settings.lsp.preview_path.clone();
     root.settings.lsp.error = None;
     root.settings.lsp.note = None;
     cx.spawn(async move |view, cx| {
@@ -474,14 +477,15 @@ fn add_custom_server(root: &mut RootView, cx: &mut Context<RootView>) {
             .spawn(async move {
                 let path = manager::ensure_servers_toml_template(&home)
                     .map_err(|e| e.to_string())?;
-                catalog::append_custom_server_to_toml(&path, &spec)
-                    .map(|()| path)
-                    .map_err(|e| e.to_string())
+                catalog::append_custom_server_to_toml(&path, &spec).map_err(|e| e.to_string())?;
+                let preview = (preview_path.as_deref() == Some(path.as_path()))
+                    .then(|| std::fs::read_to_string(&path).ok());
+                Ok::<_, String>((path, preview))
             })
             .await;
         let _ = view.update(cx, |root, cx| {
             match res {
-                Ok(path) => {
+                Ok((path, preview)) => {
                     for key in [
                         FORM_NAME_KEY,
                         FORM_EXT_KEY,
@@ -493,10 +497,13 @@ fn add_custom_server(root: &mut RootView, cx: &mut Context<RootView>) {
                     }
                     root.settings.focused_filter = None;
                     root.settings.lsp.note = Some(format!("{added_id} を追加しました"));
-                    if root.settings.lsp.preview_path.as_deref() == Some(path.as_path()) {
-                        root.settings.lsp.preview_text = std::fs::read_to_string(&path).ok();
+                    if let Some(text) = preview {
+                        if root.settings.lsp.preview_path.as_deref() == Some(path.as_path()) {
+                            root.settings.lsp.preview_text = text;
+                        }
                     }
                     root.settings.lsp.loaded_location = None;
+                    root.invalidate_lsp_cache();
                     sync(root, cx);
                 }
                 Err(err) => {

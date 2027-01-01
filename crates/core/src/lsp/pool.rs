@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::agent::location::Location;
+use crate::desktop::resources;
 use crate::project::project_files;
 use crate::terminal::ProjectDirectory;
 use crate::text::file_view;
@@ -128,15 +130,104 @@ pub(crate) type TestInstallerFn = Arc<
         + Sync,
 >;
 
+type ClientAcquireReply = (
+    PathBuf,
+    Arc<LspClient>,
+    Arc<AtomicUsize>,
+    Arc<AtomicU64>,
+);
+
+struct ReadySlot {
+    client: Arc<LspClient>,
+    active_requests: Arc<AtomicUsize>,
+    last_used_ms: Arc<AtomicU64>,
+    root_markers: Vec<String>,
+}
+
+enum PrepOutcome {
+    Ready {
+        spec: ServerSpec,
+        bin_path: PathBuf,
+        source_kind: ServerSourceKind,
+        provenance: Option<LspProvenance>,
+    },
+    ApprovalRequired {
+        project_root: PathBuf,
+        display_name: String,
+        server_id: String,
+        command: String,
+    },
+    Missing {
+        spec: ServerSpec,
+        has_proj_cmd: bool,
+        is_official: bool,
+        has_runtime_override: bool,
+    },
+    Err(LspError),
+}
+
+enum StartWaiter {
+    GetClient {
+        reply: oneshot::Sender<Result<ClientAcquireReply, LspError>>,
+    },
+    EnsureOpen {
+        path: PathBuf,
+        text: Arc<str>,
+        language_id: String,
+        reply: oneshot::Sender<Result<bool, LspError>>,
+    },
+    ReloadOpen {
+        path: PathBuf,
+        text: String,
+        language_id: String,
+        reply: oneshot::Sender<Result<(), LspError>>,
+    },
+    Control {
+        reply: oneshot::Sender<Result<(), LspError>>,
+        restore_files: Vec<(PathBuf, String)>,
+    },
+    AutoRestart {
+        files: Vec<(PathBuf, String)>,
+    },
+    InstallDone,
+}
+
+struct StartingJob {
+    generation: u64,
+    workspace_root: PathBuf,
+    location: Location,
+    from_auto_restart: bool,
+    waiters: Vec<StartWaiter>,
+}
+
 enum PoolCommand {
     EnsureOpen {
         workspace_root: PathBuf,
         location: Location,
         server_id: String,
         path: PathBuf,
-        text: String,
+        text: Arc<str>,
         language_id: String,
-        reply: oneshot::Sender<Result<(), LspError>>,
+        reply: oneshot::Sender<Result<bool, LspError>>,
+    },
+    EnsureOpenResolved {
+        workspace_root: PathBuf,
+        resolved_root: PathBuf,
+        location: Location,
+        server_id: String,
+        path: PathBuf,
+        text: Arc<str>,
+        language_id: String,
+        reply: oneshot::Sender<Result<bool, LspError>>,
+    },
+    OpenFinished {
+        key: PoolKey,
+        path: PathBuf,
+        language_id: String,
+        mtime: Option<SystemTime>,
+        len: u64,
+        result: Result<(bool, Vec<PathBuf>), LspError>,
+        reply: oneshot::Sender<Result<bool, LspError>>,
     },
     ReloadOpen {
         workspace_root: PathBuf,
@@ -147,8 +238,33 @@ enum PoolCommand {
         language_id: String,
         reply: oneshot::Sender<Result<(), LspError>>,
     },
+    ReloadOpenResolved {
+        workspace_root: PathBuf,
+        resolved_root: PathBuf,
+        location: Location,
+        server_id: String,
+        path: PathBuf,
+        text: String,
+        language_id: String,
+        reply: oneshot::Sender<Result<(), LspError>>,
+    },
+    ReloadFinished {
+        key: PoolKey,
+        path: PathBuf,
+        language_id: String,
+        mtime: Option<SystemTime>,
+        len: u64,
+        result: Result<(), LspError>,
+        reply: oneshot::Sender<Result<(), LspError>>,
+    },
     CloseDocument {
         workspace_root: PathBuf,
+        location: Location,
+        server_id: String,
+        path: PathBuf,
+    },
+    CloseDocumentResolved {
+        resolved_root: PathBuf,
         location: Location,
         server_id: String,
         path: PathBuf,
@@ -159,16 +275,54 @@ enum PoolCommand {
         location: Location,
         server_id: String,
         allow_start: bool,
-        reply: oneshot::Sender<Result<(PathBuf, Arc<LspClient>), LspError>>,
+        reply: oneshot::Sender<Result<ClientAcquireReply, LspError>>,
     },
-    FinishRequest {
+    GetClientResolved {
+        workspace_root: PathBuf,
+        resolved_root: PathBuf,
+        location: Location,
+        server_id: String,
+        allow_start: bool,
+        reply: oneshot::Sender<Result<ClientAcquireReply, LspError>>,
+    },
+    StartPrepFinished {
+        generation: u64,
         key: PoolKey,
+        prep: PrepOutcome,
+    },
+    StartFinished {
+        generation: u64,
+        key: PoolKey,
+        result: Result<(Arc<LspClient>, Option<LspProvenance>, Vec<String>), LspError>,
+    },
+    FilesRestored {
+        key: PoolKey,
+        files: Vec<(PathBuf, OpenFileMeta)>,
+        reply: Option<oneshot::Sender<Result<(), LspError>>>,
+    },
+    WatcherReloadFinished {
+        updates: Vec<(PoolKey, PathBuf, OpenFileMeta)>,
+    },
+    RefreshMtime {
+        reply: oneshot::Sender<usize>,
+    },
+    RefreshMtimeFinished {
+        updates: Vec<(PoolKey, PathBuf, OpenFileMeta)>,
+        reloaded: usize,
+        reply: oneshot::Sender<usize>,
     },
     Control {
         root: PathBuf,
         location: Location,
         server_id: String,
         action: ServerAction,
+        reply: oneshot::Sender<Result<(), LspError>>,
+    },
+    InternalRestart {
+        root: PathBuf,
+        location: Location,
+        server_id: String,
+        saved: Vec<(PoolKey, Vec<(PathBuf, String)>)>,
         reply: oneshot::Sender<Result<(), LspError>>,
     },
     StopAll {
@@ -213,9 +367,6 @@ enum PoolCommand {
     },
     UpdateConfig(LspPoolConfig),
     RegisterOverride(ServerSpec),
-    RefreshMtime {
-        reply: oneshot::Sender<usize>,
-    },
     ShutdownAll {
         reply: oneshot::Sender<()>,
     },
@@ -227,16 +378,17 @@ enum PoolCommand {
     },
 }
 
-struct ActiveGuard<'a> {
-    pool: &'a LspPool,
-    key: Option<PoolKey>,
+struct ActiveGuard {
+    epoch: Instant,
+    active_requests: Arc<AtomicUsize>,
+    last_used_ms: Arc<AtomicU64>,
 }
 
-impl Drop for ActiveGuard<'_> {
+impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            self.pool.release_client(key);
-        }
+        self.last_used_ms
+            .store(self.epoch.elapsed().as_millis() as u64, Ordering::Release);
+        self.active_requests.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -249,9 +401,10 @@ struct OpenFileMeta {
 struct PoolEntry {
     client: Arc<LspClient>,
     provenance: Option<LspProvenance>,
-    last_used: Instant,
-    active_requests: usize,
+    last_used_ms: Arc<AtomicU64>,
+    active_requests: Arc<AtomicUsize>,
     open_files: HashMap<PathBuf, OpenFileMeta>,
+    stderr_gen: u64,
 }
 
 struct CrashRecord {
@@ -285,9 +438,13 @@ struct ActiveInstall {
 
 struct LspPoolInner {
     home: PathBuf,
+    epoch: Instant,
     tx: mpsc::UnboundedSender<PoolCommand>,
+    rt_handle: Option<tokio::runtime::Handle>,
     statuses: Arc<Mutex<HashMap<PoolKey, ServerStatusSnapshot>>>,
+    status_gen: Arc<AtomicU64>,
     clients: Arc<Mutex<HashMap<PoolKey, Weak<LspClient>>>>,
+    ready: Arc<Mutex<HashMap<PoolKey, ReadySlot>>>,
     failed_installs: Arc<Mutex<HashMap<(LocationKey, String), String>>>,
     config: Arc<Mutex<LspPoolConfig>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -322,15 +479,21 @@ impl LspPool {
     pub fn new(home: PathBuf, config: LspPoolConfig) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let loop_tx = tx.clone();
+        let epoch = Instant::now();
         let statuses = Arc::new(Mutex::new(HashMap::new()));
+        let status_gen = Arc::new(AtomicU64::new(0));
         let clients = Arc::new(Mutex::new(HashMap::new()));
+        let ready = Arc::new(Mutex::new(HashMap::new()));
         let failed_installs = Arc::new(Mutex::new(HashMap::new()));
         let shared_config = Arc::new(Mutex::new(config));
         let wake = Arc::new(Notify::new());
+        let (rt_tx, rt_rx) = std::sync::mpsc::sync_channel(1);
 
         let rt_home = home.clone();
         let rt_statuses = Arc::clone(&statuses);
+        let rt_status_gen = Arc::clone(&status_gen);
         let rt_clients = Arc::clone(&clients);
+        let rt_ready = Arc::clone(&ready);
         let rt_failed = Arc::clone(&failed_installs);
         let rt_config = Arc::clone(&shared_config);
         let rt_wake = Arc::clone(&wake);
@@ -343,16 +506,21 @@ impl LspPool {
                 {
                     Ok(rt) => rt,
                     Err(err) => {
+                        let _ = rt_tx.send(None);
                         crate::dlog::err("lsp.rt.build", &err.to_string());
                         return;
                     }
                 };
+                let _ = rt_tx.send(Some(rt.handle().clone()));
                 rt.block_on(pool_loop(
                     rt_home,
+                    epoch,
                     loop_tx,
                     rx,
                     rt_statuses,
+                    rt_status_gen,
                     rt_clients,
+                    rt_ready,
                     rt_failed,
                     rt_config,
                     rt_wake,
@@ -360,12 +528,18 @@ impl LspPool {
             })
             .expect("spawn hisyocode-lsp-rt thread");
 
+        let rt_handle = rt_rx.recv().ok().flatten();
+
         Self {
             inner: Arc::new(LspPoolInner {
                 home,
+                epoch,
                 tx,
+                rt_handle,
                 statuses,
+                status_gen,
                 clients,
+                ready,
                 failed_installs,
                 config: shared_config,
                 thread: Mutex::new(Some(handle)),
@@ -375,6 +549,65 @@ impl LspPool {
 
     pub fn home(&self) -> &Path {
         &self.inner.home
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.inner.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Monotonically increasing counter incremented whenever server status snapshots change.
+    pub fn status_generation(&self) -> u64 {
+        self.inner.status_gen.load(Ordering::Acquire)
+    }
+
+    /// Fast O(1) check whether `path` is already `didOpen` in a live client under `root`.
+    pub fn is_document_open(
+        &self,
+        root: &Path,
+        location: &Location,
+        server_id: &str,
+        path: &Path,
+    ) -> bool {
+        let target_loc = LocationKey::from(location);
+        let ready = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
+        ready.iter().any(|(key, slot)| {
+            key.location == target_loc
+                && key.server_id == server_id
+                && (key.root == root || key.root.starts_with(root))
+                && path.starts_with(&key.root)
+                && matches!(slot.client.state(), ServerState::Ready | ServerState::Indexing)
+                && slot.client.is_open(path)
+        })
+    }
+
+    fn check_ready_open(
+        &self,
+        workspace_root: &Path,
+        location: &Location,
+        server_id: &str,
+        path: &Path,
+    ) -> Option<Result<bool, LspError>> {
+        let target_loc = LocationKey::from(location);
+        let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        if is_config_disabled(&cfg, workspace_root, workspace_root, server_id) {
+            return Some(Err(LspError::Disabled(server_id.to_owned())));
+        }
+        let ready = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, slot) in ready.iter() {
+            if key.location == target_loc
+                && key.server_id == server_id
+                && (key.root == workspace_root || key.root.starts_with(workspace_root))
+                && path.starts_with(&key.root)
+                && matches!(slot.client.state(), ServerState::Ready | ServerState::Indexing)
+                && slot.client.is_open(path)
+            {
+                if is_config_disabled(&cfg, workspace_root, &key.root, server_id) {
+                    return Some(Err(LspError::Disabled(server_id.to_owned())));
+                }
+                return Some(Ok(false));
+            }
+        }
+        None
     }
 
     pub fn update_config(&self, config: LspPoolConfig) {
@@ -426,7 +659,7 @@ impl LspPool {
     }
 
     /// Snapshot server statuses and populate `rss_bytes` on the calling thread.
-    /// Call only from background threads when LSP status UI or `lsp.status` RPC is requested.
+    /// WSL server RSS values are fetched with one `wsl.exe` invocation per distro.
     pub fn status_for_project_with_rss(
         &self,
         root: &Path,
@@ -446,18 +679,40 @@ impl LspPool {
                 })
                 .collect()
         };
-        for snap in &mut out {
+        let mut wsl_groups: HashMap<String, (String, Vec<(usize, u32)>)> = HashMap::new();
+        for (idx, snap) in out.iter_mut().enumerate() {
             if !matches!(
                 snap.state,
                 ServerState::Starting | ServerState::Indexing | ServerState::Ready
             ) {
                 continue;
             }
-            if let Some((_, _, client)) = clients
+            let Some((_, _, client)) = clients
                 .iter()
                 .find(|(r, sid, _)| r == &snap.root && sid == &snap.server_id)
-            {
-                snap.rss_bytes = client.fetch_rss_bytes();
+            else {
+                continue;
+            };
+            match client.location() {
+                Location::Native => {
+                    snap.rss_bytes = client.pid().and_then(resources::process_rss_bytes);
+                }
+                Location::Wsl { distro } => {
+                    if let Some(pid) = client.linux_pid() {
+                        let key = distro.to_ascii_lowercase();
+                        let entry = wsl_groups
+                            .entry(key)
+                            .or_insert_with(|| (distro.clone(), Vec::new()));
+                        entry.1.push((idx, pid));
+                    }
+                }
+            }
+        }
+        for (_, (distro, items)) in wsl_groups {
+            let pids: Vec<u32> = items.iter().map(|(_, pid)| *pid).collect();
+            let rss_map = resources::wsl_processes_rss_bytes(&distro, &pids);
+            for (idx, pid) in items {
+                out[idx].rss_bytes = rss_map.get(&pid).copied();
             }
         }
         out
@@ -553,6 +808,26 @@ impl LspPool {
         text: &str,
         language_id: &str,
     ) -> Result<(), LspError> {
+        if let Some(early) = self.check_ready_open(root, location, server_id, path) {
+            return early.map(|_| ());
+        }
+        self.ensure_open_arc(root, location, server_id, path, Arc::from(text), language_id)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn ensure_open_arc(
+        &self,
+        root: &Path,
+        location: &Location,
+        server_id: &str,
+        path: &Path,
+        text: Arc<str>,
+        language_id: &str,
+    ) -> Result<bool, LspError> {
+        if let Some(early) = self.check_ready_open(root, location, server_id, path) {
+            return early;
+        }
         let (reply, rx) = oneshot::channel();
         self.inner
             .tx
@@ -561,7 +836,7 @@ impl LspPool {
                 location: location.clone(),
                 server_id: server_id.to_owned(),
                 path: path.to_path_buf(),
-                text: text.to_owned(),
+                text,
                 language_id: language_id.to_owned(),
                 reply,
             })
@@ -603,20 +878,119 @@ impl LspPool {
         });
     }
 
-    async fn acquire_client(
+    fn try_fast_acquire(
+        &self,
+        workspace_root: &Path,
+        file_path: Option<&Path>,
+        location: &Location,
+        server_id: &str,
+    ) -> Result<Option<(ActiveGuard, Arc<LspClient>)>, LspError> {
+        let target_loc = LocationKey::from(location);
+        let cfg_disabled_global = {
+            let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            if is_config_disabled(&cfg, workspace_root, workspace_root, server_id) {
+                return Err(LspError::Disabled(server_id.to_owned()));
+            }
+            cfg.disabled_project_servers.clone()
+        };
+
+        let candidate = {
+            let ready = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
+            let matched = match file_path {
+                None => ready
+                    .iter()
+                    .find(|(k, _)| {
+                        k.location == target_loc
+                            && k.server_id == server_id
+                            && k.root == workspace_root
+                    })
+                    .map(|(k, s)| (k.clone(), s.client.clone(), s.active_requests.clone(), s.last_used_ms.clone(), s.root_markers.clone())),
+                Some(fp) => ready
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.location == target_loc
+                            && k.server_id == server_id
+                            && (k.root == workspace_root || k.root.starts_with(workspace_root))
+                            && fp.starts_with(&k.root)
+                    })
+                    .max_by_key(|(k, _)| k.root.as_os_str().len())
+                    .map(|(k, s)| (k.clone(), s.client.clone(), s.active_requests.clone(), s.last_used_ms.clone(), s.root_markers.clone())),
+            };
+            let Some((key, client, active, last_used, markers)) = matched else {
+                return Ok(None);
+            };
+            if !matches!(client.state(), ServerState::Ready | ServerState::Indexing) {
+                return Ok(None);
+            }
+            let key_str = key.root.to_string_lossy();
+            if cfg_disabled_global
+                .get(key_str.as_ref())
+                .is_some_and(|list| list.iter().any(|id| id == server_id))
+            {
+                return Err(LspError::Disabled(server_id.to_owned()));
+            }
+            let needs_marker_check =
+                file_path.is_some_and(|fp| !client.is_open(fp) && !markers.is_empty());
+            if !needs_marker_check {
+                active.fetch_add(1, Ordering::AcqRel);
+                last_used.store(self.now_ms(), Ordering::Release);
+                return Ok(Some((
+                    ActiveGuard {
+                        epoch: self.inner.epoch,
+                        active_requests: active,
+                        last_used_ms: last_used,
+                    },
+                    client,
+                )));
+            }
+            (key, markers)
+        };
+
+        // File is not yet open in this client; verify no nearer subcrate root marker exists
+        // outside the `ready` lock.
+        let (key, markers) = candidate;
+        if let Some(fp) = file_path {
+            if catalog::resolve_project_root(fp, &key.root, &markers) != key.root {
+                return Ok(None);
+            }
+        }
+        let ready = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = ready.get(&key) else {
+            return Ok(None);
+        };
+        if !matches!(slot.client.state(), ServerState::Ready | ServerState::Indexing) {
+            return Ok(None);
+        }
+        slot.active_requests.fetch_add(1, Ordering::AcqRel);
+        slot.last_used_ms.store(self.now_ms(), Ordering::Release);
+        Ok(Some((
+            ActiveGuard {
+                epoch: self.inner.epoch,
+                active_requests: Arc::clone(&slot.active_requests),
+                last_used_ms: Arc::clone(&slot.last_used_ms),
+            },
+            Arc::clone(&slot.client),
+        )))
+    }
+
+    async fn acquire_guard(
         &self,
         root: &Path,
         file_path: Option<&Path>,
         location: &Location,
         server_id: &str,
-    ) -> Result<(PoolKey, Arc<LspClient>), LspError> {
-        let mode = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .start_mode;
-        let allow_start = mode != LspStartMode::Manual;
+        cancel: Option<&CancelToken>,
+    ) -> Result<(ActiveGuard, Arc<LspClient>), LspError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(LspError::Cancelled);
+        }
+        if let Some(hit) = self.try_fast_acquire(root, file_path, location, server_id)? {
+            return Ok(hit);
+        }
+        let (allow_start, request_timeout) = {
+            let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            (cfg.start_mode != LspStartMode::Manual, cfg.request_timeout)
+        };
         let (reply, rx) = oneshot::channel();
         self.inner
             .tx
@@ -629,31 +1003,34 @@ impl LspPool {
                 reply,
             })
             .map_err(|_| LspError::Closed)?;
-        let (resolved_root, client) = rx.await.unwrap_or(Err(LspError::Closed))?;
-        Ok((
-            PoolKey::new(resolved_root, location, server_id.to_owned()),
-            client,
-        ))
-    }
 
-    fn release_client(&self, key: PoolKey) {
-        let _ = self.inner.tx.send(PoolCommand::FinishRequest { key });
-    }
-
-    async fn acquire_guard(
-        &self,
-        root: &Path,
-        file_path: Option<&Path>,
-        location: &Location,
-        server_id: &str,
-    ) -> Result<(ActiveGuard<'_>, Arc<LspClient>), LspError> {
-        let (key, client) = self
-            .acquire_client(root, file_path, location, server_id)
-            .await?;
+        let cancel_fut = async {
+            match cancel {
+                Some(tok) => tok.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let sleep_fut = self.inner.rt_handle.as_ref().map(|handle| {
+            let _enter = handle.enter();
+            tokio::time::sleep(request_timeout)
+        });
+        let (_, client, active_requests, last_used_ms) = tokio::select! {
+            res = rx => res.unwrap_or(Err(LspError::Closed))?,
+            _ = async {
+                match sleep_fut {
+                    Some(s) => s.await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => return Err(LspError::Timeout),
+            _ = cancel_fut => return Err(LspError::Cancelled),
+        };
+        active_requests.fetch_add(1, Ordering::AcqRel);
+        last_used_ms.store(self.now_ms(), Ordering::Release);
         Ok((
             ActiveGuard {
-                pool: self,
-                key: Some(key),
+                epoch: self.inner.epoch,
+                active_requests,
+                last_used_ms,
             },
             client,
         ))
@@ -670,7 +1047,7 @@ impl LspPool {
         cancel: Option<CancelToken>,
     ) -> Result<Vec<LspLocation>, LspError> {
         let (_guard, client) = self
-            .acquire_guard(root, Some(path), location, server_id)
+            .acquire_guard(root, Some(path), location, server_id, cancel.as_ref())
             .await?;
         client.definition(path, line, byte_col, cancel).await
     }
@@ -686,7 +1063,7 @@ impl LspPool {
         cancel: Option<CancelToken>,
     ) -> Result<Vec<LspLocation>, LspError> {
         let (_guard, client) = self
-            .acquire_guard(root, Some(path), location, server_id)
+            .acquire_guard(root, Some(path), location, server_id, cancel.as_ref())
             .await?;
         client.type_definition(path, line, byte_col, cancel).await
     }
@@ -702,7 +1079,7 @@ impl LspPool {
         cancel: Option<CancelToken>,
     ) -> Result<Vec<LspLocation>, LspError> {
         let (_guard, client) = self
-            .acquire_guard(root, Some(path), location, server_id)
+            .acquire_guard(root, Some(path), location, server_id, cancel.as_ref())
             .await?;
         client.implementation(path, line, byte_col, cancel).await
     }
@@ -719,7 +1096,7 @@ impl LspPool {
         cancel: Option<CancelToken>,
     ) -> Result<Vec<LspLocation>, LspError> {
         let (_guard, client) = self
-            .acquire_guard(root, Some(path), location, server_id)
+            .acquire_guard(root, Some(path), location, server_id, cancel.as_ref())
             .await?;
         client
             .references(path, line, byte_col, include_declaration, cancel)
@@ -737,7 +1114,7 @@ impl LspPool {
         cancel: Option<CancelToken>,
     ) -> Result<Option<LspHover>, LspError> {
         let (_guard, client) = self
-            .acquire_guard(root, Some(path), location, server_id)
+            .acquire_guard(root, Some(path), location, server_id, cancel.as_ref())
             .await?;
         client.hover(path, line, byte_col, cancel).await
     }
@@ -751,7 +1128,7 @@ impl LspPool {
         cancel: Option<CancelToken>,
     ) -> Result<Vec<LspSymbol>, LspError> {
         let (_guard, client) = self
-            .acquire_guard(root, Some(path), location, server_id)
+            .acquire_guard(root, Some(path), location, server_id, cancel.as_ref())
             .await?;
         client.document_symbol(path, cancel).await
     }
@@ -764,7 +1141,9 @@ impl LspPool {
         query: &str,
         cancel: Option<CancelToken>,
     ) -> Result<Vec<LspLocation>, LspError> {
-        let (_guard, client) = self.acquire_guard(root, None, location, server_id).await?;
+        let (_guard, client) = self
+            .acquire_guard(root, None, location, server_id, cancel.as_ref())
+            .await?;
         client.workspace_symbol(query, cancel).await
     }
 
@@ -826,14 +1205,327 @@ pub fn fallback_symbol_search(root: &Path, symbol: &str, location: &Location) ->
         .collect()
 }
 
+fn is_config_disabled(
+    cfg: &LspPoolConfig,
+    workspace_root: &Path,
+    resolved_root: &Path,
+    server_id: &str,
+) -> bool {
+    if cfg.disabled_servers.iter().any(|id| id == server_id) {
+        return true;
+    }
+    for root in [workspace_root, resolved_root] {
+        let key = root.to_string_lossy();
+        if cfg
+            .disabled_project_servers
+            .get(key.as_ref())
+            .is_some_and(|list| list.iter().any(|id| id == server_id))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_spec_with_overrides(
+    home: &Path,
+    overrides: &HashMap<String, ServerSpec>,
+    project_root: &Path,
+    server_id: &str,
+) -> Result<ServerSpec, LspError> {
+    if let Some(ov) = overrides.get(server_id) {
+        return Ok(ov.clone());
+    }
+    catalog::load_catalog(home, Some(project_root))
+        .into_iter()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| LspError::NotFound(server_id.to_owned()))
+}
+
+fn resolve_root_blocking(
+    home: &Path,
+    overrides: &HashMap<String, ServerSpec>,
+    workspace_root: &Path,
+    server_id: &str,
+    file_path: Option<&Path>,
+) -> PathBuf {
+    let Some(file_path) = file_path else {
+        return workspace_root.to_path_buf();
+    };
+    let Ok(spec) = resolve_spec_with_overrides(home, overrides, workspace_root, server_id) else {
+        return workspace_root.to_path_buf();
+    };
+    catalog::resolve_project_root(file_path, workspace_root, &spec.root_markers)
+}
+
+fn prepare_start_blocking(
+    home: &Path,
+    overrides: &HashMap<String, ServerSpec>,
+    config: &LspPoolConfig,
+    workspace_root: &Path,
+    resolved_root: &Path,
+    location: &Location,
+    server_id: &str,
+) -> PrepOutcome {
+    let spec_root = if resolved_root.join(".hisyocode").join("lsp.toml").exists() {
+        resolved_root
+    } else {
+        workspace_root
+    };
+    let spec = match resolve_spec_with_overrides(home, overrides, spec_root, server_id) {
+        Ok(s) => s,
+        Err(err) => return PrepOutcome::Err(err),
+    };
+
+    // Single TOML lookup per root, reused for both approval check and auto-install guard.
+    let mut check_roots = vec![resolved_root];
+    if workspace_root != resolved_root {
+        check_roots.push(workspace_root);
+    }
+    let mut has_proj_cmd = false;
+    for dir in check_roots {
+        if let Some(command) = catalog::project_command_override(dir, &spec.id) {
+            has_proj_cmd = true;
+            let root_key = dir.to_string_lossy();
+            let expected = catalog::project_command_approval_key(&spec.id, &command);
+            let approved = config
+                .approved_project_commands
+                .get(root_key.as_ref())
+                .is_some_and(|list| list.iter().any(|entry| entry == &expected));
+            if !approved {
+                return PrepOutcome::ApprovalRequired {
+                    project_root: dir.to_path_buf(),
+                    display_name: spec.display_name.clone(),
+                    server_id: spec.id.clone(),
+                    command,
+                };
+            }
+        }
+    }
+
+    let resolved = manager::resolve_binary_with_provenance(
+        &spec,
+        Some(resolved_root),
+        home,
+        location,
+        config.prefer_managed,
+    );
+    match resolved.path {
+        Some(bin_path) => PrepOutcome::Ready {
+            spec,
+            bin_path,
+            source_kind: resolved.source,
+            provenance: resolved.provenance,
+        },
+        None => PrepOutcome::Missing {
+            spec,
+            has_proj_cmd,
+            is_official: catalog::is_official_preset(server_id),
+            has_runtime_override: overrides.contains_key(server_id),
+        },
+    }
+}
+
+fn spawn_shutdown(client: Arc<LspClient>) {
+    tokio::spawn(async move {
+        client.shutdown().await;
+    });
+}
+
+fn spawn_ensure_open(
+    loop_tx: mpsc::UnboundedSender<PoolCommand>,
+    key: PoolKey,
+    client: Arc<LspClient>,
+    path: PathBuf,
+    text: Arc<str>,
+    language_id: String,
+    reply: oneshot::Sender<Result<bool, LspError>>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let result = client.ensure_open_with_evictions(&path, Arc::clone(&text), &language_id);
+        let (mtime, len) = if matches!(&result, Ok((true, _))) {
+            let meta = std::fs::metadata(&path).ok();
+            (
+                meta.as_ref().and_then(|m| m.modified().ok()),
+                meta.as_ref().map_or(text.len() as u64, |m| m.len()),
+            )
+        } else {
+            (None, 0)
+        };
+        let _ = loop_tx.send(PoolCommand::OpenFinished {
+            key,
+            path,
+            language_id,
+            mtime,
+            len,
+            result,
+            reply,
+        });
+    });
+}
+
+fn spawn_reload_open(
+    loop_tx: mpsc::UnboundedSender<PoolCommand>,
+    key: PoolKey,
+    client: Arc<LspClient>,
+    path: PathBuf,
+    text: String,
+    language_id: String,
+    reply: oneshot::Sender<Result<(), LspError>>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let result = client.reload_open(&path, &text, &language_id);
+        let (mtime, len) = if result.is_ok() {
+            let meta = std::fs::metadata(&path).ok();
+            (
+                meta.as_ref().and_then(|m| m.modified().ok()),
+                meta.as_ref().map_or(text.len() as u64, |m| m.len()),
+            )
+        } else {
+            (None, 0)
+        };
+        let _ = loop_tx.send(PoolCommand::ReloadFinished {
+            key,
+            path,
+            language_id,
+            mtime,
+            len,
+            result,
+            reply,
+        });
+    });
+}
+
+fn spawn_restore_open_files(
+    loop_tx: mpsc::UnboundedSender<PoolCommand>,
+    key: PoolKey,
+    client: Arc<LspClient>,
+    files: Vec<(PathBuf, String)>,
+    reply: Option<oneshot::Sender<Result<(), LspError>>>,
+) {
+    if files.is_empty() {
+        if let Some(reply) = reply {
+            let _ = reply.send(Ok(()));
+        }
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut restored = Vec::new();
+        for (path, lang) in files {
+            let Ok(file) = file_view::load_limited(&path, file_view::MAX_BYTES) else {
+                continue;
+            };
+            let text_len = file.text.len() as u64;
+            if matches!(client.ensure_open(&path, &file.text, &lang), Ok(true)) {
+                let meta = std::fs::metadata(&path).ok();
+                restored.push((
+                    path,
+                    OpenFileMeta {
+                        language_id: lang,
+                        mtime: meta.as_ref().and_then(|m| m.modified().ok()),
+                        len: meta.as_ref().map_or(text_len, |m| m.len()),
+                    },
+                ));
+            }
+        }
+        let _ = loop_tx.send(PoolCommand::FilesRestored {
+            key,
+            files: restored,
+            reply,
+        });
+    });
+}
+
+fn spawn_hot_swap_worker(
+    home: PathBuf,
+    loop_tx: mpsc::UnboundedSender<PoolCommand>,
+    location: Location,
+    loc_key: LocationKey,
+    server_id: String,
+    saved: Vec<(PoolKey, Vec<(PathBuf, String)>)>,
+    progress_tx: Option<async_channel::Sender<InstallProgress>>,
+    cancel: Option<CancelToken>,
+    reply: oneshot::Sender<Result<PathBuf, LspError>>,
+    #[cfg(test)] test_installer: Option<TestInstallerFn>,
+) {
+    let prog_loop_tx = loop_tx.clone();
+    let (bridge_tx, bridge_rx) = async_channel::unbounded::<InstallProgress>();
+    let bridge_loc_key = loc_key;
+    let bridge_server_id = server_id.clone();
+
+    tokio::spawn(async move {
+        while let Ok(progress) = bridge_rx.recv().await {
+            if let Some(caller_tx) = &progress_tx {
+                let _ = caller_tx.try_send(progress.clone());
+            }
+            if prog_loop_tx
+                .send(PoolCommand::HotSwapProgress {
+                    loc_key: bridge_loc_key.clone(),
+                    server_id: bridge_server_id.clone(),
+                    progress,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    std::thread::Builder::new()
+        .name(format!("hisyocode-lsp-hotswap-{server_id}"))
+        .spawn(move || {
+            #[cfg(test)]
+            let result = if let Some(hook) = test_installer {
+                hook(
+                    &server_id,
+                    &home,
+                    &location,
+                    true,
+                    Some(&bridge_tx),
+                    cancel.as_ref(),
+                )
+            } else {
+                manager::update_server_with_progress(
+                    &server_id,
+                    &home,
+                    &location,
+                    Some(&bridge_tx),
+                    cancel.as_ref(),
+                )
+            };
+            #[cfg(not(test))]
+            let result = manager::update_server_with_progress(
+                &server_id,
+                &home,
+                &location,
+                Some(&bridge_tx),
+                cancel.as_ref(),
+            );
+            drop(bridge_tx);
+            let _ = loop_tx.send(PoolCommand::HotSwapFinished {
+                location,
+                server_id,
+                saved,
+                result,
+                reply,
+            });
+        })
+        .ok();
+}
+
 struct PoolRuntime {
     home: PathBuf,
+    epoch: Instant,
     loop_tx: mpsc::UnboundedSender<PoolCommand>,
     config: LspPoolConfig,
     overrides: HashMap<String, ServerSpec>,
     entries: HashMap<PoolKey, PoolEntry>,
+    starting: HashMap<PoolKey, StartingJob>,
+    next_start_gen: u64,
     statuses: Arc<Mutex<HashMap<PoolKey, ServerStatusSnapshot>>>,
+    status_gen: Arc<AtomicU64>,
     clients: Arc<Mutex<HashMap<PoolKey, Weak<LspClient>>>>,
+    ready: Arc<Mutex<HashMap<PoolKey, ReadySlot>>>,
     failed_installs: Arc<Mutex<HashMap<(LocationKey, String), String>>>,
     crashes: HashMap<PoolKey, CrashRecord>,
     crash_backoff: [Duration; 2],
@@ -846,30 +1538,31 @@ struct PoolRuntime {
 }
 
 impl PoolRuntime {
-    fn resolve_spec(&self, project_root: &Path, server_id: &str) -> Result<ServerSpec, LspError> {
-        if let Some(ov) = self.overrides.get(server_id) {
-            return Ok(ov.clone());
-        }
-        let specs = catalog::load_catalog(&self.home, Some(project_root));
-        specs
-            .into_iter()
-            .find(|s| s.id == server_id)
-            .ok_or_else(|| LspError::NotFound(server_id.to_owned()))
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
     }
 
-    fn resolved_root_for(
+    fn bump_status_gen(&self) {
+        self.status_gen.fetch_add(1, Ordering::Release);
+    }
+
+    fn known_root_for_file(
         &self,
         workspace_root: &Path,
+        location: &Location,
         server_id: &str,
-        file_path: Option<&Path>,
-    ) -> PathBuf {
-        let Some(file_path) = file_path else {
-            return workspace_root.to_path_buf();
-        };
-        let Ok(spec) = self.resolve_spec(workspace_root, server_id) else {
-            return workspace_root.to_path_buf();
-        };
-        catalog::resolve_project_root(file_path, workspace_root, &spec.root_markers)
+        file_path: &Path,
+    ) -> Option<PathBuf> {
+        let target_loc = LocationKey::from(location);
+        self.entries
+            .iter()
+            .find(|(k, e)| {
+                k.location == target_loc
+                    && k.server_id == server_id
+                    && (k.root == workspace_root || k.root.starts_with(workspace_root))
+                    && e.open_files.contains_key(file_path)
+            })
+            .map(|(k, _)| k.root.clone())
     }
 
     fn is_server_disabled(
@@ -878,83 +1571,110 @@ impl PoolRuntime {
         resolved_root: &Path,
         server_id: &str,
     ) -> bool {
-        if self.config.disabled_servers.iter().any(|id| id == server_id) {
-            return true;
-        }
-        for root in [workspace_root, resolved_root] {
-            let key = root.to_string_lossy();
-            if self
-                .config
-                .disabled_project_servers
-                .get(key.as_ref())
-                .is_some_and(|list| list.iter().any(|id| id == server_id))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn check_project_command_approval(
-        &self,
-        workspace_root: &Path,
-        resolved_root: &Path,
-        spec: &ServerSpec,
-        location: &Location,
-    ) -> Result<(), LspError> {
-        let mut check_roots = vec![resolved_root];
-        if workspace_root != resolved_root {
-            check_roots.push(workspace_root);
-        }
-        for dir in check_roots {
-            if let Some(command) = catalog::project_command_override(dir, &spec.id) {
-                if catalog::project_command_requires_approval(
-                    dir,
-                    spec,
-                    &self.config.approved_project_commands,
-                ) {
-                    let err = LspError::ApprovalRequired {
-                        project_root: dir.to_path_buf(),
-                        server_id: spec.id.clone(),
-                        command: command.clone(),
-                    };
-                    let key = PoolKey::new(resolved_root.to_path_buf(), location, spec.id.clone());
-                    let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
-                    map.insert(
-                        key,
-                        ServerStatusSnapshot {
-                            server_id: spec.id.clone(),
-                            display_name: spec.display_name.clone(),
-                            root: resolved_root.to_path_buf(),
-                            location: location.clone(),
-                            state: ServerState::Stopped,
-                            progress_title: None,
-                            progress_percent: None,
-                            rss_bytes: None,
-                            resolved_path: None,
-                            source_kind: ServerSourceKind::NotFound,
-                            stderr_tail: Vec::new(),
-                            last_error: Some(err.to_string()),
-                            install_progress: None,
-                            provenance: None,
-                            skip_reason: None,
-                            project_command_unapproved: true,
-                        },
-                    );
-                    return Err(err);
-                }
-            }
-        }
-        Ok(())
+        is_config_disabled(&self.config, workspace_root, resolved_root, server_id)
     }
 
     fn sync_statuses(&mut self) {
-        let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, entry) in &self.entries {
-            let mut snap = entry.client.status_snapshot(None);
-            snap.provenance = entry.provenance.clone();
-            map.insert(key.clone(), snap);
+        let mut changed = false;
+        {
+            let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, entry) in &mut self.entries {
+                let stderr_gen = entry.client.stderr_generation();
+                let refresh_stderr = stderr_gen != entry.stderr_gen;
+                if let Some(snap) = map.get_mut(key) {
+                    let prev_state = snap.state;
+                    let prev_title = snap.progress_title.clone();
+                    let prev_pct = snap.progress_percent;
+                    let prev_err = snap.last_error.clone();
+                    let prev_prov = snap.provenance.clone();
+                    entry.client.apply_status_fields(snap, refresh_stderr);
+                    snap.provenance = entry.provenance.clone();
+                    if refresh_stderr {
+                        entry.stderr_gen = stderr_gen;
+                    }
+                    if refresh_stderr
+                        || snap.state != prev_state
+                        || snap.progress_title != prev_title
+                        || snap.progress_percent != prev_pct
+                        || snap.last_error != prev_err
+                        || snap.provenance != prev_prov
+                    {
+                        changed = true;
+                    }
+                } else {
+                    let mut snap = entry.client.status_snapshot(None);
+                    snap.provenance = entry.provenance.clone();
+                    entry.stderr_gen = stderr_gen;
+                    map.insert(key.clone(), snap);
+                    changed = true;
+                }
+            }
         }
+        if changed {
+            self.bump_status_gen();
+        }
+    }
+
+    fn set_starting_snapshot(&self, key: &PoolKey, display_name: String, location: &Location) {
+        let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key.clone()).or_insert_with(|| ServerStatusSnapshot {
+            server_id: key.server_id.clone(),
+            display_name,
+            root: key.root.clone(),
+            location: location.clone(),
+            state: ServerState::Starting,
+            progress_title: None,
+            progress_percent: None,
+            rss_bytes: None,
+            resolved_path: None,
+            source_kind: ServerSourceKind::NotFound,
+            stderr_tail: Vec::new(),
+            last_error: None,
+            install_progress: None,
+            provenance: None,
+            skip_reason: None,
+            project_command_unapproved: false,
+        });
+        entry.state = ServerState::Starting;
+        entry.last_error = None;
+        entry.install_progress = None;
+        entry.skip_reason = None;
+        entry.project_command_unapproved = false;
+        drop(map);
+        self.bump_status_gen();
+    }
+
+    fn set_approval_required_snapshot(
+        &self,
+        key: &PoolKey,
+        display_name: String,
+        location: &Location,
+        err: &LspError,
+    ) {
+        let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            key.clone(),
+            ServerStatusSnapshot {
+                server_id: key.server_id.clone(),
+                display_name,
+                root: key.root.clone(),
+                location: location.clone(),
+                state: ServerState::Stopped,
+                progress_title: None,
+                progress_percent: None,
+                rss_bytes: None,
+                resolved_path: None,
+                source_kind: ServerSourceKind::NotFound,
+                stderr_tail: Vec::new(),
+                last_error: Some(err.to_string()),
+                install_progress: None,
+                provenance: None,
+                skip_reason: None,
+                project_command_unapproved: true,
+            },
+        );
+        drop(map);
+        self.bump_status_gen();
     }
 
     fn set_install_snapshot(
@@ -989,6 +1709,8 @@ impl PoolRuntime {
         entry.install_progress = Some(progress);
         entry.skip_reason = None;
         entry.project_command_unapproved = false;
+        drop(map);
+        self.bump_status_gen();
     }
 
     fn set_failed_snapshot(
@@ -1022,6 +1744,8 @@ impl PoolRuntime {
         entry.progress_percent = None;
         entry.rss_bytes = None;
         entry.last_error = Some(message);
+        drop(map);
+        self.bump_status_gen();
     }
 
     fn mark_stopped(
@@ -1037,6 +1761,7 @@ impl PoolRuntime {
             existing.progress_title = None;
             existing.progress_percent = None;
             existing.rss_bytes = None;
+            existing.stderr_tail = Vec::new();
         } else {
             map.insert(
                 key.clone(),
@@ -1060,6 +1785,8 @@ impl PoolRuntime {
                 },
             );
         }
+        drop(map);
+        self.bump_status_gen();
     }
 
     fn sync_watcher(&mut self) {
@@ -1126,7 +1853,7 @@ impl PoolRuntime {
         }
     }
 
-    async fn check_crashes(&mut self) {
+    fn check_crashes(&mut self) {
         let crashed_keys: Vec<PoolKey> = self
             .entries
             .iter()
@@ -1134,7 +1861,7 @@ impl PoolRuntime {
             .map(|(k, _)| k.clone())
             .collect();
         for key in crashed_keys {
-            self.handle_failed_entry(&key).await;
+            self.handle_failed_entry(&key);
         }
 
         let now = Instant::now();
@@ -1162,30 +1889,27 @@ impl PoolRuntime {
             {
                 continue;
             }
-            match self
-                .ensure_started(&key.root, &key.root, &location, &key.server_id, true, true)
-                .await
-            {
-                Ok(client) => {
-                    self.restore_open_files(&key, &client, files);
-                }
-                Err(LspError::Disabled(_) | LspError::Installing(_) | LspError::ApprovalRequired { .. }) => {}
-                Err(err) => {
-                    let display = self
-                        .resolve_spec(&key.root, &key.server_id)
-                        .map(|s| s.display_name)
-                        .unwrap_or_else(|_| key.server_id.clone());
-                    self.record_crash(key, location, display, err.to_string(), files);
-                }
-            }
+            self.begin_or_join_start(
+                &key.root,
+                &key.root,
+                &location,
+                &key.server_id,
+                true,
+                true,
+                StartWaiter::AutoRestart { files },
+            );
         }
     }
 
-    async fn handle_failed_entry(&mut self, key: &PoolKey) -> bool {
+    fn handle_failed_entry(&mut self, key: &PoolKey) -> bool {
         let Some(entry) = self.entries.remove(key) else {
             return false;
         };
         self.clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        self.ready
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
@@ -1201,45 +1925,9 @@ impl PoolRuntime {
             .into_iter()
             .map(|(p, m)| (p, m.language_id))
             .collect();
-        entry.client.shutdown().await;
+        spawn_shutdown(entry.client);
         self.sync_watcher();
         self.record_crash(key.clone(), location, display, last_error, open_files)
-    }
-
-    fn restore_open_files(
-        &mut self,
-        key: &PoolKey,
-        client: &Arc<LspClient>,
-        files: Vec<(PathBuf, String)>,
-    ) {
-        if files.is_empty() {
-            return;
-        }
-        let mut restored = Vec::new();
-        for (path, lang) in files {
-            let Ok(file) = file_view::load_limited(&path, file_view::MAX_BYTES) else {
-                continue;
-            };
-            if client.ensure_open(&path, &file.text, &lang).is_ok() {
-                let meta = std::fs::metadata(&path).ok();
-                restored.push((
-                    path,
-                    OpenFileMeta {
-                        language_id: lang,
-                        mtime: meta.as_ref().and_then(|m| m.modified().ok()),
-                        len: meta.as_ref().map_or(file.text.len() as u64, |m| m.len()),
-                    },
-                ));
-            }
-        }
-        if !restored.is_empty() {
-            if let Some(entry) = self.entries.get_mut(key) {
-                for (path, meta) in restored {
-                    entry.open_files.insert(path, meta);
-                }
-            }
-            self.sync_watcher();
-        }
     }
 
     fn next_crash_wake_delay(&self) -> Option<Duration> {
@@ -1250,6 +1938,395 @@ impl PoolRuntime {
             .filter_map(|r| r.next_retry_at)
             .map(|t| t.saturating_duration_since(now))
             .min()
+    }
+
+    fn fail_waiters(waiters: Vec<StartWaiter>, err: LspError) {
+        for waiter in waiters {
+            match waiter {
+                StartWaiter::GetClient { reply } => {
+                    let _ = reply.send(Err(err.clone()));
+                }
+                StartWaiter::EnsureOpen { reply, .. } => {
+                    let _ = reply.send(Err(err.clone()));
+                }
+                StartWaiter::ReloadOpen { reply, .. } => {
+                    let _ = reply.send(Err(err.clone()));
+                }
+                StartWaiter::Control { reply, .. } => {
+                    let _ = reply.send(Err(err.clone()));
+                }
+                StartWaiter::AutoRestart { .. } | StartWaiter::InstallDone => {}
+            }
+        }
+    }
+
+    fn fulfill_waiters(
+        &self,
+        key: &PoolKey,
+        client: &Arc<LspClient>,
+        active_requests: &Arc<AtomicUsize>,
+        last_used_ms: &Arc<AtomicU64>,
+        waiters: Vec<StartWaiter>,
+    ) {
+        for waiter in waiters {
+            match waiter {
+                StartWaiter::GetClient { reply } => {
+                    let _ = reply.send(Ok((
+                        key.root.clone(),
+                        Arc::clone(client),
+                        Arc::clone(active_requests),
+                        Arc::clone(last_used_ms),
+                    )));
+                }
+                StartWaiter::EnsureOpen {
+                    path,
+                    text,
+                    language_id,
+                    reply,
+                } => {
+                    spawn_ensure_open(
+                        self.loop_tx.clone(),
+                        key.clone(),
+                        Arc::clone(client),
+                        path,
+                        text,
+                        language_id,
+                        reply,
+                    );
+                }
+                StartWaiter::ReloadOpen {
+                    path,
+                    text,
+                    language_id,
+                    reply,
+                } => {
+                    spawn_reload_open(
+                        self.loop_tx.clone(),
+                        key.clone(),
+                        Arc::clone(client),
+                        path,
+                        text,
+                        language_id,
+                        reply,
+                    );
+                }
+                StartWaiter::Control {
+                    reply,
+                    restore_files,
+                } => {
+                    spawn_restore_open_files(
+                        self.loop_tx.clone(),
+                        key.clone(),
+                        Arc::clone(client),
+                        restore_files,
+                        Some(reply),
+                    );
+                }
+                StartWaiter::AutoRestart { files } => {
+                    spawn_restore_open_files(
+                        self.loop_tx.clone(),
+                        key.clone(),
+                        Arc::clone(client),
+                        files,
+                        None,
+                    );
+                }
+                StartWaiter::InstallDone => {}
+            }
+        }
+    }
+
+    fn begin_or_join_start(
+        &mut self,
+        workspace_root: &Path,
+        resolved_root: &Path,
+        location: &Location,
+        server_id: &str,
+        allow_start: bool,
+        from_auto_restart: bool,
+        waiter: StartWaiter,
+    ) {
+        if self.is_server_disabled(workspace_root, resolved_root, server_id) {
+            Self::fail_waiters(vec![waiter], LspError::Disabled(server_id.to_owned()));
+            return;
+        }
+        let key = PoolKey::new(resolved_root.to_path_buf(), location, server_id.to_owned());
+        if let Some(entry) = self.entries.get(&key) {
+            let state = entry.client.state();
+            if !matches!(state, ServerState::Failed | ServerState::Stopped) {
+                entry.last_used_ms.store(self.now_ms(), Ordering::Release);
+                let client = Arc::clone(&entry.client);
+                let active_requests = Arc::clone(&entry.active_requests);
+                let last_used_ms = Arc::clone(&entry.last_used_ms);
+                self.fulfill_waiters(&key, &client, &active_requests, &last_used_ms, vec![waiter]);
+                return;
+            }
+            if state == ServerState::Failed {
+                let suppressed = self.handle_failed_entry(&key);
+                if suppressed {
+                    Self::fail_waiters(
+                        vec![waiter],
+                        LspError::NotRunning(format!("{server_id}: {CRASH_LOOP_MESSAGE}")),
+                    );
+                    return;
+                }
+                if !from_auto_restart {
+                    Self::fail_waiters(vec![waiter], LspError::NotRunning(server_id.to_owned()));
+                    return;
+                }
+            } else if let Some(dead) = self.stop_key(&key) {
+                spawn_shutdown(dead);
+            }
+        }
+        if !allow_start {
+            Self::fail_waiters(vec![waiter], LspError::NotRunning(server_id.to_owned()));
+            return;
+        }
+        if !from_auto_restart {
+            if let Some(rec) = self.crashes.get(&key) {
+                if rec.suppressed {
+                    Self::fail_waiters(
+                        vec![waiter],
+                        LspError::NotRunning(format!("{server_id}: {CRASH_LOOP_MESSAGE}")),
+                    );
+                    return;
+                }
+                if rec.next_retry_at.is_some_and(|t| Instant::now() < t) {
+                    Self::fail_waiters(vec![waiter], LspError::NotRunning(server_id.to_owned()));
+                    return;
+                }
+            }
+        }
+        if let Some(job) = self.starting.get_mut(&key) {
+            job.waiters.push(waiter);
+            return;
+        }
+
+        self.next_start_gen = self.next_start_gen.wrapping_add(1);
+        let generation = self.next_start_gen;
+        self.starting.insert(
+            key.clone(),
+            StartingJob {
+                generation,
+                workspace_root: workspace_root.to_path_buf(),
+                location: location.clone(),
+                from_auto_restart,
+                waiters: vec![waiter],
+            },
+        );
+
+        let home = self.home.clone();
+        let overrides = self.overrides.clone();
+        let config = self.config.clone();
+        let ws_root = workspace_root.to_path_buf();
+        let res_root = resolved_root.to_path_buf();
+        let loc = location.clone();
+        let sid = server_id.to_owned();
+        let loop_tx = self.loop_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let prep = prepare_start_blocking(&home, &overrides, &config, &ws_root, &res_root, &loc, &sid);
+            let _ = loop_tx.send(PoolCommand::StartPrepFinished {
+                generation,
+                key,
+                prep,
+            });
+        });
+    }
+
+    fn handle_start_prep_finished(&mut self, generation: u64, key: PoolKey, prep: PrepOutcome) {
+        let Some(job) = self.starting.get(&key) else {
+            return;
+        };
+        if job.generation != generation {
+            return;
+        }
+        let workspace_root = job.workspace_root.clone();
+        let location = job.location.clone();
+        let from_auto_restart = job.from_auto_restart;
+
+        match prep {
+            PrepOutcome::Ready {
+                spec,
+                bin_path,
+                source_kind,
+                provenance,
+            } => {
+                self.evict_for_limit(&key);
+                self.set_starting_snapshot(&key, spec.display_name.clone(), &location);
+                let request_timeout = self.config.request_timeout;
+                let root_markers = spec.root_markers.clone();
+                let loop_tx = self.loop_tx.clone();
+                let key_clone = key.clone();
+                tokio::spawn(async move {
+                    let res = LspClient::start(ClientStartArgs {
+                        server_id: spec.id,
+                        display_name: spec.display_name,
+                        root: key_clone.root.clone(),
+                        location: location.clone(),
+                        resolved_path: Some(bin_path.clone()),
+                        source_kind,
+                        spawn: SpawnSpec {
+                            program: bin_path.to_string_lossy().into_owned(),
+                            args: spec.args,
+                            cwd: key_clone.root.clone(),
+                            location,
+                            env: Vec::new(),
+                        },
+                        initialization_options: spec.initialization_options,
+                        request_timeout,
+                    })
+                    .await
+                    .map(|client| (Arc::new(client), provenance, root_markers));
+                    let _ = loop_tx.send(PoolCommand::StartFinished {
+                        generation,
+                        key: key_clone,
+                        result: res,
+                    });
+                });
+            }
+            PrepOutcome::ApprovalRequired {
+                project_root,
+                display_name,
+                server_id,
+                command,
+            } => {
+                let err = LspError::ApprovalRequired {
+                    project_root,
+                    server_id,
+                    command,
+                };
+                self.set_approval_required_snapshot(&key, display_name, &location, &err);
+                if let Some(job) = self.starting.remove(&key) {
+                    Self::fail_waiters(job.waiters, err);
+                }
+            }
+            PrepOutcome::Missing {
+                spec,
+                has_proj_cmd,
+                is_official,
+                has_runtime_override,
+            } => {
+                let loc_key = LocationKey::from(&location);
+                let already_failed = self
+                    .failed_installs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(loc_key, key.server_id.clone()));
+                let err = if self.config.auto_install
+                    && is_official
+                    && !has_proj_cmd
+                    && !has_runtime_override
+                    && spec.can_install()
+                    && !already_failed
+                {
+                    let server_id = key.server_id.clone();
+                    self.enqueue_auto_install(
+                        &workspace_root,
+                        key.clone(),
+                        &location,
+                        spec.display_name,
+                    );
+                    LspError::Installing(server_id)
+                } else {
+                    LspError::NotFound(spec.command)
+                };
+                if let Some(job) = self.starting.remove(&key) {
+                    if from_auto_restart {
+                        let files: Vec<_> = job
+                            .waiters
+                            .into_iter()
+                            .flat_map(|w| match w {
+                                StartWaiter::AutoRestart { files } => files,
+                                _ => Vec::new(),
+                            })
+                            .collect();
+                        if !matches!(err, LspError::Installing(_)) {
+                            self.record_crash(
+                                key,
+                                location,
+                                spec_fallback_name(&err),
+                                err.to_string(),
+                                files,
+                            );
+                        }
+                    } else {
+                        Self::fail_waiters(job.waiters, err);
+                    }
+                }
+            }
+            PrepOutcome::Err(err) => {
+                if let Some(job) = self.starting.remove(&key) {
+                    Self::fail_waiters(job.waiters, err);
+                }
+            }
+        }
+    }
+
+    fn handle_start_finished(
+        &mut self,
+        generation: u64,
+        key: PoolKey,
+        result: Result<(Arc<LspClient>, Option<LspProvenance>, Vec<String>), LspError>,
+    ) {
+        let is_current = self
+            .starting
+            .get(&key)
+            .is_some_and(|j| j.generation == generation);
+        if !is_current {
+            if let Ok((client, _, _)) = result {
+                spawn_shutdown(client);
+            }
+            return;
+        }
+        let job = self.starting.remove(&key).unwrap();
+        match result {
+            Ok((client, provenance, root_markers)) => {
+                let now_ms = self.now_ms();
+                let active_requests = Arc::new(AtomicUsize::new(0));
+                let last_used_ms = Arc::new(AtomicU64::new(now_ms));
+                self.clients
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone(), Arc::downgrade(&client));
+                self.ready.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    key.clone(),
+                    ReadySlot {
+                        client: Arc::clone(&client),
+                        active_requests: Arc::clone(&active_requests),
+                        last_used_ms: Arc::clone(&last_used_ms),
+                        root_markers: root_markers.clone(),
+                    },
+                );
+                self.entries.insert(
+                    key.clone(),
+                    PoolEntry {
+                        client: Arc::clone(&client),
+                        provenance,
+                        last_used_ms: Arc::clone(&last_used_ms),
+                        active_requests: Arc::clone(&active_requests),
+                        open_files: HashMap::new(),
+                        stderr_gen: u64::MAX,
+                    },
+                );
+                self.sync_statuses();
+                self.fulfill_waiters(&key, &client, &active_requests, &last_used_ms, job.waiters);
+            }
+            Err(err) => {
+                if job.from_auto_restart {
+                    let files: Vec<_> = job
+                        .waiters
+                        .iter()
+                        .flat_map(|w| match w {
+                            StartWaiter::AutoRestart { files } => files.clone(),
+                            _ => Vec::new(),
+                        })
+                        .collect();
+                    let display = key.server_id.clone();
+                    self.record_crash(key, job.location, display, err.to_string(), files);
+                }
+                Self::fail_waiters(job.waiters, err);
+            }
+        }
     }
 
     fn enqueue_auto_install(
@@ -1440,6 +2517,7 @@ impl PoolRuntime {
                     snap.skip_reason = Some(reason.clone());
                     snap.progress_title = None;
                     snap.progress_percent = None;
+                    snap.stderr_tail = Vec::new();
                     snap.install_progress = Some(InstallProgress {
                         server_id: server_id.to_owned(),
                         stage: InstallStage::Cancelled,
@@ -1448,6 +2526,8 @@ impl PoolRuntime {
                     });
                 }
             }
+            drop(map);
+            self.bump_status_gen();
         }
     }
 
@@ -1456,178 +2536,68 @@ impl PoolRuntime {
             active.cancel.cancel();
         }
         let queued: Vec<InstallJob> = self.install_queue.drain(..).collect();
-        let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
-        for job in queued {
-            for waiter in job.waiters {
-                if let Some(snap) = map.get_mut(&waiter.key) {
-                    snap.state = ServerState::Stopped;
-                    snap.progress_title = None;
-                    snap.progress_percent = None;
+        if !queued.is_empty() {
+            let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+            for job in queued {
+                for waiter in job.waiters {
+                    if let Some(snap) = map.get_mut(&waiter.key) {
+                        snap.state = ServerState::Stopped;
+                        snap.progress_title = None;
+                        snap.progress_percent = None;
+                        snap.stderr_tail = Vec::new();
+                    }
                 }
             }
+            drop(map);
+            self.bump_status_gen();
         }
     }
 
-    async fn ensure_started(
-        &mut self,
-        workspace_root: &Path,
-        resolved_root: &Path,
-        location: &Location,
-        server_id: &str,
-        allow_start: bool,
-        from_auto_restart: bool,
-    ) -> Result<Arc<LspClient>, LspError> {
-        if self.is_server_disabled(workspace_root, resolved_root, server_id) {
-            return Err(LspError::Disabled(server_id.to_owned()));
+    fn cancel_starting(&mut self, key: &PoolKey) {
+        if let Some(job) = self.starting.remove(key) {
+            Self::fail_waiters(job.waiters, LspError::Closed);
         }
-        let key = PoolKey::new(resolved_root.to_path_buf(), location, server_id.to_owned());
-        if let Some(entry) = self.entries.get_mut(&key) {
-            if !matches!(entry.client.state(), ServerState::Failed | ServerState::Stopped) {
-                entry.last_used = Instant::now();
-                return Ok(Arc::clone(&entry.client));
-            }
-            if entry.client.state() == ServerState::Failed {
-                let suppressed = self.handle_failed_entry(&key).await;
-                if suppressed {
-                    return Err(LspError::NotRunning(format!(
-                        "{server_id}: {CRASH_LOOP_MESSAGE}"
-                    )));
-                }
-                if !from_auto_restart {
-                    return Err(LspError::NotRunning(server_id.to_owned()));
-                }
-            } else {
-                let dead = self.entries.remove(&key).unwrap();
-                dead.client.shutdown().await;
-                self.sync_watcher();
-            }
-        }
-        if !allow_start {
-            return Err(LspError::NotRunning(server_id.to_owned()));
-        }
-        if !from_auto_restart {
-            if let Some(rec) = self.crashes.get(&key) {
-                if rec.suppressed {
-                    return Err(LspError::NotRunning(format!(
-                        "{server_id}: {CRASH_LOOP_MESSAGE}"
-                    )));
-                }
-                if rec.next_retry_at.is_some_and(|t| Instant::now() < t) {
-                    return Err(LspError::NotRunning(server_id.to_owned()));
-                }
-            }
-        }
-
-        let spec_root = if resolved_root.join(".hisyocode").join("lsp.toml").exists() {
-            resolved_root
-        } else {
-            workspace_root
-        };
-        let spec = self.resolve_spec(spec_root, server_id)?;
-        self.check_project_command_approval(workspace_root, resolved_root, &spec, location)?;
-
-        let resolved = manager::resolve_binary_with_provenance(
-            &spec,
-            Some(resolved_root),
-            &self.home,
-            location,
-            self.config.prefer_managed,
-        );
-        let Some(bin_path) = resolved.path.clone() else {
-            let loc_key = LocationKey::from(location);
-            let is_official = catalog::is_official_preset(server_id);
-            let has_proj_cmd = catalog::project_command_override(resolved_root, server_id).is_some()
-                || (workspace_root != resolved_root
-                    && catalog::project_command_override(workspace_root, server_id).is_some());
-            let already_failed = self
-                .failed_installs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&(loc_key, server_id.to_owned()));
-            let has_runtime_override = self.overrides.contains_key(server_id);
-            if self.config.auto_install
-                && is_official
-                && !has_proj_cmd
-                && !has_runtime_override
-                && spec.can_install()
-                && !already_failed
-            {
-                self.enqueue_auto_install(
-                    workspace_root,
-                    key,
-                    location,
-                    spec.display_name.clone(),
-                );
-                return Err(LspError::Installing(server_id.to_owned()));
-            }
-            return Err(LspError::NotFound(spec.command));
-        };
-
-        self.evict_for_limit(&key).await;
-
-        let client = Arc::new(
-            LspClient::start(ClientStartArgs {
-                server_id: spec.id.clone(),
-                display_name: spec.display_name.clone(),
-                root: resolved_root.to_path_buf(),
-                location: location.clone(),
-                resolved_path: resolved.path.clone(),
-                source_kind: resolved.source,
-                spawn: SpawnSpec {
-                    program: bin_path.to_string_lossy().into_owned(),
-                    args: spec.args.clone(),
-                    cwd: resolved_root.to_path_buf(),
-                    location: location.clone(),
-                    env: Vec::new(),
-                },
-                initialization_options: spec.initialization_options.clone(),
-                request_timeout: self.config.request_timeout,
-            })
-            .await?,
-        );
-
-        let now = Instant::now();
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), Arc::downgrade(&client));
-        self.entries.insert(
-            key.clone(),
-            PoolEntry {
-                client: Arc::clone(&client),
-                provenance: resolved.provenance,
-                last_used: now,
-                active_requests: 0,
-                open_files: HashMap::new(),
-            },
-        );
-        self.sync_statuses();
-        Ok(client)
     }
 
-    async fn evict_for_limit(&mut self, incoming: &PoolKey) {
+    fn evict_for_limit(&mut self, incoming: &PoolKey) {
         let limit = self.config.max_running;
         if limit == 0 {
             return;
         }
         while self.entries.len() >= limit {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(k, _)| *k != incoming)
-                .min_by_key(|(_, e)| (e.active_requests > 0, e.last_used))
-                .map(|(k, _)| k.clone());
+            let victim = {
+                let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+                let chosen = self
+                    .entries
+                    .iter()
+                    .filter(|(k, _)| *k != incoming)
+                    .min_by_key(|(_, e)| {
+                        (
+                            e.active_requests.load(Ordering::Acquire) > 0,
+                            e.last_used_ms.load(Ordering::Acquire),
+                        )
+                    })
+                    .map(|(k, _)| k.clone());
+                if let Some(ref k) = chosen {
+                    ready.remove(k);
+                }
+                chosen
+            };
             let Some(victim_key) = victim else {
                 break;
             };
-            self.stop_key(&victim_key).await;
+            if let Some(client) = self.stop_key(&victim_key) {
+                spawn_shutdown(client);
+            }
         }
     }
 
-    async fn stop_key(&mut self, key: &PoolKey) {
-        let Some(entry) = self.entries.remove(key) else {
-            return;
-        };
+    fn stop_key(&mut self, key: &PoolKey) -> Option<Arc<LspClient>> {
+        self.ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        let entry = self.entries.remove(key)?;
         self.clients
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1635,24 +2605,39 @@ impl PoolRuntime {
         let display_name = entry.client.display_name().to_owned();
         let root = entry.client.root().to_path_buf();
         let location = entry.client.location().clone();
-        entry.client.shutdown().await;
         self.mark_stopped(key, display_name, root, location);
         self.sync_watcher();
+        Some(entry.client)
     }
 
-    async fn reap_idle(&mut self) {
+    fn reap_idle(&mut self) {
         let timeout = self.config.idle_timeout;
         if timeout.is_zero() {
             return;
         }
-        let victims: Vec<PoolKey> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| e.active_requests == 0 && e.last_used.elapsed() >= timeout)
-            .map(|(k, _)| k.clone())
-            .collect();
+        let now_ms = self.now_ms();
+        let timeout_ms = timeout.as_millis() as u64;
+        let victims: Vec<PoolKey> = {
+            let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<PoolKey> = self
+                .entries
+                .iter()
+                .filter_map(|(k, e)| {
+                    let active = e.active_requests.load(Ordering::Acquire);
+                    let last = e.last_used_ms.load(Ordering::Acquire);
+                    (active == 0 && now_ms.saturating_sub(last) >= timeout_ms)
+                        .then(|| k.clone())
+                })
+                .collect();
+            for k in &keys {
+                ready.remove(k);
+            }
+            keys
+        };
         for key in victims {
-            self.stop_key(&key).await;
+            if let Some(client) = self.stop_key(&key) {
+                spawn_shutdown(client);
+            }
         }
     }
 
@@ -1665,81 +2650,136 @@ impl PoolRuntime {
             return;
         };
         if changed.overflowed {
-            self.refresh_all_mtime();
+            self.spawn_refresh_all_mtime(None);
             return;
         }
         let path_set: HashSet<PathBuf> = changed.paths.iter().cloned().collect();
-        for entry in self.entries.values_mut() {
-            let matching_open: Vec<(PathBuf, String)> = entry
-                .open_files
-                .iter()
-                .filter(|(open_path, _)| path_set.contains(*open_path))
-                .map(|(p, meta)| (p.clone(), meta.language_id.clone()))
-                .collect();
-            for (path, lang) in matching_open {
-                reload_entry_file(entry, &path, &lang);
-            }
-            let root = entry.client.root();
-            let watched: Vec<PathBuf> = changed
-                .paths
-                .iter()
-                .filter(|p| p.starts_with(root))
-                .cloned()
-                .collect();
-            if !watched.is_empty() {
-                let _ = entry.client.did_change_watched_files(&watched);
-            }
+        let jobs: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                let matching_open: Vec<(PathBuf, String)> = entry
+                    .open_files
+                    .iter()
+                    .filter(|(open_path, _)| path_set.contains(*open_path))
+                    .map(|(p, meta)| (p.clone(), meta.language_id.clone()))
+                    .collect();
+                let root = entry.client.root();
+                let watched: Vec<PathBuf> = changed
+                    .paths
+                    .iter()
+                    .filter(|p| p.starts_with(root))
+                    .cloned()
+                    .collect();
+                if matching_open.is_empty() && watched.is_empty() {
+                    None
+                } else {
+                    Some((key.clone(), Arc::clone(&entry.client), matching_open, watched))
+                }
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
         }
-    }
-
-    fn refresh_all_mtime(&mut self) -> usize {
-        let mut reloaded = 0usize;
-        for entry in self.entries.values_mut() {
-            let candidates: Vec<(PathBuf, String)> = entry
-                .open_files
-                .iter()
-                .filter_map(|(path, meta)| {
-                    let fs_meta = std::fs::metadata(path).ok()?;
-                    let mtime = fs_meta.modified().ok();
-                    let len = fs_meta.len();
-                    (mtime != meta.mtime || len != meta.len)
-                        .then(|| (path.clone(), meta.language_id.clone()))
-                })
-                .collect();
-            if candidates.is_empty() {
-                continue;
-            }
-            let mut changed_paths = Vec::with_capacity(candidates.len());
-            for (path, lang) in candidates {
-                if reload_entry_file(entry, &path, &lang) {
-                    reloaded += 1;
-                    changed_paths.push(path);
+        let loop_tx = self.loop_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut updates = Vec::new();
+            for (key, client, matching_open, watched) in jobs {
+                for (path, lang) in matching_open {
+                    if let Some(meta) = reload_client_file(&client, &path, &lang) {
+                        updates.push((key.clone(), path, meta));
+                    }
+                }
+                if !watched.is_empty() {
+                    let _ = client.did_change_watched_files(&watched);
                 }
             }
-            if !changed_paths.is_empty() {
-                let _ = entry.client.did_change_watched_files(&changed_paths);
+            if !updates.is_empty() {
+                let _ = loop_tx.send(PoolCommand::WatcherReloadFinished { updates });
             }
-        }
-        reloaded
+        });
     }
 
-    async fn stop_all(&mut self) {
+    fn spawn_refresh_all_mtime(&self, reply: Option<oneshot::Sender<usize>>) {
+        let jobs: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                if entry.open_files.is_empty() {
+                    return None;
+                }
+                let files: Vec<(PathBuf, String, Option<SystemTime>, u64)> = entry
+                    .open_files
+                    .iter()
+                    .map(|(p, m)| (p.clone(), m.language_id.clone(), m.mtime, m.len))
+                    .collect();
+                Some((key.clone(), Arc::clone(&entry.client), files))
+            })
+            .collect();
+        if jobs.is_empty() {
+            if let Some(reply) = reply {
+                let _ = reply.send(0);
+            }
+            return;
+        }
+        let loop_tx = self.loop_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut updates = Vec::new();
+            let mut reloaded = 0usize;
+            for (key, client, files) in jobs {
+                let mut changed_paths = Vec::new();
+                for (path, lang, prev_mtime, prev_len) in files {
+                    let Ok(fs_meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    let mtime = fs_meta.modified().ok();
+                    let len = fs_meta.len();
+                    if mtime == prev_mtime && len == prev_len {
+                        continue;
+                    }
+                    if let Some(meta) = reload_client_file(&client, &path, &lang) {
+                        reloaded += 1;
+                        changed_paths.push(path.clone());
+                        updates.push((key.clone(), path, meta));
+                    }
+                }
+                if !changed_paths.is_empty() {
+                    let _ = client.did_change_watched_files(&changed_paths);
+                }
+            }
+            if let Some(reply) = reply {
+                let _ = loop_tx.send(PoolCommand::RefreshMtimeFinished {
+                    updates,
+                    reloaded,
+                    reply,
+                });
+            } else if !updates.is_empty() {
+                let _ = loop_tx.send(PoolCommand::WatcherReloadFinished { updates });
+            }
+        });
+    }
+
+    fn take_all_clients(&mut self) -> Vec<Arc<LspClient>> {
         self.cancel_all_installs();
+        let starting_keys: Vec<PoolKey> = self.starting.keys().cloned().collect();
+        for key in starting_keys {
+            self.cancel_starting(&key);
+        }
         for rec in self.crashes.values_mut() {
             rec.next_retry_at = None;
             rec.pending_restart_files.clear();
         }
         let keys: Vec<PoolKey> = self.entries.keys().cloned().collect();
+        let mut clients = Vec::with_capacity(keys.len());
         for key in keys {
-            self.stop_key(&key).await;
+            if let Some(client) = self.stop_key(&key) {
+                clients.push(client);
+            }
         }
+        clients
     }
 
-    async fn shutdown_all(&mut self) {
-        self.stop_all().await;
-    }
-
-    async fn start_hot_swap_update(
+    fn start_hot_swap_update(
         &mut self,
         location: Location,
         server_id: String,
@@ -1748,6 +2788,15 @@ impl PoolRuntime {
         reply: oneshot::Sender<Result<PathBuf, LspError>>,
     ) {
         let loc_key = LocationKey::from(&location);
+        let starting_matches: Vec<PoolKey> = self
+            .starting
+            .keys()
+            .filter(|k| k.location == loc_key && k.server_id == server_id)
+            .cloned()
+            .collect();
+        for key in starting_matches {
+            self.cancel_starting(&key);
+        }
         let matching_keys: Vec<PoolKey> = self
             .entries
             .keys()
@@ -1755,6 +2804,7 @@ impl PoolRuntime {
             .cloned()
             .collect();
         let mut saved = Vec::with_capacity(matching_keys.len());
+        let mut to_stop = Vec::with_capacity(matching_keys.len());
         for key in matching_keys {
             let files = self
                 .entries
@@ -1767,7 +2817,9 @@ impl PoolRuntime {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            self.stop_key(&key).await;
+            if let Some(client) = self.stop_key(&key) {
+                to_stop.push(client);
+            }
             self.crashes.remove(&key);
             self.set_install_snapshot(
                 &key,
@@ -1790,94 +2842,66 @@ impl PoolRuntime {
 
         let home = self.home.clone();
         let loop_tx = self.loop_tx.clone();
-        let prog_loop_tx = self.loop_tx.clone();
-        let (bridge_tx, bridge_rx) = async_channel::unbounded::<InstallProgress>();
-        let bridge_loc_key = loc_key.clone();
-        let bridge_server_id = server_id.clone();
-
-        tokio::spawn(async move {
-            while let Ok(progress) = bridge_rx.recv().await {
-                if let Some(caller_tx) = &progress_tx {
-                    let _ = caller_tx.try_send(progress.clone());
-                }
-                if prog_loop_tx
-                    .send(PoolCommand::HotSwapProgress {
-                        loc_key: bridge_loc_key.clone(),
-                        server_id: bridge_server_id.clone(),
-                        progress,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
         #[cfg(test)]
         let test_installer = self.test_installer.clone();
 
-        std::thread::Builder::new()
-            .name(format!("hisyocode-lsp-hotswap-{server_id}"))
-            .spawn(move || {
+        if to_stop.is_empty() {
+            spawn_hot_swap_worker(
+                home,
+                loop_tx,
+                location,
+                loc_key,
+                server_id,
+                saved,
+                progress_tx,
+                cancel,
+                reply,
                 #[cfg(test)]
-                let result = if let Some(hook) = test_installer {
-                    hook(
-                        &server_id,
-                        &home,
-                        &location,
-                        true,
-                        Some(&bridge_tx),
-                        cancel.as_ref(),
-                    )
-                } else {
-                    manager::update_server_with_progress(
-                        &server_id,
-                        &home,
-                        &location,
-                        Some(&bridge_tx),
-                        cancel.as_ref(),
-                    )
-                };
-                #[cfg(not(test))]
-                let result = manager::update_server_with_progress(
-                    &server_id,
-                    &home,
-                    &location,
-                    Some(&bridge_tx),
-                    cancel.as_ref(),
-                );
-                drop(bridge_tx);
-                let _ = loop_tx.send(PoolCommand::HotSwapFinished {
+                test_installer,
+            );
+        } else {
+            tokio::spawn(async move {
+                for client in to_stop {
+                    client.shutdown().await;
+                }
+                spawn_hot_swap_worker(
+                    home,
+                    loop_tx,
                     location,
+                    loc_key,
                     server_id,
                     saved,
-                    result,
+                    progress_tx,
+                    cancel,
                     reply,
-                });
-            })
-            .ok();
+                    #[cfg(test)]
+                    test_installer,
+                );
+            });
+        }
     }
 }
 
-fn reload_entry_file(entry: &mut PoolEntry, path: &Path, lang: &str) -> bool {
-    let Ok(file) = file_view::load_limited(path, file_view::MAX_BYTES) else {
-        return false;
-    };
+fn spec_fallback_name(err: &LspError) -> String {
+    match err {
+        LspError::NotFound(name) | LspError::Installing(name) | LspError::Disabled(name) => {
+            name.clone()
+        }
+        _ => String::new(),
+    }
+}
+
+fn reload_client_file(client: &LspClient, path: &Path, lang: &str) -> Option<OpenFileMeta> {
+    let file = file_view::load_limited(path, file_view::MAX_BYTES).ok()?;
     let meta = std::fs::metadata(path).ok();
     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
     let len = meta.as_ref().map_or(file.text.len() as u64, |m| m.len());
-    if entry.client.reload_open(path, &file.text, lang).is_err() {
-        return false;
-    }
-    entry.open_files.insert(
-        path.to_path_buf(),
-        OpenFileMeta {
-            language_id: lang.to_owned(),
-            mtime,
-            len,
-        },
-    );
-    true
+    client.reload_open(path, &file.text, lang).ok()?;
+    Some(OpenFileMeta {
+        language_id: lang.to_owned(),
+        mtime,
+        len,
+    })
 }
 
 fn is_unc_path(path: &Path) -> bool {
@@ -1902,12 +2926,16 @@ fn tick_interval(config: &LspPoolConfig) -> Duration {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pool_loop(
     home: PathBuf,
+    epoch: Instant,
     loop_tx: mpsc::UnboundedSender<PoolCommand>,
     mut rx: mpsc::UnboundedReceiver<PoolCommand>,
     statuses: Arc<Mutex<HashMap<PoolKey, ServerStatusSnapshot>>>,
+    status_gen: Arc<AtomicU64>,
     clients: Arc<Mutex<HashMap<PoolKey, Weak<LspClient>>>>,
+    ready: Arc<Mutex<HashMap<PoolKey, ReadySlot>>>,
     failed_installs: Arc<Mutex<HashMap<(LocationKey, String), String>>>,
     config: Arc<Mutex<LspPoolConfig>>,
     wake: Arc<Notify>,
@@ -1916,12 +2944,17 @@ async fn pool_loop(
     let initial_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut rt = PoolRuntime {
         home,
+        epoch,
         loop_tx,
         config: initial_cfg,
         overrides: HashMap::new(),
         entries: HashMap::new(),
+        starting: HashMap::new(),
+        next_start_gen: 0,
         statuses,
+        status_gen,
         clients,
+        ready,
         failed_installs,
         crashes: HashMap::new(),
         crash_backoff: DEFAULT_CRASH_BACKOFF,
@@ -1934,75 +2967,143 @@ async fn pool_loop(
     };
 
     loop {
-        let mut step = tick_interval(&rt.config);
-        if let Some(delay) = rt.next_crash_wake_delay() {
-            step = step.min(delay.max(Duration::from_millis(10)));
-        }
+        let has_periodic_work = !rt.entries.is_empty() || rt.next_crash_wake_delay().is_some();
+        let sleep_fut = async {
+            if has_periodic_work {
+                let mut step = tick_interval(&rt.config);
+                if let Some(delay) = rt.next_crash_wake_delay() {
+                    step = step.min(delay.max(Duration::from_millis(10)));
+                }
+                tokio::time::sleep(step).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
         tokio::select! {
             maybe_cmd = rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
-                    rt.shutdown_all().await;
+                    let clients = rt.take_all_clients();
+                    for client in clients {
+                        client.shutdown().await;
+                    }
                     return;
                 };
                 match cmd {
                     PoolCommand::EnsureOpen { workspace_root, location, server_id, path, text, language_id, reply } => {
+                        if let Some(resolved_root) = rt.known_root_for_file(&workspace_root, &location, &server_id, &path) {
+                            let _ = rt.loop_tx.send(PoolCommand::EnsureOpenResolved {
+                                workspace_root, resolved_root, location, server_id, path, text, language_id, reply,
+                            });
+                        } else {
+                            let home = rt.home.clone();
+                            let overrides = rt.overrides.clone();
+                            let loop_tx = rt.loop_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let resolved_root = resolve_root_blocking(&home, &overrides, &workspace_root, &server_id, Some(&path));
+                                let _ = loop_tx.send(PoolCommand::EnsureOpenResolved {
+                                    workspace_root, resolved_root, location, server_id, path, text, language_id, reply,
+                                });
+                            });
+                        }
+                    }
+                    PoolCommand::EnsureOpenResolved { workspace_root, resolved_root, location, server_id, path, text, language_id, reply } => {
                         let allow_start = rt.config.start_mode != LspStartMode::Manual;
-                        let resolved_root = rt.resolved_root_for(&workspace_root, &server_id, Some(&path));
-                        let key = PoolKey::new(resolved_root.clone(), &location, server_id.clone());
-                        let res = match rt.ensure_started(&workspace_root, &resolved_root, &location, &server_id, allow_start, false).await {
-                            Ok(client) => {
-                                let open_res = client.ensure_open(&path, &text, &language_id);
-                                if open_res.is_ok() {
-                                    let meta = std::fs::metadata(&path).ok();
-                                    if let Some(entry) = rt.entries.get_mut(&key) {
-                                        entry.last_used = Instant::now();
-                                        entry.open_files.insert(
-                                            path,
-                                            OpenFileMeta {
-                                                language_id,
-                                                mtime: meta.as_ref().and_then(|m| m.modified().ok()),
-                                                len: meta.as_ref().map_or(text.len() as u64, |m| m.len()),
-                                            },
-                                        );
+                        rt.begin_or_join_start(
+                            &workspace_root,
+                            &resolved_root,
+                            &location,
+                            &server_id,
+                            allow_start,
+                            false,
+                            StartWaiter::EnsureOpen { path, text, language_id, reply },
+                        );
+                    }
+                    PoolCommand::OpenFinished { key, path, language_id, mtime, len, result, reply } => {
+                        match result {
+                            Ok((opened, evicted)) => {
+                                let mut watcher_dirty = false;
+                                let now_ms = rt.now_ms();
+                                if let Some(entry) = rt.entries.get_mut(&key) {
+                                    entry.last_used_ms.store(now_ms, Ordering::Release);
+                                    for old in evicted {
+                                        if entry.open_files.remove(&old).is_some() {
+                                            watcher_dirty = true;
+                                        }
                                     }
+                                    if opened {
+                                        entry.open_files.insert(path, OpenFileMeta { language_id, mtime, len });
+                                        watcher_dirty = true;
+                                    }
+                                }
+                                if watcher_dirty {
                                     rt.sync_watcher();
                                 }
-                                open_res
+                                let _ = reply.send(Ok(opened));
                             }
-                            Err(err) => Err(err),
-                        };
-                        let _ = reply.send(res);
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                            }
+                        }
                     }
                     PoolCommand::ReloadOpen { workspace_root, location, server_id, path, text, language_id, reply } => {
+                        if let Some(resolved_root) = rt.known_root_for_file(&workspace_root, &location, &server_id, &path) {
+                            let _ = rt.loop_tx.send(PoolCommand::ReloadOpenResolved {
+                                workspace_root, resolved_root, location, server_id, path, text, language_id, reply,
+                            });
+                        } else {
+                            let home = rt.home.clone();
+                            let overrides = rt.overrides.clone();
+                            let loop_tx = rt.loop_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let resolved_root = resolve_root_blocking(&home, &overrides, &workspace_root, &server_id, Some(&path));
+                                let _ = loop_tx.send(PoolCommand::ReloadOpenResolved {
+                                    workspace_root, resolved_root, location, server_id, path, text, language_id, reply,
+                                });
+                            });
+                        }
+                    }
+                    PoolCommand::ReloadOpenResolved { workspace_root, resolved_root, location, server_id, path, text, language_id, reply } => {
                         let allow_start = rt.config.start_mode != LspStartMode::Manual;
-                        let resolved_root = rt.resolved_root_for(&workspace_root, &server_id, Some(&path));
-                        let key = PoolKey::new(resolved_root.clone(), &location, server_id.clone());
-                        let res = match rt.ensure_started(&workspace_root, &resolved_root, &location, &server_id, allow_start, false).await {
-                            Ok(client) => {
-                                let open_res = client.reload_open(&path, &text, &language_id);
-                                if open_res.is_ok() {
-                                    let meta = std::fs::metadata(&path).ok();
-                                    if let Some(entry) = rt.entries.get_mut(&key) {
-                                        entry.last_used = Instant::now();
-                                        entry.open_files.insert(
-                                            path,
-                                            OpenFileMeta {
-                                                language_id,
-                                                mtime: meta.as_ref().and_then(|m| m.modified().ok()),
-                                                len: meta.as_ref().map_or(text.len() as u64, |m| m.len()),
-                                            },
-                                        );
-                                    }
-                                    rt.sync_watcher();
-                                }
-                                open_res
+                        rt.begin_or_join_start(
+                            &workspace_root,
+                            &resolved_root,
+                            &location,
+                            &server_id,
+                            allow_start,
+                            false,
+                            StartWaiter::ReloadOpen { path, text, language_id, reply },
+                        );
+                    }
+                    PoolCommand::ReloadFinished { key, path, language_id, mtime, len, result, reply } => {
+                        if result.is_ok() {
+                            let now_ms = rt.now_ms();
+                            if let Some(entry) = rt.entries.get_mut(&key) {
+                                entry.last_used_ms.store(now_ms, Ordering::Release);
+                                entry.open_files.insert(path, OpenFileMeta { language_id, mtime, len });
                             }
-                            Err(err) => Err(err),
-                        };
-                        let _ = reply.send(res);
+                            rt.sync_watcher();
+                        }
+                        let _ = reply.send(result);
                     }
                     PoolCommand::CloseDocument { workspace_root, location, server_id, path } => {
-                        let resolved_root = rt.resolved_root_for(&workspace_root, &server_id, Some(&path));
+                        if let Some(resolved_root) = rt.known_root_for_file(&workspace_root, &location, &server_id, &path) {
+                            let _ = rt.loop_tx.send(PoolCommand::CloseDocumentResolved {
+                                resolved_root, location, server_id, path,
+                            });
+                        } else {
+                            let home = rt.home.clone();
+                            let overrides = rt.overrides.clone();
+                            let loop_tx = rt.loop_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let resolved_root = resolve_root_blocking(&home, &overrides, &workspace_root, &server_id, Some(&path));
+                                let _ = loop_tx.send(PoolCommand::CloseDocumentResolved {
+                                    resolved_root, location, server_id, path,
+                                });
+                            });
+                        }
+                    }
+                    PoolCommand::CloseDocumentResolved { resolved_root, location, server_id, path } => {
                         let key = PoolKey::new(resolved_root, &location, server_id);
                         if let Some(entry) = rt.entries.get_mut(&key) {
                             let _ = entry.client.close_document(&path);
@@ -2011,33 +3112,86 @@ async fn pool_loop(
                         }
                     }
                     PoolCommand::GetClient { workspace_root, file_path, location, server_id, allow_start, reply } => {
-                        let resolved_root = rt.resolved_root_for(&workspace_root, &server_id, file_path.as_deref());
-                        let key = PoolKey::new(resolved_root.clone(), &location, server_id.clone());
-                        let res = rt
-                            .ensure_started(&workspace_root, &resolved_root, &location, &server_id, allow_start, false)
-                            .await
-                            .map(|client| (resolved_root.clone(), client));
-                        if res.is_ok() {
-                            if let Some(entry) = rt.entries.get_mut(&key) {
-                                entry.last_used = Instant::now();
-                                entry.active_requests = entry.active_requests.saturating_add(1);
+                        match file_path {
+                            None => {
+                                let _ = rt.loop_tx.send(PoolCommand::GetClientResolved {
+                                    resolved_root: workspace_root.clone(),
+                                    workspace_root, location, server_id, allow_start, reply,
+                                });
+                            }
+                            Some(fp) => {
+                                if let Some(resolved_root) = rt.known_root_for_file(&workspace_root, &location, &server_id, &fp) {
+                                    let _ = rt.loop_tx.send(PoolCommand::GetClientResolved {
+                                        workspace_root, resolved_root, location, server_id, allow_start, reply,
+                                    });
+                                } else {
+                                    let home = rt.home.clone();
+                                    let overrides = rt.overrides.clone();
+                                    let loop_tx = rt.loop_tx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let resolved_root = resolve_root_blocking(&home, &overrides, &workspace_root, &server_id, Some(&fp));
+                                        let _ = loop_tx.send(PoolCommand::GetClientResolved {
+                                            workspace_root, resolved_root, location, server_id, allow_start, reply,
+                                        });
+                                    });
+                                }
                             }
                         }
-                        let _ = reply.send(res);
                     }
-                    PoolCommand::FinishRequest { key } => {
-                        if let Some(entry) = rt.entries.get_mut(&key) {
-                            entry.active_requests = entry.active_requests.saturating_sub(1);
-                            entry.last_used = Instant::now();
+                    PoolCommand::GetClientResolved { workspace_root, resolved_root, location, server_id, allow_start, reply } => {
+                        rt.begin_or_join_start(
+                            &workspace_root,
+                            &resolved_root,
+                            &location,
+                            &server_id,
+                            allow_start,
+                            false,
+                            StartWaiter::GetClient { reply },
+                        );
+                    }
+                    PoolCommand::StartPrepFinished { generation, key, prep } => {
+                        rt.handle_start_prep_finished(generation, key, prep);
+                    }
+                    PoolCommand::StartFinished { generation, key, result } => {
+                        rt.handle_start_finished(generation, key, result);
+                    }
+                    PoolCommand::FilesRestored { key, files, reply } => {
+                        if !files.is_empty() {
+                            if let Some(entry) = rt.entries.get_mut(&key) {
+                                for (path, meta) in files {
+                                    entry.open_files.insert(path, meta);
+                                }
+                            }
+                            rt.sync_watcher();
                         }
-                        rt.sync_statuses();
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    PoolCommand::WatcherReloadFinished { updates } => {
+                        for (key, path, meta) in updates {
+                            if let Some(entry) = rt.entries.get_mut(&key) {
+                                entry.open_files.insert(path, meta);
+                            }
+                        }
+                    }
+                    PoolCommand::RefreshMtime { reply } => {
+                        rt.spawn_refresh_all_mtime(Some(reply));
+                    }
+                    PoolCommand::RefreshMtimeFinished { updates, reloaded, reply } => {
+                        for (key, path, meta) in updates {
+                            if let Some(entry) = rt.entries.get_mut(&key) {
+                                entry.open_files.insert(path, meta);
+                            }
+                        }
+                        let _ = reply.send(reloaded);
                     }
                     PoolCommand::Control { root, location, server_id, action, reply } => {
                         let loc_key = LocationKey::from(&location);
                         let key = PoolKey::new(root.clone(), &location, server_id.clone());
                         let matching_keys = |rt: &PoolRuntime| -> Vec<PoolKey> {
                             let mut set = HashSet::new();
-                            for k in rt.entries.keys().chain(rt.crashes.keys()) {
+                            for k in rt.entries.keys().chain(rt.crashes.keys()).chain(rt.starting.keys()) {
                                 if k.location == loc_key
                                     && k.server_id == server_id
                                     && (k.root == root || k.root.starts_with(&root))
@@ -2049,38 +3203,58 @@ async fn pool_loop(
                             keys.sort_by(|a, b| a.root.cmp(&b.root));
                             keys
                         };
-                        let res = match action {
+                        match action {
                             ServerAction::Stop => {
                                 let keys = matching_keys(&rt);
+                                let mut to_stop = Vec::new();
                                 for k in keys {
+                                    rt.cancel_starting(&k);
                                     if let Some(rec) = rt.crashes.get_mut(&k) {
                                         rec.next_retry_at = None;
                                         rec.pending_restart_files.clear();
                                     }
-                                    rt.stop_key(&k).await;
+                                    if let Some(client) = rt.stop_key(&k) {
+                                        to_stop.push(client);
+                                    }
                                 }
-                                Ok(())
+                                if to_stop.is_empty() {
+                                    let _ = reply.send(Ok(()));
+                                } else {
+                                    tokio::spawn(async move {
+                                        for c in to_stop {
+                                            c.shutdown().await;
+                                        }
+                                        let _ = reply.send(Ok(()));
+                                    });
+                                }
                             }
                             ServerAction::StopAll => {
-                                rt.stop_all().await;
-                                Ok(())
+                                let to_stop = rt.take_all_clients();
+                                if to_stop.is_empty() {
+                                    let _ = reply.send(Ok(()));
+                                } else {
+                                    tokio::spawn(async move {
+                                        for c in to_stop {
+                                            c.shutdown().await;
+                                        }
+                                        let _ = reply.send(Ok(()));
+                                    });
+                                }
                             }
                             ServerAction::Start => {
                                 rt.crashes.remove(&key);
-                                rt.ensure_started(&root, &root, &location, &server_id, true, true)
-                                    .await
-                                    .map(|_| ())
+                                rt.handle_control_start(root, location, server_id, Vec::new(), reply);
                             }
                             ServerAction::Restart => {
                                 let keys = matching_keys(&rt);
                                 if keys.is_empty() {
                                     rt.crashes.remove(&key);
-                                    rt.ensure_started(&root, &root, &location, &server_id, true, true)
-                                        .await
-                                        .map(|_| ())
+                                    rt.handle_control_start(root, location, server_id, Vec::new(), reply);
                                 } else {
                                     let mut saved = Vec::with_capacity(keys.len());
+                                    let mut to_stop = Vec::new();
                                     for k in keys {
+                                        rt.cancel_starting(&k);
                                         let files = rt
                                             .entries
                                             .get(&k)
@@ -2098,39 +3272,56 @@ async fn pool_loop(
                                             })
                                             .unwrap_or_default();
                                         rt.crashes.remove(&k);
-                                        rt.stop_key(&k).await;
+                                        if let Some(client) = rt.stop_key(&k) {
+                                            to_stop.push(client);
+                                        }
                                         saved.push((k, files));
                                     }
-                                    let mut first_err: Option<LspError> = None;
-                                    for (k, files) in saved {
-                                        match rt
-                                            .ensure_started(
-                                                &root,
-                                                &k.root,
-                                                &location,
-                                                &server_id,
-                                                true,
-                                                true,
-                                            )
-                                            .await
-                                        {
-                                            Ok(client) => rt.restore_open_files(&k, &client, files),
-                                            Err(err) => {
-                                                if first_err.is_none() {
-                                                    first_err = Some(err);
-                                                }
-                                            }
+                                    let loop_tx = rt.loop_tx.clone();
+                                    tokio::spawn(async move {
+                                        for c in to_stop {
+                                            c.shutdown().await;
                                         }
-                                    }
-                                    first_err.map_or(Ok(()), Err)
+                                        let _ = loop_tx.send(PoolCommand::InternalRestart {
+                                            root, location, server_id, saved, reply,
+                                        });
+                                    });
                                 }
                             }
-                        };
-                        let _ = reply.send(res);
+                        }
+                    }
+                    PoolCommand::InternalRestart { root, location, server_id, saved, reply } => {
+                        let mut receivers = Vec::with_capacity(saved.len());
+                        for (k, files) in saved {
+                            let (tx, rx) = oneshot::channel();
+                            rt.crashes.remove(&k);
+                            rt.handle_control_start_key(&root, k, location.clone(), server_id.clone(), files, tx);
+                            receivers.push(rx);
+                        }
+                        tokio::spawn(async move {
+                            let mut first_err: Option<LspError> = None;
+                            for rx in receivers {
+                                if let Ok(Err(err)) = rx.await {
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                }
+                            }
+                            let _ = reply.send(first_err.map_or(Ok(()), Err));
+                        });
                     }
                     PoolCommand::StopAll { reply } => {
-                        rt.stop_all().await;
-                        let _ = reply.send(());
+                        let to_stop = rt.take_all_clients();
+                        if to_stop.is_empty() {
+                            let _ = reply.send(());
+                        } else {
+                            tokio::spawn(async move {
+                                for c in to_stop {
+                                    c.shutdown().await;
+                                }
+                                let _ = reply.send(());
+                            });
+                        }
                     }
                     PoolCommand::CancelInstall { location, server_id } => {
                         rt.cancel_install(&location, &server_id);
@@ -2167,16 +3358,15 @@ async fn pool_loop(
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&(loc_key, server_id.clone()));
                                 for waiter in active.waiters {
-                                    let _ = rt
-                                        .ensure_started(
-                                            &waiter.workspace_root,
-                                            &waiter.key.root,
-                                            &waiter.location,
-                                            &waiter.key.server_id,
-                                            true,
-                                            false,
-                                        )
-                                        .await;
+                                    rt.begin_or_join_start(
+                                        &waiter.workspace_root,
+                                        &waiter.key.root,
+                                        &waiter.location,
+                                        &waiter.key.server_id,
+                                        true,
+                                        false,
+                                        StartWaiter::InstallDone,
+                                    );
                                 }
                             }
                             Err(err) => {
@@ -2201,6 +3391,7 @@ async fn pool_loop(
                                         snap.state = ServerState::Stopped;
                                         snap.progress_title = None;
                                         snap.progress_percent = None;
+                                        snap.stderr_tail = Vec::new();
                                         snap.skip_reason = Some(reason.clone());
                                         snap.last_error = (!is_cancelled).then(|| reason.clone());
                                         snap.install_progress = Some(InstallProgress {
@@ -2211,14 +3402,17 @@ async fn pool_loop(
                                         });
                                     }
                                 }
+                                drop(map);
+                                rt.bump_status_gen();
                             }
                         }
                         rt.maybe_start_next_install();
                     }
                     PoolCommand::HotSwapUpdate { location, server_id, progress_tx, cancel, reply } => {
-                        rt.start_hot_swap_update(location, server_id, progress_tx, cancel, reply).await;
+                        rt.start_hot_swap_update(location, server_id, progress_tx, cancel, reply);
                     }
                     PoolCommand::HotSwapProgress { loc_key, server_id, progress } => {
+                        let mut changed = false;
                         let mut map = rt.statuses.lock().unwrap_or_else(|e| e.into_inner());
                         for (key, snap) in map.iter_mut() {
                             if key.location == loc_key
@@ -2228,7 +3422,12 @@ async fn pool_loop(
                                 snap.progress_title = progress.message.clone();
                                 snap.progress_percent = progress.percent.map(u32::from);
                                 snap.install_progress = Some(progress.clone());
+                                changed = true;
                             }
+                        }
+                        drop(map);
+                        if changed {
+                            rt.bump_status_gen();
                         }
                     }
                     PoolCommand::HotSwapFinished { location, server_id, saved, result, reply } => {
@@ -2236,12 +3435,15 @@ async fn pool_loop(
                             Ok(new_path) => {
                                 for (key, files) in saved {
                                     rt.crashes.remove(&key);
-                                    if let Ok(client) = rt
-                                        .ensure_started(&key.root, &key.root, &location, &server_id, true, true)
-                                        .await
-                                    {
-                                        rt.restore_open_files(&key, &client, files);
-                                    }
+                                    rt.begin_or_join_start(
+                                        &key.root,
+                                        &key.root,
+                                        &location,
+                                        &server_id,
+                                        true,
+                                        true,
+                                        StartWaiter::AutoRestart { files },
+                                    );
                                 }
                                 rt.sync_statuses();
                                 let _ = reply.send(Ok(new_path));
@@ -2254,6 +3456,7 @@ async fn pool_loop(
                                         snap.state = ServerState::Stopped;
                                         snap.progress_title = None;
                                         snap.progress_percent = None;
+                                        snap.stderr_tail = Vec::new();
                                         snap.last_error = Some(msg.clone());
                                         snap.install_progress = Some(InstallProgress {
                                             server_id: server_id.clone(),
@@ -2267,6 +3470,8 @@ async fn pool_loop(
                                         });
                                     }
                                 }
+                                drop(map);
+                                rt.bump_status_gen();
                                 let _ = reply.send(Err(err));
                             }
                         }
@@ -2278,12 +3483,11 @@ async fn pool_loop(
                     PoolCommand::RegisterOverride(spec) => {
                         rt.overrides.insert(spec.id.clone(), spec);
                     }
-                    PoolCommand::RefreshMtime { reply } => {
-                        let count = rt.refresh_all_mtime();
-                        let _ = reply.send(count);
-                    }
                     PoolCommand::ShutdownAll { reply } => {
-                        rt.shutdown_all().await;
+                        let clients = rt.take_all_clients();
+                        for client in clients {
+                            client.shutdown().await;
+                        }
                         let _ = reply.send(());
                         return;
                     }
@@ -2299,13 +3503,50 @@ async fn pool_loop(
                     }
                 }
             }
-            _ = tokio::time::sleep(step) => {
+            _ = sleep_fut => {
                 rt.poll_watcher();
-                rt.check_crashes().await;
-                rt.reap_idle().await;
+                rt.check_crashes();
+                rt.reap_idle();
                 rt.sync_statuses();
             }
             _ = wake.notified() => {}
         }
+    }
+}
+
+impl PoolRuntime {
+    fn handle_control_start(
+        &mut self,
+        root: PathBuf,
+        location: Location,
+        server_id: String,
+        restore_files: Vec<(PathBuf, String)>,
+        reply: oneshot::Sender<Result<(), LspError>>,
+    ) {
+        let key = PoolKey::new(root.clone(), &location, server_id.clone());
+        self.handle_control_start_key(&root, key, location, server_id, restore_files, reply);
+    }
+
+    fn handle_control_start_key(
+        &mut self,
+        workspace_root: &Path,
+        key: PoolKey,
+        location: Location,
+        server_id: String,
+        restore_files: Vec<(PathBuf, String)>,
+        reply: oneshot::Sender<Result<(), LspError>>,
+    ) {
+        self.begin_or_join_start(
+            workspace_root,
+            &key.root,
+            &location,
+            &server_id,
+            true,
+            true,
+            StartWaiter::Control {
+                reply,
+                restore_files,
+            },
+        );
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -90,6 +90,7 @@ impl StderrRing {
 pub struct StderrBuffer {
     inner: Arc<Mutex<StderrRing>>,
     linux_pid: Arc<AtomicU32>,
+    generation: Arc<AtomicU64>,
 }
 
 impl StderrBuffer {
@@ -97,6 +98,7 @@ impl StderrBuffer {
         Self {
             inner: Arc::new(Mutex::new(StderrRing::default())),
             linux_pid: Arc::new(AtomicU32::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -111,6 +113,11 @@ impl StderrBuffer {
             return;
         }
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn tail(&self) -> Vec<String> {

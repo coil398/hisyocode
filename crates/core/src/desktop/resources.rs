@@ -109,36 +109,77 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     }
 }
 
-/// Read the resident set size (bytes) of a Linux process inside a WSL2 distribution.
-pub fn wsl_process_rss_bytes(distro: &str, linux_pid: u32) -> Option<u64> {
-    if linux_pid == 0 || crate::agent::location::validate_distro(distro).is_err() {
-        return None;
+#[cfg(any(windows, test))]
+const WSL_MULTI_RSS_SCRIPT: &str = r#"for p in "$@"; do awk -v pid="$p" '/^VmRSS:/ {print pid, $0; exit}' "/proc/$p/status" 2>/dev/null; done"#;
+
+#[cfg(any(windows, test))]
+fn parse_wsl_multi_rss(text: &str) -> HashMap<u32, u64> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        if let Some(bytes) = procfs::kilobytes(rest.trim(), "VmRSS:") {
+            out.insert(pid, bytes);
+        }
+    }
+    out
+}
+
+/// Read the resident set size (bytes) of multiple Linux processes inside a WSL2 distribution
+/// using a single `wsl.exe` invocation.
+pub fn wsl_processes_rss_bytes(distro: &str, linux_pids: &[u32]) -> HashMap<u32, u64> {
+    if linux_pids.is_empty() || crate::agent::location::validate_distro(distro).is_err() {
+        return HashMap::new();
+    }
+    let mut unique = Vec::with_capacity(linux_pids.len());
+    for &pid in linux_pids {
+        if pid != 0 && !unique.contains(&pid) {
+            unique.push(pid);
+        }
+    }
+    if unique.is_empty() {
+        return HashMap::new();
     }
     #[cfg(windows)]
     {
-        let args = [
+        let mut args = Vec::with_capacity(7 + unique.len());
+        args.extend([
             "--distribution".into(),
             distro.into(),
             "--exec".into(),
             "/bin/sh".into(),
             "-c".into(),
-            r#"awk '/^VmRSS:/ {print; exit}' "/proc/$1/status" 2>/dev/null"#.into(),
+            WSL_MULTI_RSS_SCRIPT.into(),
             "rss".into(),
-            linux_pid.to_string(),
-        ];
-        let output = crate::agent::location::capture_wsl_with_timeout(
+        ]);
+        args.extend(unique.into_iter().map(|pid| pid.to_string()));
+        let Ok(output) = crate::agent::location::capture_wsl_with_timeout(
             &args,
             std::time::Duration::from_secs(2),
-        )
-        .ok()?;
+        ) else {
+            return HashMap::new();
+        };
         let text = crate::agent::location::decode_wsl_text(&output);
-        return text.lines().find_map(|line| procfs::kilobytes(line.trim(), "VmRSS:"));
+        return parse_wsl_multi_rss(&text);
     }
     #[cfg(not(windows))]
     {
-        let _ = distro;
-        None
+        let _ = (distro, unique);
+        HashMap::new()
     }
+}
+
+/// Read the resident set size (bytes) of a Linux process inside a WSL2 distribution.
+pub fn wsl_process_rss_bytes(distro: &str, linux_pid: u32) -> Option<u64> {
+    wsl_processes_rss_bytes(distro, &[linux_pid]).remove(&linux_pid)
 }
 
 /// Return free heap pages on Linux and macOS after releasing rebuildable caches.
@@ -525,5 +566,40 @@ mod tests {
         assert_eq!(process_rss_bytes(0), None);
         assert!(process_rss_bytes(std::process::id()).is_some_and(|b| b > 0));
         assert_eq!(wsl_process_rss_bytes("Ubuntu", 0), None);
+        assert!(wsl_processes_rss_bytes("Ubuntu", &[]).is_empty());
+        assert!(wsl_processes_rss_bytes("Ubuntu", &[0]).is_empty());
+    }
+
+    #[test]
+    fn parse_wsl_multi_rss_extracts_multiple_pids() {
+        let sample = "101 VmRSS:\t    2048 kB\n202 VmRSS:\t    512 kB\nbad line\n0 VmRSS:\t    10 kB\n";
+        let parsed = parse_wsl_multi_rss(sample);
+        assert_eq!(parsed.get(&101), Some(&(2048 * 1024)));
+        assert_eq!(parsed.get(&202), Some(&(512 * 1024)));
+        assert_eq!(parsed.len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wsl_multi_rss_script_reads_multiple_live_pids_in_one_call() {
+        let pid = std::process::id();
+        let mut child = crate::sys::cmd("sleep").arg("10").spawn().unwrap();
+        let child_pid = child.id();
+        let output = crate::sys::cmd("/bin/sh")
+            .args([
+                "-c",
+                WSL_MULTI_RSS_SCRIPT,
+                "rss",
+                &pid.to_string(),
+                &child_pid.to_string(),
+            ])
+            .output();
+        let _ = child.kill();
+        let _ = child.wait();
+        let output = output.unwrap();
+        assert!(output.status.success());
+        let parsed = parse_wsl_multi_rss(&String::from_utf8_lossy(&output.stdout));
+        assert!(parsed.get(&pid).is_some_and(|&b| b > 0));
+        assert!(parsed.get(&child_pid).is_some_and(|&b| b > 0));
     }
 }

@@ -1253,3 +1253,233 @@ fn lsp_tab_displays_status_dot_rss_mib_and_expands_stderr(cx: &mut gpui::TestApp
         assert_eq!(root.panel_tab(), Some(PanelTab::Lsp));
     });
 }
+
+fn lsp_fixture_detection(server_id: &str) -> hisyocode_core::lsp::ServerDetection {
+    hisyocode_core::lsp::ServerDetection {
+        server_id: server_id.into(),
+        display_name: server_id.into(),
+        languages: vec!["rust".into()],
+        installed: true,
+        resolved_path: None,
+        source: hisyocode_core::lsp::ServerSourceKind::SystemPath,
+        version: None,
+        can_install: true,
+        can_remove: false,
+        enabled: true,
+        provenance: None,
+        skip_reason: None,
+        update_available: None,
+    }
+}
+
+fn lsp_fixture_status(
+    server_id: &str,
+    root: &Path,
+    state: hisyocode_core::lsp::ServerState,
+) -> hisyocode_core::lsp::ServerStatusSnapshot {
+    hisyocode_core::lsp::ServerStatusSnapshot {
+        server_id: server_id.into(),
+        display_name: server_id.into(),
+        root: root.to_path_buf(),
+        location: Location::Native,
+        state,
+        progress_title: None,
+        progress_percent: None,
+        rss_bytes: None,
+        resolved_path: None,
+        source_kind: hisyocode_core::lsp::ServerSourceKind::SystemPath,
+        stderr_tail: Vec::new(),
+        last_error: None,
+        install_progress: None,
+        provenance: None,
+        skip_reason: None,
+        project_command_unapproved: false,
+    }
+}
+
+/// Root with the LSP tab open on `project`, a cached detection, and an empty catalog snapshot,
+/// i.e. the state after the first background refresh has landed.
+fn lsp_seeded_root(project: &Path, home: &Path) -> RootView {
+    let mut s = session("lsp-cache", "LSP Cache", TurnStatus::Completed);
+    s.cwd = Some(project.to_path_buf());
+    let mut root = RootView::with_sessions(vec![s]);
+    root.term_base = Some(home.to_path_buf());
+    root.list.select(0);
+    root.show_panel_tab(PanelTab::Lsp);
+    let panel = &mut root.right_panel.lsp;
+    panel.source = Some(lsp_panel::LspPanelSource::Local {
+        root: project.to_path_buf(),
+        location: Location::Native,
+    });
+    panel.detected = vec![lsp_fixture_detection("fixture-ls")];
+    panel.detected_key = Some((Location::Native, project.to_path_buf()));
+    panel.backend.set_catalog_cache(Arc::new(LspCatalogCache {
+        root: Some(project.to_path_buf()),
+        ..Default::default()
+    }));
+    panel.checked_at = Some(Instant::now());
+    root
+}
+
+use crate::root::preview::code_reader::lsp_ui::LspCatalogCache;
+
+#[gpui::test]
+fn lsp_badges_read_the_catalog_snapshot_after_lsp_toml_is_removed(cx: &mut gpui::TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = project.path().to_path_buf();
+    fs::create_dir_all(cwd.join(".hisyocode")).unwrap();
+    fs::write(
+        cwd.join(".hisyocode/lsp.toml"),
+        "[servers.rust-analyzer]\ncommand = \"fixture-ra\"\n",
+    )
+    .unwrap();
+    fs::write(cwd.join("Cargo.toml"), "[package]\n").unwrap();
+    let view = cx.new(|_| {
+        let mut root = lsp_seeded_root(&cwd, home.path());
+        root.right_panel.lsp.test_override = true;
+        root.right_panel.lsp.detected = vec![lsp_fixture_detection("rust-analyzer")];
+        let cache = LspCatalogCache::compute(home.path(), Some(&cwd), &root.fill.prefs.lsp);
+        assert!(cache.matched_server_ids.contains("rust-analyzer"));
+        root.right_panel.lsp.backend.set_catalog_cache(Arc::new(cache));
+        root
+    });
+    // Render paths must keep answering from the snapshot without touching the filesystem.
+    fs::remove_dir_all(cwd.join(".hisyocode")).unwrap();
+    fs::remove_file(cwd.join("Cargo.toml")).unwrap();
+    view.read_with(cx, |root, _| {
+        let badge = root.right_panel.lsp.badge_map().remove("rust-analyzer").unwrap();
+        assert!(badge.project_command_unapproved);
+        assert_eq!(badge.project_command.as_deref(), Some("fixture-ra"));
+        assert_eq!(badge.approval_root.as_deref(), Some(cwd.as_path()));
+
+        let by_path = root.lsp_badge_for_path(&cwd.join("src/main.rs")).unwrap();
+        assert_eq!(by_path.server_id, "rust-analyzer");
+        assert!(by_path.project_command_unapproved);
+        assert_eq!(by_path.project_command.as_deref(), Some("fixture-ra"));
+        assert!(root.lsp_badge_for_path(&cwd.join("notes.unknown-ext")).is_none());
+    });
+}
+
+#[gpui::test]
+fn lsp_badge_for_path_is_none_until_the_catalog_snapshot_lands(cx: &mut gpui::TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = project.path().to_path_buf();
+    let view = cx.new(|_| {
+        let root = lsp_seeded_root(&cwd, home.path());
+        *root.right_panel.lsp.backend.catalog.lock().unwrap() = None;
+        root
+    });
+    view.read_with(cx, |root, _| {
+        assert!(root.lsp_badge_for_path(&cwd.join("src/main.rs")).is_none());
+    });
+}
+
+#[gpui::test]
+fn lsp_tab_does_not_redetect_or_poll_without_running_servers(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::lsp::ServerState;
+
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = project.path().to_path_buf();
+    let view = cx.new(|_| lsp_seeded_root(&cwd, home.path()));
+    let stale = Instant::now().checked_sub(Duration::from_secs(6)).unwrap();
+    view.update(cx, |root, cx| {
+        root.right_panel.lsp.checked_at = Some(stale);
+        root.sync_lsp_panel(cx);
+        let panel = &root.right_panel.lsp;
+        assert!(!panel.loading, "no running server: nothing to poll");
+        assert_eq!(panel.checked_at, Some(stale));
+
+        // A running server resumes the 5 s status poll, still without re-detecting.
+        root.right_panel.lsp.statuses = vec![lsp_fixture_status("fixture-ls", &cwd, ServerState::Ready)];
+        root.sync_lsp_panel(cx);
+        assert!(root.right_panel.lsp.loading);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |root, _| {
+        let panel = &root.right_panel.lsp;
+        assert!(!panel.loading);
+        assert!(panel.checked_at.is_some_and(|at| at > stale));
+        assert_eq!(panel.detected, vec![lsp_fixture_detection("fixture-ls")]);
+        assert!(panel.statuses.is_empty(), "pool not running: poll reports no servers");
+    });
+}
+
+#[gpui::test]
+fn lsp_status_sync_waits_for_a_new_pool_status_generation(cx: &mut gpui::TestAppContext) {
+    use hisyocode_core::lsp::ServerState;
+
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = project.path().to_path_buf();
+    let view = cx.new(|_| lsp_seeded_root(&cwd, home.path()));
+    view.update(cx, |root, cx| {
+        let generation = root.right_panel.lsp.backend.get_or_init_pool().status_generation();
+        root.right_panel.lsp.status_generation = Some(generation);
+        root.right_panel.lsp.statuses =
+            vec![lsp_fixture_status("fixture-ls", &cwd, ServerState::Stopped)];
+        root.sync_lsp_panel(cx);
+        assert_eq!(root.right_panel.lsp.statuses.len(), 1, "same generation: keep statuses");
+
+        root.right_panel.lsp.status_generation = Some(generation.wrapping_add(1));
+        root.sync_lsp_panel(cx);
+        let panel = &root.right_panel.lsp;
+        assert!(panel.statuses.is_empty(), "new generation: mirror the pool");
+        assert_eq!(panel.status_generation, Some(generation));
+        assert!(!panel.loading);
+    });
+}
+
+#[gpui::test]
+fn lsp_panel_stays_idle_while_settings_are_open(cx: &mut gpui::TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = project.path().to_path_buf();
+    let view = cx.new(|_| lsp_seeded_root(&cwd, home.path()));
+    view.update(cx, |root, cx| {
+        root.invalidate_lsp_cache();
+        root.settings.open = true;
+        root.settings.select_page(crate::settings::Page::Lsp);
+        root.sync_lsp_panel(cx);
+        assert!(!root.right_panel.lsp.loading, "settings page owns LSP reads while open");
+
+        root.settings.open = false;
+        root.sync_lsp_panel(cx);
+        assert!(root.right_panel.lsp.loading, "closing settings resumes the refresh");
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |root, _| {
+        let panel = &root.right_panel.lsp;
+        assert!(!panel.loading);
+        assert!(!panel.catalog_dirty);
+        assert_eq!(panel.detected_key, Some((Location::Native, cwd.clone())));
+        assert!(panel.backend.catalog_cache(Some(&cwd)).is_some());
+    });
+}
+
+#[gpui::test]
+fn lsp_focus_refresh_runs_only_on_selection_or_focus_changes(cx: &mut gpui::TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = project.path().to_path_buf();
+    let view = cx.new(|_| lsp_seeded_root(&cwd, home.path()));
+    view.update(cx, |root, cx| {
+        root.refresh_lsp_on_focus_or_project_change(true, cx);
+        assert_eq!(root.right_panel.lsp.last_project_root.as_deref(), Some(cwd.as_path()));
+        assert!(root.right_panel.lsp.catalog_dirty, "gaining focus reloads lsp.toml");
+
+        // Same selection and focus: the project root is not recomputed.
+        root.right_panel.lsp.catalog_dirty = false;
+        root.right_panel.lsp.last_project_root = None;
+        root.refresh_lsp_on_focus_or_project_change(true, cx);
+        assert!(root.right_panel.lsp.last_project_root.is_none());
+        assert!(!root.right_panel.lsp.catalog_dirty);
+
+        root.selection_revision += 1;
+        root.refresh_lsp_on_focus_or_project_change(true, cx);
+        assert_eq!(root.right_panel.lsp.last_project_root.as_deref(), Some(cwd.as_path()));
+        assert!(!root.right_panel.lsp.catalog_dirty, "selection change alone keeps the catalog");
+    });
+}

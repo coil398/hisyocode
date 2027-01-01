@@ -1353,3 +1353,279 @@ fn remove_managed_server_rejects_uv_bin_symlink_outside_managed_dir() {
     assert!(outside.exists(), "outside target must not be deleted");
     assert!(link.exists(), "symlink pointing outside managed dir must not be removed");
 }
+
+#[cfg(unix)]
+#[test]
+fn non_tokio_thread_block_on_hover_and_definition_does_not_panic() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct ParkWake(std::thread::Thread);
+    impl Wake for ParkWake {
+        fn wake(self: Arc<Self>) { self.0.unpark(); }
+        fn wake_by_ref(self: &Arc<Self>) { self.0.unpark(); }
+    }
+    fn bare_block_on<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::from(Arc::new(ParkWake(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("main.rs");
+    let src = "fn sample() {}\n";
+    std::fs::write(&file, src).unwrap();
+    let log = tmp.path().join("non_tokio.log");
+    let wrapper = make_logged_mock_bin(tmp.path(), "mock-nt", &log, "utf-16");
+
+    let pool = LspPool::new(
+        tmp.path().to_path_buf(),
+        LspPoolConfig {
+            idle_timeout: Duration::from_secs(60),
+            max_running: 2,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    pool.register_override(mock_spec("mock-rs", &wrapper, &log, "rs"));
+
+    // Run on a brand-new OS thread with no Tokio runtime context (reproduces C-1).
+    let pool_t = pool.clone();
+    let root_t = root.clone();
+    let file_t = file.clone();
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        bare_block_on(pool_t.ensure_open(&root_t, &Location::Native, "mock-rs", &file_t, src, "rust"))
+            .unwrap();
+        assert!(pool_t.is_document_open(&root_t, &Location::Native, "mock-rs", &file_t));
+        let hover = bare_block_on(pool_t.hover(&root_t, &Location::Native, "mock-rs", &file_t, 0, 4, None))
+            .unwrap()
+            .unwrap();
+        assert!(hover.markdown.contains("fn sample()"));
+        let defs = bare_block_on(pool_t.definition(&root_t, &Location::Native, "mock-rs", &file_t, 0, 4, None))
+            .unwrap();
+        assert_eq!(defs.len(), 1);
+    })
+    .join()
+    .expect("non-Tokio thread must not panic");
+
+    bare_block_on(pool.shutdown_all());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_starting_server_does_not_block_ready_server_and_acquire_cancels() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let rs_file = root.join("main.rs");
+    let py_file = root.join("main.py");
+    std::fs::write(&rs_file, "fn fast() {}\n").unwrap();
+    std::fs::write(&py_file, "def slow(): pass\n").unwrap();
+
+    let log_fast = tmp.path().join("fast.log");
+    let log_slow = tmp.path().join("slow.log");
+    let fast_bin = make_logged_mock_bin(tmp.path(), "mock-fast", &log_fast, "utf-16");
+    let base = mock_server_binary();
+    let slow_bin = tmp.path().join("mock-slow");
+    std::fs::write(
+        &slow_bin,
+        format!(
+            "#!/bin/sh\nsleep 1.5\nHISYOCODE_MOCK_LOG='{}' exec '{}'\n",
+            log_slow.display(),
+            base.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&slow_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&slow_bin, perms).unwrap();
+
+    let pool = LspPool::new(
+        tmp.path().to_path_buf(),
+        LspPoolConfig {
+            idle_timeout: Duration::from_secs(60),
+            max_running: 4,
+            request_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+    );
+    pool.register_override(mock_spec("fast-rs", &fast_bin, &log_fast, "rs"));
+    pool.register_override(mock_spec("slow-py", &slow_bin, &log_slow, "py"));
+
+    let gen_before = pool.status_generation();
+    pool.ensure_open(&root, &Location::Native, "fast-rs", &rs_file, "fn fast() {}\n", "rust")
+        .await
+        .unwrap();
+    let gen_after = pool.status_generation();
+    assert!(gen_after > gen_before, "status_generation must increment on status change");
+
+    // Start slow-py in the background (blocks 1.5s before answering initialize).
+    let cancel = CancelToken::new();
+    let c2 = cancel.clone();
+    let pool_slow = pool.clone();
+    let root_slow = root.clone();
+    let py_slow = py_file.clone();
+    let slow_task = tokio::spawn(async move {
+        pool_slow
+            .hover(&root_slow, &Location::Native, "slow-py", &py_slow, 0, 0, Some(c2))
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Fast already-Ready server must respond immediately without waiting for slow-py startup.
+    let started = Instant::now();
+    let hover = pool
+        .hover(&root, &Location::Native, "fast-rs", &rs_file, 0, 4, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hover.markdown.contains("fn sample()"));
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "ready server was blocked by slow startup: {:?}",
+        started.elapsed()
+    );
+
+    // Cancelling slow-py acquire_client returns Cancelled promptly.
+    let cancel_at = Instant::now();
+    cancel.cancel();
+    let err = slow_task.await.unwrap().unwrap_err();
+    assert_eq!(err, LspError::Cancelled);
+    assert!(cancel_at.elapsed() < Duration::from_millis(400));
+
+    pool.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn client_ensure_open_lru_cap_evicts_oldest_and_preserves_mtime_on_duplicate() {
+    use super::client::{ClientStartArgs, LspClient};
+    use super::transport::SpawnSpec;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let log = tmp.path().join("lru.log");
+    let wrapper = make_logged_mock_bin(tmp.path(), "mock-lru", &log, "utf-16");
+
+    let client = LspClient::start(ClientStartArgs {
+        server_id: "lru-rs".into(),
+        display_name: "lru-rs".into(),
+        root: root.clone(),
+        location: Location::Native,
+        resolved_path: Some(wrapper.clone()),
+        source_kind: ServerSourceKind::SystemPath,
+        spawn: SpawnSpec {
+            program: wrapper.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            cwd: root.clone(),
+            location: Location::Native,
+            env: Vec::new(),
+        },
+        initialization_options: None,
+        request_timeout: Duration::from_secs(2),
+    })
+    .await
+    .unwrap();
+
+    // Open 32 docs, touch doc 0 via ensure_open (returns Ok(false)), then open doc 32 -> evicts doc 1!
+    let mut paths = Vec::new();
+    for i in 0..33 {
+        let p = root.join(format!("f{i}.rs"));
+        std::fs::write(&p, format!("fn f{i}() {{}}\n")).unwrap();
+        paths.push(p);
+    }
+    for (i, p) in paths.iter().take(32).enumerate() {
+        let opened = client
+            .ensure_open(p, &format!("fn f{i}() {{}}\n"), "rust")
+            .unwrap();
+        assert!(opened, "first open for f{i} must return true");
+    }
+    // Duplicate ensure_open returns Ok(false) and refreshes LRU order for f0.
+    assert!(!client.ensure_open(&paths[0], "STALE", "rust").unwrap());
+
+    // Opening the 33rd document must evict f1 (oldest), keeping f0.
+    assert!(client.ensure_open(&paths[32], "fn f32() {}\n", "rust").unwrap());
+    assert!(client.is_open(&paths[0]), "touched f0 must remain open");
+    assert!(!client.is_open(&paths[1]), "oldest f1 must be evicted");
+    assert!(client.is_open(&paths[32]));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !read_log(&log).iter().any(|l| l.contains("didClose")) {
+        assert!(Instant::now() < deadline, "eviction did not send didClose");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Dropping an in-flight slow hover future sends $/cancelRequest via PendingGuard.
+    let before_cancels = read_log(&log).iter().filter(|l| l.starts_with("cancel:")).count();
+    {
+        use std::future::Future;
+        let mut fut = Box::pin(client.hover(&paths[0], 99, 0, None));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        // Drop `fut` here without completing or using a CancelToken.
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let count = read_log(&log).iter().filter(|l| l.starts_with("cancel:")).count();
+        if count > before_cancels {
+            break;
+        }
+        assert!(Instant::now() < deadline, "dropped request future must send $/cancelRequest");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    client.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pool_duplicate_ensure_open_does_not_overwrite_mtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("main.rs");
+    std::fs::write(&file, "fn v1() {}\n").unwrap();
+    let log = tmp.path().join("mtime.log");
+    let wrapper = make_logged_mock_bin(tmp.path(), "mock-mtime", &log, "utf-16");
+
+    let pool = LspPool::new(
+        tmp.path().to_path_buf(),
+        LspPoolConfig {
+            idle_timeout: Duration::from_secs(60),
+            max_running: 2,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    pool.register_override(mock_spec("mock-rs", &wrapper, &log, "rs"));
+    pool.ensure_open(&root, &Location::Native, "mock-rs", &file, "fn v1() {}\n", "rust")
+        .await
+        .unwrap();
+
+    // Modify file on disk, then call ensure_open again with stale text.
+    std::thread::sleep(Duration::from_millis(25));
+    std::fs::write(&file, "fn v2_on_disk() {}\n").unwrap();
+    pool.ensure_open(&root, &Location::Native, "mock-rs", &file, "fn v1() {}\n", "rust")
+        .await
+        .unwrap();
+
+    // refresh_open_files_mtime must still detect the disk change and reload!
+    let reloaded = pool.refresh_open_files_mtime().await.unwrap();
+    assert_eq!(reloaded, 1);
+    assert!(wait_for_log(&log, "didOpen:v2", Duration::from_secs(2)));
+    pool.stop_all().await;
+}

@@ -186,7 +186,7 @@ fn stale_highlight_generation_does_not_overwrite_current_tab(cx: &mut gpui::Test
             .as_ref()
             .expect("current highlight result applied");
         assert_eq!(hl.len(), 6);
-        assert!(hl[0].iter().any(|(_, k)| *k == TokenKind::Keyword));
+        assert!(hl.line(0).iter().any(|(_, k)| *k == TokenKind::Keyword));
     });
 }
 
@@ -575,7 +575,7 @@ fn lsp_definition_single_multi_split_and_references(cx: &mut gpui::TestAppContex
     cx.run_until_parked();
     store.read_with(cx, |s, _| {
         let tab = s.pane(PaneId(0)).unwrap().active_tab().unwrap();
-        assert_eq!(tab.path, file_b);
+        assert_eq!(tab.path.as_ref(), file_b.as_path());
         assert_eq!(tab.target, Some(1));
         assert!(s.pane(PaneId(0)).unwrap().jump_stack.can_go_back());
     });
@@ -594,7 +594,7 @@ fn lsp_definition_single_multi_split_and_references(cx: &mut gpui::TestAppContex
         assert!(s.layout.is_split());
         let other = s.other_pane(PaneId(0)).unwrap();
         let tab = s.pane(other).unwrap().active_tab().unwrap();
-        assert_eq!(tab.path, file_b);
+        assert_eq!(tab.path.as_ref(), file_b.as_path());
         assert_eq!(tab.target, Some(1));
     });
 
@@ -612,7 +612,7 @@ fn lsp_definition_single_multi_split_and_references(cx: &mut gpui::TestAppContex
     cx.run_until_parked();
     store.read_with(cx, |s, _| {
         assert!(s.lsp_state.popover.is_none());
-        assert_eq!(s.pane(PaneId(0)).unwrap().active_tab().unwrap().path, file_b);
+        assert_eq!(s.pane(PaneId(0)).unwrap().active_tab().unwrap().path.as_ref(), file_b.as_path());
     });
 
     // 4. Multiple definition candidates show popover instead of auto-jumping.
@@ -664,6 +664,7 @@ fn lsp_hover_debounces_and_cancels_previous_request(cx: &mut gpui::TestAppContex
     let (store, cx) = cx.add_window_view(|_, cx| {
         let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
         s.set_lsp_context(Some(mock_ctx(dir.path().to_path_buf(), mock.clone())));
+        mark_server_ready(&mut s, dir.path(), "rust-analyzer", cx);
         let text: Arc<str> = Arc::from("fn alpha() {}\nfn beta() {}\n");
         s.open_tab_immediate(
             PaneId(0),
@@ -964,7 +965,7 @@ fn remote_file_jump_and_jump_stack_reuse_remote_tab_without_reading_local_fs(
         assert_eq!(pane.last_error, None);
         let tab = pane.active_tab().unwrap();
         assert!(tab.remote);
-        assert_eq!(tab.path, remote_a);
+        assert_eq!(tab.path.as_ref(), remote_a.as_path());
         assert_eq!(tab.target, Some(1));
         assert_eq!(tab.target_col, Some(4));
     });
@@ -976,7 +977,7 @@ fn remote_file_jump_and_jump_stack_reuse_remote_tab_without_reading_local_fs(
         assert_eq!(pane.last_error, None);
         let tab = pane.active_tab().unwrap();
         assert!(tab.remote);
-        assert_eq!(tab.path, remote_b);
+        assert_eq!(tab.path.as_ref(), remote_b.as_path());
     });
 
     store.update(cx, |s, cx| s.go_forward(PaneId(0), cx));
@@ -986,7 +987,7 @@ fn remote_file_jump_and_jump_stack_reuse_remote_tab_without_reading_local_fs(
         assert_eq!(pane.last_error, None);
         let tab = pane.active_tab().unwrap();
         assert!(tab.remote);
-        assert_eq!(tab.path, remote_a);
+        assert_eq!(tab.path.as_ref(), remote_a.as_path());
         assert_eq!(tab.target, Some(1));
     });
 }
@@ -1127,4 +1128,457 @@ fn popout_ctrl_alt_p_docks_back_and_sidebar_focus_uses_popout_handle(
     main_view.read_with(cx, |root, _| {
         assert!(!root.popout_open(), "ctrl-alt-p in Pop-out must dock back");
     });
+}
+
+/// Mark `server_id` as `Ready` for files under `root` using only in-memory state
+/// (catalog snapshot + pushed badges), as the background LSP refresh would.
+fn mark_server_ready(store: &mut CodeReaderStore, root: &std::path::Path, server_id: &str, cx: &mut gpui::Context<CodeReaderStore>) {
+    let ctx = store.lsp_ctx.as_ref().expect("lsp ctx");
+    ctx.backend.set_catalog_cache(Arc::new(super::lsp_ui::LspCatalogCache {
+        root: Some(root.to_path_buf()),
+        specs: hisyocode_core::lsp::catalog::presets().into(),
+        ..Default::default()
+    }));
+    let spec = hisyocode_core::lsp::catalog::presets()
+        .into_iter()
+        .find(|spec| spec.id == server_id)
+        .expect("preset");
+    let mut badges = std::collections::BTreeMap::new();
+    badges.insert(
+        spec.id.clone(),
+        super::lsp_ui::LspBadgeInfo {
+            server_id: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            state: hisyocode_core::lsp::ServerState::Ready,
+            progress_percent: None,
+            installed: true,
+            can_install: false,
+            source: hisyocode_core::lsp::ServerSourceKind::SystemPath,
+            last_error: None,
+            stderr_tail: Vec::new(),
+            skip_reason: None,
+            project_command_unapproved: false,
+            project_command: None,
+            approval_root: None,
+        },
+    );
+    store.set_lsp_badges(badges, cx);
+}
+
+fn empty_mock(hover: Option<hisyocode_core::lsp::LspHover>) -> Arc<MockLsp> {
+    Arc::new(MockLsp {
+        defs: Vec::new(),
+        refs: Vec::new(),
+        hover,
+        symbols: Vec::new(),
+        hover_tokens: std::sync::Mutex::new(Vec::new()),
+        fail_defs: true,
+        fail_refs: true,
+    })
+}
+
+#[gpui::test]
+fn popout_dock_back_with_txt_and_md_tabs_draws_without_panic(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let txt = dir.path().join("notes.txt");
+    let md = dir.path().join("readme.md");
+    let txt_body = (1..=40).map(|i| format!("note line {i}")).collect::<Vec<_>>().join("\n");
+    let md_body = "# Title\n\nIntro text.\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n- item a\n- item b\n".to_owned();
+    std::fs::write(&txt, &txt_body).unwrap();
+    std::fs::write(&md, &md_body).unwrap();
+
+    let (main_view, main_cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![session("dock-md", "Dock Md", TurnStatus::Completed)]);
+        root.list.select(0);
+        root.show_panel_tab(PanelTab::Files);
+        root
+    });
+    main_cx.simulate_resize(size(px(1200.), px(800.)));
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    // Open `.txt` and `.md` only inside the pop-out: the main window has never seen them, so
+    // docking must build their line index (incl. Markdown fences) from the reader tabs.
+    let reader = main_view.update(main_cx, |root, cx| root.open_popout_panel(cx).unwrap());
+    main_cx.run_until_parked();
+    reader.update(main_cx, |store, cx| {
+        for (path, body) in [(&txt, &txt_body), (&md, &md_body)] {
+            let tab = ReaderTab::from_text(path.clone(), Arc::from(body.as_str()), Kind::Text, true, false, None);
+            store.open_tab_immediate(PaneId(0), tab, None, None, true, cx);
+        }
+    });
+    main_cx.run_until_parked();
+
+    main_view.update(main_cx, |root, cx| root.dock_popout_panel(cx));
+    // Draw before background document parsing lands, then again after.
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+    main_cx.run_until_parked();
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+    main_view.read_with(main_cx, |root, _| {
+        assert!(!root.popout_open());
+        let tabs = &root.file_tabs[&root.file_tab_scope()];
+        assert_eq!(tabs.len(), 2);
+        let (active, _) = tabs.active_path_and_scroll().unwrap();
+        assert_eq!(active, md, "the last pop-out tab stays active after docking");
+    });
+
+    // Switch to the `.txt` tab (also a prose tab) and draw again.
+    let txt_tab = main_cx.debug_bounds("file-tab-0").expect("txt tab").center();
+    main_cx.simulate_click(txt_tab, gpui::Modifiers::default());
+    main_cx.run_until_parked();
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+    main_view.read_with(main_cx, |root, _| {
+        let (active, _) = root.file_tabs[&root.file_tab_scope()].active_path_and_scroll().unwrap();
+        assert_eq!(active, txt);
+    });
+
+    // The kept reader store dropped its tab copies; reopening mirrors the main tabs again.
+    main_view.read_with(main_cx, |root, cx| {
+        let store = root.right_panel.popout.reader_store.as_ref().unwrap().read(cx);
+        assert!(store.panes.values().all(|pane| pane.tabs.is_empty()));
+    });
+    let reopened = main_view.update(main_cx, |root, cx| root.open_popout_panel(cx).unwrap());
+    main_cx.run_until_parked();
+    reopened.read_with(main_cx, |store, _| assert_eq!(store.primary_pane().tabs.len(), 2));
+}
+
+#[test]
+fn minified_lines_are_elided_for_display_and_long_words_are_ignored() {
+    use super::store::{MAX_DISPLAY_LINE_BYTES, compute_line_ranges, display_line, display_width};
+    let minified = format!("var a=1;{}", "x=ab+cd;é".repeat(120_000));
+    let (shown, display) = display_line(&minified);
+    assert!(shown.len() <= MAX_DISPLAY_LINE_BYTES);
+    assert!(minified.is_char_boundary(shown.len()));
+    assert!(display.ends_with('…'));
+    assert!(display.len() <= MAX_DISPLAY_LINE_BYTES + '…'.len_utf8());
+    assert!(display_width(&minified) <= MAX_DISPLAY_LINE_BYTES * 2 + 1);
+
+    // Widest-line measurement only considers the displayed prefix.
+    let text = format!("short\n{minified}\nmid line");
+    let (ranges, widest) = compute_line_ranges(&text);
+    assert_eq!(ranges.len(), 3);
+    assert_eq!(widest, 1);
+
+    let (same, plain) = display_line("\tlet x = 1;");
+    assert_eq!(same, "\tlet x = 1;");
+    assert_eq!(plain, "    let x = 1;");
+
+    let long_ident = "a".repeat(super::lsp_ui::MAX_WORD_BYTES + 1);
+    assert_eq!(super::lsp_ui::word_range_at_byte(&long_ident, 10), None);
+    assert_eq!(super::lsp_ui::word_at_byte(&long_ident, 10), None);
+    let ok_ident = format!("({})", "b".repeat(super::lsp_ui::MAX_WORD_BYTES));
+    assert_eq!(super::lsp_ui::word_range_at_byte(&ok_ident, 5), Some(1..1 + super::lsp_ui::MAX_WORD_BYTES));
+}
+
+#[test]
+fn line_token_highlights_cursor_scan_handles_multiple_tabs() {
+    let theme = Theme::DARK;
+    let line = "\t\tfoo\tbar";
+    let tokens = [
+        (2..5u32, TokenKind::Function),
+        (6..9u32, TokenKind::Keyword),
+    ];
+    let mapped = line_token_highlights(line, &tokens, &theme);
+    let display = line.replace('\t', "    ");
+    assert_eq!(&display[mapped[0].0.clone()], "foo");
+    assert_eq!(&display[mapped[1].0.clone()], "bar");
+    // Out-of-order tokens restart the cursor instead of producing wrong offsets.
+    let reversed = [tokens[1].clone(), tokens[0].clone()];
+    let mapped = line_token_highlights(line, &reversed, &theme);
+    assert_eq!(&display[mapped[0].0.clone()], "bar");
+    assert_eq!(&display[mapped[1].0.clone()], "foo");
+}
+
+#[gpui::test]
+fn minified_single_line_file_draws_and_does_not_hover(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bundle.rs");
+    let body = format!("fn main(){{{}}}", "let a=b+c;".repeat(100_000));
+    let mock = empty_mock(Some(hisyocode_core::lsp::LspHover { markdown: "doc".into(), range: None }));
+    let (store, cx) = cx.add_window_view(|_, cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.set_lsp_context(Some(mock_ctx(dir.path().to_path_buf(), mock.clone())));
+        mark_server_ready(&mut s, dir.path(), "rust-analyzer", cx);
+        s.open_tab_immediate(
+            PaneId(0),
+            ReaderTab::from_text(file.clone(), Arc::from(body.as_str()), Kind::Text, true, false, None),
+            None,
+            None,
+            true,
+            cx,
+        );
+        s
+    });
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let text = cx.debug_bounds("code-reader-text-0-1").expect("text cell");
+    let over_text = gpui::point(text.left() + px(40.), text.center().y);
+    cx.simulate_mouse_move(over_text, None, gpui::Modifiers::default());
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        assert!(s.lsp_state.hover_target.is_none(), "minified lines never schedule hover");
+        assert!(mock.hover_tokens.lock().unwrap().is_empty());
+        let tab = s.primary_pane().active_tab().unwrap();
+        let hl = tab.highlights.as_ref().expect("highlight job finished");
+        assert!(hl.line(0).is_empty());
+    });
+}
+
+#[gpui::test]
+fn auto_hover_needs_ready_server_and_skips_comments(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hover_gate.rs");
+    let src = "fn alpha() {} // beta gamma\n";
+    let mock = empty_mock(Some(hisyocode_core::lsp::LspHover { markdown: "**alpha**".into(), range: None }));
+    let (store, cx) = cx.add_window_view(|_, cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.set_lsp_context(Some(mock_ctx(dir.path().to_path_buf(), mock.clone())));
+        s.open_tab_immediate(
+            PaneId(0),
+            ReaderTab::from_text(file.clone(), Arc::from(src), Kind::Text, true, false, None),
+            None,
+            None,
+            true,
+            cx,
+        );
+        s
+    });
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+
+    // No catalog snapshot / badge yet: mouse hover must not start anything.
+    store.update(cx, |s, cx| s.schedule_hover_at(PaneId(0), file.clone(), 0, 3, "alpha".into(), cx));
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        assert!(s.lsp_state.hover_target.is_none());
+        assert!(s.lsp_state.popover.is_none());
+        assert!(mock.hover_tokens.lock().unwrap().is_empty());
+    });
+
+    // Explicit K still asks even when the server is not ready.
+    store.update(cx, |s, cx| {
+        s.set_cursor_position(PaneId(0), 0, 3);
+        s.request_hover(PaneId(0), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(mock.hover_tokens.lock().unwrap().len(), 1);
+    store.update(cx, |s, cx| {
+        s.close_lsp_popover(cx);
+        mark_server_ready(s, dir.path(), "rust-analyzer", cx);
+    });
+
+    // Ready server: mouse hover over an identifier fires (parsed Markdown cached in the popover).
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    store.update(cx, |s, cx| s.schedule_hover_at(PaneId(0), file.clone(), 0, 3, "alpha".into(), cx));
+    cx.executor().advance_clock(super::lsp_ui::HOVER_DEBOUNCE * 2);
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| match &s.lsp_state.popover {
+        Some(super::lsp_ui::LspPopover::Hover { doc, .. }) => assert!(!doc.0.blocks.is_empty()),
+        other => panic!("unexpected popover: {other:?}"),
+    });
+    assert_eq!(mock.hover_tokens.lock().unwrap().len(), 2);
+
+    // Mouse over a word inside the comment: no new hover request.
+    store.update(cx, |s, cx| s.close_lsp_popover(cx));
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let text = cx.debug_bounds("code-reader-text-0-1").expect("text cell");
+    let glyph_w = text.size.width / src.trim_end().chars().count() as f32;
+    let comment_col = src.find("gamma").unwrap() as f32 + 1.5;
+    let pos = gpui::point(text.left() + glyph_w * comment_col, text.center().y);
+    cx.simulate_mouse_move(pos, None, gpui::Modifiers::default());
+    cx.executor().advance_clock(super::lsp_ui::HOVER_DEBOUNCE * 2);
+    cx.run_until_parked();
+    assert_eq!(mock.hover_tokens.lock().unwrap().len(), 2, "comments never trigger hover");
+
+    // The same mouse path over the `alpha` identifier does request hover.
+    let pos = gpui::point(text.left() + glyph_w * 4.5, text.center().y);
+    cx.simulate_mouse_move(pos, None, gpui::Modifiers::default());
+    cx.executor().advance_clock(super::lsp_ui::HOVER_DEBOUNCE * 2);
+    cx.run_until_parked();
+    assert_eq!(mock.hover_tokens.lock().unwrap().len(), 3);
+    store.read_with(cx, |s, _| assert!(s.lsp_state.hover_target_is(PaneId(0), 0, 3)));
+}
+
+#[gpui::test]
+fn closing_tabs_only_closes_documents_no_pane_still_shows(cx: &mut gpui::TestAppContext) {
+    let store = cx.new(|cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.open_tab_immediate(PaneId(0), sample_tab("/tmp/shared.rs", 5), None, None, true, cx);
+        s.open_tab_immediate(PaneId(0), sample_tab("/tmp/only.rs", 5), None, None, true, cx);
+        s
+    });
+    store.update(cx, |s, cx| {
+        // Select `shared.rs` before splitting so `secondary` duplicates `shared.rs`, not `only.rs`.
+        s.select_tab_in_pane(PaneId(0), 0, cx);
+        let _secondary = s.split_right(cx);
+        let shared = s.primary_pane().tabs[0].clone();
+        let only = s.primary_pane().tabs[1].clone();
+        // `shared.rs` is still shown by the secondary pane (after removal from primary).
+        s.primary_pane_mut().tabs.clear();
+        let closed = s.paths_to_close([shared.clone(), only.clone(), only.clone()]);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(&*closed[0], std::path::Path::new("/tmp/only.rs"));
+        // Remote and snapshot tabs never map to a local didClose.
+        let mut remote = only.clone();
+        remote.remote = true;
+        let mut snapshot = only.clone();
+        snapshot.snapshot_label = Some("変更前");
+        assert!(s.paths_to_close([remote, snapshot]).is_empty());
+        s.close_split(cx);
+        assert_eq!(s.paths_to_close([shared]).len(), 1);
+    });
+}
+
+#[gpui::test]
+fn symbols_fallback_is_cached_on_the_tab(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("syms.rs");
+    let src = "pub struct Widget {}\npub fn build() -> Widget { Widget {} }\n";
+    let (store, cx) = cx.add_window_view(|_, cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.set_lsp_context(Some(mock_ctx(dir.path().to_path_buf(), empty_mock(None))));
+        s.open_tab_immediate(
+            PaneId(0),
+            ReaderTab::from_text(file.clone(), Arc::from(src), Kind::Text, true, false, None),
+            None,
+            None,
+            true,
+            cx,
+        );
+        s
+    });
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    store.update(cx, |s, cx| s.open_symbols(PaneId(0), cx));
+    cx.run_until_parked();
+    let first = store.read_with(cx, |s, _| {
+        s.primary_pane().active_tab().unwrap().fallback_symbols.clone().expect("fallback cached")
+    });
+    store.update(cx, |s, cx| {
+        s.close_lsp_popover(cx);
+        s.open_symbols(PaneId(0), cx);
+        // Served synchronously from the cache (no background query).
+        match &s.lsp_state.popover {
+            Some(super::lsp_ui::LspPopover::Symbols { fallback, items, .. }) => {
+                assert!(*fallback);
+                assert!(Arc::ptr_eq(items, &first));
+            }
+            other => panic!("unexpected popover: {other:?}"),
+        }
+        assert!(s.lsp_state.query_cancel.is_none());
+    });
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    assert!(cx.debug_bounds("code-reader-lsp-sym-0-0").is_some());
+}
+
+#[gpui::test]
+fn reader_badges_and_location_previews_never_touch_the_filesystem(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join(".hisyocode");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("lsp.toml"), "[servers.rust-analyzer]\ncommand = \"./ra-wrapper\"\n").unwrap();
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let store = cx.new(|_| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        s.set_lsp_context(Some(mock_ctx(dir.path().to_path_buf(), empty_mock(None))));
+        s
+    });
+    store.update(cx, |s, _| {
+        // No background snapshot yet: no badge (and no synchronous catalog read).
+        assert!(s.lsp_badge_for_path(&file).is_none());
+        let ctx = s.lsp_ctx.as_ref().unwrap();
+        let cache = super::lsp_ui::LspCatalogCache::compute(dir.path(), Some(dir.path()), &Default::default());
+        assert_eq!(cache.unapproved_commands.get("rust-analyzer").map(String::as_str), Some("./ra-wrapper"));
+        ctx.backend.set_catalog_cache(Arc::new(cache));
+    });
+    // Deleting the project file must not change the rendered badge: it reads the snapshot only.
+    std::fs::remove_dir_all(&cfg).unwrap();
+    store.update(cx, |s, _| {
+        let badge = s.lsp_badge_for_path(&file).expect("badge from snapshot");
+        assert!(badge.project_command_unapproved);
+        assert_eq!(badge.project_command.as_deref(), Some("./ra-wrapper"));
+    });
+
+    let loc = hisyocode_core::lsp::LspLocation {
+        path: file.clone(),
+        line: 0,
+        character: 3,
+        end_line: 0,
+        end_character: 7,
+        preview: None,
+    };
+    assert_eq!(super::lsp_ui::location_preview(&loc), None, "no file read for previews");
+    let with_preview = hisyocode_core::lsp::LspLocation { preview: Some("  fn main() {}  ".into()), ..loc };
+    assert_eq!(super::lsp_ui::location_preview(&with_preview), Some("fn main() {}"));
+}
+
+#[gpui::test]
+fn superseded_highlight_job_is_skipped_and_retried_when_shown(cx: &mut gpui::TestAppContext) {
+    let store = cx.new(|cx| {
+        let mut s = CodeReaderStore::new(SplitAxis::Horizontal, 0.5);
+        // Two opens without yielding: the first job is superseded before it runs.
+        s.open_tab_immediate(PaneId(0), sample_tab("/tmp/first.rs", 4), None, None, true, cx);
+        s.open_tab_immediate(PaneId(0), sample_tab("/tmp/second.rs", 4), None, None, true, cx);
+        s
+    });
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        let pane = s.primary_pane();
+        assert!(pane.tabs[0].highlights.is_none(), "superseded job must not parse");
+        assert_eq!(pane.tabs[0].highlight_generation, 0);
+        assert!(pane.tabs[1].highlights.is_some());
+    });
+    store.update(cx, |s, cx| s.select_tab_in_pane(PaneId(0), 0, cx));
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| assert!(s.primary_pane().tabs[0].highlights.is_some()));
+}
+
+#[gpui::test]
+fn popout_hidden_sidebar_is_not_notified_by_main_window(cx: &mut gpui::TestAppContext) {
+    let (main_view, main_cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::with_sessions(vec![session("sidebar-iso", "Sidebar", TurnStatus::Completed)]);
+        root.list.select(0);
+        root.show_panel_tab(PanelTab::Files);
+        root
+    });
+    main_cx.update(crate::ui_diagnostics::draw_for_bounds);
+    main_view.update(main_cx, |root, cx| {
+        root.open_popout_panel(cx).unwrap();
+    });
+    main_cx.run_until_parked();
+    let (popout_win, sidebar) = main_view.read_with(main_cx, |root, _| {
+        let handle = root.right_panel.popout.active.as_ref().unwrap();
+        (handle.window, handle.sidebar.clone())
+    });
+    let dirty = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let dirty_obs = dirty.clone();
+    main_cx.update(|_, cx| {
+        cx.observe(&sidebar, move |_, _| dirty_obs.set(dirty_obs.get() + 1)).detach();
+    });
+
+    let mut popout_cx = gpui::VisualTestContext::from_window(popout_win.into(), main_cx);
+    popout_cx.simulate_resize(size(px(1100.), px(760.)));
+    popout_cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let toggle = popout_cx.debug_bounds("popout-toggle-sidebar").unwrap().center();
+    popout_cx.simulate_click(toggle, gpui::Modifiers::default());
+    popout_cx.run_until_parked();
+    dirty.set(0);
+
+    main_view.update(main_cx, |root, cx| {
+        assert!(root.popout_sidebar_id().is_none());
+        root.notify_right_panel(cx);
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+    assert_eq!(dirty.get(), 0, "hidden pop-out sidebar must not redraw for main-window updates");
+
+    let mut popout_cx = gpui::VisualTestContext::from_window(popout_win.into(), main_cx);
+    popout_cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let toggle = popout_cx.debug_bounds("popout-toggle-sidebar").unwrap().center();
+    popout_cx.simulate_click(toggle, gpui::Modifiers::default());
+    popout_cx.run_until_parked();
+    assert_eq!(dirty.get(), 1, "reopening the left column refreshes it once");
+    main_view.read_with(main_cx, |root, _| assert!(root.popout_sidebar_id().is_some()));
 }

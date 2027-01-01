@@ -1,5 +1,6 @@
 //! リモート読み取り専用 LSP RPC。
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::pin;
@@ -228,12 +229,55 @@ fn resolve_project(cwd: PathBuf, location: Location) -> Result<(ProjectDirectory
     Ok((project, root))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum LocKey {
+    Native,
+    Wsl(String),
+}
+
+impl From<&Location> for LocKey {
+    fn from(loc: &Location) -> Self {
+        match loc {
+            Location::Native => Self::Native,
+            Location::Wsl { distro } => Self::Wsl(distro.to_ascii_lowercase()),
+        }
+    }
+}
+
+pub(crate) fn is_lsp_method(method: &str) -> bool {
+    matches!(
+        method,
+        "lsp.definition"
+            | "lsp.references"
+            | "lsp.hover"
+            | "lsp.symbols"
+            | "lsp.status"
+            | "lsp.control"
+            | "lsp.install"
+    )
+}
+
+pub(crate) fn collect_session_roots(sessions: &[Session]) -> Vec<(Location, PathBuf)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for session in sessions {
+        let Some(cwd) = session.cwd.clone() else {
+            continue;
+        };
+        let loc = session.location.clone().unwrap_or(Location::Native);
+        if seen.insert((LocKey::from(&loc), cwd.clone())) {
+            out.push((loc, cwd));
+        }
+    }
+    out
+}
+
 fn authorize_project(
     cwd: PathBuf,
     location: Location,
     thread_id: Option<&str>,
     supervisor: Option<&Supervisor>,
-    sessions: &[Session],
+    session_roots: impl FnOnce() -> Vec<(Location, PathBuf)>,
 ) -> Result<(ProjectDirectory, PathBuf), String> {
     if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
         let (_, params, _) = supervisor
@@ -256,12 +300,16 @@ fn authorize_project(
         return Err("invalid request".into());
     }
     let (project, root) = resolve_project(cwd, location)?;
+    let mut checked: HashSet<(LocKey, PathBuf)> = HashSet::new();
     if let Some(sup) = supervisor {
         for info in sup.list() {
             let Some((_, params, _)) = sup.start_meta(&info.thread_id) else {
                 continue;
             };
             if !locations_eq(&params.location, &project.location) {
+                continue;
+            }
+            if !checked.insert((LocKey::from(&params.location), params.cwd.clone())) {
                 continue;
             }
             if let Ok((_, allowed)) = resolve_project(params.cwd, params.location) {
@@ -271,12 +319,11 @@ fn authorize_project(
             }
         }
     }
-    for session in sessions {
-        let Some(s_cwd) = session.cwd.clone() else {
-            continue;
-        };
-        let s_loc = session.location.clone().unwrap_or(Location::Native);
+    for (s_loc, s_cwd) in session_roots() {
         if !locations_eq(&s_loc, &project.location) {
+            continue;
+        }
+        if !checked.insert((LocKey::from(&s_loc), s_cwd.clone())) {
             continue;
         }
         if let Ok((_, allowed)) = resolve_project(s_cwd, s_loc) {
@@ -454,7 +501,7 @@ fn definition(
     pool: &OnceLock<LspPool>,
     home: &Path,
     supervisor: Option<&Supervisor>,
-    sessions: &[Session],
+    session_roots: impl FnOnce() -> Vec<(Location, PathBuf)>,
     req: DefinitionBody,
 ) -> Result<LocationsResponse, String> {
     let (project, root) = authorize_project(
@@ -462,7 +509,7 @@ fn definition(
         req.location,
         req.thread_id.as_deref(),
         supervisor,
-        sessions,
+        session_roots,
     )?;
     let target = resolve_file_in_project(&project, &root, &req.path)?;
     let (spec, lang) = match select_server(
@@ -477,12 +524,14 @@ fn definition(
             return fallback_if_allowed(&project, &root, req.symbol.as_deref(), err);
         }
     };
-    let text = load_source_text(&target)?;
     let pool = get_or_init_pool(pool, home);
-    if let Err(err) =
-        block_on(pool.ensure_open(&root, &project.location, &spec.id, &target, &text, &lang))
-    {
-        return fallback_if_allowed(&project, &root, req.symbol.as_deref(), err);
+    if !pool.is_document_open(&root, &project.location, &spec.id, &target) {
+        let text: Arc<str> = Arc::from(load_source_text(&target)?);
+        if let Err(err) =
+            block_on(pool.ensure_open_arc(&root, &project.location, &spec.id, &target, text, &lang))
+        {
+            return fallback_if_allowed(&project, &root, req.symbol.as_deref(), err);
+        }
     }
     match block_on(pool.definition(
         &root,
@@ -505,7 +554,7 @@ fn references(
     pool: &OnceLock<LspPool>,
     home: &Path,
     supervisor: Option<&Supervisor>,
-    sessions: &[Session],
+    session_roots: impl FnOnce() -> Vec<(Location, PathBuf)>,
     req: ReferencesBody,
 ) -> Result<LocationsResponse, String> {
     let (project, root) = authorize_project(
@@ -513,7 +562,7 @@ fn references(
         req.location,
         req.thread_id.as_deref(),
         supervisor,
-        sessions,
+        session_roots,
     )?;
     let target = resolve_file_in_project(&project, &root, &req.path)?;
     let (spec, lang) = match select_server(home, &project, &root, &target, None) {
@@ -522,12 +571,14 @@ fn references(
             return fallback_if_allowed(&project, &root, req.symbol.as_deref(), err);
         }
     };
-    let text = load_source_text(&target)?;
     let pool = get_or_init_pool(pool, home);
-    if let Err(err) =
-        block_on(pool.ensure_open(&root, &project.location, &spec.id, &target, &text, &lang))
-    {
-        return fallback_if_allowed(&project, &root, req.symbol.as_deref(), err);
+    if !pool.is_document_open(&root, &project.location, &spec.id, &target) {
+        let text: Arc<str> = Arc::from(load_source_text(&target)?);
+        if let Err(err) =
+            block_on(pool.ensure_open_arc(&root, &project.location, &spec.id, &target, text, &lang))
+        {
+            return fallback_if_allowed(&project, &root, req.symbol.as_deref(), err);
+        }
     }
     match block_on(pool.references(
         &root,
@@ -551,7 +602,7 @@ fn hover(
     pool: &OnceLock<LspPool>,
     home: &Path,
     supervisor: Option<&Supervisor>,
-    sessions: &[Session],
+    session_roots: impl FnOnce() -> Vec<(Location, PathBuf)>,
     req: HoverBody,
 ) -> Result<HoverResponse, String> {
     let (project, root) = authorize_project(
@@ -559,15 +610,17 @@ fn hover(
         req.location,
         req.thread_id.as_deref(),
         supervisor,
-        sessions,
+        session_roots,
     )?;
     let target = resolve_file_in_project(&project, &root, &req.path)?;
     let (spec, lang) = select_server(home, &project, &root, &target, None)
         .map_err(|err| err.to_string())?;
-    let text = load_source_text(&target)?;
     let pool = get_or_init_pool(pool, home);
-    block_on(pool.ensure_open(&root, &project.location, &spec.id, &target, &text, &lang))
-        .map_err(|err| err.to_string())?;
+    if !pool.is_document_open(&root, &project.location, &spec.id, &target) {
+        let text: Arc<str> = Arc::from(load_source_text(&target)?);
+        block_on(pool.ensure_open_arc(&root, &project.location, &spec.id, &target, text, &lang))
+            .map_err(|err| err.to_string())?;
+    }
     let hover = block_on(pool.hover(
         &root,
         &project.location,
@@ -585,7 +638,7 @@ fn symbols(
     pool: &OnceLock<LspPool>,
     home: &Path,
     supervisor: Option<&Supervisor>,
-    sessions: &[Session],
+    session_roots: impl FnOnce() -> Vec<(Location, PathBuf)>,
     req: SymbolsBody,
 ) -> Result<SymbolsResponse, String> {
     let (project, root) = authorize_project(
@@ -593,15 +646,17 @@ fn symbols(
         req.location,
         req.thread_id.as_deref(),
         supervisor,
-        sessions,
+        session_roots,
     )?;
     let target = resolve_file_in_project(&project, &root, &req.path)?;
     let (spec, lang) = select_server(home, &project, &root, &target, None)
         .map_err(|err| err.to_string())?;
-    let text = load_source_text(&target)?;
     let pool = get_or_init_pool(pool, home);
-    block_on(pool.ensure_open(&root, &project.location, &spec.id, &target, &text, &lang))
-        .map_err(|err| err.to_string())?;
+    if !pool.is_document_open(&root, &project.location, &spec.id, &target) {
+        let text: Arc<str> = Arc::from(load_source_text(&target)?);
+        block_on(pool.ensure_open_arc(&root, &project.location, &spec.id, &target, text, &lang))
+            .map_err(|err| err.to_string())?;
+    }
     let symbols = block_on(pool.document_symbol(&root, &project.location, &spec.id, &target, None))
         .map_err(|err| err.to_string())?;
     Ok(SymbolsResponse { symbols })
@@ -611,7 +666,7 @@ fn status(
     pool: &OnceLock<LspPool>,
     home: &Path,
     supervisor: Option<&Supervisor>,
-    sessions: &[Session],
+    session_roots: impl FnOnce() -> Vec<(Location, PathBuf)>,
     req: StatusBody,
 ) -> Result<StatusResponse, String> {
     let (project, root) = authorize_project(
@@ -619,7 +674,7 @@ fn status(
         req.location,
         req.thread_id.as_deref(),
         supervisor,
-        sessions,
+        session_roots,
     )?;
     let prefs = ui_prefs::load(home);
     let detected = lsp::manager::detect_servers_with_prefs(
@@ -640,7 +695,7 @@ fn control(
     pool: &OnceLock<LspPool>,
     home: &Path,
     supervisor: Option<&Supervisor>,
-    sessions: &[Session],
+    session_roots: impl FnOnce() -> Vec<(Location, PathBuf)>,
     req: ControlBody,
 ) -> Result<ControlResponse, String> {
     let action = match req.action {
@@ -659,7 +714,7 @@ fn control(
                 req.location,
                 req.thread_id.as_deref(),
                 supervisor,
-                sessions,
+                session_roots,
             ) {
                 pool.get()
                     .map(|p| p.status_for_project(&root, &project.location))
@@ -680,7 +735,7 @@ fn control(
         req.location,
         req.thread_id.as_deref(),
         supervisor,
-        sessions,
+        session_roots,
     )?;
     if action == ServerAction::Stop && pool.get().is_none() {
         return Ok(ControlResponse {
@@ -700,7 +755,7 @@ fn control(
     Ok(ControlResponse { ok: true, servers })
 }
 
-fn install(home: &Path, req: InstallBody) -> Result<InstallResponse, String> {
+fn install(pool: &OnceLock<LspPool>, home: &Path, req: InstallBody) -> Result<InstallResponse, String> {
     let server_id = req.server_id.trim();
     if server_id.is_empty() {
         return Err("サーバーIDを指定".into());
@@ -714,8 +769,18 @@ fn install(home: &Path, req: InstallBody) -> Result<InstallResponse, String> {
             format!("{server_id} をインストールしました: {}", path.display())
         }
         InstallAction::Update => {
-            let path = lsp::update_server(server_id, home, &req.location)
-                .map_err(|err| err.to_string())?;
+            let path = if let Some(active_pool) = pool.get() {
+                block_on(active_pool.hot_swap_update(
+                    req.location,
+                    server_id.to_owned(),
+                    None,
+                    None,
+                ))
+                .map_err(|err| err.to_string())?
+            } else {
+                lsp::update_server(server_id, home, &req.location)
+                    .map_err(|err| err.to_string())?
+            };
             format!("{server_id} を更新しました: {}", path.display())
         }
         InstallAction::Remove => {
@@ -736,35 +801,55 @@ pub fn dispatch(
     method: &str,
     body: serde_json::Value,
 ) -> RpcResponse {
+    dispatch_with_roots(
+        pool,
+        home,
+        supervisor,
+        || collect_session_roots(sessions),
+        id,
+        method,
+        body,
+    )
+}
+
+pub(crate) fn dispatch_with_roots(
+    pool: &OnceLock<LspPool>,
+    home: &Path,
+    supervisor: Option<&Supervisor>,
+    session_roots: impl FnOnce() -> Vec<(Location, PathBuf)>,
+    id: String,
+    method: &str,
+    body: serde_json::Value,
+) -> RpcResponse {
     let _span = dlog::slow("lsp.rpc");
     let result = match method {
         "lsp.definition" => serde_json::from_value(body)
             .map_err(|_| "invalid request".to_owned())
-            .and_then(|req| definition(pool, home, supervisor, sessions, req))
+            .and_then(|req| definition(pool, home, supervisor, session_roots, req))
             .and_then(encode),
         "lsp.references" => serde_json::from_value(body)
             .map_err(|_| "invalid request".to_owned())
-            .and_then(|req| references(pool, home, supervisor, sessions, req))
+            .and_then(|req| references(pool, home, supervisor, session_roots, req))
             .and_then(encode),
         "lsp.hover" => serde_json::from_value(body)
             .map_err(|_| "invalid request".to_owned())
-            .and_then(|req| hover(pool, home, supervisor, sessions, req))
+            .and_then(|req| hover(pool, home, supervisor, session_roots, req))
             .and_then(encode),
         "lsp.symbols" => serde_json::from_value(body)
             .map_err(|_| "invalid request".to_owned())
-            .and_then(|req| symbols(pool, home, supervisor, sessions, req))
+            .and_then(|req| symbols(pool, home, supervisor, session_roots, req))
             .and_then(encode),
         "lsp.status" => serde_json::from_value(body)
             .map_err(|_| "invalid request".to_owned())
-            .and_then(|req| status(pool, home, supervisor, sessions, req))
+            .and_then(|req| status(pool, home, supervisor, session_roots, req))
             .and_then(encode),
         "lsp.control" => serde_json::from_value(body)
             .map_err(|_| "invalid request".to_owned())
-            .and_then(|req| control(pool, home, supervisor, sessions, req))
+            .and_then(|req| control(pool, home, supervisor, session_roots, req))
             .and_then(encode),
         "lsp.install" => serde_json::from_value(body)
             .map_err(|_| "invalid request".to_owned())
-            .and_then(|req| install(home, req))
+            .and_then(|req| install(pool, home, req))
             .and_then(encode),
         _ => Err("unknown method".to_owned()),
     };
@@ -1452,5 +1537,276 @@ mod tests {
             req("r1", "lsp.status", json!({ "cwd": project_dir })),
         );
         assert_eq!(allowed_status.error, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_tokio_dispatch_hover_and_definition_with_mock_ls_and_install_skips_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBackend {
+            inner: MemoryBackend,
+            sessions_calls: Arc<AtomicUsize>,
+        }
+        impl crate::backend::Backend for CountingBackend {
+            fn sessions(&self) -> Vec<Session> {
+                self.sessions_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.sessions()
+            }
+            fn send(&mut self, req: hisyocode_core::send::SendReq) -> Result<String, String> {
+                self.inner.send(req)
+            }
+            fn decide(&mut self, req: hisyocode_core::permit::DecideReq) -> Result<String, String> {
+                self.inner.decide(req)
+            }
+            fn phone_home(&self) -> Option<PathBuf> {
+                self.inner.phone_home()
+            }
+            fn supervisor(&self) -> Option<&Supervisor> {
+                self.inner.supervisor()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project_dir = tmp.path().join("proj");
+        fs::create_dir_all(home.join(".hisyocode/lsp")).unwrap();
+        fs::create_dir_all(&project_dir).unwrap();
+        let file = project_dir.join("main.demols");
+        fs::write(&file, "fn alpha() {}\n").unwrap();
+
+        let mock_src = tmp.path().join("mini_lsp.rs");
+        let mock_bin = tmp.path().join("mini_lsp");
+        fs::write(
+            &mock_src,
+            r##"
+use std::io::{self, BufRead, BufReader, Read, Write};
+fn read_msg<R: BufRead>(r: &mut R) -> Option<String> {
+    let mut len = None;
+    let mut line = String::new();
+    let mut saw = false;
+    loop {
+        line.clear();
+        if r.read_line(&mut line).ok()? == 0 { return None; }
+        let t = line.trim_end_matches(['\r', '\n']);
+        if t.is_empty() { if saw { break; } continue; }
+        saw = true;
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") { len = v.trim().parse().ok(); }
+        }
+    }
+    let mut buf = vec![0u8; len?];
+    r.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+fn send(out: &mut io::StdoutLock<'_>, s: &str) {
+    let _ = write!(out, "Content-Length: {}\r\n\r\n{s}", s.len());
+    let _ = out.flush();
+}
+fn id_of(msg: &str) -> String {
+    let i = msg.find("\"id\":").unwrap() + 5;
+    let rest = msg[i..].trim_start();
+    let e = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..e].to_owned()
+}
+fn main() {
+    let stdin = io::stdin();
+    let mut r = BufReader::new(stdin.lock());
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut last_uri = String::new();
+    while let Some(m) = read_msg(&mut r) {
+        if m.contains("\"method\":\"initialize\"") {
+            send(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"capabilities":{{"hoverProvider":true,"definitionProvider":true}}}}}}"#, id_of(&m)));
+        } else if m.contains("\"method\":\"textDocument/didOpen\"") {
+            if let Some(p) = m.find("\"uri\":\"") {
+                let rest = &m[p + 7..];
+                if let Some(e) = rest.find('"') { last_uri = rest[..e].to_owned(); }
+            }
+        } else if m.contains("\"method\":\"textDocument/hover\"") {
+            send(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"contents":{{"kind":"markdown","value":"hover-ok"}}}}}}"#, id_of(&m)));
+        } else if m.contains("\"method\":\"textDocument/definition\"") {
+            send(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"uri":"{last_uri}","range":{{"start":{{"line":0,"character":3}},"end":{{"line":0,"character":8}}}}}}}}"#, id_of(&m)));
+        } else if m.contains("\"method\":\"shutdown\"") {
+            send(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{},"result":null}}"#, id_of(&m)));
+        } else if m.contains("\"method\":\"exit\"") {
+            break;
+        }
+    }
+}
+"##,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let st = hisyocode_core::sys::cmd(rustc)
+            .args(["--edition=2021"])
+            .arg(&mock_src)
+            .arg("-o")
+            .arg(&mock_bin)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_bin, perms).unwrap();
+
+        fs::write(
+            home.join(".hisyocode/lsp/servers.toml"),
+            format!(
+                "[servers.demo-ls]\ncommand = \"{}\"\nextensions = [\"demols\"]\nlanguage_id = \"rust\"\n",
+                mock_bin.display()
+            ),
+        )
+        .unwrap();
+
+        let sessions = vec![session_in(&project_dir)];
+        let pool = Arc::new(OnceLock::new());
+        let pool_t = Arc::clone(&pool);
+        let home_t = home.clone();
+        let proj_t = project_dir.clone();
+        std::thread::spawn(move || {
+            let h = dispatch(
+                &pool_t,
+                &home_t,
+                None,
+                &sessions,
+                "h1".into(),
+                "lsp.hover",
+                json!({ "cwd": proj_t, "path": "main.demols", "line": 0, "character": 3 }),
+            );
+            assert_eq!(h.error, None, "hover failed: {:?}", h.error);
+            let h_body: HoverResponse = serde_json::from_value(h.body.unwrap()).unwrap();
+            assert_eq!(h_body.hover.unwrap().markdown, "hover-ok");
+
+            let d = dispatch(
+                &pool_t,
+                &home_t,
+                None,
+                &sessions,
+                "d1".into(),
+                "lsp.definition",
+                json!({ "cwd": proj_t, "path": "main.demols", "line": 0, "character": 3 }),
+            );
+            assert_eq!(d.error, None, "definition failed: {:?}", d.error);
+            let d_body: LocationsResponse = serde_json::from_value(d.body.unwrap()).unwrap();
+            assert_eq!(d_body.locations.len(), 1);
+            assert_eq!(d_body.locations[0].character, 3);
+        })
+        .join()
+        .expect("lsp_rpc::dispatch on non-Tokio thread must not panic");
+
+        // Verify lsp.install never calls backend.sessions().
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut lb = Loopback::new(CountingBackend {
+            inner: backend_with_cwd(&project_dir),
+            sessions_calls: Arc::clone(&calls),
+        });
+        let _ = lb.call(req(
+            "i1",
+            "lsp.install",
+            json!({ "serverId": "missing-id", "action": "install" }),
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "lsp.install must not list sessions");
+
+        if let Some(p) = pool.get() {
+            block_on(p.shutdown_all());
+        }
+    }
+
+    #[test]
+    fn ws_lsp_install_runs_even_while_loopback_worker_is_blocked() {
+        use crate::pairing::OsIssuer;
+        use crate::ws::Server;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant, SystemTime};
+        use tungstenite::client::IntoClientRequest;
+        use tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+        use tungstenite::Message;
+
+        struct BlockingBackend {
+            inner: MemoryBackend,
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl crate::backend::Backend for BlockingBackend {
+            fn sessions(&self) -> Vec<Session> {
+                self.entered.wait();
+                self.release.wait();
+                self.inner.sessions()
+            }
+            fn send(&mut self, req: hisyocode_core::send::SendReq) -> Result<String, String> {
+                self.inner.send(req)
+            }
+            fn decide(&mut self, req: hisyocode_core::permit::DecideReq) -> Result<String, String> {
+                self.inner.decide(req)
+            }
+            fn phone_home(&self) -> Option<PathBuf> {
+                self.inner.phone_home()
+            }
+            fn supervisor(&self) -> Option<&Supervisor> {
+                self.inner.supervisor()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let clock: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(SystemTime::now);
+        let server = Server::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            OsIssuer,
+            BlockingBackend {
+                inner: backend_with_cwd(&project_dir),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+            clock,
+        )
+        .unwrap();
+        let port = server.local_addr().port();
+
+        let connect_ws = || {
+            let ticket = server.issue_code(Duration::from_secs(30));
+            let ticket = server.redeem(&ticket).unwrap();
+            let mut request = format!("ws://127.0.0.1:{port}/")
+                .into_client_request()
+                .unwrap();
+            let mut auth = HeaderValue::from_str(&format!("Bearer {}", ticket.as_wire())).unwrap();
+            auth.set_sensitive(true);
+            request.headers_mut().insert(AUTHORIZATION, auth);
+            tungstenite::connect(request).unwrap().0
+        };
+
+        // Block the single Loopback worker inside sessions.list.
+        let mut s1 = connect_ws();
+        let blocker = std::thread::spawn(move || {
+            let r = req("block-1", "sessions.list", json!({}));
+            s1.send(Message::text(serde_json::to_string(&r).unwrap())).unwrap();
+            let _ = s1.read().unwrap();
+        });
+        entered.wait();
+
+        // While Loopback is blocked, lsp.install runs directly on connection thread and responds immediately.
+        let mut s2 = connect_ws();
+        let start = Instant::now();
+        let r = req(
+            "par-1",
+            "lsp.install",
+            json!({ "serverId": "missing-id", "action": "install" }),
+        );
+        s2.send(Message::text(serde_json::to_string(&r).unwrap())).unwrap();
+        let msg = s2.read().unwrap();
+        let Message::Text(text) = msg else { panic!("expected text") };
+        let resp: crate::RpcResponse = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(resp.id, "par-1");
+        assert!(resp.error.is_some());
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        release.wait();
+        blocker.join().unwrap();
     }
 }

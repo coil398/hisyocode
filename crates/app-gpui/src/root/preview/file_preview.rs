@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
@@ -44,6 +45,8 @@ pub(in crate::root) struct FileTabs {
     files: Vec<FileTab>,
     active: Option<usize>,
     scroll: ScrollHandle,
+    /// Latest highlight job generation in this scope; superseded background jobs skip parsing.
+    highlight_latest: Arc<AtomicU64>,
 }
 
 impl FileTabs {
@@ -117,15 +120,16 @@ struct PreviewLines {
     target: Option<usize>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LineIndex {
-    ranges: Vec<Range<usize>>,
+    ranges: Arc<[Range<usize>]>,
     widest: usize,
     /// 行が入っているコードの囲みの番号。囲みの外なら `None`。
     fenced: Vec<Option<usize>>,
     fences: Vec<Fence>,
 }
 
+#[derive(Clone)]
 struct Fence {
     lines: Range<usize>,
     widest: usize,
@@ -135,6 +139,7 @@ struct Fence {
 impl LineIndex {
     fn new(text: &str, markdown: bool) -> Self {
         let mut index = Self::default();
+        let mut ranges: Vec<Range<usize>> = Vec::new();
         let mut fence = None;
         let mut start = 0;
         let mut max_width = 0;
@@ -145,7 +150,7 @@ impl LineIndex {
                 let count = line.chars().take_while(|c| *c == ch).count();
                 (count >= 3).then(|| (ch, count, line[count..].trim().is_empty()))
             }).flatten();
-            let line_index = index.ranges.len();
+            let line_index = ranges.len();
             if fence.is_none() && marker.is_some() {
                 index.fences.push(Fence { lines: line_index..line_index, widest: line_index, width: 0 });
             }
@@ -156,18 +161,7 @@ impl LineIndex {
                 _ => {}
             }
             let end = start + line.trim_end_matches('\r').len();
-            let width: usize = line
-                .chars()
-                .map(|ch| {
-                    if ch == '\t' {
-                        4
-                    } else if ch.is_ascii() {
-                        1
-                    } else {
-                        2
-                    }
-                })
-                .sum();
+            let width = super::code_reader::store::display_width(line);
             if width > max_width {
                 index.widest = line_index;
                 max_width = width;
@@ -179,9 +173,10 @@ impl LineIndex {
                     (fence.widest, fence.width) = (line_index, width);
                 }
             }
-            index.ranges.push(start..end);
+            ranges.push(start..end);
             start += line.len() + 1;
         }
+        index.ranges = ranges.into();
         index
     }
 }
@@ -586,16 +581,16 @@ impl RootView {
                                     Some(PreviewTarget::File(preview)) => {
                                         if let Some(handle) = root.right_panel.popout.active.clone().filter(|_| !archive_preview) {
                                             let LoadedPreview { file, text, index, editable, .. } = preview;
-                                            let mut tab = super::code_reader::ReaderTab::from_text(
+                                            let tab = super::code_reader::ReaderTab::with_line_index(
                                                 file.path,
                                                 text,
+                                                index.ranges,
+                                                index.widest,
                                                 file.kind,
                                                 editable,
                                                 remote.is_some(),
                                                 snapshot_label,
                                             );
-                                            tab.line_ranges = index.ranges;
-                                            tab.widest_line = index.widest;
                                             handle.reader.update(cx, |store, cx| {
                                                 let pane_id = store.active_pane;
                                                 store.open_tab_immediate(pane_id, tab, line, None, true, cx);
@@ -637,13 +632,17 @@ impl RootView {
     }
 
     fn spawn_file_tab_highlight(&mut self, scope: FileTabScope, index: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.file_tabs.get_mut(&scope).and_then(|tabs| tabs.files.get_mut(index)) else {
+        let Some(tabs) = self.file_tabs.get_mut(&scope) else {
+            return;
+        };
+        let latest = tabs.highlight_latest.clone();
+        let Some(tab) = tabs.files.get_mut(index) else {
             return;
         };
         if tab.file.kind != Kind::Text || is_prose(&tab.file) {
             return;
         }
-        let generation = tab.highlight_generation.wrapping_add(1).max(1);
+        let generation = latest.fetch_add(1, Ordering::AcqRel) + 1;
         tab.highlight_generation = generation;
         tab.highlights = None;
         let path = tab.file.path.clone();
@@ -651,11 +650,12 @@ impl RootView {
         let ranges = tab.lines.index.ranges.clone();
         cx.spawn(async move |root, cx| {
             let hl_path = path.clone();
-            let hl_text = text.clone();
             let highlighted = cx
                 .background_executor()
                 .spawn(async move {
-                    super::code_reader::highlight_document(&hl_path, &hl_text, &ranges)
+                    // A newer job in this scope supersedes this one: skip the parse entirely.
+                    (latest.load(Ordering::Acquire) == generation)
+                        .then(|| super::code_reader::highlight_document(&hl_path, &text, &ranges))
                 })
                 .await;
             let _ = root.update(cx, |root, cx| {
@@ -669,13 +669,31 @@ impl RootView {
                 else {
                     return;
                 };
-                tab.highlights = Some(highlighted);
+                match highlighted {
+                    Some(lines) => tab.highlights = Some(lines),
+                    None => {
+                        tab.highlight_generation = 0;
+                        return;
+                    }
+                }
                 if !root.popout_open() {
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// Re-highlight the tab at `index` when it has no cached tokens and no job in flight.
+    fn ensure_file_tab_highlight(&mut self, scope: FileTabScope, index: usize, cx: &mut Context<Self>) {
+        let missing = self
+            .file_tabs
+            .get(&scope)
+            .and_then(|tabs| tabs.files.get(index))
+            .is_some_and(|tab| tab.highlights.is_none() && tab.highlight_generation == 0);
+        if missing {
+            self.spawn_file_tab_highlight(scope, index, cx);
+        }
     }
 
     pub(in crate::root) fn export_active_scope_to_reader(
@@ -688,41 +706,48 @@ impl RootView {
         let exported = tabs
             .files
             .iter()
-            .map(|tab| super::code_reader::ReaderTab {
-                path: tab.file.path.clone(),
-                text: tab.text.clone(),
-                line_ranges: tab.lines.index.ranges.clone(),
-                widest_line: tab.lines.index.widest,
-                scroll: tab.lines.code_scroll.clone(),
-                target: tab.lines.target,
-                target_col: None,
-                highlights: tab.highlights.clone(),
-                highlight_generation: tab.highlight_generation,
-                remote: tab.remote,
-                snapshot_label: tab.snapshot_label,
-                kind: tab.file.kind,
-                editable: tab.editable,
+            .map(|tab| {
+                let mut exported = super::code_reader::ReaderTab::with_line_index(
+                    tab.file.path.as_path(),
+                    tab.text.clone(),
+                    tab.lines.index.ranges.clone(),
+                    tab.lines.index.widest,
+                    tab.file.kind,
+                    tab.editable,
+                    tab.remote,
+                    tab.snapshot_label,
+                );
+                exported.scroll = tab.lines.code_scroll.clone();
+                exported.target = tab.lines.target;
+                exported.highlights = tab.highlights.clone();
+                exported.highlight_generation = tab.highlight_generation;
+                exported
             })
             .collect();
         (exported, tabs.active)
     }
 
+    /// Bring reader tabs back from the pop-out window. The line index (with Markdown fence
+    /// data) is rebuilt per tab; structured documents (Markdown / HTML / table) are parsed in
+    /// the background and swapped in when ready, so docking never blocks on a full parse.
     pub(in crate::root) fn import_tabs_from_reader(
         &mut self,
         reader_tabs: Vec<super::code_reader::ReaderTab>,
         active: Option<usize>,
+        cx: &mut Context<Self>,
     ) {
         if reader_tabs.is_empty() {
             return;
         }
         let scope = self.file_tab_scope();
-        let tabs = self.file_tabs.entry(scope).or_default();
+        let tabs = self.file_tabs.entry(scope.clone()).or_default();
         let mut next_files = Vec::with_capacity(reader_tabs.len());
+        let mut parse_jobs = Vec::new();
         for rt in reader_tabs {
             let existing = tabs.files.iter().position(|old| {
                 old.remote == rt.remote
                     && old.snapshot_label == rt.snapshot_label
-                    && old.file.path == rt.path
+                    && *old.file.path == *rt.path
                     && Arc::ptr_eq(&old.text, &rt.text)
             });
             if let Some(pos) = existing {
@@ -742,35 +767,36 @@ impl RootView {
                         file: old.file.clone(),
                         text: old.text.clone(),
                         lines: PreviewLines {
-                            index: LineIndex::new(&old.text, markdown_path(&old.file.path)),
-                            prose: is_prose(&old.file)
-                                .then(|| ListState::new(rt.line_ranges.len(), ListAlignment::Top, px(200.))),
+                            index: old.lines.index.clone(),
+                            prose: old.lines.prose.clone(),
                             code_scroll: rt.scroll,
                             target: rt.target,
                         },
                     };
+                    if needs_document_parse(&fp.file) {
+                        parse_jobs.push((fp.file.path.clone(), fp.text.clone(), fp.file.kind));
+                    }
                     old.preview = Rc::new(fp);
                 }
                 next_files.push(old);
             } else {
-                let file = file_view::TextFile::from_source(rt.path, rt.kind, rt.text.to_string());
-                let document = Document::parse(&file);
+                let path = rt.path.to_path_buf();
+                let index = LineIndex::new(&rt.text, markdown_path(&path));
+                let file = file_view::TextFile::from_source(path, rt.kind, rt.text.to_string());
                 let prose = is_prose(&file)
-                    .then(|| ListState::new(rt.line_ranges.len(), ListAlignment::Top, px(200.)));
+                    .then(|| ListState::new(index.ranges.len(), ListAlignment::Top, px(200.)));
+                if needs_document_parse(&file) {
+                    parse_jobs.push((file.path.clone(), rt.text.clone(), file.kind));
+                }
                 let preview = Rc::new(FilePreview {
                     remote: rt.remote,
                     editable: rt.editable,
-                    document,
+                    document: Document::Plain,
                     snapshot_label: rt.snapshot_label,
                     file,
                     text: rt.text,
                     lines: PreviewLines {
-                        index: LineIndex {
-                            ranges: rt.line_ranges,
-                            widest: rt.widest_line,
-                            fenced: Vec::new(),
-                            fences: Vec::new(),
-                        },
+                        index,
                         prose,
                         code_scroll: rt.scroll,
                         target: rt.target,
@@ -786,6 +812,62 @@ impl RootView {
         }
         tabs.files = next_files;
         tabs.select(active.filter(|&i| i < tabs.files.len()));
+        for (path, text, kind) in parse_jobs {
+            self.spawn_document_parse(scope.clone(), path, text, kind, cx);
+        }
+    }
+
+    fn spawn_document_parse(
+        &mut self,
+        scope: FileTabScope,
+        path: PathBuf,
+        text: Arc<str>,
+        kind: Kind,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |root, cx| {
+            let parse_path = path.clone();
+            let parse_text = text.clone();
+            let document = cx
+                .background_executor()
+                .spawn(async move {
+                    let file = file_view::TextFile::from_source(parse_path, kind, parse_text.to_string());
+                    Document::parse(&file)
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                let Some(tab) = root.file_tabs.get_mut(&scope).and_then(|tabs| {
+                    tabs.files
+                        .iter_mut()
+                        .find(|tab| tab.file.path == path && Arc::ptr_eq(&tab.text, &text))
+                }) else {
+                    return;
+                };
+                if let Some(preview) = Rc::get_mut(&mut tab.preview) {
+                    preview.document = document;
+                } else {
+                    let old = &tab.preview;
+                    tab.preview = Rc::new(FilePreview {
+                        remote: old.remote,
+                        editable: old.editable,
+                        document,
+                        snapshot_label: old.snapshot_label,
+                        file: old.file.clone(),
+                        text: old.text.clone(),
+                        lines: PreviewLines {
+                            index: old.lines.index.clone(),
+                            prose: old.lines.prose.clone(),
+                            code_scroll: old.lines.code_scroll.clone(),
+                            target: old.lines.target,
+                        },
+                    });
+                }
+                if !root.popout_open() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_file_preview(
@@ -837,6 +919,33 @@ impl RootView {
         self.context_menu = None;
     }
 
+    /// Send `didClose` for `path` when no file tab in any scope still shows it locally.
+    fn close_lsp_document_if_unused(&self, path: &Path) {
+        let shown = self.file_tabs.values().any(|tabs| {
+            tabs.files.iter().any(|tab| !tab.remote && tab.snapshot_label.is_none() && tab.file.path == path)
+        });
+        if shown {
+            return;
+        }
+        let backend = &self.right_panel.lsp.backend;
+        let Some(pool) = backend.pool_if_running() else {
+            return;
+        };
+        let Some(super::super::panel::right_panel::lsp_panel::LspPanelSource::Local { root, location }) =
+            self.lsp_panel_source()
+        else {
+            return;
+        };
+        let Some(server_id) = backend
+            .catalog_cache(Some(&root))
+            .and_then(|cache| cache.spec_for_path(path).map(|spec| spec.id.clone()))
+        else {
+            return;
+        };
+        // `close_document` only enqueues a command for the pool thread.
+        pool.close_document(&root, &location, &server_id, path);
+    }
+
     pub(in crate::root) fn show_conversation(&mut self) {
         self.cancel_file_preview();
         if let Some(tabs) = self.file_tabs.get_mut(&self.file_tab_scope()) {
@@ -861,7 +970,13 @@ impl RootView {
         if self.request_close_edited_file(index) { return; }
         if let Some(tabs) = self.file_tabs.get_mut(&self.file_tab_scope()) {
             let closing_active = tabs.active == Some(index);
+            let closed = tabs.files.get(index)
+                .filter(|tab| !tab.remote && tab.snapshot_label.is_none() && tab.file.kind == Kind::Text)
+                .map(|tab| tab.file.path.clone());
             tabs.close(index);
+            if let Some(path) = closed {
+                self.close_lsp_document_if_unused(&path);
+            }
             if closing_active {
                 self.reset_file_document_input();
                 self.clear_readonly_selection();
@@ -920,6 +1035,7 @@ impl RootView {
                         if let Some(tabs) = root.file_tabs.get_mut(&scope) {
                             tabs.select(Some(index));
                         }
+                        root.ensure_file_tab_highlight(scope, index, cx);
                         root.reset_file_document_input();
                         root.clear_readonly_selection();
                         root.context_menu = None;
@@ -1103,14 +1219,15 @@ impl RootView {
                         .child(if let Some(fence) = lines.index.fenced[index] {
                             let code = || div().font_family(crate::theme::font_mono()).whitespace_nowrap();
                             let Fence { lines: rows, widest, .. } = &lines.index.fences[fence];
-                            let widest = preview.text[lines.index.ranges[*widest].clone()].replace('\t', "    ");
+                            let (_, widest) = super::code_reader::store::display_line(&preview.text[lines.index.ranges[*widest].clone()]);
+                            let (shown, display) = super::code_reader::store::display_line(line);
                             div().flex_1().min_w_0().child(
                                 ui::HorizontalScroll::new(("file-preview-code", fence), theme)
                                     .group(code().child(widest), index == rows.start, index + 1 == rows.end)
-                                    .content(code().child(span.file_line(line, line.replace('\t', "    "), Vec::new()))),
+                                    .content(code().child(span.file_line(shown, display, Vec::new()))),
                             ).into_any_element()
                         } else {
-                            div().flex_1().min_w_0().child(crate::transcript::prose::Prose::new(line, Vec::new()).selectable(span)).into_any_element()
+                            div().flex_1().min_w_0().child(crate::transcript::prose::Prose::new(super::code_reader::store::display_prefix(line).0, Vec::new()).selectable(span)).into_any_element()
                         })
                         .into_any_element()
                 })
@@ -1130,16 +1247,16 @@ impl RootView {
                     let lines = &preview.lines;
                     let range = lines.index.ranges.get(index)?.clone();
                     let line = preview.text.get(range.clone())?;
-                    let display = line.replace('\t', "    ");
+                    let (shown, display) = super::code_reader::store::display_line(line);
                     let highlight = if preview.file.kind == Kind::Text {
                         match &cached_highlights {
                             Some(hl) => hl
                                 .get(index)
-                                .map(|tokens| super::code_reader::line_token_highlights(line, tokens, &theme))
+                                .map(|tokens| super::code_reader::line_token_highlights(shown, tokens, &theme))
                                 .unwrap_or_default(),
                             None => {
                                 let tokens = super::code_reader::fast_fallback_line(&preview.file.path, line);
-                                super::code_reader::line_token_highlights(line, &tokens, &theme)
+                                super::code_reader::line_token_highlights(shown, &tokens, &theme)
                             }
                         }
                     } else {
@@ -1183,7 +1300,7 @@ impl RootView {
                             }))
                             .children(can_request.then(|| Self::file_line_revision_button(index, &preview, &view, lang, theme)))
                             .child(Self::preview_line_number(index, digits, can_comment, &preview, &view, theme))
-                            .child(selection.span(range).file_line(line, display, highlight)),
+                            .child(selection.span(range).file_line(shown, display, highlight)),
                     )
                 };
                 let widest = row(lines.index.widest);
@@ -1543,6 +1660,15 @@ fn file_name(path: &Path) -> String {
 fn markdown_path(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str())
         .is_some_and(|ext| ["md", "markdown"].iter().any(|known| ext.eq_ignore_ascii_case(known)))
+}
+
+/// True when `Document::parse` would build a structured document (not `Document::Plain`).
+fn needs_document_parse(file: &file_view::TextFile) -> bool {
+    match file.kind {
+        Kind::Table | Kind::Html => true,
+        Kind::Text => markdown_path(&file.path),
+        _ => false,
+    }
 }
 
 fn is_prose(file: &file_view::TextFile) -> bool {

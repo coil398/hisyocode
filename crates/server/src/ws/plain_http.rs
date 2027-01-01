@@ -296,6 +296,8 @@ fn handle_http_rpc<I, B: Backend + 'static>(
         delegate_rpc(shared.supervisor.as_ref(), request)
     } else if request.method == "agent.projectGit" {
         crate::rpc::agent_rpc::linked_git(shared.supervisor.as_ref(), request)
+    } else if crate::rpc::lsp_rpc::is_lsp_method(&request.method) {
+        dispatch_lsp(shared, request)
     } else {
         call_loopback(shared, request)
     };

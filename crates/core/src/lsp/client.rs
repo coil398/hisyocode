@@ -1,8 +1,9 @@
 //! Single language-server instance state machine and read-only JSON-RPC client.
 
 use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -23,7 +24,6 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::agent::location::Location;
 use crate::desktop::resources;
-use crate::text::file_view;
 
 use super::LspError;
 use super::protocol::{
@@ -37,6 +37,7 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_WAIT: Duration = Duration::from_millis(500);
+const MAX_OPEN_DOCS: usize = 32;
 
 #[derive(Clone, Default)]
 pub struct CancelToken {
@@ -80,12 +81,33 @@ struct OpenDoc {
     uri: Uri,
     language_id: String,
     version: i32,
-    text: String,
+    text: Arc<str>,
+    line_starts: Vec<usize>,
     mtime: Option<SystemTime>,
     len: u64,
+    last_access: u64,
 }
 
 type PendingMap = HashMap<i64, oneshot::Sender<Result<Value, LspError>>>;
+
+struct PendingGuard<'a> {
+    client: &'a LspClient,
+    id: i64,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.client
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
+            let _ = self.client.notify("$/cancelRequest", json!({ "id": self.id }));
+        }
+    }
+}
 
 pub struct LspClient {
     server_id: String,
@@ -97,6 +119,8 @@ pub struct LspClient {
     request_timeout: Duration,
     position_encoding: PositionEncoding,
     next_id: AtomicI64,
+    access_seq: AtomicU64,
+    rt_handle: tokio::runtime::Handle,
     writer_tx: mpsc::UnboundedSender<Value>,
     pending: Arc<Mutex<PendingMap>>,
     state: Arc<Mutex<ClientStateInner>>,
@@ -121,6 +145,7 @@ pub struct ClientStartArgs {
 
 impl LspClient {
     pub async fn start(args: ClientStartArgs) -> Result<Self, LspError> {
+        let rt_handle = tokio::runtime::Handle::current();
         let mut proc = LspProcess::spawn(&args.spawn)?;
         let native_pid = proc.pid();
         let stderr = proc.stderr.clone();
@@ -189,6 +214,8 @@ impl LspClient {
             request_timeout: args.request_timeout,
             position_encoding: PositionEncoding::Utf16,
             next_id: AtomicI64::new(1),
+            access_seq: AtomicU64::new(1),
+            rt_handle,
             writer_tx,
             pending,
             state,
@@ -280,6 +307,28 @@ impl LspClient {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).state
     }
 
+    pub(crate) fn stderr_generation(&self) -> u64 {
+        self.stderr.generation()
+    }
+
+    pub(crate) fn apply_status_fields(
+        &self,
+        snap: &mut ServerStatusSnapshot,
+        refresh_stderr: bool,
+    ) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        snap.state = st.state;
+        snap.progress_title = st.progress_title.clone();
+        snap.progress_percent = st.progress_percent;
+        snap.last_error = st.last_error.clone();
+        snap.resolved_path = self.resolved_path.clone();
+        snap.source_kind = self.source_kind;
+        drop(st);
+        if refresh_stderr {
+            snap.stderr_tail = self.stderr.tail();
+        }
+    }
+
     pub fn fetch_rss_bytes(&self) -> Option<u64> {
         match &self.location {
             Location::Native => self.native_pid.and_then(resources::process_rss_bytes),
@@ -331,23 +380,82 @@ impl LspClient {
             .contains_key(path)
     }
 
-    pub fn ensure_open(&self, path: &Path, text: &str, language_id: &str) -> Result<(), LspError> {
-        let uri = path_to_uri(path, &self.location)?;
-        let (mtime, len) = file_stamp(path, text.len() as u64);
+    fn next_access(&self) -> u64 {
+        self.access_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn ensure_open(&self, path: &Path, text: &str, language_id: &str) -> Result<bool, LspError> {
+        self.ensure_open_arc(path, Arc::from(text), language_id)
+    }
+
+    pub fn ensure_open_arc(
+        &self,
+        path: &Path,
+        text: Arc<str>,
+        language_id: &str,
+    ) -> Result<bool, LspError> {
+        self.ensure_open_with_evictions(path, text, language_id)
+            .map(|(opened, _)| opened)
+    }
+
+    pub(crate) fn ensure_open_with_evictions(
+        &self,
+        path: &Path,
+        text: Arc<str>,
+        language_id: &str,
+    ) -> Result<(bool, Vec<PathBuf>), LspError> {
         {
             let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
-            if docs.contains_key(path) {
-                return Ok(());
+            if let Some(doc) = docs.get_mut(path) {
+                doc.last_access = self.next_access();
+                return Ok((false, Vec::new()));
             }
+        }
+        let uri = path_to_uri(path, &self.location)?;
+        let (mtime, len) = file_stamp(path, text.len() as u64);
+        let line_starts = compute_line_starts(&text);
+        let mut evicted_uris = Vec::new();
+        let mut evicted_paths = Vec::new();
+        {
+            let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(doc) = docs.get_mut(path) {
+                doc.last_access = self.next_access();
+                return Ok((false, Vec::new()));
+            }
+            let seq = self.next_access();
             docs.insert(
                 path.to_path_buf(),
                 OpenDoc {
                     uri: uri.clone(),
                     language_id: language_id.to_owned(),
                     version: 1,
-                    text: text.to_owned(),
+                    text: Arc::clone(&text),
+                    line_starts,
                     mtime,
                     len,
+                    last_access: seq,
+                },
+            );
+            while docs.len() > MAX_OPEN_DOCS {
+                let oldest = docs
+                    .iter()
+                    .filter(|(p, _)| p.as_path() != path)
+                    .min_by_key(|(_, d)| d.last_access)
+                    .map(|(p, _)| p.clone());
+                let Some(old_path) = oldest else {
+                    break;
+                };
+                if let Some(old_doc) = docs.remove(&old_path) {
+                    evicted_uris.push(old_doc.uri);
+                    evicted_paths.push(old_path);
+                }
+            }
+        }
+        for old_uri in evicted_uris {
+            let _ = self.notify(
+                "textDocument/didClose",
+                DidCloseTextDocumentParams {
+                    text_document: TextDocumentIdentifier { uri: old_uri },
                 },
             );
         }
@@ -358,10 +466,11 @@ impl LspClient {
                     uri,
                     language_id: language_id.to_owned(),
                     version: 1,
-                    text: text.to_owned(),
+                    text: (*text).to_owned(),
                 },
             },
-        )
+        )?;
+        Ok((true, evicted_paths))
     }
 
     pub fn reload_open(&self, path: &Path, text: &str, language_id: &str) -> Result<(), LspError> {
@@ -369,16 +478,18 @@ impl LspClient {
             let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
             let Some(doc) = docs.get_mut(path) else {
                 drop(docs);
-                return self.ensure_open(path, text, language_id);
+                return self.ensure_open(path, text, language_id).map(|_| ());
             };
             let uri = doc.uri.clone();
             doc.version = doc.version.saturating_add(1);
             let version = doc.version;
             doc.language_id = language_id.to_owned();
-            doc.text = text.to_owned();
+            doc.text = Arc::from(text);
+            doc.line_starts = compute_line_starts(text);
             let (mtime, len) = file_stamp(path, text.len() as u64);
             doc.mtime = mtime;
             doc.len = len;
+            doc.last_access = self.next_access();
             (uri, version)
         };
         self.notify(
@@ -535,12 +646,12 @@ impl LspClient {
                 cancel,
             )
             .await?;
-        let mut cache = HashMap::new();
-        Ok(res
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|loc| self.convert_lsp_location(&loc.uri, loc.range, &mut cache))
-            .collect())
+        Ok(self.resolve_locations(
+            res.unwrap_or_default()
+                .into_iter()
+                .map(|loc| (loc.uri, loc.range, None))
+                .collect(),
+        ))
     }
 
     pub async fn hover(
@@ -599,10 +710,17 @@ impl LspClient {
             )
             .await?;
         Ok(match res {
-            Some(DocumentSymbolResponse::Nested(items)) => items
-                .into_iter()
-                .map(|sym| self.convert_doc_symbol(path, sym))
-                .collect(),
+            Some(DocumentSymbolResponse::Nested(items)) => {
+                let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+                let doc_ref = docs.get_mut(path).map(|d| {
+                    d.last_access = self.next_access();
+                    (&*d.text, d.line_starts.as_slice())
+                });
+                items
+                    .into_iter()
+                    .map(|sym| convert_doc_symbol_with(doc_ref, self.position_encoding, sym))
+                    .collect()
+            }
             Some(DocumentSymbolResponse::Flat(items)) => items
                 .into_iter()
                 .map(|sym| self.convert_symbol_info(sym))
@@ -628,17 +746,15 @@ impl LspClient {
                 cancel,
             )
             .await?;
-        let mut cache = HashMap::new();
-        Ok(res
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|info| {
-                let mut loc =
-                    self.convert_lsp_location(&info.location.uri, info.location.range, &mut cache)?;
-                loc.preview = Some(format!("{} ({})", info.name, symbol_kind_label(info.kind)));
-                Some(loc)
-            })
-            .collect())
+        Ok(self.resolve_locations(
+            res.unwrap_or_default()
+                .into_iter()
+                .map(|info| {
+                    let label = format!("{} ({})", info.name, symbol_kind_label(info.kind));
+                    (info.location.uri, info.location.range, Some(label))
+                })
+                .collect(),
+        ))
     }
 
     pub async fn shutdown(&self) {
@@ -679,125 +795,125 @@ impl LspClient {
     }
 
     fn doc_byte_to_lsp_col(&self, path: &Path, line: u32, byte_col: u32) -> u32 {
-        let docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(doc) = docs.get(path) else {
+        let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(doc) = docs.get_mut(path) else {
             return byte_col;
         };
-        let Some(line_text) = doc.text.lines().nth(line as usize) else {
+        doc.last_access = self.next_access();
+        let Some(line_text) = line_slice(&doc.text, &doc.line_starts, line) else {
             return byte_col;
         };
         byte_to_lsp_col(line_text, byte_col as usize, self.position_encoding)
     }
 
     fn lsp_col_to_doc_byte(&self, path: &Path, line: u32, lsp_col: u32) -> u32 {
-        let docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(doc) = docs.get(path) else {
+        let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(doc) = docs.get_mut(path) else {
             return lsp_col;
         };
-        let Some(line_text) = doc.text.lines().nth(line as usize) else {
+        doc.last_access = self.next_access();
+        let Some(line_text) = line_slice(&doc.text, &doc.line_starts, line) else {
             return lsp_col;
         };
         lsp_col_to_byte(line_text, lsp_col, self.position_encoding) as u32
     }
 
     fn convert_goto_response(&self, res: Option<GotoDefinitionResponse>) -> Vec<LspLocation> {
-        let mut cache = HashMap::new();
-        match res {
-            None => Vec::new(),
-            Some(GotoDefinitionResponse::Scalar(loc)) => self
-                .convert_lsp_location(&loc.uri, loc.range, &mut cache)
-                .into_iter()
-                .collect(),
+        let items = match res {
+            None => return Vec::new(),
+            Some(GotoDefinitionResponse::Scalar(loc)) => vec![(loc.uri, loc.range, None)],
             Some(GotoDefinitionResponse::Array(items)) => items
                 .into_iter()
-                .filter_map(|loc| self.convert_lsp_location(&loc.uri, loc.range, &mut cache))
+                .map(|loc| (loc.uri, loc.range, None))
                 .collect(),
             Some(GotoDefinitionResponse::Link(links)) => links
                 .into_iter()
-                .filter_map(|link: LocationLink| {
-                    self.convert_lsp_location(
-                        &link.target_uri,
-                        link.target_selection_range,
-                        &mut cache,
-                    )
+                .map(|link: LocationLink| {
+                    (link.target_uri, link.target_selection_range, None)
                 })
                 .collect(),
-        }
+        };
+        self.resolve_locations(items)
     }
 
-    fn convert_lsp_location(
+    fn resolve_locations(
         &self,
-        uri: &Uri,
-        range: lsp_types::Range,
-        file_cache: &mut HashMap<PathBuf, Option<String>>,
-    ) -> Option<LspLocation> {
-        let path = uri_to_path(uri, &self.location).ok()?;
-        let source = self.cached_text(&path, file_cache);
-        let (character, preview) = match source.as_deref().and_then(|s| s.lines().nth(range.start.line as usize)) {
-            Some(line_text) => (
-                lsp_col_to_byte(line_text, range.start.character, self.position_encoding) as u32,
-                Some(line_text.trim().to_owned()),
-            ),
-            None => (range.start.character, None),
-        };
-        let end_character = match source.as_deref().and_then(|s| s.lines().nth(range.end.line as usize)) {
-            Some(line_text) => {
-                lsp_col_to_byte(line_text, range.end.character, self.position_encoding) as u32
+        items: Vec<(Uri, lsp_types::Range, Option<String>)>,
+    ) -> Vec<LspLocation> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut resolved = Vec::with_capacity(items.len());
+        let mut needed: HashMap<PathBuf, HashSet<u32>> = HashMap::new();
+        for (uri, range, preview_override) in items {
+            let Ok(path) = uri_to_path(&uri, &self.location) else {
+                continue;
+            };
+            let lines = needed.entry(path.clone()).or_default();
+            lines.insert(range.start.line);
+            lines.insert(range.end.line);
+            resolved.push((path, range, preview_override));
+        }
+
+        let mut extracted: HashMap<PathBuf, HashMap<u32, String>> =
+            HashMap::with_capacity(needed.len());
+        let mut unopened: Vec<(PathBuf, HashSet<u32>)> = Vec::new();
+        {
+            let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
+            for (path, lines) in needed {
+                if let Some(doc) = docs.get_mut(&path) {
+                    doc.last_access = self.next_access();
+                    let mut map = HashMap::with_capacity(lines.len());
+                    for line in lines {
+                        if let Some(text) = line_slice(&doc.text, &doc.line_starts, line) {
+                            map.insert(line, text.to_owned());
+                        }
+                    }
+                    extracted.insert(path, map);
+                } else {
+                    unopened.push((path, lines));
+                }
             }
-            None => range.end.character,
-        };
-        Some(LspLocation {
-            path,
-            line: range.start.line,
-            character,
-            end_line: range.end.line,
-            end_character,
-            preview,
-        })
-    }
-
-    fn cached_text(
-        &self,
-        path: &Path,
-        file_cache: &mut HashMap<PathBuf, Option<String>>,
-    ) -> Option<String> {
-        if let Some(cached) = file_cache.get(path) {
-            return cached.clone();
         }
-        let from_open = self
-            .open_docs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
-            .map(|doc| doc.text.clone());
-        let text = from_open.or_else(|| {
-            file_view::load_limited(path, file_view::MAX_BYTES)
-                .ok()
-                .map(|file| file.text)
-        });
-        file_cache.insert(path.to_path_buf(), text.clone());
-        text
-    }
-
-    fn convert_doc_symbol(&self, path: &Path, sym: lsp_types::DocumentSymbol) -> LspSymbol {
-        let character = self.lsp_col_to_doc_byte(
-            path,
-            sym.selection_range.start.line,
-            sym.selection_range.start.character,
-        );
-        LspSymbol {
-            name: sym.name,
-            detail: sym.detail,
-            kind: symbol_kind_label(sym.kind).to_owned(),
-            line: sym.selection_range.start.line,
-            character,
-            children: sym
-                .children
-                .unwrap_or_default()
-                .into_iter()
-                .map(|child| self.convert_doc_symbol(path, child))
-                .collect(),
+        for (path, lines) in unopened {
+            let map = extract_lines_streaming(&path, &lines);
+            extracted.insert(path, map);
         }
+
+        resolved
+            .into_iter()
+            .map(|(path, range, preview_override)| {
+                let file_lines = extracted.get(&path);
+                let (character, preview) =
+                    match file_lines.and_then(|m| m.get(&range.start.line)) {
+                        Some(line_text) => (
+                            lsp_col_to_byte(
+                                line_text,
+                                range.start.character,
+                                self.position_encoding,
+                            ) as u32,
+                            preview_override.or_else(|| Some(line_text.trim().to_owned())),
+                        ),
+                        None => (range.start.character, preview_override),
+                    };
+                let end_character = match file_lines.and_then(|m| m.get(&range.end.line)) {
+                    Some(line_text) => lsp_col_to_byte(
+                        line_text,
+                        range.end.character,
+                        self.position_encoding,
+                    ) as u32,
+                    None => range.end.character,
+                };
+                LspLocation {
+                    path,
+                    line: range.start.line,
+                    character,
+                    end_line: range.end.line,
+                    end_character,
+                    preview,
+                }
+            })
+            .collect()
     }
 
     fn convert_symbol_info(&self, sym: SymbolInformation) -> LspSymbol {
@@ -846,6 +962,12 @@ impl LspClient {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tx);
 
+        let mut guard = PendingGuard {
+            client: self,
+            id,
+            armed: true,
+        };
+
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -853,6 +975,7 @@ impl LspClient {
             "params": params,
         });
         if self.writer_tx.send(payload).is_err() {
+            guard.armed = false;
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -866,19 +989,18 @@ impl LspClient {
                 None => std::future::pending::<()>().await,
             }
         };
+        let sleep_fut = {
+            let _enter = self.rt_handle.enter();
+            tokio::time::sleep(timeout)
+        };
 
         tokio::select! {
-            res = rx => res.unwrap_or(Err(LspError::Closed)),
-            _ = tokio::time::sleep(timeout) => {
-                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
-                Err(LspError::Timeout)
+            res = rx => {
+                guard.armed = false;
+                res.unwrap_or(Err(LspError::Closed))
             }
-            _ = cancel_fut => {
-                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
-                Err(LspError::Cancelled)
-            }
+            _ = sleep_fut => Err(LspError::Timeout),
+            _ = cancel_fut => Err(LspError::Cancelled),
         }
     }
 
@@ -1056,6 +1178,94 @@ fn fail_all_pending(pending: &Mutex<PendingMap>, err: LspError) {
     for (_, tx) in entries {
         let _ = tx.send(Err(err.clone()));
     }
+}
+
+fn compute_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn line_slice<'a>(text: &'a str, line_starts: &[usize], line: u32) -> Option<&'a str> {
+    let idx = line as usize;
+    let &start = line_starts.get(idx)?;
+    if start >= text.len() && (idx > 0 || text.is_empty()) {
+        return None;
+    }
+    let end = line_starts.get(idx + 1).copied().unwrap_or(text.len());
+    let slice = &text[start..end];
+    let slice = slice.strip_suffix('\n').unwrap_or(slice);
+    let slice = slice.strip_suffix('\r').unwrap_or(slice);
+    Some(slice)
+}
+
+fn convert_doc_symbol_with(
+    doc: Option<(&str, &[usize])>,
+    encoding: PositionEncoding,
+    sym: lsp_types::DocumentSymbol,
+) -> LspSymbol {
+    let character = doc
+        .and_then(|(text, starts)| line_slice(text, starts, sym.selection_range.start.line))
+        .map(|line_text| lsp_col_to_byte(line_text, sym.selection_range.start.character, encoding) as u32)
+        .unwrap_or(sym.selection_range.start.character);
+    LspSymbol {
+        name: sym.name,
+        detail: sym.detail,
+        kind: symbol_kind_label(sym.kind).to_owned(),
+        line: sym.selection_range.start.line,
+        character,
+        children: sym
+            .children
+            .unwrap_or_default()
+            .into_iter()
+            .map(|child| convert_doc_symbol_with(doc, encoding, child))
+            .collect(),
+    }
+}
+
+fn extract_lines_streaming(path: &Path, needed: &HashSet<u32>) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    let Some(&max_line) = needed.iter().max() else {
+        return out;
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return out;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut line_idx = 0u32;
+    loop {
+        if line_idx > max_line || out.len() == needed.len() {
+            break;
+        }
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if needed.contains(&line_idx) {
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            if let Ok(text) = std::str::from_utf8(&buf) {
+                out.insert(line_idx, text.to_owned());
+            }
+        }
+        let Some(next) = line_idx.checked_add(1) else {
+            break;
+        };
+        line_idx = next;
+    }
+    out
 }
 
 fn file_stamp(path: &Path, fallback_len: u64) -> (Option<SystemTime>, u64) {

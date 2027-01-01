@@ -1,11 +1,15 @@
 //! Language server detection, provenance-aware binary resolution, and atomic managed installation
 //! under `~/.hisyocode/lsp/`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -349,17 +353,241 @@ fn is_basedpyright_spec(spec: &ServerSpec) -> bool {
     spec.id == "basedpyright-langserver" || spec.id == "basedpyright"
 }
 
+#[cfg(windows)]
+const WSL_DETECT_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct ToolAvailability {
+    npm: bool,
+    go: bool,
+    uv: bool,
+}
+
+impl ToolAvailability {
+    fn probe_native() -> Self {
+        Self {
+            npm: tool_available("npm"),
+            go: tool_available("go"),
+            uv: tool_available("uv"),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WslBatchProbe {
+    at: Instant,
+    wsl_home: Option<String>,
+    externals: HashMap<String, Option<String>>,
+    managed_existing: HashSet<String>,
+    queried_commands: HashSet<String>,
+    queried_managed: HashSet<String>,
+}
+
+#[cfg(not(windows))]
+struct WslBatchProbe {
+    wsl_home: Option<String>,
+    externals: HashMap<String, Option<String>>,
+    managed_existing: HashSet<String>,
+}
+
+#[cfg(windows)]
+fn wsl_detect_cache() -> &'static Mutex<HashMap<String, WslBatchProbe>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, WslBatchProbe>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Invalidate cached WSL server-detection results (for all distros when `distro` is `None`).
+pub fn invalidate_wsl_detect_cache(distro: Option<&str>) {
+    #[cfg(windows)]
+    {
+        let mut cache = wsl_detect_cache().lock().unwrap_or_else(|e| e.into_inner());
+        match distro {
+            Some(d) => {
+                cache.remove(&d.to_ascii_lowercase());
+            }
+            None => cache.clear(),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = distro;
+}
+
+fn version_probe_cache() -> &'static Mutex<HashMap<(PathBuf, Option<SystemTime>, u64), Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<SystemTime>, u64), Option<String>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(any(windows, test))]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn wsl_managed_rels(spec: &ServerSpec) -> Vec<String> {
+    vec![
+        format!("npm/{}/node_modules/.bin/{}", spec.id, spec.command),
+        format!("go/bin/{}", spec.command),
+        format!("uv/bin/{}", spec.command),
+        format!("bin/{}", spec.command),
+        format!("bin/{}-dist/bin/{}", spec.id, spec.command),
+        format!("bin/{}-dist/{}", spec.id, spec.command),
+        format!("npm/node_modules/.bin/{}", spec.command),
+    ]
+}
+
+#[cfg(any(windows, test))]
+fn build_wsl_batch_detect_script(commands: &[String], managed_rels: &[String]) -> String {
+    let mut script = String::from("printf 'HOME\\t%s\\n' \"$HOME\"\n");
+    for cmd in commands {
+        let q = shell_quote(cmd);
+        script.push_str(&format!(
+            "p=$(command -v {q} 2>/dev/null || true)\nprintf 'CMD\\t%s\\t%s\\n' {q} \"$p\"\n"
+        ));
+    }
+    script.push_str("base=\"${HOME%/}/.hisyocode/lsp\"\n");
+    for rel in managed_rels {
+        let q = shell_quote(rel);
+        script.push_str(&format!(
+            "if [ -f \"$base/\"{q} ]; then printf 'MGD\\t%s\\n' {q}; fi\n"
+        ));
+    }
+    script
+}
+
+#[cfg(any(windows, test))]
+fn parse_wsl_batch_detect_output(
+    text: &str,
+) -> (Option<String>, HashMap<String, Option<String>>, HashSet<String>) {
+    let mut wsl_home = None;
+    let mut externals = HashMap::new();
+    let mut managed_existing = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(home) = line.strip_prefix("HOME\t") {
+            let trimmed = home.trim();
+            if trimmed.starts_with('/') && !trimmed.chars().any(char::is_control) {
+                wsl_home = Some(trimmed.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("CMD\t") {
+            if let Some((cmd, path)) = rest.split_once('\t') {
+                let p = path.trim();
+                externals.insert(
+                    cmd.to_owned(),
+                    (!p.is_empty() && p.starts_with('/')).then(|| p.to_owned()),
+                );
+            }
+        } else if let Some(rel) = line.strip_prefix("MGD\t") {
+            if !rel.is_empty() {
+                managed_existing.insert(rel.to_owned());
+            }
+        }
+    }
+    (wsl_home, externals, managed_existing)
+}
+
+#[cfg(windows)]
+fn fetch_wsl_batch_probe(distro: &str, specs: &[ServerSpec]) -> Option<WslBatchProbe> {
+    if location::validate_distro(distro).is_err() {
+        return None;
+    }
+    let key = distro.to_ascii_lowercase();
+    let mut commands = Vec::new();
+    let mut cmd_set = HashSet::new();
+    let mut managed_rels = Vec::new();
+    let mut rel_set = HashSet::new();
+    for spec in specs {
+        let cmd_path = Path::new(&spec.command);
+        if cmd_path.is_absolute() || spec.command.contains('/') || spec.command.contains('\\') {
+            continue;
+        }
+        if cmd_set.insert(spec.command.clone()) {
+            commands.push(spec.command.clone());
+        }
+        for rel in wsl_managed_rels(spec) {
+            if rel_set.insert(rel.clone()) {
+                managed_rels.push(rel);
+            }
+        }
+    }
+    {
+        let cache = wsl_detect_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key) {
+            if entry.at.elapsed() < WSL_DETECT_TTL
+                && cmd_set.is_subset(&entry.queried_commands)
+                && rel_set.is_subset(&entry.queried_managed)
+            {
+                return Some(WslBatchProbe {
+                    at: entry.at,
+                    wsl_home: entry.wsl_home.clone(),
+                    externals: entry.externals.clone(),
+                    managed_existing: entry.managed_existing.clone(),
+                    queried_commands: entry.queried_commands.clone(),
+                    queried_managed: entry.queried_managed.clone(),
+                });
+            }
+        }
+    }
+
+    let script = build_wsl_batch_detect_script(&commands, &managed_rels);
+    let login_path = location::wsl_login_path_cached(distro);
+    let mut args = vec!["-d".to_owned(), distro.to_owned(), "--exec".to_owned()];
+    if let Some(path) = login_path {
+        args.push("env".to_owned());
+        args.push(format!("PATH={path}"));
+    }
+    args.extend(["/bin/sh".to_owned(), "-c".to_owned(), script]);
+    let bytes = location::capture_wsl_with_timeout(&args, Duration::from_secs(5)).ok()?;
+    let text = location::decode_wsl_text(&bytes);
+    let (wsl_home, externals, managed_existing) = parse_wsl_batch_detect_output(&text);
+    if let Some(home) = &wsl_home {
+        location::remember_wsl_home(distro, home.clone());
+    }
+    let probe = WslBatchProbe {
+        at: Instant::now(),
+        wsl_home: wsl_home.clone(),
+        externals: externals.clone(),
+        managed_existing: managed_existing.clone(),
+        queried_commands: cmd_set.clone(),
+        queried_managed: rel_set.clone(),
+    };
+    wsl_detect_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            WslBatchProbe {
+                at: probe.at,
+                wsl_home,
+                externals,
+                managed_existing,
+                queried_commands: cmd_set,
+                queried_managed: rel_set,
+            },
+        );
+    Some(probe)
+}
+
+#[cfg(not(windows))]
+fn fetch_wsl_batch_probe(_distro: &str, _specs: &[ServerSpec]) -> Option<WslBatchProbe> {
+    None
+}
+
 /// Return a short prerequisite message when a server's installer tool is missing on PATH.
 pub fn install_prerequisite_reason(spec: &ServerSpec) -> Option<String> {
+    install_prerequisite_reason_with_tools(spec, ToolAvailability::probe_native())
+}
+
+fn install_prerequisite_reason_with_tools(
+    spec: &ServerSpec,
+    tools: ToolAvailability,
+) -> Option<String> {
     match &spec.install {
-        InstallRecipe::GoInstall { .. } => {
-            (!tool_available("go")).then(|| "go が必要".to_owned())
-        }
+        InstallRecipe::GoInstall { .. } => (!tools.go).then(|| "go が必要".to_owned()),
         InstallRecipe::NpmManaged { .. } => {
-            if tool_available("npm") {
+            if tools.npm {
                 None
             } else if is_basedpyright_spec(spec) {
-                (!tool_available("uv")).then(|| "npm または uv が必要".to_owned())
+                (!tools.uv).then(|| "npm または uv が必要".to_owned())
             } else {
                 Some("npm が必要".to_owned())
             }
@@ -415,8 +643,32 @@ pub fn resolve_binary_with_provenance(
     location: &Location,
     prefer_managed: bool,
 ) -> ResolvedBinary {
-    let managed = managed_dir(home);
     let manifest = load_manifest(home);
+    let wsl_probe = match location {
+        Location::Wsl { distro } => fetch_wsl_batch_probe(distro, std::slice::from_ref(spec)),
+        Location::Native => None,
+    };
+    resolve_binary_with_context(
+        spec,
+        project_root,
+        home,
+        location,
+        prefer_managed,
+        &manifest,
+        wsl_probe.as_ref(),
+    )
+}
+
+fn resolve_binary_with_context(
+    spec: &ServerSpec,
+    project_root: Option<&Path>,
+    home: &Path,
+    location: &Location,
+    prefer_managed: bool,
+    manifest: &ManagedManifest,
+    wsl_probe: Option<&WslBatchProbe>,
+) -> ResolvedBinary {
+    let managed = managed_dir(home);
     let cmd_path = Path::new(&spec.command);
     if cmd_path.is_absolute() || spec.command.contains('/') || spec.command.contains('\\') {
         if cmd_path.is_file() {
@@ -467,11 +719,11 @@ pub fn resolve_binary_with_provenance(
             spec,
             project_root,
             &managed,
-            &manifest,
+            manifest,
             prefer_managed,
         ),
         Location::Wsl { distro } => {
-            resolve_binary_wsl(spec, project_root, distro, prefer_managed)
+            resolve_binary_wsl(spec, project_root, distro, prefer_managed, wsl_probe)
         }
     }
 }
@@ -619,18 +871,33 @@ fn resolve_binary_native(
     }
 }
 
-fn resolve_managed_wsl(spec: &ServerSpec, distro: &str) -> Option<ResolvedBinary> {
+fn resolve_managed_wsl(
+    spec: &ServerSpec,
+    distro: &str,
+    wsl_probe: Option<&WslBatchProbe>,
+) -> Option<ResolvedBinary> {
+    if let Some(probe) = wsl_probe {
+        let wsl_home = probe.wsl_home.as_deref()?;
+        let wsl_managed = format!("{}/.hisyocode/lsp", wsl_home.trim_end_matches('/'));
+        for rel in wsl_managed_rels(spec) {
+            if probe.managed_existing.contains(&rel) {
+                let path = PathBuf::from(format!("{wsl_managed}/{rel}"));
+                return Some(ResolvedBinary {
+                    path: Some(path.clone()),
+                    source: ServerSourceKind::Managed,
+                    provenance: Some(LspProvenance::Managed {
+                        path,
+                        version: None,
+                        method: install_method_for_recipe(&spec.install),
+                    }),
+                });
+            }
+        }
+        return None;
+    }
     let wsl_home = location::wsl_home_cached(distro).ok()?;
     let wsl_managed = format!("{}/.hisyocode/lsp", wsl_home.trim_end_matches('/'));
-    for rel in [
-        format!("npm/{}/node_modules/.bin/{}", spec.id, spec.command),
-        format!("go/bin/{}", spec.command),
-        format!("uv/bin/{}", spec.command),
-        format!("bin/{}", spec.command),
-        format!("bin/{}-dist/bin/{}", spec.id, spec.command),
-        format!("bin/{}-dist/{}", spec.id, spec.command),
-        format!("npm/node_modules/.bin/{}", spec.command),
-    ] {
+    for rel in wsl_managed_rels(spec) {
         let linux = format!("{wsl_managed}/{rel}");
         if let Ok(view) = location::windows_view(&linux, distro) {
             if Path::new(&view).is_file() {
@@ -650,8 +917,16 @@ fn resolve_managed_wsl(spec: &ServerSpec, distro: &str) -> Option<ResolvedBinary
     None
 }
 
-fn resolve_external_wsl(spec: &ServerSpec, distro: &str) -> Option<ResolvedBinary> {
-    let linux_path = location::wsl_program_path(distro, &spec.command).ok()??;
+fn resolve_external_wsl(
+    spec: &ServerSpec,
+    distro: &str,
+    wsl_probe: Option<&WslBatchProbe>,
+) -> Option<ResolvedBinary> {
+    let linux_path = if let Some(probe) = wsl_probe {
+        probe.externals.get(&spec.command).and_then(|p| p.clone())?
+    } else {
+        location::wsl_program_path(distro, &spec.command).ok()??
+    };
     let path = PathBuf::from(linux_path);
     Some(ResolvedBinary {
         path: Some(path.clone()),
@@ -669,6 +944,7 @@ fn resolve_binary_wsl(
     project_root: Option<&Path>,
     distro: &str,
     prefer_managed: bool,
+    wsl_probe: Option<&WslBatchProbe>,
 ) -> ResolvedBinary {
     if HostOs::current() != HostOs::Windows {
         return ResolvedBinary {
@@ -712,17 +988,17 @@ fn resolve_binary_wsl(
     }
 
     if prefer_managed {
-        if let Some(m) = resolve_managed_wsl(spec, distro) {
+        if let Some(m) = resolve_managed_wsl(spec, distro, wsl_probe) {
             return m;
         }
-        if let Some(e) = resolve_external_wsl(spec, distro) {
+        if let Some(e) = resolve_external_wsl(spec, distro, wsl_probe) {
             return e;
         }
     } else {
-        if let Some(e) = resolve_external_wsl(spec, distro) {
+        if let Some(e) = resolve_external_wsl(spec, distro, wsl_probe) {
             return e;
         }
-        if let Some(m) = resolve_managed_wsl(spec, distro) {
+        if let Some(m) = resolve_managed_wsl(spec, distro, wsl_probe) {
             return m;
         }
     }
@@ -780,24 +1056,58 @@ fn detect_servers_impl(
     include_version: bool,
 ) -> Vec<ServerDetection> {
     let specs = catalog::load_catalog(home, project_root);
+    let manifest = load_manifest(home);
+    let tools = if *location == Location::Native {
+        ToolAvailability::probe_native()
+    } else {
+        ToolAvailability {
+            npm: false,
+            go: false,
+            uv: false,
+        }
+    };
+    let wsl_probe = match location {
+        Location::Wsl { distro } => {
+            if include_version {
+                invalidate_wsl_detect_cache(Some(distro));
+            }
+            fetch_wsl_batch_probe(distro, &specs)
+        }
+        Location::Native => None,
+    };
     let project_disabled = project_root
         .and_then(|root| disabled_project_servers.get(root.to_string_lossy().as_ref()));
     specs
         .into_iter()
         .map(|spec| {
-            let mut resolved =
-                resolve_binary_with_provenance(&spec, project_root, home, location, prefer_managed);
+            let mut resolved = resolve_binary_with_context(
+                &spec,
+                project_root,
+                home,
+                location,
+                prefer_managed,
+                &manifest,
+                wsl_probe.as_ref(),
+            );
             let installed = resolved.path.is_some();
-            let probed_version = if include_version && *location == Location::Native {
-                resolved.path.as_deref().and_then(probe_server_version)
-            } else {
-                None
-            };
-            let version = probed_version.or_else(|| match &resolved.provenance {
+            let known_version = match &resolved.provenance {
                 Some(LspProvenance::Managed { version, .. })
                 | Some(LspProvenance::External { version, .. }) => version.clone(),
                 _ => None,
-            });
+            };
+            let version = if known_version.is_some()
+                && resolved.source == ServerSourceKind::Managed
+            {
+                known_version
+            } else if include_version && *location == Location::Native {
+                resolved
+                    .path
+                    .as_deref()
+                    .and_then(probe_server_version)
+                    .or(known_version)
+            } else {
+                known_version
+            };
             if let Some(LspProvenance::External { version: v, .. })
             | Some(LspProvenance::Managed { version: v, .. }) = &mut resolved.provenance
             {
@@ -812,7 +1122,7 @@ fn detect_servers_impl(
                 project_disabled.is_some_and(|list| list.iter().any(|id| id == &spec.id));
             let enabled = !disabled_globally && !disabled_in_project;
             let skip_reason = if !installed && *location == Location::Native {
-                install_prerequisite_reason(&spec)
+                install_prerequisite_reason_with_tools(&spec, tools)
             } else {
                 None
             };
@@ -836,6 +1146,30 @@ fn detect_servers_impl(
 }
 
 pub fn probe_server_version(binary: &Path) -> Option<String> {
+    let cache_key = std::fs::metadata(binary).ok().map(|meta| {
+        (
+            binary.to_path_buf(),
+            meta.modified().ok(),
+            meta.len(),
+        )
+    });
+    if let Some(key) = &cache_key {
+        let cache = version_probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.get(key) {
+            return cached.clone();
+        }
+    }
+    let result = probe_server_version_uncached(binary);
+    if let Some(key) = cache_key {
+        version_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, result.clone());
+    }
+    result
+}
+
+fn probe_server_version_uncached(binary: &Path) -> Option<String> {
     let mut child = sys::cmd(binary)
         .arg("--version")
         .stdin(Stdio::null())
@@ -1326,8 +1660,10 @@ fn install_or_update_wsl(
     let mut cmd = sys::cmd("wsl.exe");
     cmd.args(args);
     run_checked_cancellable(&mut cmd, "WSL LSP 導入", cancel)?;
+    invalidate_wsl_detect_cache(Some(distro));
 
-    resolve_binary_wsl(spec, None, distro, true)
+    let probe = fetch_wsl_batch_probe(distro, std::slice::from_ref(spec));
+    resolve_binary_wsl(spec, None, distro, true, probe.as_ref())
         .path
         .ok_or_else(|| LspError::NotFound(spec.command.clone()))
 }
@@ -1440,6 +1776,7 @@ pub fn remove_managed_server(
             spec.display_name
         )));
     }
+    invalidate_wsl_detect_cache(None);
     Ok(())
 }
 
@@ -1456,6 +1793,7 @@ pub fn check_managed_updates(home: &Path, location: &Location) -> Vec<ManagedUpd
     let now = sys::now_ms();
     let mut results = Vec::new();
     let mut dirty = false;
+    let mut http_client: Option<reqwest::blocking::Client> = None;
 
     for (server_id, entry) in &mut manifest.entries {
         let spec = specs.iter().find(|s| &s.id == server_id);
@@ -1463,15 +1801,17 @@ pub fn check_managed_updates(home: &Path, location: &Location) -> Vec<ManagedUpd
             continue;
         };
         let (latest_version, error) = match &spec.install {
-            InstallRecipe::GitHubRelease { repo, .. } => match fetch_latest_github_tag(repo) {
-                Ok(tag) => (Some(tag), None),
-                Err(err) => (None, Some(err.to_string())),
-            },
+            InstallRecipe::GitHubRelease { repo, .. } => {
+                match fetch_latest_github_tag_cached(&mut http_client, repo) {
+                    Ok(tag) => (Some(tag), None),
+                    Err(err) => (None, Some(err.to_string())),
+                }
+            }
             InstallRecipe::RustupComponent {
                 fallback_github_repo,
                 ..
             } if !fallback_github_repo.is_empty() => {
-                match fetch_latest_github_tag(fallback_github_repo) {
+                match fetch_latest_github_tag_cached(&mut http_client, fallback_github_repo) {
                     Ok(tag) => (Some(tag), None),
                     Err(err) => (None, Some(err.to_string())),
                 }
@@ -1526,12 +1866,20 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
     true
 }
 
-fn fetch_latest_github_tag(repo: &str) -> Result<String, LspError> {
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("hisyocode")
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|err| LspError::Io(err.to_string()))?;
+fn fetch_latest_github_tag_cached(
+    client_slot: &mut Option<reqwest::blocking::Client>,
+    repo: &str,
+) -> Result<String, LspError> {
+    let client = if let Some(c) = client_slot.as_ref() {
+        c
+    } else {
+        let built = reqwest::blocking::Client::builder()
+            .user_agent("hisyocode")
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|err| LspError::Io(err.to_string()))?;
+        client_slot.insert(built)
+    };
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let release_bytes = client
         .get(&api_url)
@@ -2365,5 +2713,98 @@ mod tests {
         std::fs::write(&path, "# custom").unwrap();
         ensure_servers_toml_template(home.path()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# custom");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wsl_batch_detect_script_finds_commands_and_managed_bins_in_one_call() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let managed_bin = managed_dir(fake_home.path()).join("bin/my-managed-ls");
+        std::fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+        write_exec(&managed_bin);
+
+        let commands = vec!["sh".to_owned(), "nonexistent-hisyocode-ls-xyz".to_owned()];
+        let rels = vec![
+            "bin/my-managed-ls".to_owned(),
+            "bin/missing-ls".to_owned(),
+        ];
+        let script = build_wsl_batch_detect_script(&commands, &rels);
+        let output = sys::cmd("/bin/sh")
+            .env("HOME", fake_home.path())
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let (home, externals, managed_existing) =
+            parse_wsl_batch_detect_output(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(home.as_deref(), fake_home.path().to_str());
+        assert!(externals.get("sh").is_some_and(Option::is_some));
+        assert_eq!(externals.get("nonexistent-hisyocode-ls-xyz"), Some(&None));
+        assert!(managed_existing.contains("bin/my-managed-ls"));
+        assert!(!managed_existing.contains("bin/missing-ls"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_server_version_caches_by_path_mtime_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("calls.log");
+        let bin = dir.path().join("ver-ls");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\necho x >> '{}'\necho ver-ls 1.2.3\n", counter.display()),
+        )
+        .unwrap();
+        make_executable(&bin).unwrap();
+
+        let v1 = probe_server_version(&bin);
+        let v2 = probe_server_version(&bin);
+        assert_eq!(v1.as_deref(), Some("ver-ls 1.2.3"));
+        assert_eq!(v2, v1);
+        let calls = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(calls.lines().count(), 1, "second call must hit cache");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_servers_with_versions_prefers_manifest_version_for_managed() {
+        let home = tempfile::tempdir().unwrap();
+        let counter = home.path().join("ver-calls.log");
+        let base = managed_dir(home.path());
+        let bin = base.join("bin/zls");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\necho x >> '{}'\necho wrong-version\n", counter.display()),
+        )
+        .unwrap();
+        make_executable(&bin).unwrap();
+
+        let mut manifest = ManagedManifest::default();
+        manifest.entries.insert(
+            "zls".into(),
+            ManagedManifestEntry {
+                server_id: "zls".into(),
+                version: Some("0.15.0".into()),
+                installed_at: 1,
+                binary_rel_path: "bin/zls".into(),
+                method: InstallMethod::GitHubRelease,
+                last_checked_at: None,
+            },
+        );
+        save_manifest(home.path(), &manifest).unwrap();
+
+        let detected = detect_servers_impl(
+            home.path(),
+            None,
+            &Location::Native,
+            &[],
+            &BTreeMap::new(),
+            true,
+            true,
+        );
+        let zls = detected.iter().find(|d| d.server_id == "zls").unwrap();
+        assert_eq!(zls.version.as_deref(), Some("0.15.0"));
+        assert!(!counter.exists(), "manifest version must skip --version spawn");
     }
 }

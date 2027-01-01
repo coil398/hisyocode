@@ -143,10 +143,14 @@ fn lower_char(ch: char) -> std::char::ToLowercase {
 }
 
 pub fn search_content(root: &Path, query: &str, show_excluded: bool) -> ContentSearch {
+    use std::io::Read as _;
+
     let needle: String = query.trim().chars().flat_map(lower_char).collect();
     if needle.is_empty() {
         return ContentSearch::default();
     }
+    let needle_is_ascii = needle.is_ascii();
+    let needle_bytes = needle.as_bytes();
 
     let mut result = ContentSearch::default();
     let mut walker = walkdir::WalkDir::new(root)
@@ -154,6 +158,10 @@ pub fn search_content(root: &Path, query: &str, show_excluded: bool) -> ContentS
         .sort_by_file_name()
         .into_iter();
     let mut visited_files = 0;
+    let mut read_buf = Vec::new();
+    let mut chars_buf: Vec<char> = Vec::new();
+    let mut lowered_buf = String::new();
+    let mut orig_index_buf: Vec<usize> = Vec::new();
     loop {
         let Some(entry) = walker.next() else {
             return result;
@@ -184,36 +192,69 @@ pub fn search_content(root: &Path, query: &str, show_excluded: bool) -> ContentS
         if metadata.len() > CONTENT_FILE_SIZE_LIMIT {
             continue;
         }
-        let Ok(bytes) = fs::read(entry.path()) else { continue };
-        if bytes.contains(&0) {
+        read_buf.clear();
+        let Ok(mut file) = fs::File::open(entry.path()) else { continue };
+        if file.read_to_end(&mut read_buf).is_err() {
             continue;
         }
-        let Ok(contents) = String::from_utf8(bytes) else { continue };
+        if read_buf.contains(&0) {
+            continue;
+        }
+        let Ok(contents) = std::str::from_utf8(&read_buf) else { continue };
         let relative = entry.path().strip_prefix(root).expect("entry under walk root");
         for (line_index, line_text) in contents.lines().enumerate() {
             let trimmed = line_text.trim();
-            let chars: Vec<char> = trimmed.chars().collect();
-            let mut lowered = String::new();
-            let mut orig_index = Vec::new();
-            for (index, ch) in chars.iter().enumerate() {
+            if needle_is_ascii && trimmed.is_ascii() {
+                let bytes = trimmed.as_bytes();
+                if bytes.len() < needle_bytes.len() {
+                    continue;
+                }
+                let Some(orig_start) = bytes
+                    .windows(needle_bytes.len())
+                    .position(|w| w.eq_ignore_ascii_case(needle_bytes))
+                else {
+                    continue;
+                };
+                if result.hits.len() == CONTENT_HIT_LIMIT {
+                    result.hits_capped = true;
+                    return result;
+                }
+                let start = orig_start.saturating_sub(40).min(trimmed.len());
+                let end = (start + 120).min(trimmed.len());
+                let mut snippet = String::with_capacity((end - start) + 6);
+                if start > 0 { snippet.push('…'); }
+                snippet.push_str(&trimmed[start..end]);
+                if end < trimmed.len() { snippet.push('…'); }
+                result.hits.push(ContentHit {
+                    path: relative.to_owned(),
+                    line: line_index + 1,
+                    snippet,
+                });
+                continue;
+            }
+            chars_buf.clear();
+            chars_buf.extend(trimmed.chars());
+            lowered_buf.clear();
+            orig_index_buf.clear();
+            for (index, ch) in chars_buf.iter().enumerate() {
                 for lower in lower_char(*ch) {
-                    lowered.push(lower);
-                    orig_index.push(index);
+                    lowered_buf.push(lower);
+                    orig_index_buf.push(index);
                 }
             }
-            let Some(match_byte) = lowered.find(&needle) else { continue };
+            let Some(match_byte) = lowered_buf.find(&needle) else { continue };
             if result.hits.len() == CONTENT_HIT_LIMIT {
                 result.hits_capped = true;
                 return result;
             }
-            let lower_char_idx = lowered[..match_byte].chars().count();
-            let orig_start = orig_index.get(lower_char_idx).copied().unwrap_or(0);
-            let start = orig_start.saturating_sub(40).min(chars.len());
-            let end = (start + 120).min(chars.len());
+            let lower_char_idx = lowered_buf[..match_byte].chars().count();
+            let orig_start = orig_index_buf.get(lower_char_idx).copied().unwrap_or(0);
+            let start = orig_start.saturating_sub(40).min(chars_buf.len());
+            let end = (start + 120).min(chars_buf.len());
             let mut snippet = String::new();
             if start > 0 { snippet.push('…'); }
-            snippet.extend(chars[start..end].iter());
-            if end < chars.len() { snippet.push('…'); }
+            snippet.extend(chars_buf[start..end].iter());
+            if end < chars_buf.len() { snippet.push('…'); }
             result.hits.push(ContentHit {
                 path: relative.to_owned(),
                 line: line_index + 1,

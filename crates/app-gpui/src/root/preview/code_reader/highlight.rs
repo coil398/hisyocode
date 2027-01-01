@@ -30,11 +30,132 @@ pub enum TokenKind {
     Attribute,
 }
 
+/// One highlighted byte range within a line.
+type Token = (Range<u32>, TokenKind);
+
 /// Non-overlapping, ascending byte ranges within a single line.
-pub type LineTokens = SmallVec<[(Range<u32>, TokenKind); 8]>;
+pub type LineTokens = SmallVec<[Token; 8]>;
 
 /// Immutable per-line token snapshot produced off the UI thread.
-pub type HighlightedLines = Arc<[LineTokens]>;
+///
+/// Stored as CSR (compressed sparse rows): all tokens live in one flat buffer and
+/// `line_offsets[i]..line_offsets[i + 1]` selects line `i`, so empty lines cost only one offset.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct HighlightedLines(Arc<HighlightedLinesInner>);
+
+#[derive(Default, PartialEq, Eq)]
+struct HighlightedLinesInner {
+    tokens: Box<[Token]>,
+    /// `len = lines + 1`, or empty when there are no lines.
+    line_offsets: Box<[u32]>,
+}
+
+impl HighlightedLines {
+    /// Build from per-line token lists (each strictly ascending and non-overlapping).
+    #[cfg(test)]
+    pub fn from_lines<I, L>(lines: I) -> Self
+    where
+        I: IntoIterator<Item = L>,
+        L: AsRef<[Token]>,
+    {
+        let lines = lines.into_iter();
+        let mut builder = LinesBuilder::with_lines(lines.size_hint().0);
+        for line in lines {
+            builder.tokens.extend_from_slice(line.as_ref());
+            builder.end_line();
+        }
+        builder.finish()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.0.line_offsets.len().saturating_sub(1)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Tokens of line `idx`, or `None` when out of range.
+    pub fn get(&self, idx: usize) -> Option<&[Token]> {
+        let start = *self.0.line_offsets.get(idx)? as usize;
+        let end = *self.0.line_offsets.get(idx.checked_add(1)?)? as usize;
+        self.0.tokens.get(start..end)
+    }
+
+    /// Tokens of line `idx`; empty when out of range.
+    #[cfg(test)]
+    pub fn line(&self, idx: usize) -> &[Token] {
+        self.get(idx).unwrap_or(&[])
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[Token]> + DoubleEndedIterator + '_ {
+        self.0
+            .line_offsets
+            .windows(2)
+            .map(|w| &self.0.tokens[w[0] as usize..w[1] as usize])
+    }
+}
+
+impl std::fmt::Debug for HighlightedLines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Appends lines straight into the CSR buffers without per-line allocations.
+struct LinesBuilder {
+    tokens: Vec<Token>,
+    line_offsets: Vec<u32>,
+}
+
+impl LinesBuilder {
+    fn with_lines(lines: usize) -> Self {
+        let mut line_offsets = Vec::with_capacity(lines + 1);
+        line_offsets.push(0);
+        Self {
+            tokens: Vec::new(),
+            line_offsets,
+        }
+    }
+
+    /// Close the current line; tokens pushed since the previous call belong to it.
+    fn end_line(&mut self) {
+        self.line_offsets.push(self.tokens.len() as u32);
+    }
+
+    fn finish(self) -> HighlightedLines {
+        if self.line_offsets.len() <= 1 {
+            return HighlightedLines::default();
+        }
+        HighlightedLines(Arc::new(HighlightedLinesInner {
+            tokens: self.tokens.into_boxed_slice(),
+            line_offsets: self.line_offsets.into_boxed_slice(),
+        }))
+    }
+}
+
+/// Minified or generated text: no line within `MAX_HIGHLIGHT_LINE_BYTES`, or over-limit lines
+/// hold more than 80% of the bytes. Such files skip tree-sitter parsing entirely.
+fn looks_minified(line_lens: impl IntoIterator<Item = usize>) -> bool {
+    let mut short_lines = 0usize;
+    let mut long_bytes = 0usize;
+    let mut total_bytes = 0usize;
+    for len in line_lens {
+        total_bytes += len;
+        if len > MAX_HIGHLIGHT_LINE_BYTES {
+            long_bytes += len;
+        } else {
+            short_lines += 1;
+        }
+    }
+    short_lines == 0 || long_bytes * 5 > total_bytes * 4
+}
+
+fn text_looks_minified(text: &str) -> bool {
+    looks_minified(text.split('\n').map(|line| line.trim_end_matches('\r').len()))
+}
 
 /// Map a semantic token kind to a GPUI `HighlightStyle` using only `Theme` colors.
 pub fn token_highlight_style(kind: TokenKind, theme: &Theme) -> HighlightStyle {
@@ -252,6 +373,7 @@ fn map_capture_name(name: &str) -> Option<TokenKind> {
 
 #[derive(Clone, Copy)]
 struct SpanCandidate {
+    line: u32,
     start: u32,
     end: u32,
     kind: TokenKind,
@@ -274,11 +396,15 @@ fn parse_tree(lang: Lang, text: &str) -> Option<Tree> {
 }
 
 /// Highlight every line in `line_ranges` of `text` using tree-sitter when supported,
-/// or a lightweight line scanner otherwise. Lines longer than `MAX_HIGHLIGHT_LINE_BYTES`
-/// produce empty token lists. Returned spans per line are strictly ascending and non-overlapping.
+/// or a lightweight line scanner otherwise (also for minified text, see `looks_minified`).
+/// Lines longer than `MAX_HIGHLIGHT_LINE_BYTES` produce empty token lists.
+/// Returned spans per line are strictly ascending and non-overlapping.
 pub fn highlight_document(path: &Path, text: &str, line_ranges: &[Range<usize>]) -> HighlightedLines {
     if line_ranges.is_empty() {
-        return Arc::from([]);
+        return HighlightedLines::default();
+    }
+    if looks_minified(line_ranges.iter().map(Range::len)) {
+        return fallback_document(path, text, line_ranges);
     }
     if let Some(lang) = Lang::from_path(path) {
         if let Some(compiled) = lang.highlight_query() {
@@ -296,7 +422,7 @@ fn highlight_with_query(
     line_ranges: &[Range<usize>],
     compiled: &CompiledQuery,
 ) -> HighlightedLines {
-    let mut candidates: Vec<Vec<SpanCandidate>> = vec![Vec::new(); line_ranges.len()];
+    let mut candidates: Vec<SpanCandidate> = Vec::new();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&compiled.query, root, text.as_bytes());
     let mut order: u32 = 0;
@@ -334,7 +460,8 @@ fn highlight_with_query(
                         let local_start = abs_start - line.start;
                         let local_end = abs_end - line.start;
                         if local_start < local_end {
-                            candidates[line_idx].push(SpanCandidate {
+                            candidates.push(SpanCandidate {
+                                line: line_idx as u32,
                                 start: local_start as u32,
                                 end: local_end as u32,
                                 kind,
@@ -350,38 +477,58 @@ fn highlight_with_query(
         }
     }
 
-    candidates.into_iter().map(normalize_line_tokens).collect()
+    // Group candidates per line; `normalize_line_tokens` re-sorts each group, so order only
+    // matters for determinism.
+    candidates.sort_unstable_by_key(|s| (s.line, s.order));
+    let mut builder = LinesBuilder::with_lines(line_ranges.len());
+    let mut accepted = Vec::new();
+    let mut groups = candidates.chunk_by_mut(|a, b| a.line == b.line).peekable();
+    for line_idx in 0..line_ranges.len() {
+        if let Some(group) = groups.next_if(|group| group[0].line as usize == line_idx) {
+            normalize_line_tokens(group, &mut accepted, &mut builder.tokens);
+        }
+        builder.end_line();
+    }
+    builder.finish()
 }
 
-fn normalize_line_tokens(mut spans: Vec<SpanCandidate>) -> LineTokens {
-    if spans.is_empty() {
-        return LineTokens::new();
+/// Append `start..end` to the current line (which begins at `out[line_start]`),
+/// merging with the previous token when it has the same kind and touches it.
+fn push_line_token(out: &mut Vec<Token>, line_start: usize, start: u32, end: u32, kind: TokenKind) {
+    if start >= end {
+        return;
     }
-    if spans.len() == 1 {
-        let s = spans[0];
-        let mut out = LineTokens::new();
-        if s.start < s.end {
-            out.push((s.start..s.end, s.kind));
-        }
-        return out;
+    if let Some((prev_range, _)) = out[line_start..]
+        .last_mut()
+        .filter(|(r, k)| *k == kind && r.end == start)
+    {
+        prev_range.end = end;
+    } else {
+        out.push((start..end, kind));
+    }
+}
+
+/// Resolve one line's candidate spans into non-overlapping ascending tokens appended to `out`.
+/// `accepted` is scratch space reused across lines.
+fn normalize_line_tokens(
+    spans: &mut [SpanCandidate],
+    accepted: &mut Vec<(u32, u32, TokenKind)>,
+    out: &mut Vec<Token>,
+) {
+    let line_start = out.len();
+    if let [s] = spans {
+        push_line_token(out, line_start, s.start, s.end, s.kind);
+        return;
     }
 
     // Fast path: check if sorting by start yields no overlaps.
     spans.sort_unstable_by_key(|s| (s.start, s.end));
     let has_overlap = spans.windows(2).any(|w| w[0].end > w[1].start);
     if !has_overlap {
-        let mut out = LineTokens::with_capacity(spans.len());
-        for s in spans {
-            if s.start >= s.end {
-                continue;
-            }
-            if let Some((prev_range, _)) = out.last_mut().filter(|(r, k)| *k == s.kind && r.end == s.start) {
-                prev_range.end = s.end;
-            } else {
-                out.push((s.start..s.end, s.kind));
-            }
+        for s in spans.iter() {
+            push_line_token(out, line_start, s.start, s.end, s.kind);
         }
-        return out;
+        return;
     }
 
     // General path: comments always win; otherwise narrower (inner AST) spans win over parent spans,
@@ -397,26 +544,17 @@ fn normalize_line_tokens(mut spans: Vec<SpanCandidate>) -> LineTokens {
             .then_with(|| a.start.cmp(&b.start))
     });
 
-    let mut accepted: Vec<(u32, u32, TokenKind)> = Vec::with_capacity(spans.len());
-    for span in spans {
+    accepted.clear();
+    for span in spans.iter() {
         if span.start >= span.end {
             continue;
         }
-        insert_non_overlapping(&mut accepted, span.start, span.end, span.kind);
+        insert_non_overlapping(accepted, span.start, span.end, span.kind);
     }
 
-    let mut out = LineTokens::with_capacity(accepted.len());
-    for (start, end, kind) in accepted {
-        if start >= end {
-            continue;
-        }
-        if let Some((prev_range, _)) = out.last_mut().filter(|(r, k)| *k == kind && r.end == start) {
-            prev_range.end = end;
-        } else {
-            out.push((start..end, kind));
-        }
+    for &(start, end, kind) in accepted.iter() {
+        push_line_token(out, line_start, start, end, kind);
     }
-    out
 }
 
 fn insert_non_overlapping(
@@ -451,13 +589,18 @@ struct FallbackSpec {
     keywords: &'static [&'static str],
 }
 
-fn fallback_spec(path: &Path) -> FallbackSpec {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("swift") => FallbackSpec {
+const PLAIN_FALLBACK_SPEC: FallbackSpec = FallbackSpec {
+    line_comment: "",
+    block_comment: None,
+    single_quoted: false,
+    keywords: &[],
+};
+
+/// Lowercase file extensions and their fallback scanner settings.
+const FALLBACK_SPECS: &[(&[&str], FallbackSpec)] = &[
+    (
+        &["swift"],
+        FallbackSpec {
             line_comment: "//",
             block_comment: Some(("/*", "*/")),
             single_quoted: false,
@@ -469,7 +612,10 @@ fn fallback_spec(path: &Path) -> FallbackSpec {
                 "where", "while",
             ],
         },
-        Some("kt" | "kts") => FallbackSpec {
+    ),
+    (
+        &["kt", "kts"],
+        FallbackSpec {
             line_comment: "//",
             block_comment: Some(("/*", "*/")),
             single_quoted: true,
@@ -480,7 +626,10 @@ fn fallback_spec(path: &Path) -> FallbackSpec {
                 "suspend", "this", "throw", "true", "try", "val", "var", "when", "while",
             ],
         },
-        Some("java" | "cs" | "scala" | "dart" | "zig") => FallbackSpec {
+    ),
+    (
+        &["java", "cs", "scala", "dart", "zig"],
+        FallbackSpec {
             line_comment: "//",
             block_comment: Some(("/*", "*/")),
             single_quoted: true,
@@ -492,7 +641,10 @@ fn fallback_spec(path: &Path) -> FallbackSpec {
                 "switch", "this", "throw", "true", "try", "using", "var", "void", "while",
             ],
         },
-        Some("sql" | "lua") => FallbackSpec {
+    ),
+    (
+        &["sql", "lua"],
+        FallbackSpec {
             line_comment: "--",
             block_comment: Some(("/*", "*/")),
             single_quoted: true,
@@ -505,7 +657,10 @@ fn fallback_spec(path: &Path) -> FallbackSpec {
                 "SET", "TABLE", "TRUE", "FALSE", "UPDATE", "VALUES", "WHERE",
             ],
         },
-        Some("rb" | "pl" | "r" | "nix" | "tf" | "hcl" | "makefile" | "mk") => FallbackSpec {
+    ),
+    (
+        &["rb", "pl", "r", "nix", "tf", "hcl", "makefile", "mk"],
+        FallbackSpec {
             line_comment: "#",
             block_comment: None,
             single_quoted: true,
@@ -515,7 +670,10 @@ fn fallback_spec(path: &Path) -> FallbackSpec {
                 "unless", "while", "with",
             ],
         },
-        Some("rs") => FallbackSpec {
+    ),
+    (
+        &["rs"],
+        FallbackSpec {
             line_comment: "//",
             block_comment: Some(("/*", "*/")),
             single_quoted: false,
@@ -526,8 +684,13 @@ fn fallback_spec(path: &Path) -> FallbackSpec {
                 "true", "type", "unsafe", "use", "where", "while",
             ],
         },
-        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "go" | "c" | "h"
-            | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx") => FallbackSpec {
+    ),
+    (
+        &[
+            "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "go", "c", "h", "cpp", "cc",
+            "cxx", "hpp", "hh", "hxx",
+        ],
+        FallbackSpec {
             line_comment: "//",
             block_comment: Some(("/*", "*/")),
             single_quoted: true,
@@ -538,7 +701,10 @@ fn fallback_spec(path: &Path) -> FallbackSpec {
                 "true", "type", "var", "void", "while",
             ],
         },
-        Some("py" | "pyi" | "pyw" | "sh" | "bash" | "zsh") => FallbackSpec {
+    ),
+    (
+        &["py", "pyi", "pyw", "sh", "bash", "zsh"],
+        FallbackSpec {
             line_comment: "#",
             block_comment: None,
             single_quoted: true,
@@ -548,48 +714,58 @@ fn fallback_spec(path: &Path) -> FallbackSpec {
                 "None", "pass", "return", "then", "True", "try", "while", "with", "yield",
             ],
         },
-        Some("toml" | "yml" | "yaml") => FallbackSpec {
+    ),
+    (
+        &["toml", "yml", "yaml"],
+        FallbackSpec {
             line_comment: "#",
             block_comment: None,
             single_quoted: true,
             keywords: &["false", "null", "true"],
         },
-        Some("json" | "jsonc") => FallbackSpec {
+    ),
+    (
+        &["json", "jsonc"],
+        FallbackSpec {
             line_comment: "//",
             block_comment: Some(("/*", "*/")),
             single_quoted: false,
             keywords: &["false", "null", "true"],
         },
-        _ => FallbackSpec {
-            line_comment: "",
-            block_comment: None,
-            single_quoted: false,
-            keywords: &[],
-        },
-    }
+    ),
+];
+
+/// Resolve the fallback scanner settings without allocating (extensions compare case-insensitively).
+fn fallback_spec(path: &Path) -> FallbackSpec {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return PLAIN_FALLBACK_SPEC;
+    };
+    FALLBACK_SPECS
+        .iter()
+        .find(|(exts, _)| exts.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)))
+        .map_or(PLAIN_FALLBACK_SPEC, |(_, spec)| *spec)
 }
 
 fn fallback_document(path: &Path, text: &str, line_ranges: &[Range<usize>]) -> HighlightedLines {
     let spec = fallback_spec(path);
     let mut in_block_comment = false;
-    line_ranges
-        .iter()
-        .map(|range| {
-            let start = range.start.min(text.len());
-            let end = range.end.min(text.len());
-            if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
-                return LineTokens::new();
-            }
+    let mut builder = LinesBuilder::with_lines(line_ranges.len());
+    for range in line_ranges {
+        let start = range.start.min(text.len());
+        let end = range.end.min(text.len());
+        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
             let line = &text[start..end];
             if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
                 if let Some((open, close)) = spec.block_comment {
                     update_block_comment_state(line, open, close, &mut in_block_comment);
                 }
-                return LineTokens::new();
+            } else {
+                scan_line(line, spec, &mut in_block_comment, &mut builder.tokens);
             }
-            scan_line(line, spec, &mut in_block_comment)
-        })
-        .collect()
+        }
+        builder.end_line();
+    }
+    builder.finish()
 }
 
 fn update_block_comment_state(line: &str, open: &str, close: &str, in_block: &mut bool) {
@@ -619,11 +795,18 @@ pub fn fast_fallback_line(path: &Path, line: &str) -> LineTokens {
     }
     let spec = fallback_spec(path);
     let mut in_block = false;
-    scan_line(line, spec, &mut in_block)
+    let mut tokens = LineTokens::new();
+    scan_line(line, spec, &mut in_block, &mut tokens);
+    tokens
 }
 
-fn scan_line(line: &str, spec: FallbackSpec, in_block_comment: &mut bool) -> LineTokens {
-    let mut tokens = LineTokens::new();
+/// Append one line's tokens (byte offsets local to `line`) to `tokens`.
+fn scan_line(
+    line: &str,
+    spec: FallbackSpec,
+    in_block_comment: &mut bool,
+    tokens: &mut impl Extend<Token>,
+) {
     let bytes = line.as_bytes();
     let mut i = 0;
 
@@ -632,12 +815,12 @@ fn scan_line(line: &str, spec: FallbackSpec, in_block_comment: &mut bool) -> Lin
             if let Some(pos) = spec.block_comment.and_then(|(_, close)| line[i..].find(close)) {
                 let close = spec.block_comment.unwrap().1;
                 let end = i + pos + close.len();
-                tokens.push((i as u32..end as u32, TokenKind::Comment));
+                tokens.extend([(i as u32..end as u32, TokenKind::Comment)]);
                 i = end;
                 *in_block_comment = false;
                 continue;
             }
-            tokens.push((i as u32..bytes.len() as u32, TokenKind::Comment));
+            tokens.extend([(i as u32..bytes.len() as u32, TokenKind::Comment)]);
             break;
         }
 
@@ -645,17 +828,17 @@ fn scan_line(line: &str, spec: FallbackSpec, in_block_comment: &mut bool) -> Lin
             let search_from = i + open.len();
             if let Some(pos) = line[search_from..].find(close) {
                 let end = search_from + pos + close.len();
-                tokens.push((i as u32..end as u32, TokenKind::Comment));
+                tokens.extend([(i as u32..end as u32, TokenKind::Comment)]);
                 i = end;
                 continue;
             }
-            tokens.push((i as u32..bytes.len() as u32, TokenKind::Comment));
+            tokens.extend([(i as u32..bytes.len() as u32, TokenKind::Comment)]);
             *in_block_comment = true;
             break;
         }
 
         if !spec.line_comment.is_empty() && line[i..].starts_with(spec.line_comment) {
-            tokens.push((i as u32..bytes.len() as u32, TokenKind::Comment));
+            tokens.extend([(i as u32..bytes.len() as u32, TokenKind::Comment)]);
             break;
         }
 
@@ -678,7 +861,7 @@ fn scan_line(line: &str, spec: FallbackSpec, in_block_comment: &mut bool) -> Lin
                 }
                 i += next_char_len(line, i);
             }
-            tokens.push((start as u32..i as u32, TokenKind::String));
+            tokens.extend([(start as u32..i as u32, TokenKind::String)]);
             continue;
         }
 
@@ -690,7 +873,7 @@ fn scan_line(line: &str, spec: FallbackSpec, in_block_comment: &mut bool) -> Lin
             {
                 i += 1;
             }
-            tokens.push((start as u32..i as u32, TokenKind::Number));
+            tokens.extend([(start as u32..i as u32, TokenKind::Number)]);
             continue;
         }
 
@@ -708,19 +891,17 @@ fn scan_line(line: &str, spec: FallbackSpec, in_block_comment: &mut bool) -> Lin
                     }
                     _ => TokenKind::Keyword,
                 };
-                tokens.push((start as u32..i as u32, kind));
+                tokens.extend([(start as u32..i as u32, kind)]);
             } else if ident.bytes().next().is_some_and(|c| c.is_ascii_uppercase())
                 && ident.bytes().any(|c| c.is_ascii_lowercase())
             {
-                tokens.push((start as u32..i as u32, TokenKind::Type));
+                tokens.extend([(start as u32..i as u32, TokenKind::Type)]);
             }
             continue;
         }
 
         i += next_char_len(line, i);
     }
-
-    tokens
 }
 
 fn next_char_len(s: &str, idx: usize) -> usize {
@@ -728,8 +909,11 @@ fn next_char_len(s: &str, idx: usize) -> usize {
 }
 
 /// Extract document symbols using tree-sitter AST when available,
-/// or a lightweight line-based scanner for unsupported languages.
+/// or a lightweight line-based scanner for unsupported languages and minified text.
 pub fn extract_document_symbols(path: &Path, text: &str) -> Vec<LspSymbol> {
+    if text_looks_minified(text) {
+        return extract_symbols_fallback(path, text);
+    }
     if let Some(lang) = Lang::from_path(path) {
         if let Some(tree) = parse_tree(lang, text) {
             return extract_symbols_from_tree(lang, tree.root_node(), text);
@@ -1321,7 +1505,7 @@ mod tests {
         kind: TokenKind,
     ) -> Vec<&'a str> {
         let base = ranges[line_idx].start;
-        lines[line_idx]
+        lines.line(line_idx)
             .iter()
             .filter(|(_, k)| *k == kind)
             .map(|(r, _)| &text[base + r.start as usize..base + r.end as usize])
@@ -1517,16 +1701,16 @@ mod tests {
         assert_invariants(&lines, &ranges, text);
         for idx in 0..3 {
             assert!(
-                lines[idx].iter().any(|(_, k)| *k == TokenKind::Comment),
+                lines.line(idx).iter().any(|(_, k)| *k == TokenKind::Comment),
                 "expected Comment on line {idx}, got {:?}",
-                lines[idx]
+                lines.line(idx)
             );
         }
         for idx in 3..6 {
             assert!(
-                lines[idx].iter().any(|(_, k)| *k == TokenKind::String),
+                lines.line(idx).iter().any(|(_, k)| *k == TokenKind::String),
                 "expected String on line {idx}, got {:?}",
-                lines[idx]
+                lines.line(idx)
             );
         }
     }
@@ -1538,9 +1722,9 @@ mod tests {
         let ranges = line_ranges(&text);
         let lines = highlight_document(Path::new("min.js"), &text, &ranges);
         assert_invariants(&lines, &ranges, &text);
-        assert!(!lines[0].is_empty());
-        assert!(lines[1].is_empty());
-        assert!(!lines[2].is_empty());
+        assert!(!lines.line(0).is_empty());
+        assert!(lines.line(1).is_empty());
+        assert!(!lines.line(2).is_empty());
         assert!(fast_fallback_line(Path::new("min.js"), &long).is_empty());
     }
 
@@ -1646,5 +1830,116 @@ mod tests {
                 ("Point", "struct"),
             ]
         );
+    }
+
+    #[test]
+    fn csr_stores_empty_lines_as_offsets_only() {
+        let text = "fn a() {}\n\n\nlet x = 1;\n";
+        let ranges = line_ranges(text);
+        let lines = highlight_document(Path::new("empty_lines.rs"), text, &ranges);
+        assert_invariants(&lines, &ranges, text);
+        assert_eq!(lines.len(), ranges.len());
+        assert_eq!(lines.0.line_offsets.len(), ranges.len() + 1);
+        assert_eq!(
+            lines.0.tokens.len(),
+            lines.iter().map(<[Token]>::len).sum::<usize>()
+        );
+        assert!(!lines.line(0).is_empty());
+        for idx in [1, 2, 4] {
+            assert!(lines.line(idx).is_empty(), "line {idx} should be empty: {lines:?}");
+            assert_eq!(lines.0.line_offsets[idx], lines.0.line_offsets[idx + 1]);
+        }
+        assert!(lines.get(ranges.len()).is_none());
+        assert!(lines.line(usize::MAX).is_empty());
+        assert!(lines.get(usize::MAX).is_none());
+
+        let built = HighlightedLines::from_lines([
+            vec![(0..2, TokenKind::Keyword)],
+            vec![],
+            vec![(1..3, TokenKind::String), (4..5, TokenKind::Number)],
+        ]);
+        assert_eq!(built.len(), 3);
+        assert!(built.line(1).is_empty());
+        assert_eq!(built.get(2), Some(&[(1..3, TokenKind::String), (4..5, TokenKind::Number)][..]));
+        assert_eq!(built.0.tokens.len(), 3);
+        assert_eq!(HighlightedLines::from_lines(Vec::<Vec<Token>>::new()), HighlightedLines::default());
+        assert!(HighlightedLines::default().is_empty());
+        assert_eq!(HighlightedLines::default().iter().count(), 0);
+    }
+
+    #[test]
+    fn minified_detection_threshold() {
+        assert!(looks_minified([MAX_HIGHLIGHT_LINE_BYTES + 1]));
+        assert!(!looks_minified([MAX_HIGHLIGHT_LINE_BYTES]));
+        assert!(!looks_minified([0]));
+        // 10 short lines of 100 bytes = 1000 bytes; a 4000-byte line is exactly 80%.
+        let short = [100usize; 10];
+        assert!(!looks_minified(short.iter().copied().chain([4000])));
+        assert!(looks_minified(short.iter().copied().chain([4001])));
+        assert!(text_looks_minified(&"x".repeat(MAX_HIGHLIGHT_LINE_BYTES + 1)));
+        assert!(!text_looks_minified(""));
+        assert!(!text_looks_minified("fn a() {}\r\nfn b() {}\r\n"));
+    }
+
+    #[test]
+    fn minified_single_line_skips_tree_sitter() {
+        let js = "function f(){return 1};".repeat(1_048_576 / 23);
+        let ranges = line_ranges(&js);
+        let lines = highlight_document(Path::new("bundle.min.js"), &js, &ranges);
+        assert_eq!(lines.len(), 1);
+        assert!(lines.iter().all(<[Token]>::is_empty));
+        assert!(extract_document_symbols(Path::new("bundle.min.js"), &js).is_empty());
+
+        let huge_rs = "fn f(){}".repeat(1_048_576 / 8);
+        let ranges = line_ranges(&huge_rs);
+        let lines = highlight_document(Path::new("gen.rs"), &huge_rs, &ranges);
+        assert_eq!(lines.len(), 1);
+        assert!(lines.line(0).is_empty());
+        // tree-sitter would report every `fn f`; the fallback skips over-limit lines.
+        assert!(extract_document_symbols(Path::new("gen.rs"), &huge_rs).is_empty());
+
+        // A short line in a minified file uses the fallback scanner (tree-sitter would tag `foo` as Function).
+        let text = format!("foo();\n{huge_rs}");
+        let ranges = line_ranges(&text);
+        let lines = highlight_document(Path::new("gen.rs"), &text, &ranges);
+        assert_invariants(&lines, &ranges, &text);
+        assert!(!lines.line(0).iter().any(|(_, k)| *k == TokenKind::Function));
+        assert!(lines.line(1).is_empty());
+        // tree-sitter would report `impl Foo` as a class; the fallback does not.
+        let text = format!("impl Foo {{}}\n{huge_rs}");
+        assert!(extract_document_symbols(Path::new("gen.rs"), &text).is_empty());
+    }
+
+    #[test]
+    fn mixed_file_still_highlights_short_lines() {
+        let long = format!("// {}", "x".repeat(1_500));
+        let text = format!("impl Foo {{}}\n{}{long}\nfn tail() {{ foo(); }}", "fn main() { foo(); }\n".repeat(100));
+        let ranges = line_ranges(&text);
+        assert!(!looks_minified(ranges.iter().map(Range::len)));
+        let lines = highlight_document(Path::new("mixed.rs"), &text, &ranges);
+        assert_invariants(&lines, &ranges, &text);
+        let fns = token_text(&text, &ranges, &lines, 1, TokenKind::Function);
+        assert!(fns.contains(&"foo"), "expected tree-sitter Function token, got {fns:?}");
+        assert!(lines.line(1).iter().any(|(_, k)| *k == TokenKind::Keyword));
+        assert!(lines.line(101).is_empty());
+        let tail_fns = token_text(&text, &ranges, &lines, 102, TokenKind::Function);
+        assert!(tail_fns.contains(&"foo"), "got {tail_fns:?}");
+
+        let syms = extract_document_symbols(Path::new("mixed.rs"), &text);
+        assert_eq!((syms[0].name.as_str(), syms[0].kind.as_str()), ("Foo", "class"));
+    }
+
+    #[test]
+    fn fallback_spec_ignores_extension_case() {
+        let spec = fallback_spec(Path::new("FOO.RS"));
+        assert_eq!(spec.line_comment, "//");
+        assert!(!spec.single_quoted);
+        assert!(spec.keywords.contains(&"impl"));
+        let tokens = fast_fallback_line(Path::new("FOO.RS"), "impl Foo");
+        assert_eq!(tokens.as_slice(), &[(0..4, TokenKind::Keyword), (5..8, TokenKind::Type)]);
+
+        assert!(fallback_spec(Path::new("Main.SWIFT")).keywords.contains(&"guard"));
+        assert!(fallback_spec(Path::new("README")).keywords.is_empty());
+        assert!(fallback_spec(Path::new("notes.txt")).keywords.is_empty());
     }
 }

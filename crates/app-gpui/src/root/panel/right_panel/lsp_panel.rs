@@ -18,7 +18,7 @@ use hisyocode_core::ui_prefs::LspPrefs;
 
 use crate::remote::{LspInstallAction, RemoteAgent, RemoteThread};
 use crate::root::RootView;
-use crate::root::preview::code_reader::lsp_ui::{LspBadgeInfo, LspQueryContext};
+use crate::root::preview::code_reader::lsp_ui::{LspBadgeInfo, LspCatalogCache, LspQueryContext};
 use crate::theme::{self, StatusTone, Theme};
 use crate::ui::{self, ButtonVariant, Icon};
 
@@ -27,6 +27,14 @@ use super::{PanelTab, RightPanel};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// One background `refresh_lsp_status` result. `detected` is `None` when the cached
+/// detection was still valid; `generation` is the pool generation read before the snapshot.
+struct LspRefresh {
+    statuses: Vec<ServerStatusSnapshot>,
+    detected: Option<Vec<ServerDetection>>,
+    generation: Option<u64>,
+}
+
 /// Cloneable handle to the lazy per-window `LspPool`.
 /// `pool` stays uninitialized until a server actually needs to start or handle a query.
 #[derive(Clone, Default)]
@@ -34,9 +42,25 @@ pub(in crate::root) struct LspBackend {
     pub(in crate::root) pool: Arc<OnceLock<LspPool>>,
     pub(in crate::root) prefs: Arc<Mutex<LspPrefs>>,
     pub(in crate::root) home: Arc<Mutex<Option<PathBuf>>>,
+    /// Catalog snapshot computed off the UI thread; render paths only read it.
+    pub(in crate::root) catalog: Arc<Mutex<Option<Arc<LspCatalogCache>>>>,
 }
 
 impl LspBackend {
+    /// In-memory catalog snapshot for `root`, or `None` until the background refresh lands.
+    pub(in crate::root) fn catalog_cache(&self, root: Option<&Path>) -> Option<Arc<LspCatalogCache>> {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|cache| cache.is_for_root(root))
+            .cloned()
+    }
+
+    pub(in crate::root) fn set_catalog_cache(&self, cache: Arc<LspCatalogCache>) {
+        *self.catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
+    }
+
     pub(in crate::root) fn set_home(&self, home: PathBuf) {
         *self.home.lock().unwrap_or_else(|e| e.into_inner()) = Some(home);
     }
@@ -109,6 +133,15 @@ impl LspPanelSource {
         }
     }
 
+    /// Key for the cached local `detect_servers_with_prefs` result. Remote sources return
+    /// detections with every status RPC, so they have no separate cache key.
+    fn detect_key(&self) -> Option<(Location, PathBuf)> {
+        match self {
+            Self::Local { root, location } => Some((location.clone(), root.clone())),
+            Self::Remote { .. } => None,
+        }
+    }
+
     fn location_label(&self) -> String {
         match self {
             Self::Local {
@@ -133,6 +166,15 @@ pub(in crate::root) struct LspPanel {
     pub(in crate::root) source: Option<LspPanelSource>,
     pub(in crate::root) statuses: Vec<ServerStatusSnapshot>,
     pub(in crate::root) detected: Vec<ServerDetection>,
+    /// `(location, root)` that `detected` was computed for; `None` forces a re-detect.
+    pub(in crate::root) detected_key: Option<(Location, PathBuf)>,
+    /// Recompute the catalog snapshot on the next refresh (prefs / toml / focus changes).
+    pub(in crate::root) catalog_dirty: bool,
+    /// Last `LspPool::status_generation` mirrored into `statuses`.
+    pub(in crate::root) status_generation: Option<u64>,
+    /// Incremented per refresh; stale background results are dropped.
+    pub(in crate::root) refresh_seq: u64,
+    pub(in crate::root) last_selection_revision: Option<u64>,
     pub(in crate::root) loading: bool,
     pub(in crate::root) busy_servers: BTreeSet<String>,
     pub(in crate::root) checked_at: Option<Instant>,
@@ -157,21 +199,16 @@ impl LspPanel {
 
     pub(in crate::root) fn badge_map(&self) -> BTreeMap<String, LspBadgeInfo> {
         let root_path = self.source.as_ref().map(|s| s.root().to_path_buf());
+        let cache = self.backend.catalog_cache(root_path.as_deref());
+        let unapproved_command = |server_id: &str| {
+            cache
+                .as_ref()
+                .and_then(|c| c.unapproved_commands.get(server_id).cloned())
+        };
         let mut out = BTreeMap::new();
         for det in &self.detected {
-            let project_cmd = root_path
-                .as_deref()
-                .and_then(|r| catalog::project_command_override(r, &det.server_id));
-            let prefs = self.backend.current_prefs();
-            let unapproved = root_path.as_deref().is_some_and(|r| {
-                project_cmd.as_ref().is_some_and(|cmd| {
-                    let key = catalog::project_command_approval_key(&det.server_id, cmd);
-                    !prefs
-                        .approved_project_commands
-                        .get(r.to_string_lossy().as_ref())
-                        .is_some_and(|list| list.iter().any(|entry| entry == &key))
-                })
-            });
+            let project_cmd = unapproved_command(&det.server_id);
+            let unapproved = project_cmd.is_some();
             out.insert(
                 det.server_id.clone(),
                 LspBadgeInfo {
@@ -186,8 +223,8 @@ impl LspPanel {
                     stderr_tail: Vec::new(),
                     skip_reason: det.skip_reason.clone(),
                     project_command_unapproved: unapproved,
-                    project_command: unapproved.then_some(project_cmd).flatten(),
-                    approval_root: unapproved.then_some(root_path.clone()).flatten(),
+                    project_command: project_cmd,
+                    approval_root: unapproved.then(|| root_path.clone()).flatten(),
                 },
             );
         }
@@ -197,15 +234,10 @@ impl LspPanel {
                 .map(|d| d.installed)
                 .unwrap_or(snap.source_kind != ServerSourceKind::NotFound);
             let can_install = det.is_some_and(|d| d.can_install);
-            let project_command = if snap.project_command_unapproved {
-                catalog::project_command_override(&snap.root, &snap.server_id).or_else(|| {
-                    root_path
-                        .as_deref()
-                        .and_then(|r| catalog::project_command_override(r, &snap.server_id))
-                })
-            } else {
-                None
-            };
+            let project_command = snap
+                .project_command_unapproved
+                .then(|| unapproved_command(&snap.server_id))
+                .flatten();
             let approval_root = snap
                 .project_command_unapproved
                 .then(|| snap.root.clone());
@@ -499,23 +531,14 @@ impl RootView {
     }
 
     pub(in crate::root) fn lsp_badge_for_path(&self, path: &Path) -> Option<LspBadgeInfo> {
-        let home = self.lsp_home();
-        let project_root = self.lsp_panel_source().map(|s| s.root().to_path_buf());
-        let specs = catalog::load_catalog(&home, project_root.as_deref());
-        let spec = catalog::candidates_for_path(path, &specs).into_iter().next()?;
         let panel = &self.right_panel.lsp;
-        let resolved_root = project_root
-            .as_deref()
-            .or_else(|| panel.source.as_ref().map(|s| s.root()));
-        let project_cmd =
-            resolved_root.and_then(|r| catalog::project_command_override(r, &spec.id));
-        let cmd_unapproved = resolved_root.is_some_and(|r| {
-            catalog::project_command_requires_approval(
-                r,
-                &spec,
-                &self.fill.prefs.lsp.approved_project_commands,
-            )
-        });
+        let project_root = self.lsp_panel_source().map(|s| s.root().to_path_buf());
+        // Only the off-thread catalog snapshot is read here; no filesystem access.
+        let cache = panel.backend.catalog_cache(project_root.as_deref())?;
+        let spec = cache.spec_for_path(path)?.clone();
+        let resolved_root = cache.root.as_deref();
+        let project_cmd = cache.unapproved_commands.get(&spec.id).cloned();
+        let cmd_unapproved = project_cmd.is_some();
         if let Some(snap) = panel.status_for(&spec.id) {
             let det = panel.detected_for(&spec.id);
             let installed = det
@@ -585,33 +608,51 @@ impl RootView {
         })
     }
 
+    /// Runs every frame, so it only compares integers unless the selection or focus changed.
     pub(in crate::root) fn refresh_lsp_on_focus_or_project_change(
         &mut self,
         active: bool,
         cx: &mut Context<Self>,
     ) {
+        let panel = &mut self.right_panel.lsp;
+        let focus_changed = active != panel.was_window_active;
+        let revision_changed = panel.last_selection_revision != Some(self.selection_revision);
+        if !focus_changed && !revision_changed {
+            return;
+        }
+        panel.last_selection_revision = Some(self.selection_revision);
+        let became_active = active && !panel.was_window_active;
+        panel.was_window_active = active;
+        if became_active {
+            // `.hisyocode/lsp.toml` may have been edited outside the app.
+            panel.catalog_dirty = true;
+        }
         let project_root = self.lsp_panel_source().map(|s| s.root().to_path_buf());
-        let project_changed = project_root != self.right_panel.lsp.last_project_root;
-        let became_active = active && !self.right_panel.lsp.was_window_active;
-        self.right_panel.lsp.was_window_active = active;
-        self.right_panel.lsp.last_project_root = project_root;
+        let project_changed = self.note_lsp_project_root(project_root, cx);
         if became_active || project_changed {
             self.sync_lsp_config();
             if self.right_panel.lsp.backend.pool_if_running().is_some() {
                 self.right_panel.lsp.backend.refresh_open_files_mtime(cx);
             }
-            if project_changed {
-                self.right_panel.lsp.badge_menu_open = false;
-                if self.popout_open() {
-                    let ctx = self.lsp_query_context();
-                    if let Some(handle) = self.right_panel.popout.active.as_ref() {
-                        handle.reader.update(cx, |store, _| {
-                            store.set_lsp_context(ctx);
-                        });
-                    }
-                }
+        }
+    }
+
+    /// Record the LSP project root and hand the new query context to Pop-out when it changed.
+    fn note_lsp_project_root(&mut self, project_root: Option<PathBuf>, cx: &mut Context<Self>) -> bool {
+        if project_root == self.right_panel.lsp.last_project_root {
+            return false;
+        }
+        self.right_panel.lsp.last_project_root = project_root;
+        self.right_panel.lsp.badge_menu_open = false;
+        if self.popout_open() {
+            let ctx = self.lsp_query_context();
+            if let Some(handle) = self.right_panel.popout.active.as_ref() {
+                handle.reader.update(cx, |store, _| {
+                    store.set_lsp_context(ctx);
+                });
             }
         }
+        true
     }
 
     pub(in crate::root) fn notify_lsp_on_open(
@@ -621,40 +662,34 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         self.sync_lsp_config();
-        let prefs = self.right_panel.lsp.backend.current_prefs();
+        let backend = self.right_panel.lsp.backend.clone();
+        let prefs = backend.current_prefs();
         if prefs.start_mode != hisyocode_core::ui_prefs::LspStartMode::OnOpen {
             return;
         }
         let Some(LspPanelSource::Local { root, location }) = self.lsp_panel_source() else {
             return;
         };
+        let cached = backend.catalog_cache(Some(&root));
         let home = self.lsp_home();
-        let specs = catalog::load_catalog(&home, Some(&root));
-        let root_key = root.to_string_lossy();
-        let project_disabled = prefs.disabled_project_servers.get(root_key.as_ref());
-        let Some(spec) = catalog::candidates_for_path(path, &specs)
-            .into_iter()
-            .find(|s| {
-                !prefs.disabled_servers.contains(&s.id)
-                    && !project_disabled.is_some_and(|list| list.iter().any(|id| id == &s.id))
-            })
-        else {
-            return;
-        };
-        let Some(language_id) = catalog::language_id_for_path(path, std::slice::from_ref(&spec))
-        else {
-            return;
-        };
-        let pool = self.right_panel.lsp.backend.get_or_init_pool();
         let file_path = path.to_path_buf();
         let text = text.to_owned();
         cx.background_executor()
             .spawn(async move {
+                let catalog = cached.unwrap_or_else(|| {
+                    Arc::new(LspCatalogCache::compute(&home, Some(&root), &prefs))
+                });
+                let Some((spec, language_id)) = catalog.enabled_server_for_path(&file_path, &prefs)
+                else {
+                    return;
+                };
+                let server_id = spec.id.clone();
+                let pool = backend.get_or_init_pool();
                 let _ = pool
                     .ensure_open(
                         &root,
                         &location,
-                        &spec.id,
+                        &server_id,
                         &file_path,
                         &text,
                         &language_id,
@@ -676,84 +711,149 @@ impl RootView {
         if self.right_panel.lsp.test_override {
             return;
         }
-        let tab_open = self.panel_tab() == Some(PanelTab::Lsp)
-            && !self.settings.open
-            && !self.usage_page.open;
-        let settings_open =
-            self.settings.open && self.settings.page() == crate::settings::Page::Lsp;
+        // The settings page reads LSP state on its own, so the panel stays idle behind it.
+        let overlay_open = self.settings.open || self.usage_page.open;
+        let tab_open = !overlay_open && self.panel_tab() == Some(PanelTab::Lsp);
         let popout_open = self.popout_open();
-        let preview_visible = self.file_preview_visible();
-        let want_badge = preview_visible || popout_open;
-        if !tab_open && !settings_open && !want_badge {
+        let want_badge = !overlay_open && (self.file_preview_visible() || popout_open);
+        if !tab_open && !want_badge {
             return;
         }
         let source = self.lsp_panel_source();
-        let remote_agent = match &source {
-            Some(LspPanelSource::Remote { thread, .. }) => self.panel_remote_agent(thread),
-            _ => None,
-        };
-        let panel = &mut self.right_panel.lsp;
-        if panel.source != source {
+        if self.right_panel.lsp.source != source {
+            let panel = &mut self.right_panel.lsp;
             panel.source = source.clone();
             panel.statuses.clear();
             panel.detected.clear();
+            panel.detected_key = None;
+            panel.status_generation = None;
             panel.checked_at = None;
             panel.error = None;
             panel.note = None;
             panel.badge_menu_open = false;
-        }
-        if !tab_open && !settings_open {
-            // Badge-only mode: detect once without RSS, then sync only in-memory pool state changes.
-            if panel.checked_at.is_some() {
-                let mut changed = false;
-                if let Some(LspPanelSource::Local { root, location }) = &source {
-                    if let Some(pool) = panel.backend.pool_if_running() {
-                        let statuses = pool.status_for_project(root, location);
-                        if panel.statuses != statuses {
-                            panel.statuses = statuses;
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
-                    if popout_open {
-                        if let Some(handle) = self.right_panel.popout.active.as_ref() {
-                            let reader = handle.reader.clone();
-                            let badges = self.right_panel.lsp.badge_map();
-                            reader.update(cx, |store, cx| {
-                                store.set_lsp_badges(badges, cx);
-                            });
-                        }
-                    }
-                    if preview_visible {
-                        cx.notify();
-                    }
-                }
-                return;
-            }
-            if panel.loading {
-                return;
-            }
-        } else if panel.loading || panel.checked_at.is_some_and(|at| at.elapsed() < POLL_INTERVAL) {
-            return;
+            // Drop any in-flight result for the previous source.
+            panel.refresh_seq += 1;
+            panel.loading = false;
+            self.note_lsp_project_root(source.as_ref().map(|s| s.root().to_path_buf()), cx);
         }
         let Some(source) = source else {
             return;
         };
-        self.refresh_lsp_status(source, remote_agent, false, tab_open || settings_open, cx);
+        let panel = &mut self.right_panel.lsp;
+        if panel.loading {
+            return;
+        }
+        let detect_missing = source
+            .detect_key()
+            .is_some_and(|key| panel.detected_key.as_ref() != Some(&key));
+        if panel.checked_at.is_none()
+            || panel.catalog_dirty
+            || detect_missing
+            || panel.backend.catalog_cache(Some(source.root())).is_none()
+        {
+            let remote_agent = self.lsp_remote_agent(&source);
+            self.refresh_lsp_status(source, remote_agent, false, tab_open, cx);
+            return;
+        }
+        // Mirror in-memory pool transitions only when the pool reports a new generation.
+        if let LspPanelSource::Local { root, location } = &source {
+            if let Some(pool) = panel.backend.pool_if_running() {
+                let generation = pool.status_generation();
+                if panel.status_generation != Some(generation) {
+                    panel.status_generation = Some(generation);
+                    let mut statuses = pool.status_for_project(root, location);
+                    for snap in &mut statuses {
+                        if snap.rss_bytes.is_none() {
+                            snap.rss_bytes = panel
+                                .statuses
+                                .iter()
+                                .find(|prev| {
+                                    prev.root == snap.root
+                                        && prev.server_id == snap.server_id
+                                        && prev.state == snap.state
+                                })
+                                .and_then(|prev| prev.rss_bytes);
+                        }
+                    }
+                    if panel.statuses != statuses {
+                        panel.statuses = statuses;
+                        self.publish_lsp_badges(cx);
+                    }
+                }
+            }
+        }
+        // RSS is shown only in the tab, and only running or installing servers change it.
+        let panel = &self.right_panel.lsp;
+        if tab_open
+            && (panel.running_count() > 0 || panel.has_installing())
+            && panel.checked_at.is_some_and(|at| at.elapsed() >= POLL_INTERVAL)
+        {
+            let remote_agent = self.lsp_remote_agent(&source);
+            self.refresh_lsp_status(source, remote_agent, false, true, cx);
+        }
+    }
+
+    fn lsp_remote_agent(&self, source: &LspPanelSource) -> Option<RemoteAgent> {
+        match source {
+            LspPanelSource::Remote { thread, .. } => self.panel_remote_agent(thread),
+            LspPanelSource::Local { .. } => None,
+        }
+    }
+
+    /// Push the current badges to Pop-out and repaint whichever view shows LSP state.
+    fn publish_lsp_badges(&mut self, cx: &mut Context<Self>) {
+        if self.popout_open() {
+            if let Some(handle) = self.right_panel.popout.active.as_ref() {
+                let reader = handle.reader.clone();
+                let badges = self.right_panel.lsp.badge_map();
+                reader.update(cx, |store, cx| {
+                    store.set_lsp_badges(badges, cx);
+                });
+            }
+        }
+        if self.panel_tab() == Some(PanelTab::Lsp) {
+            self.notify_right_panel(cx);
+        } else if self.file_preview_visible() {
+            cx.notify();
+        }
+    }
+
+    /// Drop cached detection and catalog so the next visible sync recomputes them off-thread.
+    /// Call after installs, prefs changes, approvals, and `servers.toml` / `lsp.toml` edits.
+    pub(crate) fn invalidate_lsp_cache(&mut self) {
+        let panel = &mut self.right_panel.lsp;
+        panel.detected_key = None;
+        panel.catalog_dirty = true;
+        panel.checked_at = None;
+        if panel.loading {
+            panel.refresh_seq += 1;
+            panel.loading = false;
+        }
+    }
+
+    /// `(detection cached, catalog dirty, loading)` for tests outside `crate::root`.
+    #[cfg(test)]
+    pub(crate) fn lsp_cache_state_for_test(&self) -> (bool, bool, bool) {
+        let panel = &self.right_panel.lsp;
+        (panel.detected_key.is_some(), panel.catalog_dirty, panel.loading)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_lsp_detection_for_test(&mut self, root: PathBuf) {
+        let panel = &mut self.right_panel.lsp;
+        panel.detected_key = Some((Location::Native, root));
+        panel.catalog_dirty = false;
+        panel.checked_at = Some(Instant::now());
     }
 
     pub(in crate::root) fn force_refresh_lsp_panel(&mut self, cx: &mut Context<Self>) {
         let Some(source) = self.lsp_panel_source() else {
             return;
         };
-        let remote_agent = match &source {
-            LspPanelSource::Remote { thread, .. } => self.panel_remote_agent(thread),
-            LspPanelSource::Local { .. } => None,
-        };
+        let remote_agent = self.lsp_remote_agent(&source);
         let include_rss = self.panel_tab() == Some(PanelTab::Lsp)
             || (self.settings.open && self.settings.page() == crate::settings::Page::Lsp);
-        self.right_panel.lsp.checked_at = None;
+        self.invalidate_lsp_cache();
         self.refresh_lsp_status(source, remote_agent, false, include_rss, cx);
     }
 
@@ -768,15 +868,31 @@ impl RootView {
         self.sync_lsp_config();
         let home = self.lsp_home();
         let prefs = self.fill.prefs.lsp.clone();
-        let pool_opt = self.right_panel.lsp.backend.pool_if_running().cloned();
-        self.right_panel.lsp.loading = true;
+        let panel = &mut self.right_panel.lsp;
+        let pool_opt = panel.backend.pool_if_running().cloned();
+        let detect_key = source.detect_key();
+        let need_detect = detect_key.is_some() && panel.detected_key != detect_key;
+        let need_catalog =
+            panel.catalog_dirty || panel.backend.catalog_cache(Some(source.root())).is_none();
+        panel.catalog_dirty = false;
+        panel.refresh_seq += 1;
+        let seq = panel.refresh_seq;
+        panel.loading = true;
         cx.spawn(async move |view, cx| {
             let query_source = source.clone();
-            let result: Result<(Vec<ServerStatusSnapshot>, Vec<ServerDetection>), String> = cx
+            let (catalog, result) = cx
                 .background_executor()
                 .spawn(async move {
-                    match query_source {
+                    let catalog = need_catalog.then(|| {
+                        Arc::new(LspCatalogCache::compute(
+                            &home,
+                            Some(query_source.root()),
+                            &prefs,
+                        ))
+                    });
+                    let result: Result<LspRefresh, String> = match query_source {
                         LspPanelSource::Local { root, location } => {
+                            let generation = pool_opt.as_ref().map(LspPool::status_generation);
                             let statuses = pool_opt
                                 .map(|pool| {
                                     if include_rss {
@@ -786,71 +902,81 @@ impl RootView {
                                     }
                                 })
                                 .unwrap_or_default();
-                            let detected = manager::detect_servers_with_prefs(
-                                &home,
-                                Some(&root),
-                                &location,
-                                &prefs,
-                                include_versions,
-                            );
-                            Ok((statuses, detected))
+                            let detected = need_detect.then(|| {
+                                manager::detect_servers_with_prefs(
+                                    &home,
+                                    Some(&root),
+                                    &location,
+                                    &prefs,
+                                    include_versions,
+                                )
+                            });
+                            Ok(LspRefresh {
+                                statuses,
+                                detected,
+                                generation,
+                            })
                         }
                         LspPanelSource::Remote {
                             thread,
                             cwd,
                             location,
                             ..
-                        } => {
-                            let agent = remote_agent
-                                .ok_or_else(|| "接続先が見つかりません".to_owned())?;
-                            let res = agent.lsp_status(
-                                &cwd,
-                                &location,
-                                Some(thread.thread.0.as_str()),
-                                include_versions,
-                            )?;
-                            Ok((res.servers, res.detected))
-                        }
-                    }
+                        } => remote_agent
+                            .ok_or_else(|| "接続先が見つかりません".to_owned())
+                            .and_then(|agent| {
+                                agent.lsp_status(
+                                    &cwd,
+                                    &location,
+                                    Some(thread.thread.0.as_str()),
+                                    include_versions,
+                                )
+                            })
+                            .map(|res| LspRefresh {
+                                statuses: res.servers,
+                                detected: Some(res.detected),
+                                generation: None,
+                            }),
+                    };
+                    (catalog, result)
                 })
                 .await;
             let _ = view.update(cx, |root, cx| {
                 let panel = &mut root.right_panel.lsp;
+                if panel.refresh_seq != seq {
+                    return;
+                }
                 panel.loading = false;
                 if panel.source.as_ref() != Some(&source) {
                     return;
                 }
                 panel.checked_at = Some(Instant::now());
-                let changed = match result {
-                    Ok((statuses, detected)) => {
-                        let diff = panel.statuses != statuses
-                            || panel.detected != detected
-                            || panel.error.is_some();
-                        panel.statuses = statuses;
-                        panel.detected = detected;
+                let mut changed = false;
+                if let Some(catalog) = catalog {
+                    panel.backend.set_catalog_cache(catalog);
+                    changed = true;
+                }
+                match result {
+                    Ok(refresh) => {
+                        if let Some(detected) = refresh.detected {
+                            changed |= panel.detected != detected;
+                            panel.detected = detected;
+                            panel.detected_key = detect_key;
+                        }
+                        if refresh.generation.is_some() {
+                            panel.status_generation = refresh.generation;
+                        }
+                        changed |= panel.statuses != refresh.statuses || panel.error.is_some();
+                        panel.statuses = refresh.statuses;
                         panel.error = None;
-                        diff
                     }
                     Err(err) => {
-                        let diff = panel.error.as_deref() != Some(err.as_str());
+                        changed |= panel.error.as_deref() != Some(err.as_str());
                         panel.error = Some(err);
-                        diff
                     }
-                };
+                }
                 if changed {
-                    if root.popout_open() {
-                        if let Some(handle) = root.right_panel.popout.active.as_ref() {
-                            let badges = root.right_panel.lsp.badge_map();
-                            handle.reader.update(cx, |store, cx| {
-                                store.set_lsp_badges(badges, cx);
-                            });
-                        }
-                    }
-                    if root.panel_tab() == Some(PanelTab::Lsp) {
-                        root.notify_right_panel(cx);
-                    } else if root.file_preview_visible() {
-                        cx.notify();
-                    }
+                    root.publish_lsp_badges(cx);
                 }
             });
         })
@@ -1005,6 +1131,7 @@ impl RootView {
         }
         self.sync_lsp_config();
         self.last_error = self.save_ui_preferences().err();
+        self.invalidate_lsp_cache();
         if now_disabled
             && self.right_panel.lsp.status_for(&server_id).is_some_and(|s| {
                 matches!(
@@ -1040,6 +1167,7 @@ impl RootView {
         }
         self.sync_lsp_config();
         self.last_error = self.save_ui_preferences().err();
+        self.invalidate_lsp_cache();
         self.control_lsp_server(server_id, ServerAction::Restart, cx);
         self.notify_right_panel(cx);
         cx.notify();
@@ -1232,12 +1360,12 @@ impl RootView {
                 match res {
                     Ok(msg) => {
                         panel.note = Some(msg);
-                        panel.checked_at = None;
                     }
                     Err(err) => {
                         panel.error = Some(format!("{server_id} を{verb}できませんでした: {err}"));
                     }
                 }
+                root.invalidate_lsp_cache();
                 root.sync_lsp_panel(cx);
                 root.notify_right_panel(cx);
                 if root.file_preview_visible() {
@@ -1395,11 +1523,10 @@ impl RootView {
 
         let is_local = matches!(source, LspPanelSource::Local { .. });
         let root_path = source.root().to_path_buf();
-        let home = self.lsp_home();
-        let catalog_specs = if is_local {
-            catalog::load_catalog(&home, Some(&root_path))
+        let catalog = if is_local {
+            panel.backend.catalog_cache(Some(&root_path))
         } else {
-            Vec::new()
+            None
         };
         let expand_thread_key = self
             .panel_key()
@@ -1409,13 +1536,9 @@ impl RootView {
         let mut other_rows = Vec::new();
 
         for (server_id, (snap, det)) in by_id {
-            let matches_marker = catalog_specs.iter().any(|spec| {
-                spec.id == server_id
-                    && spec
-                        .root_markers
-                        .iter()
-                        .any(|marker| root_path.join(marker).exists())
-            });
+            let matches_marker = catalog
+                .as_ref()
+                .is_some_and(|c| c.matched_server_ids.contains(&server_id));
             let is_relevant = snap.is_some()
                 || matches_marker
                 || det.is_some_and(|d| d.installed)

@@ -3,9 +3,10 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
     Context, FocusHandle, HighlightStyle, Pixels, ScrollHandle, ScrollStrategy,
@@ -17,63 +18,91 @@ use hisyocode_core::ui_prefs::{SplitAxisPref, clamp_split_ratio};
 
 use crate::theme::Theme;
 
-use super::highlight::{self, HighlightedLines, LineTokens};
+use super::highlight::{self, HighlightedLines, TokenKind};
+use super::lsp_ui::FlatSymbol;
 
 pub(in crate::root) const MAX_JUMP_STACK: usize = 64;
 
+/// Longest line prefix (in UTF-8 bytes) that is shaped and painted; the rest is elided with `…`.
+pub(in crate::root) const MAX_DISPLAY_LINE_BYTES: usize = 4_096;
+
+/// Cut `line` to at most `MAX_DISPLAY_LINE_BYTES` on a UTF-8 boundary.
+/// Returns the visible source prefix and whether anything was cut.
+pub(in crate::root) fn display_prefix(line: &str) -> (&str, bool) {
+    if line.len() <= MAX_DISPLAY_LINE_BYTES {
+        return (line, false);
+    }
+    (&line[..line.floor_char_boundary(MAX_DISPLAY_LINE_BYTES)], true)
+}
+
+/// Display string for one source line: tabs expanded to 4 spaces, long lines elided with `…`.
+/// Returns the source prefix that the display string covers (for token and hit-test mapping).
+pub(in crate::root) fn display_line(line: &str) -> (&str, String) {
+    let (shown, cut) = display_prefix(line);
+    let mut display = shown.replace('\t', "    ");
+    if cut {
+        display.push('…');
+    }
+    (shown, display)
+}
+
+/// Display width units used to pick the widest row, measured over the displayed prefix only.
+pub(in crate::root) fn display_width(line: &str) -> usize {
+    let (shown, cut) = display_prefix(line);
+    shown
+        .chars()
+        .map(|ch| {
+            if ch == '\t' {
+                4
+            } else if ch.is_ascii() {
+                1
+            } else {
+                2
+            }
+        })
+        .sum::<usize>()
+        + usize::from(cut)
+}
+
 /// Map line-relative byte token spans from `original` (where `\t` is 1 byte)
 /// into `display` byte offsets (where each `\t` is expanded to 4 spaces).
+/// Tokens are expected in ascending order; a single forward cursor counts tabs.
 pub(in crate::root) fn line_token_highlights(
     original: &str,
-    tokens: &LineTokens,
+    tokens: &[(Range<u32>, TokenKind)],
     theme: &Theme,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     if tokens.is_empty() {
         return Vec::new();
     }
-    if !original.contains('\t') {
-        return tokens
-            .iter()
-            .filter_map(|(range, kind)| {
-                let start = range.start as usize;
-                let end = range.end as usize;
-                (start < end
-                    && end <= original.len()
-                    && original.is_char_boundary(start)
-                    && original.is_char_boundary(end))
-                .then(|| (start..end, highlight::token_highlight_style(*kind, theme)))
-            })
-            .collect();
-    }
-
     let bytes = original.as_bytes();
-    let mut tab_prefix = Vec::with_capacity(bytes.len() + 1);
+    let mut pos = 0usize;
     let mut tabs = 0usize;
-    tab_prefix.push(0usize);
-    for &b in bytes {
-        if b == b'\t' {
-            tabs += 1;
+    let mut tabs_before = |target: usize| -> usize {
+        if target < pos {
+            pos = 0;
+            tabs = 0;
         }
-        tab_prefix.push(tabs);
+        tabs += bytes[pos..target].iter().filter(|&&b| b == b'\t').count();
+        pos = target;
+        tabs
+    };
+    let mut out = Vec::with_capacity(tokens.len());
+    for (range, kind) in tokens {
+        let start = range.start as usize;
+        let end = range.end as usize;
+        if start >= end
+            || end > original.len()
+            || !original.is_char_boundary(start)
+            || !original.is_char_boundary(end)
+        {
+            continue;
+        }
+        let d_start = start + tabs_before(start) * 3;
+        let d_end = end + tabs_before(end) * 3;
+        out.push((d_start..d_end, highlight::token_highlight_style(*kind, theme)));
     }
-
-    tokens
-        .iter()
-        .filter_map(|(range, kind)| {
-            let start = range.start as usize;
-            let end = range.end as usize;
-            if start >= end
-                || end > original.len()
-                || !original.is_char_boundary(start)
-                || !original.is_char_boundary(end)
-            {
-                return None;
-            }
-            let d_start = start + tab_prefix[start] * 3;
-            let d_end = end + tab_prefix[end] * 3;
-            Some((d_start..d_end, highlight::token_highlight_style(*kind, theme)))
-        })
-        .collect()
+    out
 }
 
 pub(in crate::root) fn compute_line_ranges(text: &str) -> (Vec<Range<usize>>, usize) {
@@ -83,18 +112,7 @@ pub(in crate::root) fn compute_line_ranges(text: &str) -> (Vec<Range<usize>>, us
     let mut start = 0usize;
     for line in text.split('\n') {
         let end = start + line.trim_end_matches('\r').len();
-        let width: usize = line
-            .chars()
-            .map(|ch| {
-                if ch == '\t' {
-                    4
-                } else if ch.is_ascii() {
-                    1
-                } else {
-                    2
-                }
-            })
-            .sum();
+        let width = display_width(line);
         if width > max_width {
             max_width = width;
             widest = ranges.len();
@@ -288,9 +306,9 @@ impl LineRangeSelection {
 
 #[derive(Clone)]
 pub(in crate::root) struct ReaderTab {
-    pub(in crate::root) path: PathBuf,
+    pub(in crate::root) path: Arc<Path>,
     pub(in crate::root) text: Arc<str>,
-    pub(in crate::root) line_ranges: Vec<Range<usize>>,
+    pub(in crate::root) line_ranges: Arc<[Range<usize>]>,
     pub(in crate::root) widest_line: usize,
     pub(in crate::root) scroll: UniformListScrollHandle,
     pub(in crate::root) target: Option<usize>,
@@ -301,11 +319,13 @@ pub(in crate::root) struct ReaderTab {
     pub(in crate::root) snapshot_label: Option<&'static str>,
     pub(in crate::root) kind: Kind,
     pub(in crate::root) editable: bool,
+    /// Syntax-tree symbols computed once when the language server has none to offer.
+    pub(in crate::root) fallback_symbols: Option<Arc<[FlatSymbol]>>,
 }
 
 impl ReaderTab {
     pub(in crate::root) fn from_text(
-        path: PathBuf,
+        path: impl Into<Arc<Path>>,
         text: Arc<str>,
         kind: Kind,
         editable: bool,
@@ -313,8 +333,23 @@ impl ReaderTab {
         snapshot_label: Option<&'static str>,
     ) -> Self {
         let (line_ranges, widest_line) = compute_line_ranges(&text);
+        Self::with_line_index(path, text, line_ranges.into(), widest_line, kind, editable, remote, snapshot_label)
+    }
+
+    /// Build a tab from an already computed line index (no rescan of `text`).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::root) fn with_line_index(
+        path: impl Into<Arc<Path>>,
+        text: Arc<str>,
+        line_ranges: Arc<[Range<usize>]>,
+        widest_line: usize,
+        kind: Kind,
+        editable: bool,
+        remote: bool,
+        snapshot_label: Option<&'static str>,
+    ) -> Self {
         Self {
-            path,
+            path: path.into(),
             text,
             line_ranges,
             widest_line,
@@ -327,7 +362,13 @@ impl ReaderTab {
             snapshot_label,
             kind,
             editable,
+            fallback_symbols: None,
         }
+    }
+
+    /// Source text of line `index` (0-based), excluding the line terminator.
+    pub(in crate::root) fn line_text(&self, index: usize) -> Option<&str> {
+        self.text.get(self.line_ranges.get(index)?.clone())
     }
 
     pub(in crate::root) fn duplicate_for_split(&self) -> Self {
@@ -345,6 +386,7 @@ impl ReaderTab {
             snapshot_label: self.snapshot_label,
             kind: self.kind,
             editable: self.editable,
+            fallback_symbols: self.fallback_symbols.clone(),
         }
     }
 
@@ -369,6 +411,8 @@ pub(in crate::root) struct ReaderPane {
     pub(in crate::root) load_generation: u64,
     pub(in crate::root) last_error: Option<String>,
     pub(in crate::root) focus_handle: Option<FocusHandle>,
+    /// Latest highlight job generation for this pane; background jobs skip when superseded.
+    pub(in crate::root) highlight_latest: Arc<AtomicU64>,
 }
 
 impl ReaderPane {
@@ -383,6 +427,7 @@ impl ReaderPane {
             load_generation: 0,
             last_error: None,
             focus_handle: None,
+            highlight_latest: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -437,7 +482,7 @@ impl ReaderPane {
         } else {
             tab.target_col
         };
-        Some((tab.path.clone(), line, col))
+        Some((tab.path.to_path_buf(), line, col))
     }
 
     pub(in crate::root) fn current_jump_position(&self) -> Option<(PathBuf, usize, usize)> {
@@ -448,7 +493,7 @@ impl ReaderPane {
             .or_else(|| tab.target.map(|idx| idx + 1))
             .unwrap_or(1);
         let col = tab.target_col.unwrap_or(1);
-        Some((tab.path.clone(), line, col))
+        Some((tab.path.to_path_buf(), line, col))
     }
 }
 
@@ -676,13 +721,120 @@ impl CodeReaderStore {
             primary, secondary, ..
         } = self.layout
         {
-            self.panes.remove(&secondary.0);
+            let closed = self.panes.remove(&secondary.0);
             self.layout = ReaderLayout::Single(primary);
             self.active_pane = primary;
             self.divider_drag = None;
             self.sync_active_location();
             self.emit_layout_change(cx);
+            if let Some(pane) = closed {
+                self.close_documents_not_shown(pane.tabs, cx);
+            }
             cx.notify();
+        }
+    }
+
+    /// True when any pane still shows a local, non-snapshot tab for `path`.
+    fn local_path_shown(&self, path: &Path) -> bool {
+        self.panes.values().any(|pane| {
+            pane.tabs
+                .iter()
+                .any(|tab| !tab.remote && tab.snapshot_label.is_none() && *tab.path == *path)
+        })
+    }
+
+    /// Closed local text tabs whose path no remaining pane shows (deduplicated).
+    pub(in crate::root) fn paths_to_close(
+        &self,
+        closed: impl IntoIterator<Item = ReaderTab>,
+    ) -> Vec<Arc<Path>> {
+        let mut out: Vec<Arc<Path>> = Vec::new();
+        for tab in closed {
+            if tab.remote || tab.snapshot_label.is_some() || tab.kind != Kind::Text {
+                continue;
+            }
+            if self.local_path_shown(&tab.path) || out.iter().any(|p| *p == tab.path) {
+                continue;
+            }
+            out.push(tab.path);
+        }
+        out
+    }
+
+    /// Send `didClose` for closed local tabs whose path no other pane shows.
+    pub(in crate::root) fn close_documents_not_shown(
+        &self,
+        closed: impl IntoIterator<Item = ReaderTab>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ctx) = self.lsp_ctx.as_ref().filter(|ctx| ctx.remote.is_none()) else {
+            return;
+        };
+        let Some(pool) = ctx.backend.pool_if_running().cloned() else {
+            return;
+        };
+        let Some(catalog) = ctx.backend.catalog_cache(Some(&ctx.root)) else {
+            return;
+        };
+        let targets: Vec<(String, Arc<Path>)> = self
+            .paths_to_close(closed)
+            .into_iter()
+            .filter_map(|path| Some((catalog.spec_for_path(&path)?.id.clone(), path)))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let root = ctx.root.clone();
+        let location = ctx.location.clone();
+        cx.background_executor()
+            .spawn(async move {
+                for (server_id, path) in targets {
+                    pool.close_document(&root, &location, &server_id, &path);
+                }
+            })
+            .detach();
+    }
+
+    /// After docking back to the main window: the main window owns the tabs and `prefs.popout`
+    /// owns the split layout, so drop this store's tab copies (and their highlight caches).
+    pub(in crate::root) fn release_tabs_after_dock(&mut self) {
+        for pane in self.panes.values_mut() {
+            pane.tabs.clear();
+            pane.active = None;
+            pane.selection = None;
+            pane.selection_dragging = false;
+            pane.highlight_latest.fetch_add(1, Ordering::AcqRel);
+        }
+        self.lsp_state.popover = None;
+        self.lsp_state.cancel_hover();
+        self.lsp_state.cancel_query();
+        self.lsp_state.cursor_by_pane.clear();
+        self.sync_active_location();
+    }
+
+    /// When the split is open but the secondary pane is empty (after `release_tabs_after_dock`),
+    /// mirror the primary pane's active tab into it.
+    pub(in crate::root) fn refill_empty_secondary(&mut self) {
+        let ReaderLayout::Split {
+            primary, secondary, ..
+        } = self.layout
+        else {
+            return;
+        };
+        if self.panes.get(&secondary.0).is_some_and(|pane| !pane.tabs.is_empty()) {
+            return;
+        }
+        let Some(dup) = self
+            .panes
+            .get(&primary.0)
+            .and_then(ReaderPane::active_tab)
+            .map(ReaderTab::duplicate_for_split)
+        else {
+            return;
+        };
+        if let Some(pane) = self.panes.get_mut(&secondary.0) {
+            pane.tabs.push(dup);
+            pane.active = Some(0);
         }
     }
 
@@ -793,7 +945,7 @@ impl CodeReaderStore {
         pane.tab_scroll.scroll_to_item(index);
 
         if record_jump {
-            pane.jump_stack.push(target_path, target_line, target_col);
+            pane.jump_stack.push(target_path.to_path_buf(), target_line, target_col);
         }
 
         self.active_pane = pane_id;
@@ -802,7 +954,7 @@ impl CodeReaderStore {
             self.spawn_highlight_for_tab(pane_id, path, text, ranges, generation, cx);
         }
         if let Some((path, text)) = notify_open {
-            self.maybe_notify_on_open(&path, &text, cx);
+            self.maybe_notify_on_open(path, text, cx);
         }
         cx.notify();
     }
@@ -826,7 +978,7 @@ impl CodeReaderStore {
             return;
         };
         if let Some(existing_idx) = pane.tabs.iter().position(|tab| {
-            tab.remote == is_remote && tab.snapshot_label.is_none() && tab.path == path
+            tab.remote == is_remote && tab.snapshot_label.is_none() && *tab.path == *path
         }) {
             if record_jump {
                 if let Some((prev_path, prev_line, prev_col)) = pane.current_jump_position() {
@@ -847,6 +999,7 @@ impl CodeReaderStore {
             pane.last_error = None;
             self.active_pane = pane_id;
             self.sync_active_location();
+            self.ensure_active_highlights(cx);
             cx.notify();
             return;
         }
@@ -908,32 +1061,51 @@ impl CodeReaderStore {
     pub(in crate::root) fn spawn_highlight_for_tab(
         &mut self,
         pane_id: PaneId,
-        path: PathBuf,
+        path: Arc<Path>,
         text: Arc<str>,
-        line_ranges: Vec<Range<usize>>,
+        line_ranges: Arc<[Range<usize>]>,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
+        let Some(latest) = self
+            .panes
+            .get(&pane_id.0)
+            .map(|pane| pane.highlight_latest.clone())
+        else {
+            return;
+        };
+        latest.store(generation, Ordering::Release);
         cx.spawn(async move |store, cx| {
             let hl_path = path.clone();
-            let hl_text = text.clone();
             let highlighted = cx
                 .background_executor()
-                .spawn(async move { highlight::highlight_document(&hl_path, &hl_text, &line_ranges) })
+                .spawn(async move {
+                    // A newer job for this pane supersedes this one: skip the parse entirely.
+                    (latest.load(Ordering::Acquire) == generation)
+                        .then(|| highlight::highlight_document(&hl_path, &text, &line_ranges))
+                })
                 .await;
             let _ = store.update(cx, |store, cx| {
-                let Some(pane) = store.panes.get_mut(&pane_id.0) else {
-                    return;
-                };
-                let Some(tab) = pane
-                    .tabs
-                    .iter_mut()
-                    .find(|tab| tab.path == path && tab.highlight_generation == generation)
-                else {
-                    return;
-                };
-                tab.highlights = Some(highlighted);
-                cx.notify();
+                let mut applied = false;
+                for pane in store.panes.values_mut() {
+                    for tab in pane
+                        .tabs
+                        .iter_mut()
+                        .filter(|tab| tab.path == path && tab.highlight_generation == generation)
+                    {
+                        match &highlighted {
+                            Some(lines) => {
+                                tab.highlights = Some(lines.clone());
+                                applied = true;
+                            }
+                            // Skipped: let `ensure_active_highlights` retry when it is shown again.
+                            None => tab.highlight_generation = 0,
+                        }
+                    }
+                }
+                if applied {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1004,6 +1176,7 @@ impl CodeReaderStore {
             }
             self.active_pane = pane_id;
             self.sync_active_location();
+            self.ensure_active_highlights(cx);
             cx.notify();
         }
     }
@@ -1015,6 +1188,7 @@ impl CodeReaderStore {
         cx: &mut Context<Self>,
     ) {
         if let Some(pane) = self.panes.get_mut(&pane_id.0) {
+            let closed = pane.tabs.get(index).cloned();
             pane.close_tab(index);
             self.lsp_state.cancel_hover();
             if self
@@ -1026,6 +1200,8 @@ impl CodeReaderStore {
                 self.lsp_state.popover = None;
             }
             self.sync_active_location();
+            self.ensure_active_highlights(cx);
+            self.close_documents_not_shown(closed, cx);
             cx.notify();
         }
     }
@@ -1128,7 +1304,7 @@ impl CodeReaderStore {
             format!("{}:{start_1}-{end_1}", tab.path.display())
         };
         let quoted: Vec<String> = (start..=end)
-            .filter_map(|idx| tab.line_ranges.get(idx).and_then(|r| tab.text.get(r.clone())))
+            .filter_map(|idx| tab.line_text(idx))
             .map(|line| format!("> {line}"))
             .collect();
         let quote_block = quoted.join("\n");

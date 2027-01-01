@@ -71,6 +71,7 @@ struct Shared<I, B> {
     phone_home: Option<PathBuf>,
     phone_images: crate::phone::phone_images::PhoneImages,
     supervisor: Option<hisyocode_core::agent::Supervisor>,
+    lsp_pool: Arc<std::sync::OnceLock<hisyocode_core::lsp::LspPool>>,
     owns_supervisor: bool,
     remotes: Option<crate::mcp::RemoteCall>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
@@ -336,6 +337,7 @@ where
                 supervisor.enable_subscription_journal();
             }
         }
+        let lsp_pool = Arc::new(std::sync::OnceLock::new());
         let shared = Arc::new(Shared {
             pair: Mutex::new(PairState {
                 pairing: Pairing::new(issuer, TICKET_TTL),
@@ -352,6 +354,7 @@ where
             phone_home: backend.phone_home(),
             phone_images: crate::phone::phone_images::PhoneImages::default(),
             supervisor: backend.supervisor().map(|supervisor| supervisor.handle()),
+            lsp_pool: Arc::clone(&lsp_pool),
             owns_supervisor: backend.supervisor().is_some_and(hisyocode_core::agent::Supervisor::is_owner),
             remotes: backend.mcp_remotes(),
             clock,
@@ -365,7 +368,7 @@ where
             move || {
                 let mut phone = Phone::load(backend.phone_home().as_deref());
                 phone.images = images;
-                let mut loopback = Loopback::new(backend);
+                let mut loopback = Loopback::with_lsp_pool(backend, lsp_pool);
                 while !stop.load(Ordering::Relaxed) {
                     match jobs.recv_timeout(ACCEPT_WAIT) {
                         Ok(job) => job(&mut loopback, &mut phone),
@@ -864,7 +867,35 @@ fn on_request<I, B: Backend + 'static>(
     if request.method == crate::DESKTOP_SHUTDOWN_WHEN_IDLE {
         return shared.request_desktop_shutdown(request.id, link_id);
     }
+    if crate::rpc::lsp_rpc::is_lsp_method(&request.method) {
+        return dispatch_lsp(shared, request);
+    }
     call_loopback(shared, request)
+}
+
+fn dispatch_lsp<I, B: Backend + 'static>(
+    shared: &Shared<I, B>,
+    request: RpcRequest,
+) -> RpcResponse {
+    let home = shared
+        .phone_home
+        .clone()
+        .unwrap_or_else(hisyocode_core::sys::home_dir);
+    crate::rpc::lsp_rpc::dispatch_with_roots(
+        &shared.lsp_pool,
+        &home,
+        shared.supervisor.as_ref(),
+        || {
+            shared
+                .call(|loopback, _| {
+                    crate::rpc::lsp_rpc::collect_session_roots(&loopback.backend().sessions())
+                })
+                .unwrap_or_default()
+        },
+        request.id,
+        &request.method,
+        request.body,
+    )
 }
 
 fn update_linked_app<I, B>(shared: &Shared<I, B>, id: String) -> RpcResponse {

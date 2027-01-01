@@ -142,19 +142,25 @@ pub struct RpcResponse {
 pub struct Loopback<B> {
     backend: B,
     panel_readers: rpc::agent_rpc::PanelReaders,
-    lsp_pool: std::sync::OnceLock<hisyocode_core::lsp::LspPool>,
+    lsp_pool: std::sync::Arc<std::sync::OnceLock<hisyocode_core::lsp::LspPool>>,
 }
 
 impl<B> Loopback<B> {
     pub fn new(backend: B) -> Self {
+        Self::with_lsp_pool(backend, std::sync::Arc::new(std::sync::OnceLock::new()))
+    }
+
+    pub(crate) fn with_lsp_pool(
+        backend: B,
+        lsp_pool: std::sync::Arc<std::sync::OnceLock<hisyocode_core::lsp::LspPool>>,
+    ) -> Self {
         Self {
             backend,
             panel_readers: rpc::agent_rpc::PanelReaders::default(),
-            lsp_pool: std::sync::OnceLock::new(),
+            lsp_pool,
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn backend(&self) -> &B {
         &self.backend
     }
@@ -270,12 +276,11 @@ impl<B: Backend> Loopback<B> {
                     .backend
                     .phone_home()
                     .unwrap_or_else(hisyocode_core::sys::home_dir);
-                let sessions = self.backend.sessions();
-                crate::rpc::lsp_rpc::dispatch(
+                crate::rpc::lsp_rpc::dispatch_with_roots(
                     &self.lsp_pool,
                     &home,
                     self.backend.supervisor(),
-                    &sessions,
+                    || crate::rpc::lsp_rpc::collect_session_roots(&self.backend.sessions()),
                     id,
                     &method,
                     body,

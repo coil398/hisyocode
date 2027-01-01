@@ -1347,3 +1347,57 @@ fn settings_lsp_page_persists_execution_prefs_and_disabled_servers(cx: &mut gpui
     assert!(toml_text.contains("[servers.zls]"), "{toml_text}");
     assert!(toml_text.contains("command = \"zls\""), "{toml_text}");
 }
+
+#[gpui::test]
+fn settings_lsp_changes_invalidate_the_panel_cache_without_polling(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let toml_path = hisyocode_core::lsp::manager::servers_toml_path(home.path());
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut root = RootView::new();
+        root.set_worktree_test_home(home.path());
+        root.start_state_writer(home.path().to_owned());
+        root.settings.open = true;
+        root.settings.select_page(Page::Lsp);
+        root.settings.lsp.loaded_location = Some(Location::Native);
+        root.seed_lsp_detection_for_test(home.path().to_owned());
+        root
+    });
+    cx.simulate_resize(gpui::size(px(1280.), px(1600.)));
+    let click = |cx: &mut gpui::VisualTestContext, selector| {
+        cx.update(|window, cx| window.draw(cx).clear());
+        let target = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}")).center();
+        cx.simulate_click(target, gpui::Modifiers::default());
+    };
+    cx.update(|window, cx| window.draw(cx).clear());
+    view.read_with(cx, |root, _| assert_eq!(root.lsp_cache_state_for_test(), (true, false, false)));
+
+    // Prefs changes drop the panel's cached detection and catalog; the panel stays idle.
+    click(cx, "settings-lsp-prefer-managed");
+    cx.update(|window, cx| window.draw(cx).clear());
+    view.read_with(cx, |root, _| assert_eq!(root.lsp_cache_state_for_test(), (false, true, false)));
+
+    // Adding a custom server refreshes an open preview off the UI thread and invalidates again.
+    view.update(cx, |root, cx| {
+        root.seed_lsp_detection_for_test(home.path().to_owned());
+        root.settings.lsp.preview_path = Some(toml_path.clone());
+        root.settings.lsp.preview_text = Some(String::new());
+        for (key, value) in [
+            ("lsp-custom-name", "zls"),
+            ("lsp-custom-extensions", "zig"),
+            ("lsp-custom-command", "zls"),
+        ] {
+            root.settings.group_filters.insert(key.into(), value.into());
+        }
+        root.settings.scroll().scroll_to_bottom();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear());
+    click(cx, "settings-lsp-custom-add");
+    cx.run_until_parked();
+    view.read_with(cx, |root, _| {
+        assert_eq!(root.settings.lsp.note.as_deref(), Some("zls を追加しました"));
+        let preview = root.settings.lsp.preview_text.as_deref().unwrap_or_default();
+        assert!(preview.contains("[servers.zls]"), "{preview}");
+        assert_eq!(root.lsp_cache_state_for_test(), (false, true, false));
+    });
+}

@@ -11,13 +11,23 @@ use gpui::{
 use crate::theme::{self, Theme};
 use crate::ui::{self, ButtonVariant, Icon};
 
-use super::highlight;
+use super::highlight::{self, MAX_HIGHLIGHT_LINE_BYTES, TokenKind};
 use super::lsp_ui;
 use super::store::{
-    CodeReaderStore, PaneId, ReaderLayout, SplitAxis, line_token_highlights,
+    CodeReaderStore, PaneId, ReaderLayout, SplitAxis, display_line, display_prefix,
+    line_token_highlights,
 };
 
 const SPLIT_DIVIDER_PX: f32 = 6.;
+
+/// Token kind covering byte `at` in one line's ascending token list.
+fn token_kind_at(tokens: &[(std::ops::Range<u32>, TokenKind)], at: usize) -> Option<TokenKind> {
+    let at = u32::try_from(at).ok()?;
+    tokens
+        .iter()
+        .find(|(range, _)| range.start <= at && at < range.end)
+        .map(|(_, kind)| *kind)
+}
 
 fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
@@ -417,23 +427,27 @@ impl CodeReaderStore {
             let bar = scroll.0.borrow().base_handle.clone();
             let entity = cx.entity();
             let widest_index = tab.widest_line;
-            let row_tab = tab.clone();
+            let row_text = tab.text.clone();
+            let row_ranges = tab.line_ranges.clone();
+            let row_path = tab.path.clone();
+            let row_highlights = tab.highlights.clone();
+            let row_target = tab.target;
             let make_row = move |index: usize| {
-                let range = row_tab.line_ranges.get(index)?.clone();
-                let original = row_tab.text.get(range)?;
-                let display = original.replace('\t', "    ");
-                let highlights = match &row_tab.highlights {
+                let range = row_ranges.get(index)?.clone();
+                let original = row_text.get(range.clone())?;
+                let (shown, display) = display_line(original);
+                let highlights = match &row_highlights {
                     Some(lines) => lines
                         .get(index)
-                        .map(|tokens| line_token_highlights(original, tokens, &theme))
+                        .map(|tokens| line_token_highlights(shown, tokens, &theme))
                         .unwrap_or_default(),
                     None => {
-                        let fallback = highlight::fast_fallback_line(&row_tab.path, original);
-                        line_token_highlights(original, &fallback, &theme)
+                        let fallback = highlight::fast_fallback_line(&row_path, original);
+                        line_token_highlights(shown, &fallback, &theme)
                     }
                 };
                 let selected = selection_state.is_some_and(|sel| sel.contains(index));
-                let targeted = row_tab.target == Some(index);
+                let targeted = row_target == Some(index);
                 let row_bg = if selected {
                     Some(Theme::mix(theme.accent, theme.log, 22))
                 } else if targeted {
@@ -445,10 +459,14 @@ impl CodeReaderStore {
                 let move_entity = entity.clone();
                 let click_entity = entity.clone();
                 let hover_entity = entity.clone();
-                let orig_owned = original.to_owned();
-                let orig_for_hover = orig_owned.clone();
-                let tab_path = row_tab.path.clone();
-                let tab_path_hover = tab_path.clone();
+                let (click_text, click_range, click_path) =
+                    (row_text.clone(), range.clone(), row_path.clone());
+                let (hover_text, hover_range, hover_path, hover_highlights) = (
+                    row_text.clone(),
+                    range,
+                    row_path.clone(),
+                    row_highlights.clone(),
+                );
                 let styled = StyledText::new(display).with_highlights(highlights);
                 let text_layout = styled.layout().clone();
                 let hover_layout = text_layout.clone();
@@ -493,26 +511,34 @@ impl CodeReaderStore {
                         .child(
                             div()
                                 .id(("code-reader-text-line", pane_id.0 * 1_000_000 + index))
+                                .debug_selector(move || {
+                                    format!("code-reader-text-{}-{}", pane_id.0, index + 1)
+                                })
                                 .whitespace_nowrap()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     move |event: &MouseDownEvent, _, cx| {
+                                        let line = &click_text[click_range.clone()];
+                                        let (shown, _) = display_prefix(line);
                                         let disp_idx = text_layout
                                             .index_for_position(event.position)
                                             .unwrap_or(0);
-                                        let byte_col = lsp_ui::display_byte_to_original_byte(
-                                            &orig_owned,
-                                            disp_idx,
-                                        );
+                                        let byte_col =
+                                            lsp_ui::display_byte_to_original_byte(shown, disp_idx);
                                         let jump_mod =
                                             event.modifiers.control || event.modifiers.platform;
                                         if jump_mod {
+                                            cx.stop_propagation();
+                                            // Minified lines: no token scan, no definition request.
+                                            if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+                                                return;
+                                            }
                                             let split = event.modifiers.alt;
                                             let (symbol, start_col) =
-                                                lsp_ui::word_at_byte(&orig_owned, byte_col)
+                                                lsp_ui::word_at_byte(line, byte_col)
                                                     .map(|(w, s)| (Some(w), s))
                                                     .unwrap_or((None, byte_col));
-                                            let target_path = tab_path.clone();
+                                            let target_path = click_path.to_path_buf();
                                             click_entity.update(cx, |store, cx| {
                                                 store.set_cursor_position(pane_id, index, start_col);
                                                 store.goto_definition_at(
@@ -525,7 +551,6 @@ impl CodeReaderStore {
                                                     cx,
                                                 );
                                             });
-                                            cx.stop_propagation();
                                         } else {
                                             click_entity.update(cx, |store, _| {
                                                 store.set_cursor_position(pane_id, index, byte_col);
@@ -537,34 +562,47 @@ impl CodeReaderStore {
                                     if event.dragging() {
                                         return;
                                     }
-                                    let Ok(disp_idx) =
-                                        hover_layout.index_for_position(event.position)
-                                    else {
-                                        return;
-                                    };
-                                    let byte_col = lsp_ui::display_byte_to_original_byte(
-                                        &orig_for_hover,
-                                        disp_idx,
-                                    );
-                                    if let Some((word, start_col)) =
-                                        lsp_ui::word_at_byte(&orig_for_hover, byte_col)
-                                    {
-                                        let target_path = tab_path_hover.clone();
-                                        hover_entity.update(cx, |store, cx| {
-                                            store.schedule_hover_at(
-                                                pane_id,
-                                                target_path,
-                                                index,
-                                                start_col,
-                                                word,
-                                                cx,
-                                            );
+                                    let line = &hover_text[hover_range.clone()];
+                                    let word = (line.len() <= MAX_HIGHLIGHT_LINE_BYTES)
+                                        .then(|| hover_layout.index_for_position(event.position).ok())
+                                        .flatten()
+                                        .and_then(|disp_idx| {
+                                            let byte_col =
+                                                lsp_ui::display_byte_to_original_byte(line, disp_idx);
+                                            lsp_ui::word_range_at_byte(line, byte_col)
                                         });
-                                    } else {
+                                    let Some(word) = word else {
                                         hover_entity.update(cx, |store, _| {
                                             store.lsp_state.cancel_hover();
                                         });
-                                    }
+                                        return;
+                                    };
+                                    hover_entity.update(cx, |store, cx| {
+                                        if store.lsp_state.hover_target_is(pane_id, index, word.start) {
+                                            return;
+                                        }
+                                        let kind = match &hover_highlights {
+                                            Some(lines) => lines
+                                                .get(index)
+                                                .and_then(|tokens| token_kind_at(tokens, word.start)),
+                                            None => token_kind_at(
+                                                &highlight::fast_fallback_line(&hover_path, line),
+                                                word.start,
+                                            ),
+                                        };
+                                        if matches!(kind, Some(TokenKind::Comment | TokenKind::String)) {
+                                            store.lsp_state.cancel_hover();
+                                            return;
+                                        }
+                                        store.schedule_hover_at(
+                                            pane_id,
+                                            hover_path.to_path_buf(),
+                                            index,
+                                            word.start,
+                                            line[word].to_owned(),
+                                            cx,
+                                        );
+                                    });
                                 })
                                 .child(styled),
                         ),

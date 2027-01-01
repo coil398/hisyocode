@@ -269,10 +269,15 @@ impl RootView {
             if (right_panel_open || right_panel_was_open)
                 && (mask & REGION_RIGHT_PANEL != 0 || right_panel_open != right_panel_was_open)
             {
-                let target = root
-                    .popout_sidebar_id()
-                    .unwrap_or_else(|| views.right_panel.entity_id());
-                App::notify(cx, target);
+                // While popped out with the left column hidden, nothing shows the panel.
+                let target = if root.popout_open() {
+                    root.popout_sidebar_id()
+                } else {
+                    Some(views.right_panel.entity_id())
+                };
+                if let Some(target) = target {
+                    App::notify(cx, target);
+                }
             }
             right_panel_was_open = right_panel_open;
             if mask & REGION_TERMINAL != 0 {
@@ -461,8 +466,11 @@ impl RootView {
     }
 
     pub(crate) fn notify_right_panel(&self, cx: &mut Context<Self>) {
-        if let Some(id) = self.popout_sidebar_id() {
-            App::notify(cx, id);
+        if self.popout_open() {
+            // The panel lives in the pop-out; a hidden left column needs no redraw.
+            if let Some(id) = self.popout_sidebar_id() {
+                App::notify(cx, id);
+            }
         } else if let Some(views) = &self.window_regions {
             App::notify(cx, views.right_panel.entity_id());
         } else {
