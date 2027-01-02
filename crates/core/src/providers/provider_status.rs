@@ -95,6 +95,11 @@ pub fn providers() -> impl Iterator<Item = (&'static str, ProviderLogin)> {
     PROVIDERS.iter().map(|item| (item.name, item.kind))
 }
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(crate) fn cli_binaries() -> impl Iterator<Item = &'static str> {
+    PROVIDERS.iter().map(|item| item.binary)
+}
+
 pub fn probe(kind: ProviderLogin, location: &Location) -> ProviderStatus {
     let provider = PROVIDERS
         .iter()

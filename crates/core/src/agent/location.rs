@@ -56,14 +56,16 @@
 //! 引数であり、シェル文字列に混ぜない。
 //!
 //! Windows ホストからの検出は `wsl.exe -l -q`（UTF-16LE）でディストロ名を取り、
-//! 各ディストロで `wsl.exe -d <distro> -- sh -lc 'command -v <program>'` を実行する。
+//! 各ディストロで公式 CLI の場所を PATH ごとにまとめて調べる。
 //! セッションログの UNC は `\\wsl.localhost\<distro>\home\<user>\...`。
 
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 use std::collections::HashMap;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+use std::sync::{Arc, Mutex};
 #[cfg(windows)]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 #[cfg(any(windows, test))]
 use std::time::Instant;
@@ -735,6 +737,10 @@ pub fn quiet_distro_query() -> LaunchSpec {
 pub fn which_launch(distro: &str, program: &str, login_path: Option<&str>) -> Result<LaunchSpec, LocationError> {
     validate_distro(distro)?;
     validate_program(program)?;
+    Ok(which_command(distro, login_path, format!("command -v {program}")))
+}
+
+fn which_command(distro: &str, login_path: Option<&str>, command: String) -> LaunchSpec {
     let args = if let Some(path) = login_path {
         vec![
             "-d".to_string(),
@@ -744,7 +750,7 @@ pub fn which_launch(distro: &str, program: &str, login_path: Option<&str>) -> Re
             format!("PATH={path}"),
             "/bin/sh".to_string(),
             "-c".to_string(),
-            format!("command -v {program}"),
+            command,
         ]
     } else {
         vec![
@@ -753,15 +759,15 @@ pub fn which_launch(distro: &str, program: &str, login_path: Option<&str>) -> Re
             "--exec".to_string(),
             "sh".to_string(),
             "-lc".to_string(),
-            format!("command -v {program}"),
+            command,
         ]
     };
-    Ok(LaunchSpec {
+    LaunchSpec {
         program: "wsl.exe".to_string(),
         args,
         cwd: None,
         env: Vec::new(),
-    })
+    }
 }
 
 /// 起動するエージェントに足す環境変数。端末と同じ PATH と、呼び出し元のキー。
@@ -873,7 +879,67 @@ struct WslPaths {
     non_interactive: WslProbe<String>,
     interactive: WslProbe<String>,
     terminal: WslProbe<String>,
+    cli: WslCliLookup,
     programs: Mutex<HashMap<String, Arc<WslProbe<Option<String>>>>>,
+}
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+type CliPaths = Arc<HashMap<&'static str, String>>;
+
+/// One Windows-to-WSL connection per distinct PATH. Missing binaries still
+/// fall through to the next shell without probing it for every provider.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+#[derive(Default)]
+struct WslCliLookup {
+    by_path: Mutex<HashMap<String, Arc<WslProbe<CliPaths>>>>,
+}
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+impl WslCliLookup {
+    fn find(
+        &self, distro: &str, path: &str, program: &str,
+        capture: impl FnOnce(&[String]) -> Result<Vec<u8>, LocationError>,
+    ) -> Result<Option<String>, LocationError> {
+        let probe = self.by_path.lock().unwrap_or_else(|err| err.into_inner())
+            .entry(path.to_owned()).or_default().clone();
+        let paths = probe.get(Some(WSL_PATH_RETRY_AFTER), Some(WSL_PATH_RETRY_AFTER), || {
+            // /bin/sh may only inspect the first argument of command -v.
+            // Keep an empty field for a missing program so later paths stay aligned.
+            let mut spec = which_command(distro, Some(path), r#"for name do
+    command -v "$name" || case $? in 1|127) ;; *) exit "$?" ;; esac
+    printf '\000'
+done"#.into());
+            spec.args.push("hisyocode".into());
+            spec.args.extend(crate::providers::provider_status::cli_binaries().map(str::to_owned));
+            let started = Instant::now();
+            let result = capture(&spec.args).and_then(|output| Self::parse(&output));
+            crate::dlog::kv("wsl.cli-lookup", &[
+                ("distro", distro),
+                ("result", match &result {
+                    Ok(_) => "ok",
+                    Err(LocationError::Timeout) => "timeout",
+                    Err(_) => "error",
+                }),
+                ("found", &result.as_ref().map_or(0, |paths| paths.len()).to_string()),
+                ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+            ]);
+            result
+        })?;
+        Ok(paths.get(program).cloned())
+    }
+
+    fn parse(output: &[u8]) -> Result<CliPaths, LocationError> {
+        let mut fields = output.split_inclusive(|byte| *byte == 0);
+        let mut found = HashMap::new();
+        for name in crate::providers::provider_status::cli_binaries() {
+            let field = fields.next().and_then(|part| part.strip_suffix(&[0]))
+                .ok_or_else(|| LocationError::Spawn("incomplete WSL command lookup".into()))?;
+            if let Some(path) = parse_command_v(field) {
+                found.insert(name, path);
+            }
+        }
+        Ok(Arc::new(found))
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -1046,6 +1112,17 @@ pub(crate) fn wsl_program_path(distro: &str, program: &str) -> Result<Option<Str
     #[cfg(windows)]
     {
         let paths = WslPaths::for_distro(distro)?;
+        let resolve = |check: &dyn Fn(&str) -> Result<Option<String>, LocationError>| {
+            resolve_wsl_program(
+                || paths.non_interactive(distro, Some(WSL_PATH_RETRY_AFTER), false),
+                || paths.interactive(distro, Some(WSL_PATH_RETRY_AFTER), false),
+                |failure_ttl| paths.terminal(distro, failure_ttl, false),
+                check,
+            )
+        };
+        if crate::providers::provider_status::cli_binaries().any(|name| name == program) {
+            return resolve(&|path| paths.cli.find(distro, path, program, capture_wsl));
+        }
         let probe = paths.programs.lock().unwrap_or_else(|err| err.into_inner())
             .entry(program.to_owned()).or_default().clone();
         let check = |path: &str| {
@@ -1055,14 +1132,7 @@ pub(crate) fn wsl_program_path(distro: &str, program: &str) -> Result<Option<Str
             }
             Ok::<_, LocationError>(parse_command_v(&capture_wsl(&spec.args)?))
         };
-        probe.get(Some(Duration::from_secs(60)), Some(WSL_PATH_RETRY_AFTER), || {
-            resolve_wsl_program(
-                || paths.non_interactive(distro, Some(WSL_PATH_RETRY_AFTER), false),
-                || paths.interactive(distro, Some(WSL_PATH_RETRY_AFTER), false),
-                |failure_ttl| paths.terminal(distro, failure_ttl, false),
-                check,
-            )
-        })
+        probe.get(Some(WSL_PATH_RETRY_AFTER), Some(WSL_PATH_RETRY_AFTER), || resolve(&check))
     }
     #[cfg(not(windows))]
     {

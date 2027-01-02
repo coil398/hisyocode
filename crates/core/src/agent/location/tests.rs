@@ -563,6 +563,30 @@ fn wsl_program_probes_only_the_paths_it_needs() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn wsl_cli_lookup_shares_one_connection_per_path_across_hits_and_misses() {
+    let bin = tempfile::tempdir().unwrap();
+    let path = bin.path().to_str().unwrap();
+    for name in ["codex", "devin"] {
+        std::os::unix::fs::symlink("/bin/true", bin.path().join(name)).unwrap();
+    }
+    let lookup = WslCliLookup::default();
+    let first = lookup.find("Ubuntu", path, "codex", |args| {
+        let output = std::process::Command::new(&args[3]).args(&args[4..]).output().unwrap();
+        assert!(output.status.success());
+        Ok(output.stdout)
+    });
+    assert_eq!(first, Ok(Some(format!("{path}/codex"))));
+    let cached = |name| lookup.find("Ubuntu", path, name, |_| panic!("reopened WSL for {name}"));
+    assert_eq!(cached("grok"), Ok(None));
+    assert_eq!(cached("devin"), Ok(Some(format!("{path}/devin"))));
+
+    let timeout = lookup.find("Ubuntu", "/other", "codex", |_| Err(LocationError::Timeout));
+    assert_eq!(timeout, Err(LocationError::Timeout));
+    assert_eq!(lookup.find("Ubuntu", "/other", "agy", |_| panic!("repeated timeout")), timeout);
+}
+
 #[test]
 fn wsl_catalog_does_not_reopen_a_blocked_optional_terminal_for_each_missing_program() {
     for available in [true, false] {
