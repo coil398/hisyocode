@@ -97,9 +97,20 @@ impl RootView {
             || self.list.external_writers.contains(self.active_switch_key(key))
     }
 
+    // The RPC can return while the supervisor still reports Idle. Keep the next
+    // prompt in the queue until the turn notification identifies a steer target.
+    pub(in crate::root) fn track_codex_turn(&mut self, key: &ThreadKey, text: &str) {
+        if self.refresh.agent_job_wakeup.is_some() && key.0.starts_with("codex/")
+            && self.active_switch_key(key) == key && parse_slash(text).is_none()
+        {
+            self.refresh.awaiting_codex_turns.insert(key.clone());
+        }
+    }
+
     pub(in crate::root) fn thread_send_pending(&self, key: &ThreadKey) -> bool {
         self.sending_threads.contains_key(key)
             || self.refresh.queue_sending.contains_key(key)
+            || self.refresh.awaiting_codex_turns.contains(key)
             || self.queued_local_sends.contains_key(key)
             || self.external_writer_active_for(key)
     }
@@ -116,6 +127,9 @@ impl RootView {
         let result = self.refresh.queue_sending.get(key)?.job.poll()?;
         let succeeded = result.is_ok();
         let send = self.refresh.queue_sending.remove(key).unwrap();
+        if !matches!(result, Ok(QueueDelivery::Sent(_))) {
+            self.refresh.awaiting_codex_turns.remove(key);
+        }
         if !matches!(result, Ok(QueueDelivery::Sent(_) | QueueDelivery::Steered)) {
             self.remove_pending_prompt(key, send.pending);
         }
@@ -580,6 +594,7 @@ impl RootView {
             }
         }
 
+        let starts_turn = !force_interrupt && switch_target.is_none() && !matches!(target, QueueTarget::Running(_));
         let (job, pending) = match target {
             QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) if force_interrupt => {
                 let job_item = item.clone();
@@ -694,6 +709,9 @@ impl RootView {
         };
         match job {
             Ok(job) => {
+                if starts_turn {
+                    self.track_codex_turn(key, &item.text);
+                }
                 self.refresh.queue_sending.insert(key.clone(), PendingQueueSend { item, job, pending });
                 Ok(true)
             }

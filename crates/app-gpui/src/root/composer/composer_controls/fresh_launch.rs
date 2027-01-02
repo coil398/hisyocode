@@ -244,6 +244,7 @@ impl RootView {
         launch.preview.title = hisyocode_core::session::titles::from_prompt(&text);
         launch.state = FreshLaunchState::Starting;
         self.list.upsert_provisional(&key, launch.preview.clone());
+        self.track_codex_turn(&key, &text);
         if select { self.select_key(&key); }
         if let Some(DiffPromptBatch::Review(batch)) = &mut batch {
             self.carry_diff_review_to_started_thread(batch);
@@ -313,6 +314,7 @@ impl RootView {
                     hisyocode_core::dlog::err("agent.fresh.launch", &format!("thread={} {error}", id.0));
                     root.fill.announce_error(&error);
                     if let Some(failure) = &setup_failure { root.last_worktree_setup_failure = Some(failure.clone()); }
+                    root.refresh.awaiting_codex_turns.remove(&key);
                     launch.state = FreshLaunchState::Failed { error: error.clone(), setup_failure, draft, request: Box::new(request) };
                     root.remove_pending_prompt(&key, pending);
                     if let Some(batch) = batch {
@@ -333,7 +335,7 @@ impl RootView {
                 }
                 root.refresh_provisional_owned();
                 if codex {
-                    root.send_codex_followup(&id);
+                    root.send_codex_followup(&key, &id);
                 }
                 if let Some(batch) = batch {
                     root.complete_diff_prompt_send(batch)?;
@@ -355,15 +357,35 @@ impl RootView {
         }
     }
 
-    pub(in crate::root) fn send_codex_followup(&mut self, id: &ThreadId) -> bool {
-        if self.queue_explicit_front.is_empty() { return false; }
+    pub(in crate::root) fn observe_codex_turn(&mut self, event: Option<(ThreadId, bool)>) -> bool {
+        let Some((id, completed)) = event else {
+            // The old notification cannot arrive after a supervisor restart or a journal gap.
+            for key in std::mem::take(&mut self.refresh.awaiting_codex_turns) {
+                self.start_next_queued_local_send(&key);
+            }
+            return true;
+        };
+        if self.refresh.awaiting_codex_turns.is_empty() && self.queue.threads.is_empty() { return false; }
         let key = ThreadKey::for_runtime("codex", id.as_str());
-        if !self.next_queued_prompt(&key, ThreadState::Busy).is_some_and(|item| {
+        let opened = self.refresh.awaiting_codex_turns.remove(&key);
+        if opened {
+            self.start_next_queued_local_send(&key);
+        }
+        if completed && self.queue.threads.contains_key(&key) {
+            // Send the next ordinary item as soon as this turn finishes.
+            return !matches!(self.try_start_queue_send(&key), Ok(false)) || opened;
+        }
+        self.send_codex_followup(&key, &id) || opened
+    }
+
+    fn send_codex_followup(&mut self, key: &ThreadKey, id: &ThreadId) -> bool {
+        if self.queue_explicit_front.is_empty() { return false; }
+        if !self.next_queued_prompt(key, ThreadState::Busy).is_some_and(|item| {
             item.scheduled.is_none() && self.queue_explicit_front.contains(&(key.clone(), item.id))
         }) || !self.live.supervisor_handle().and_then(|supervisor| supervisor.status(id)).is_some_and(queue_thread_busy) {
             return false;
         }
-        match self.try_start_queue_send(&key) {
+        match self.try_start_queue_send(key) {
             Ok(started) => started,
             Err(error) => {
                 hisyocode_core::dlog::kv("queue.flush", &[
@@ -385,8 +407,8 @@ impl RootView {
         })
     }
 
-    pub(in crate::root) fn fresh_codex_starting(&self, key: &ThreadKey) -> bool {
-        self.fresh_launches.get(key).is_some_and(|launch| {
+    pub(in crate::root) fn codex_turn_starting(&self, key: &ThreadKey) -> bool {
+        self.refresh.awaiting_codex_turns.contains(key) || self.fresh_launches.get(key).is_some_and(|launch| {
             matches!(launch.state, FreshLaunchState::Starting)
                 && session_list::runtime_name(&launch.preview.agent) == "codex"
         })
@@ -455,7 +477,8 @@ impl RootView {
         let launch = self.fresh_launches.get(&key)?;
         let theme = Theme::current();
         match &launch.state {
-            FreshLaunchState::Starting => Some(div().id("fresh-starting")
+            FreshLaunchState::Sent if !self.refresh.awaiting_codex_turns.contains(&key) => None,
+            FreshLaunchState::Starting | FreshLaunchState::Sent => Some(div().id("fresh-starting")
                 .debug_selector(|| "fresh-starting".into()).py_1()
                 .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])).child("開始中…")),
             FreshLaunchState::Failed { error, setup_failure: Some(failure), .. } => {
@@ -466,7 +489,6 @@ impl RootView {
             },
             FreshLaunchState::Failed { error, setup_failure: None, .. } => Some(crate::ui::error_banner_shell(theme)
                 .id("fresh-start-error").debug_selector(|| "fresh-start-error".into()).text_color(rgb(theme.danger)).child(hisyocode_core::i18n::format_error(self.fill.prefs.language, error))),
-            FreshLaunchState::Sent => None,
         }
     }
 

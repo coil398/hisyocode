@@ -233,7 +233,7 @@ impl RootView {
         if waiting || ((switching || self.composer.send_mode == "queue") && busy) {
             // 「すぐ送る」の文は、前の送信が届いたら作業中でもすぐ送る。
             let front = waiting && !switching && !is_slash && self.composer.send_mode != "queue"
-                && (self.selected_key().as_ref().is_some_and(|key| self.fresh_codex_starting(key) || self.local_reconnecting(key))
+                && (self.selected_key().as_ref().is_some_and(|key| self.codex_turn_starting(key) || self.local_reconnecting(key))
                     || self.selected_owned_thread().zip(self.live.supervisor_handle())
                     .and_then(|(thread, supervisor)| supervisor.thread_capabilities(&thread))
                     .is_some_and(|caps| caps.steer || caps.mid_turn_prompt));
@@ -428,7 +428,7 @@ impl RootView {
     }
 
     fn spawn_composer_send(
-        &self,
+        &mut self,
         key: &ThreadKey,
         target: LocalSendTarget,
         text: String,
@@ -440,7 +440,10 @@ impl RootView {
         let client = self.live.client();
         options.send_id = send_id;
         let send_key = key.clone();
-        refresh::ThreadJob::spawn_notifying("supervisor.send", self.refresh.agent_job_wakeup(), move || {
+        if !matches!(target, LocalSendTarget::SwitchProvider { .. }) {
+            self.track_codex_turn(key, &text);
+        }
+        let job = refresh::ThreadJob::spawn_notifying("supervisor.send", self.refresh.agent_job_wakeup(), move || {
             let started = Instant::now();
             let result = target.send(client.as_ref(), &text, &images, options, cutoff, "composer_send", false)
                 .and_then(ResumeAttempt::connected);
@@ -450,7 +453,11 @@ impl RootView {
                 ("thread", &send_key.0), ("result", if result.is_ok() { "sent" } else { "failed" }),
             ]);
             result.map(|(_, compact_error)| (AcceptedPrompt { text, at: accepted_at }, compact_error))
-        })
+        });
+        if job.is_err() {
+            self.refresh.awaiting_codex_turns.remove(key);
+        }
+        job
     }
 
     pub(in crate::root) fn schedule_local_send(
@@ -541,7 +548,9 @@ impl RootView {
     }
 
     pub(crate) fn start_next_queued_local_send(&mut self, key: &ThreadKey) {
-        while !self.sending_threads.contains_key(key) && !self.refresh.queue_sending.contains_key(key) && !self.external_writer_active_for(key) {
+        while !self.sending_threads.contains_key(key) && !self.refresh.queue_sending.contains_key(key)
+            && !self.refresh.awaiting_codex_turns.contains(key) && !self.external_writer_active_for(key)
+        {
             let Some(mut queued) = self.queued_local_sends.get_mut(key).and_then(VecDeque::pop_front) else {
                 self.queued_local_sends.remove(key);
                 return;
@@ -597,6 +606,7 @@ impl RootView {
         let (accepted, compact_error) = match result {
             Ok(accepted) => accepted,
             Err(error) => {
+                self.refresh.awaiting_codex_turns.remove(&key);
                 self.remove_pending_prompt(&key, send.pending);
                 if let Some(draft) = send.draft {
                     self.recover_failed_send(key, draft, error);

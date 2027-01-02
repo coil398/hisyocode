@@ -865,7 +865,7 @@ impl RootView {
     pub(in crate::root) fn conversation_queue_send_when_ready(&self, key: &ThreadKey) -> bool {
         self.companion.as_ref().map_or_else(
             || !self.project_git.switching && self.pending_provider_switch_for(key).is_none()
-                && (self.fresh_codex_starting(key) || self.local_reconnecting(key)),
+                && (self.codex_turn_starting(key) || self.local_reconnecting(key)),
             |pane| pane.queue_send_when_ready,
         )
     }

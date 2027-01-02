@@ -733,7 +733,7 @@ fn codex_queue_send_now_is_available_while_fresh_launch_is_starting(cx: &mut gpu
         assert!(root.fresh_reservations[&root.selection_revision][0].send_now);
         complete_fresh_reservation(root);
         let key = root.displayed_key().unwrap();
-        assert!(root.fresh_codex_starting(&key));
+        assert!(root.codex_turn_starting(&key));
         let item = root.queue.threads[&key].items[0].clone();
         assert_eq!(item.text, "続きの質問");
         assert!(item.front);
@@ -837,6 +837,13 @@ fn check_fresh_send_now(cx: &mut gpui::TestAppContext, late_turn: bool) {
     if late_turn {
         view.update(cx, |root, _| finish.take().unwrap()(root).unwrap());
         assert_eq!(supervisor.status(&initial_id), Some(SessionStatus::Idle));
+        view.update(cx, |root, cx| {
+            // A regular queue tick can run between turn/start and turn/started.
+            root.flush_queue_background(cx);
+            assert!(!root.refresh.queue_sending.contains_key(&key), "sent a second turn/start");
+            assert!(root.codex_turn_starting(&key));
+            assert_eq!(root.queue.list(&key).len(), 2);
+        });
         release.send(()).unwrap();
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(2);

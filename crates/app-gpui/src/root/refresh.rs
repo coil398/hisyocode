@@ -113,6 +113,7 @@ pub(super) struct RefreshState {
     schedule_running: Vec<ScheduleJob>,
     pub(super) git_busy: bool,
     pub(super) queue_sending: BTreeMap<ThreadKey, PendingQueueSend>,
+    pub(super) awaiting_codex_turns: BTreeSet<ThreadKey>,
     queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
     pub(super) agent_job_wakeup: Option<AgentJobWakeup>,
 }

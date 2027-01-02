@@ -357,7 +357,7 @@ pub(super) fn handshake_thread(
 ) -> Result<OpenedThread, AgentError> {
     let (method, mut body) = thread_open_params(params, cwd);
     tiers.apply(rpc, &mut body, params.model.as_deref(), params.service_tier);
-    let result = rpc.request(method, body, THREAD_TIMEOUT).map_err(map_rpc)?;
+    let result = rpc.request(method, body, OPEN_TIMEOUT).map_err(map_rpc)?;
     parse_thread_open(&result)
 }
 

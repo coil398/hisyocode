@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 
 use super::rpc::{EventCursor, Snapshot, SubscriptionRecord, SubscriptionWindow, SupervisorCall};
-use super::{AgentError, Backend, SubscriptionId};
+use super::{AgentError, Backend, Capabilities, ProviderId, SubscriptionId};
 use crate::watch::OwnedChanges;
 
 const EVENT_INTERVAL: Duration = Duration::from_millis(100);
@@ -26,6 +26,7 @@ pub(super) enum Notice {
 #[derive(Default)]
 pub(super) struct State {
     pub snapshot: Snapshot,
+    pub capabilities: HashMap<ProviderId, Capabilities>,
     pub closed: bool,
     revision: u64,
     next_sub: u64,
@@ -48,7 +49,12 @@ impl Resident {
     ) -> Self {
         Self {
             transport: Box::new(transport),
-            state: Mutex::default(),
+            // A live thread can be ready for input long before the first availability probe returns.
+            state: Mutex::new(State {
+                capabilities: crate::agent::builtin_adapters().into_iter()
+                    .map(|adapter| (adapter.id(), adapter.capabilities())).collect(),
+                ..State::default()
+            }),
             refresh_revision: AtomicU64::new(0),
             cursor: Mutex::default(),
         }
@@ -146,6 +152,7 @@ impl Resident {
         // Provider probes can spawn external commands. Keep their result even if
         // a concurrent operation has already refreshed the execution state.
         if probe_providers {
+            state.capabilities = snapshot.providers.iter().map(|info| (info.id.clone(), info.capabilities)).collect();
             state.snapshot.providers = std::mem::take(&mut snapshot.providers);
         }
         if revision <= state.revision {
@@ -325,7 +332,17 @@ mod tests {
 
     #[test]
     fn a_slow_provider_probe_does_not_hold_back_events_or_state() {
-        let local = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("native")))]);
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("codex".into());
+        script.capabilities.steer = false;
+        let local = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let provider = ProviderId("codex".into());
+        let id = local.start(&provider, crate::agent::StartParams {
+            project: None, cwd: ".".into(), location: crate::agent::location::Location::Native,
+            additional_folders: vec![], model: None, initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, permission_mode: crate::session::PermissionMode::Supervised,
+            side_session: false, effort: None, account_profile: None, service_tier: None,
+        }).unwrap();
         let probe = Arc::new((Mutex::new(false), Condvar::new()));
         let (started, probe_started) = mpsc::channel();
         let (events, snapshots) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -362,10 +379,15 @@ mod tests {
         until("events stopped during the provider probe", &|| events.load(Ordering::Relaxed) >= events_before + 3);
         until("state stopped during the provider probe", &|| snapshots.load(Ordering::Relaxed) >= snapshots_before + 2);
         assert!(resident.providers().is_empty());
+        let before = resident.thread_capabilities(&id);
+        let by_provider = resident.provider_capabilities(&provider);
 
         *probe.0.lock().unwrap() = true;
         probe.1.notify_all();
         until("the probe was not retried after a failure", &|| !resident.providers().is_empty());
+        assert!(before.unwrap().steer);
+        assert_eq!(by_provider, before);
+        assert!(!resident.thread_capabilities(&id).unwrap().steer, "the server's capabilities take precedence");
         assert!(timeout > SupervisorCall::Snapshot { probe_providers: false }.timeout());
     }
 }

@@ -56,7 +56,7 @@ pub use supervisor::{probe_limit_at, EventWindow, LimitEvent, LimitEvents, Locat
 pub use supervisor::rpc as supervisor_rpc;
 pub(crate) use supervisor::WeakSupervisor;
 
-use std::sync::mpsc::Sender;
+use std::sync::{Arc, mpsc::Sender};
 
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +70,21 @@ pub const DETAIL_MAX_BYTES: usize = 4 * 1024;
 pub const BOUND_MARKER: &str = "…[truncated]";
 /// スレッドごとの再生リングの既定件数。
 pub const EVENT_RING: usize = 2000;
+
+/// 組み込みプロバイダ。実行ファイルやログイン状態の確認は probe で行う。
+pub fn builtin_adapters() -> Vec<Arc<dyn Adapter>> {
+    vec![
+        Arc::new(CodexAdapter::new()),
+        Arc::new(ClaudeAdapter::new()),
+        Arc::new(OpenCodeAdapter::new()),
+        Arc::new(AgyAdapter::new()),
+        Arc::new(GrokAdapter::new()),
+        Arc::new(DeepSeekAdapter::new()),
+        Arc::new(SakanaAdapter),
+        Arc::new(acp::AcpAdapter::cursor()),
+        Arc::new(acp::AcpAdapter::devin()),
+    ]
+}
 
 /// プロバイダの識別子。`"codex"` `"claude"` `"opencode"` `"agy"` `"grok"` `"fake"`。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

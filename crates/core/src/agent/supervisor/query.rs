@@ -400,14 +400,16 @@ impl Supervisor {
 
     pub fn provider_capabilities(&self, provider: &ProviderId) -> Option<Capabilities> {
         if let Backend::Resident(resident) = self.backend.as_ref() {
-            return resident.state().snapshot.providers.iter().find(|info| &info.id == provider).map(|info| info.capabilities);
+            return resident.state().capabilities.get(provider).copied();
         }
         self.caps(provider).ok()
     }
 
     pub fn thread_capabilities(&self, thread_id: &ThreadId) -> Option<Capabilities> {
         if let Backend::Resident(resident) = self.backend.as_ref() {
-            return { let state = resident.state(); let entry = state.snapshot.thread(thread_id)?; state.snapshot.providers.iter().find(|info| info.id == entry.info.provider).map(|info| info.capabilities) };
+            let state = resident.state();
+            let entry = state.snapshot.thread(thread_id)?;
+            return state.capabilities.get(&entry.info.provider).copied();
         }
         let guard = self.lock();
         let session = find(&guard.sessions, thread_id)?;

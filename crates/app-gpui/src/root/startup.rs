@@ -775,30 +775,39 @@ pub(super) fn start_agent_job_wakeup(root: &mut RootView, cx: &mut Context<RootV
     let wakeup = Arc::new(terminal_worker::Wakeup::default());
     root.refresh.agent_job_wakeup = Some(refresh::AgentJobWakeup::new(wakeup.clone()));
     // The first send can return before the supervisor has applied TurnStarted.
-    let (started, turns) = mpsc::channel();
+    let (notify_turn, turns) = mpsc::channel();
     let subscription = root.live.supervisor_handle().map(|supervisor| {
         let wake = wakeup.clone();
-        let id = supervisor.subscribe(Arc::new(move |event| {
-            if matches!(event.event, hisyocode_core::agent::AgentEvent::TurnStarted { .. }) {
-                let _ = started.send(event.thread_id.clone());
+        let gap = notify_turn.clone();
+        let gap_wake = wakeup.clone();
+        let id = supervisor.subscribe_with_gap(Arc::new(move |event| {
+            use hisyocode_core::agent::{AgentEvent, TurnOutcome};
+            if matches!(event.event, AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Error { fatal: true, .. } | AgentEvent::Exited { .. })
+            {
+                let completed = matches!(event.event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. });
+                let _ = notify_turn.send(Some((event.thread_id.clone(), completed)));
                 wake.signal(false);
             }
+        }), Arc::new(move |_| {
+            let _ = gap.send(None);
+            gap_wake.signal(false);
         }));
         (supervisor, id)
     });
     cx.spawn(async move |this, cx| {
         while wakeup.wait().await {
             if this.update(cx, |root, cx| {
-                let jobs = root.poll_agent_jobs();
-                let mut sending = false;
-                for thread in turns.try_iter() {
-                    sending |= root.send_codex_followup(&thread);
+                let mut turn_changed = false;
+                for event in turns.try_iter() {
+                    turn_changed |= root.observe_codex_turn(event);
                 }
+                let jobs = root.poll_agent_jobs();
                 root.poll_state_save(cx);
                 if jobs {
                     root.refresh_live(cx);
                 }
-                if jobs || sending {
+                if jobs || turn_changed {
                     cx.notify();
                 }
             }).is_err() {

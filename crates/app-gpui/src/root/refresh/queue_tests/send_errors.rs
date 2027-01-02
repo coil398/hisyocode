@@ -268,6 +268,9 @@ fn queue_flush_sends_a_composer_draft_queued_during_reconnect(cx: &mut gpui::Tes
     let view = cx.new(|_| root);
     view.update(cx, |root, cx| {
         root.reconnect_selected_acp(cx);
+        // Hold the real worker's result until the first flush has observed the reconnect.
+        let (done, blocked) = mpsc::channel();
+        let worker = root.refresh.reconnecting.insert(key.clone(), ThreadJob(blocked)).unwrap();
         root.composer.send_mode = "queue".into();
         root.composer.set_draft(MESSAGE);
         root.dispatch("composer.send").unwrap();
@@ -277,6 +280,7 @@ fn queue_flush_sends_a_composer_draft_queued_during_reconnect(cx: &mut gpui::Tes
         assert!(!root.queue.list(&key)[0].front);
         assert_eq!(root.refresh.queue_flush_skips[&key].1, "reconnecting");
 
+        done.send(worker.0.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
         wait_agent_jobs(root);
         assert!(!root.refresh.reconnecting.contains_key(&key));
         root.flush_queue_background(cx);
@@ -676,6 +680,60 @@ fn composer_queues_click_and_enter_while_waiting_for_acceptance(cx: &mut gpui::T
     view.read_with(cx, |root, _| {
         assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["次の依頼"]);
     });
+}
+
+#[gpui::test]
+fn codex_resume_keeps_followups_queued_until_a_turn_notification(cx: &mut gpui::TestAppContext) {
+    let thread = "h-queued-codex";
+    for queued in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId(thread.into());
+        event_replay::persist(home.path(), &ThreadEvent {
+            thread_id: id.clone(), seq: 1, at_ms: 1,
+            event: AgentEvent::Started { native_session_id: "native-codex".into(), model: "fake".into() },
+        }, Some(&MetaHint {
+            agent: "codex".into(), cwd: Some(home.path().display().to_string()), ..Default::default()
+        })).unwrap();
+        let mut script = FakeScript::new("native-codex");
+        script.provider_id = Some("codex".into());
+        // Only the RPC returns. No TurnStarted has reached the UI yet.
+        script.rules.push(FakeRule { text: MESSAGE.into(), events: vec![] });
+        let mut row = super::super::super::test_session(thread, "再開", TurnStatus::Completed);
+        row.agent = AgentKind::Codex;
+        let key = ThreadKey::of(&row);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.live = LivePanel::fake(script);
+        root.list.select(0);
+        root.refresh.home = Some(home.path().to_owned());
+        root.term_base = Some(home.path().to_owned());
+        root.desktop_services = true;
+        let view = cx.new(|cx| {
+            crate::root::startup::start_agent_job_wakeup(&mut root, cx);
+            root
+        });
+        view.update(cx, |root, cx| {
+            if queued {
+                root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+                assert!(root.try_start_queue_send(&key).unwrap());
+            } else {
+                root.composer.set_draft(MESSAGE);
+                root.dispatch("composer.send").unwrap();
+            }
+            wait_agent_jobs(root);
+            assert_eq!(root.live.supervisor_handle().unwrap().status(&id), Some(SessionStatus::Idle));
+            assert!(root.queue.list(&key).is_empty());
+            root.composer.send_mode = "now".into();
+            root.composer.set_draft("追送");
+            root.dispatch("composer.send").unwrap();
+            root.flush_queue_background(cx);
+            assert!(root.composer.draft.is_empty());
+            assert!(root.queue.list(&key)[0].front);
+            assert!(root.sending_threads.is_empty() && root.refresh.queue_sending.is_empty());
+            // A journal gap invalidates the outstanding notification.
+            root.observe_codex_turn(None);
+            assert!(!root.thread_send_pending(&key));
+        });
+    }
 }
 
 #[gpui::test]

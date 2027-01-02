@@ -833,6 +833,9 @@ impl LivePanel {
     fn thread_capabilities(
         client: &dyn AgentClient, thread_id: &ThreadId,
     ) -> Result<Option<hisyocode_core::agent::Capabilities>, String> {
+        if let Some(supervisor) = client.supervisor_handle() {
+            return Ok(supervisor.thread_capabilities(thread_id));
+        }
         let Some(thread) = client.list()?.into_iter().find(|thread| &thread.thread_id == thread_id) else {
             return Ok(None);
         };

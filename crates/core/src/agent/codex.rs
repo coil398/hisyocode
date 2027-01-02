@@ -86,7 +86,8 @@ use stream::{goal_updated, pump, rate_limits_from_value};
 use stream::{guardian_protocol_action, map_item, map_notification, should_process_notification, Mapped};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
-const THREAD_TIMEOUT: Duration = Duration::from_secs(15);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
+const MCP_TIMEOUT: Duration = Duration::from_secs(15);
 const RATE_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const CLIENT_NAME: &str = "hisyocode";
@@ -260,10 +261,10 @@ impl Live for CodexLive {
         let mut params = json!({"threadId": thread, "detail": "toolsAndAuthOnly"});
         let mut rows = Vec::new();
         loop {
-            let response = self.rpc.request("mcpServerStatus/list", params.clone(), THREAD_TIMEOUT)
+            let response = self.rpc.request("mcpServerStatus/list", params.clone(), MCP_TIMEOUT)
                 .map_err(|error| match error {
                     RpcError::Timeout => AgentError::Io {
-                        message: format!("Codex から {} 秒以内に応答がありませんでした", THREAD_TIMEOUT.as_secs()),
+                        message: format!("Codex から {} 秒以内に応答がありませんでした", MCP_TIMEOUT.as_secs()),
                     },
                     other => map_rpc(other),
                 })?;
@@ -284,14 +285,14 @@ impl Live for CodexLive {
     }
 
     fn reconnect_mcp(&self, _name: &str) -> Result<(), AgentError> {
-        self.rpc.request("config/mcpServer/reload", Value::Null, THREAD_TIMEOUT).map_err(map_rpc)?;
+        self.rpc.request("config/mcpServer/reload", Value::Null, MCP_TIMEOUT).map_err(map_rpc)?;
         Ok(())
     }
 
     fn authenticate_mcp(&self, name: &str) -> Result<Option<String>, AgentError> {
         let thread = self.thread_id()?;
         let response = self.rpc.request(
-            "mcpServer/oauth/login", json!({"name": name, "threadId": thread}), THREAD_TIMEOUT,
+            "mcpServer/oauth/login", json!({"name": name, "threadId": thread}), MCP_TIMEOUT,
         ).map_err(map_rpc)?;
         Ok(response["authorizationUrl"].as_str().map(str::to_owned))
     }
@@ -592,7 +593,8 @@ impl CodexLive {
 
 fn map_rpc(err: RpcError) -> AgentError {
     match err {
-        RpcError::Closed | RpcError::Timeout => AgentError::NotRunning,
+        RpcError::Closed => AgentError::NotRunning,
+        RpcError::Timeout => AgentError::Io { message: "Codex の応答待ちがタイムアウトしました".into() },
         RpcError::Remote { message, .. } => AgentError::Rejected { message },
         RpcError::Protocol { message } => AgentError::Protocol { message },
     }
