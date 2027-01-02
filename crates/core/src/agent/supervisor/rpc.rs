@@ -662,7 +662,12 @@ impl EventJournal {
             .ring
             .range(skip..)
             .take(128)
-            .take_while(|entry| entry.published)
+            // TurnStarted already identifies a live input target in the supervisor.
+            // Keep journal order, but let the UI steer while its history write is in flight.
+            .take_while(|entry| {
+                entry.published
+                    || matches!(entry.record.event.event, crate::agent::AgentEvent::TurnStarted { .. })
+            })
             .map(|entry| entry.record.clone())
             .collect();
         SubscriptionWindow {
@@ -681,6 +686,31 @@ impl EventJournal {
 mod tests {
     use super::*;
     use crate::agent::AgentEvent;
+
+    #[test]
+    fn a_turn_start_can_be_seen_once_during_its_write_without_skipping_history() {
+        let mut journal = EventJournal::new();
+        let cursor = journal.window(None).cursor;
+        let mut event = ThreadEvent {
+            thread_id: ThreadId("h-0000000000000001".into()),
+            seq: 1,
+            at_ms: 1,
+            event: AgentEvent::TurnCompleted {
+                turn_id: "first".into(),
+                outcome: crate::agent::TurnOutcome::Completed,
+            },
+        };
+        let finished = journal.push(&event, None);
+        event.seq += 1;
+        event.event = AgentEvent::TurnStarted { turn_id: "next".into() };
+        let started = journal.push(&event, None);
+        assert!(journal.window(Some(cursor.clone())).events.is_empty());
+        journal.publish(finished);
+        let window = journal.window(Some(cursor));
+        assert_eq!(window.events.iter().map(|entry| entry.event.seq).collect::<Vec<_>>(), [1, 2]);
+        journal.publish(started);
+        assert!(journal.window(Some(window.cursor)).events.is_empty());
+    }
 
     #[test]
     fn event_window_distinguishes_unpublished_records_retention_and_restart() {

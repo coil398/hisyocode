@@ -729,6 +729,12 @@ fn codex_resume_keeps_followups_queued_until_a_turn_notification(cx: &mut gpui::
             assert!(root.composer.draft.is_empty());
             assert!(root.queue.list(&key)[0].front);
             assert!(root.sending_threads.is_empty() && root.refresh.queue_sending.is_empty());
+            // The previous completion can arrive after the next RPC has already returned.
+            root.observe_codex_turn(Some((id.clone(), true)));
+            root.flush_queue_background(cx);
+            assert!(root.codex_turn_starting(&key));
+            assert!(root.refresh.queue_sending.is_empty());
+            assert_eq!(root.queue.list(&key).len(), 1);
             // A journal gap invalidates the outstanding notification.
             root.observe_codex_turn(None);
             assert!(!root.thread_send_pending(&key));

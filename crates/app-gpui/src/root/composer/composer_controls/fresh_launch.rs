@@ -367,13 +367,14 @@ impl RootView {
         };
         if self.refresh.awaiting_codex_turns.is_empty() && self.queue.threads.is_empty() { return false; }
         let key = ThreadKey::for_runtime("codex", id.as_str());
+        if completed {
+            // An Idle snapshot may already have started the next queued turn.
+            // A late completion must not release that turn's start marker.
+            return self.queue.threads.contains_key(&key) && !matches!(self.try_start_queue_send(&key), Ok(false));
+        }
         let opened = self.refresh.awaiting_codex_turns.remove(&key);
         if opened {
             self.start_next_queued_local_send(&key);
-        }
-        if completed && self.queue.threads.contains_key(&key) {
-            // Send the next ordinary item as soon as this turn finishes.
-            return !matches!(self.try_start_queue_send(&key), Ok(false)) || opened;
         }
         self.send_codex_followup(&key, &id) || opened
     }

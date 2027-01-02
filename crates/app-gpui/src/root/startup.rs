@@ -782,13 +782,14 @@ pub(super) fn start_agent_job_wakeup(root: &mut RootView, cx: &mut Context<RootV
         let gap_wake = wakeup.clone();
         let id = supervisor.subscribe_with_gap(Arc::new(move |event| {
             use hisyocode_core::agent::{AgentEvent, TurnOutcome};
-            if matches!(event.event, AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. }
-                | AgentEvent::Error { fatal: true, .. } | AgentEvent::Exited { .. })
-            {
-                let completed = matches!(event.event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. });
-                let _ = notify_turn.send(Some((event.thread_id.clone(), completed)));
-                wake.signal(false);
-            }
+            let completed = match event.event {
+                AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. } => true,
+                AgentEvent::TurnStarted { .. } | AgentEvent::Error { fatal: true, .. }
+                | AgentEvent::Exited { .. } => false,
+                _ => return,
+            };
+            let _ = notify_turn.send(Some((event.thread_id.clone(), completed)));
+            wake.signal(false);
         }), Arc::new(move |_| {
             let _ = gap.send(None);
             gap_wake.signal(false);
