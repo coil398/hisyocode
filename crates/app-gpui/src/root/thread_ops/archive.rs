@@ -169,6 +169,7 @@ impl RootView {
         };
         self.marked.clear();
         result?;
+        self.request_grid_sync();
         self.archive_thread_worktrees(keys)
     }
 
@@ -261,6 +262,9 @@ impl RootView {
     }
 
     pub(in crate::root) fn finish_auto_archive(&mut self, keys: &[ThreadKey]) {
+        if !keys.is_empty() {
+            self.request_grid_sync();
+        }
         if let Err(error) = self.archive_thread_worktrees(keys) {
             self.last_error = Some(error);
         }
@@ -286,6 +290,7 @@ impl RootView {
             }
         }
         self.sidebar.delete_many(keys);
+        self.remove_threads_from_session_groups(keys);
         self.marked.clear();
         Ok(())
     }

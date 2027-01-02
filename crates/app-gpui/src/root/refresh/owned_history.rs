@@ -283,6 +283,7 @@ impl RootView {
         self.list.carry_opened_external(&mut old);
         self.refresh.revision += 1;
         for key in &changed {
+            self.bump_thread_revision(key);
             self.refresh.initial_provider_pending.remove(key);
             self.refresh.initial_provider_unchecked.remove(key);
         }
@@ -359,6 +360,7 @@ impl RootView {
         if !sidebar_only || selected.as_ref().is_some_and(|key| changed.contains(key)) {
             self.refresh.detail_source_revision += 1;
         }
+        self.sync_grid_tiles_for(&changed, cx);
         if sidebar_only {
             self.notify_sidebar(cx);
         } else {

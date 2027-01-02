@@ -559,6 +559,11 @@ impl RootView {
         }
         self.cancel_queue_edit();
         self.leave_plugin();
+        if self.session_grid.open {
+            self.session_grid
+                .requests
+                .push(super::session_grid::GridRequest::Close);
+        }
         if self.new_thread.open {
             self.close_new_thread();
         }

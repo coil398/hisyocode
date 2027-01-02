@@ -299,6 +299,13 @@ impl RootView {
             return self.plugins.selected.as_ref().filter(|id| self.can_show_webview(id))
                 .map(|id| Visible::Web(id.clone()));
         }
+        if self.session_grid_shown() {
+            return self
+                .session_grid
+                .active_key
+                .as_ref()
+                .map(|key| Visible::Thread(self.provider_switch.store.resolve_anchor(key)));
+        }
         self.displayed_key().map(|key| Visible::Thread(self.provider_switch.store.resolve_anchor(&key)))
     }
 
@@ -568,6 +575,9 @@ impl RootView {
     }
 
     fn group_muted(&self, key: &ThreadKey) -> bool {
+        if self.session_group_muted(key) {
+            return true;
+        }
         if self.workspaces.muted_groups.is_empty() {
             return false;
         }
@@ -609,6 +619,7 @@ impl RootView {
             .filter(|(name, _, _)| section.is_none_or(|id| {
                 id == name || super::workspaces::sidebar_group(name) == Some(id)
                     || (id == super::projects::PROJECTS_SECTION && super::projects::is_group(name))
+                    || (id == super::session_groups_ui::SESSION_GROUPS_SECTION && super::session_groups_ui::is_group(name))
             }))
             .flat_map(|(_, _, keys)| keys)
             .filter(|key| !parents.contains_key(key))

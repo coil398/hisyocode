@@ -85,6 +85,11 @@ impl SidebarIndex {
         projects::is_group(group).then_some(group)
     }
 
+    pub(in crate::root) fn session_group_id(&self, key: &ThreadKey) -> Option<&str> {
+        let (group, _) = self.membership.get(key)?;
+        session_groups_ui::group_id(group)
+    }
+
     /// デスクトップの一覧に出す分。
     pub(in crate::root) fn view(&self) -> &SidebarLayout {
         self.filtered.as_ref().unwrap_or(&self.layout)
@@ -171,6 +176,7 @@ pub(in crate::root) struct SidebarRequest {
     filter: super::SidebarFilter,
     workspaces: Workspaces,
     agent_projects: Arc<projects::Projects>,
+    session_groups: Arc<hisyocode_core::project::session_groups::SessionGroups>,
     active_segments: BTreeMap<ThreadKey, ThreadKey>,
     launchers: BTreeMap<ThreadKey, ThreadKey>,
     owned_aliases: BTreeMap<ThreadKey, ThreadKey>,
@@ -202,6 +208,7 @@ impl SidebarRequest {
             filter: root.sidebar_filter.clone(),
             workspaces: root.workspaces.clone(),
             agent_projects: root.agent_projects.clone(),
+            session_groups: root.session_groups.clone(),
             active_segments: root.provider_switch.store.chains.keys().filter_map(|anchor| {
                 Some((anchor.clone(), root.provider_switch.store.active_segment(anchor)?.key.clone()))
             }).collect(),
@@ -380,12 +387,12 @@ impl SidebarIndex {
             while let Some(next) = parents.get(ancestor).filter(|_| !launched.contains(ancestor)) {
                 ancestor = next;
             }
-            if ancestor != key && projects::is_group(&membership[ancestor].0) {
+            if ancestor != key && (projects::is_group(&membership[ancestor].0) || session_groups_ui::is_group(&membership[ancestor].0)) {
                 membership.insert(key.clone(), membership[ancestor].clone());
             }
         }
         let (project_settled, other_settled): (Vec<_>, Vec<_>) = settled.into_iter()
-            .partition(|key| membership.get(key).is_some_and(|(group, _)| projects::is_group(group)));
+            .partition(|key| membership.get(key).is_some_and(|(group, _)| projects::is_group(group) || session_groups_ui::is_group(group)));
         settled = other_settled;
         if !project_settled.is_empty() {
             sections.push(("settled".into(), "返答あり".into(), project_settled));
@@ -440,16 +447,17 @@ impl SidebarIndex {
                         .and_then(|session| session.location.as_ref())
                         .cloned()
                         .unwrap_or_default();
-                    membership.insert(
-                        key.clone(),
-                        request.group(&key, session, &location, Some(remote)),
-                    );
+                    let group = request.group(&key, session, &location, Some(remote));
+                    let in_custom_group = session_groups_ui::is_group(&group.0);
+                    membership.insert(key.clone(), group);
                     own.insert(key.clone(), status);
-                    if let Some(pin) = info.sidebar.as_ref().and_then(|state| state.pin) {
-                        pins.push((pin, key));
-                    } else {
-                        keys.push(key);
+                    if !in_custom_group {
+                        if let Some(pin) = info.sidebar.as_ref().and_then(|state| state.pin) {
+                            pins.push((pin, key));
+                            continue;
+                        }
                     }
+                    keys.push(key);
                 }
                 if !pins.is_empty() {
                     pins.sort_unstable();
@@ -491,7 +499,7 @@ impl SidebarIndex {
             let mut ancestor = key;
             while let Some(parent) = parents.get(ancestor).filter(|_| !pinned.contains(ancestor)) {
                 let (own, target) = (&membership[ancestor].0, &membership[parent].0);
-                if own != target && (!launched.contains(ancestor) || projects::is_group(own) || projects::is_group(target)) {
+                if own != target && (!launched.contains(ancestor) || projects::is_group(own) || projects::is_group(target) || session_groups_ui::is_group(own) || session_groups_ui::is_group(target)) {
                     break;
                 }
                 ancestor = parent;
@@ -510,6 +518,7 @@ impl SidebarIndex {
         let (mut sections, mut statuses) = RootView::grouped_sidebar_sections(
             &request.workspaces,
             &request.agent_projects,
+            &request.session_groups,
             sections,
             &membership,
             &mut parents,
@@ -531,7 +540,7 @@ impl SidebarIndex {
         if host_pins && !local_pins.is_empty() {
             let mut emptied = BTreeSet::new();
             sections.retain_mut(|(name, _, keys)| {
-                if projects::is_group(name) { return true; }
+                if projects::is_group(name) || session_groups_ui::is_group(name) { return true; }
                 let was_empty = keys.is_empty();
                 keys.retain(|key| !pinned.contains(key));
                 if !was_empty && keys.is_empty() {
@@ -550,13 +559,13 @@ impl SidebarIndex {
                 }
             }
             sections.retain(|(name, _, _)| !emptied.contains(name));
-            let pins = local_pins.into_iter().filter(|key| visible.contains(key) && !projects::is_group(&membership[key].0)).collect::<Vec<_>>();
+            let pins = local_pins.into_iter().filter(|key| visible.contains(key) && !projects::is_group(&membership[key].0) && !session_groups_ui::is_group(&membership[key].0)).collect::<Vec<_>>();
             if !pins.is_empty() {
-                let index = sections.iter().take_while(|(id, _, _)| projects::is_group(id)).count();
+                let index = sections.iter().take_while(|(id, _, _)| session_groups_ui::is_group(id) || projects::is_group(id)).count();
                 sections.insert(index, ("host/pinned".into(), "ピン留め".into(), pins));
             }
         }
-        let pins_start = sections.iter().take_while(|(id, _, _)| projects::is_group(id) || id == "host/pinned").count();
+        let pins_start = sections.iter().take_while(|(id, _, _)| session_groups_ui::is_group(id) || projects::is_group(id) || id == "host/pinned").count();
         sections.splice(pins_start..pins_start, remote_pins);
         for keys in children.values_mut() {
             keys.sort_by_key(|key| statuses.get(key).priority());
@@ -641,6 +650,19 @@ impl SidebarRequest {
         remote: Option<&RemoteRows>,
     ) -> (String, String) {
         use super::workspaces::{folder_key_part, folder_name};
+        let active = if remote.is_none() {
+            self.active_segments.get(key).unwrap_or(key)
+        } else {
+            key
+        };
+        let custom_group = self.session_groups.group_of(key)
+            .or_else(|| self.session_groups.group_of(active))
+            .or_else(|| (remote.is_none()).then(|| {
+                self.owned_aliases.get(active).and_then(|owned| self.session_groups.group_of(owned))
+            }).flatten());
+        if let Some(group) = custom_group {
+            return (session_groups_ui::group_section(&group.id), group.name.clone());
+        }
         let cwd = session.and_then(|session| session.cwd.as_deref());
         if remote.is_none() {
             let active = self.active_segments.get(key).unwrap_or(key);

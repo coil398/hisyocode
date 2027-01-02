@@ -6,6 +6,7 @@ impl Render for RootView {
             return ui_diagnostics::TimedElement(self.render_companion(window, cx).into_element());
         }
         self.run_conversation_requests(window, cx);
+        self.run_grid_requests(window, cx);
         self.run_popout_requests(window, cx);
         self.refresh_app_control_ui(cx);
         let _span = ui_diagnostics::span("render.root");
@@ -121,7 +122,8 @@ impl Render for RootView {
             lightbox.focus(window);
         } else if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none() || self.rollback_dialog.is_some()
             || (self.focus != Focus::List && self.focus != Focus::Settings && self.input_target().is_some()
-                && !self.companion_owns_focus())
+                && !self.companion_owns_focus()
+                && !self.tile_find_owns_focus(cx))
         {
             focus.focus(window);
         }
@@ -151,7 +153,7 @@ impl Render for RootView {
         let sidebar_layout = self.cached_sidebar_layout();
         self.set_window_title(window, pane_title.as_deref(), pane_status);
         let views = self.window_regions.as_ref().unwrap().clone();
-        let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && !file_open && !self.displaying_web_plugin())
+        let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && !file_open && !self.displaying_web_plugin() && !self.session_grid_shown())
             .then(|| views.transcript.clone());
         // Cached regions skip paint when only the composer or animation changes.
         if let Some(durations) = &self.live_durations {
@@ -159,6 +161,7 @@ impl Render for RootView {
                 !self.settings.open && self.can_paint_over_main_view()
                     && (view == views.sidebar.entity_id()
                         || detail.as_ref().is_some_and(|detail| view == detail.entity_id())
+                        || self.session_grid.is_visible_tile_entity(view)
                         || (!self.usage_page.open && self.panel_tab().is_some()
                             && view == views.right_panel.entity_id()))
             });
@@ -187,13 +190,14 @@ impl Render for RootView {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                if this.drag_conversation_divider(event) || this.drag_sidebar(event) || this.drag_terminal(event, window) || this.drag_project_files(event, window) || this.drag_side_session(event, window) {
+                if this.drag_grid_splitter(event) || this.drag_conversation_divider(event) || this.drag_sidebar(event) || this.drag_terminal(event, window) || this.drag_project_files(event, window) || this.drag_side_session(event, window) {
                     cx.notify();
                 }
             }))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                 let terminal_focused = this.focus == Focus::Terminal && this.terminal_input_focused();
                 let error = terminal_focused.then(|| this.last_error.clone());
+                this.finish_grid_splitter_drag(cx);
                 this.finish_conversation_drag();
                 this.finish_sidebar_drag();
                 this.finish_terminal_drag();
@@ -203,7 +207,10 @@ impl Render for RootView {
                     cx.notify();
                 }
             }))
-            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|this, _, _, _| this.finish_conversation_drag()))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.finish_grid_splitter_drag(cx);
+                this.finish_conversation_drag();
+            }))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _window, _| {
                 #[cfg(windows)]
                 this.log_ime_key("gpui.key_up", &event.keystroke, false, _window);
@@ -313,6 +320,36 @@ impl Render for RootView {
                         cx.stop_propagation();
                     }
                     this.notify_text_input(input, cx);
+                    return;
+                }
+                if this.session_group_editor.is_some() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if this.session_group_editor_key(&stroke, event.is_held, cx) {
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    } else if this.on_text_edit_key(&stroke, window, cx) {
+                        this.notify_text_input(input, cx);
+                    } else if input.is_some() && event.keystroke.key_char.as_deref()
+                        .is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.session_group_picker.is_some() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if this.session_group_picker_key(&stroke, event.is_held, cx) {
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    } else if this.on_text_edit_key(&stroke, window, cx) {
+                        this.notify_text_input(input, cx);
+                    } else if input.is_some() && event.keystroke.key_char.as_deref()
+                        .is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
                     return;
                 }
                 if this.project_thread_picker.is_some() {
@@ -591,6 +628,9 @@ impl Render for RootView {
             })
             .when(!self.settings.open && self.usage_page.open, |view| view.child(self.render_usage(cx)))
             .when(!self.settings.open && !self.usage_page.open, |view| {
+                let conversations = if self.session_grid_shown() {
+                    self.render_session_grid(&widths, viewport_height, &views, window, cx)
+                } else {
                 let readonly_focus = self.readonly_focus(cx);
                 let mut composer_popups = (!self.displaying_web_plugin() && (!self.displaying_hermes() || self.hermes.can_compose()))
                     .then(|| self.render_composer_popups(px(content_width), viewport_height, window, cx))
@@ -681,7 +721,8 @@ impl Render for RootView {
                                         views.composer.clone())),
                             )
                         }));
-                let conversations = self.render_conversation_pair(primary, &widths, cx);
+                self.render_conversation_pair(primary, &widths, cx)
+                };
                 view.child(
                     div().id("thread-work-area").flex().flex_col().flex_1().min_w_0().min_h_0()
                     .child(div().id("thread-work-row").relative().flex().flex_row().flex_1().min_w_0().min_h_0()
@@ -755,6 +796,8 @@ impl Render for RootView {
             .children(self.render_project_assignments(window, cx))
             .children(self.render_project_board_dialog(window, cx))
             .children(self.render_project_thread_picker(window, cx))
+            .children(self.render_session_group_editor(cx))
+            .children(self.render_session_group_picker(window, cx))
             .child(self.render_sidebar_context(cx))
             .child(self.render_confirm(cx))
             .children(self.render_guest_dialog(theme, cx))

@@ -161,6 +161,7 @@ impl RootView {
                 let provisional = root.apply_provisional_events(&windows);
                 let status_changed = root.live.pending != before || root.live.threads != threads;
                 if status_changed {
+                    root.sync_grid_tiles(cx);
                     if !root.deferred_pr_actions.is_empty() {
                         root.recheck_closed_pr_actions();
                     }

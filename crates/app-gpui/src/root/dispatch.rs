@@ -149,8 +149,54 @@ impl RootView {
             "conversation.split" | "conversation.full" | "conversation.window" | "conversation.swap" | "conversation.focus" => {
                 self.request_conversation(command, None)
             }
+            "group.create" => {
+                let adopt_open_grid = matches!(
+                    self.session_grid.source,
+                    Some(session_grid::GridSource::AdHoc | session_grid::GridSource::Project(_))
+                );
+                let seed = (self.session_grid.open && adopt_open_grid)
+                    .then(|| self.session_grid.threads.clone())
+                    .filter(|threads| !threads.is_empty());
+                match seed {
+                    Some(threads) => {
+                        self.open_session_group_creator_with_threads(threads, adopt_open_grid)
+                    }
+                    None => self.open_session_group_creator(None),
+                }
+                Ok(())
+            }
+            "grid.close" => {
+                if self.session_grid.open {
+                    self.request_conversation("conversation.full", self.session_grid.active_key.clone())?;
+                }
+                Ok(())
+            }
+            "grid.layout.auto" | "grid.layout.horizontal" | "grid.layout.vertical" | "grid.layout.free" => {
+                if self.session_grid.open {
+                    use hisyocode_core::project::session_groups::GridLayoutMode;
+                    let mode = match command {
+                        "grid.layout.horizontal" => GridLayoutMode::Horizontal,
+                        "grid.layout.vertical" => GridLayoutMode::Vertical,
+                        "grid.layout.free" => GridLayoutMode::FreeSplit,
+                        _ => GridLayoutMode::AutoGrid,
+                    };
+                    self.session_grid
+                        .requests
+                        .push(session_grid::GridRequest::SetLayoutMode(mode));
+                }
+                Ok(())
+            }
+            "grid.input.toggle" => {
+                if self.session_grid.open {
+                    self.session_grid
+                        .requests
+                        .push(session_grid::GridRequest::ToggleInputMode);
+                }
+                Ok(())
+            }
             "palette.open" | "palette.searchThreads" => {
                 self.conversations.cancel_pick();
+                self.session_grid.cancel_pick();
                 self.clear_diff_comment_target();
                 self.project_git.picker = false;
                 let shortcut_focus = if self.palette.open { Focus::Composer } else { self.focus };
@@ -197,6 +243,7 @@ impl RootView {
                     }
                     self.palette.close();
                     self.conversations.cancel_pick();
+                    self.session_grid.cancel_pick();
                     self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
                     self.settings.focus_nav = self.settings.open;
                 } else if self.settings.open {
@@ -456,6 +503,10 @@ impl RootView {
                 self.palette.close();
                 self.settings.finish_archive_key.clear();
                 self.settings.open = false;
+                if self.session_grid_shown() {
+                    self.request_grid_find_open();
+                    return Ok(());
+                }
                 self.find.open = true;
                 self.refresh_find();
                 self.focus = Focus::Find;
@@ -771,7 +822,11 @@ impl RootView {
             "worktree.cleanup" => self.queue_worktree_archive(None, false),
             "worktree.cleanup.toggle" | "worktree.cleanup.count" | "worktree.cleanup.age" => self.update_worktree_cleanup(command),
             "thread.archive" => self.archive_keys(&self.action_keys()),
-            "thread.unarchive" => self.with_selected_key(|root, key| root.sidebar.unarchive(&root.list.sessions, &key)),
+            "thread.unarchive" => self.with_selected_key(|root, key| {
+                root.sidebar.unarchive(&root.list.sessions, &key)?;
+                root.request_grid_sync();
+                Ok(())
+            }),
             "thread.delete" => self.delete_keys(&self.action_keys()),
             "thread.addLabel" | "thread.removeLabel" => {
                 let labels: Vec<String> = self.palette_query().split([',', '、']).map(|label| label.trim().trim_start_matches('#').trim().to_owned())
@@ -964,6 +1019,8 @@ impl RootView {
         self.project_assignments = None;
         self.project_board = None;
         self.project_thread_picker = None;
+        self.session_group_editor = None;
+        self.session_group_picker = None;
         self.composer_menu = None;
         self.plugins.bookmarks_open = false;
         self.plugins.page_editing = None;

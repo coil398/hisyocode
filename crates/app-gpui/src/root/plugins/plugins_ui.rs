@@ -343,6 +343,11 @@ impl RootView {
             self.plugins.context_github = self.github_project().ok();
         }
         self.leave_hermes();
+        if self.session_grid.open {
+            self.session_grid
+                .requests
+                .push(super::session_grid::GridRequest::Close);
+        }
         self.usage_page.open = false;
         self.cancel_queue_edit();
         if self.new_thread.open {

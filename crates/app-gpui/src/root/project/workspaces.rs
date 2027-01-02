@@ -10,7 +10,7 @@ use hisyocode_core::{
     project::workspaces::{RecentFolders, Workspace, Workspaces},
 };
 
-use super::{projects, disclosure_icon, ComposerMenu, Focus, PendingConfirm, RootView, RowStatus, SidebarContext};
+use super::{projects, session_groups_ui, disclosure_icon, ComposerMenu, Focus, PendingConfirm, RootView, RowStatus, SidebarContext};
 use super::sidebar_reorder::{drag_handle, reorder_handle, reorder_target, SidebarItem};
 use crate::{
     root::text_input::{input_field, InputField},
@@ -23,7 +23,10 @@ use crate::{
 pub(in crate::root) type Sections = Vec<(String, String, Vec<ThreadKey>)>;
 
 pub(in crate::root) fn sidebar_group(section: &str) -> Option<&str> {
-    (section.starts_with("workspace:") || section.starts_with("folder:") || projects::is_group(section))
+    (section.starts_with("workspace:")
+        || section.starts_with("folder:")
+        || projects::is_group(section)
+        || session_groups_ui::is_group(section))
         .then(|| section.split('/').next().unwrap_or(section))
 }
 
@@ -218,6 +221,7 @@ impl RootView {
     pub(in crate::root) fn grouped_sidebar_sections(
         workspaces: &Workspaces,
         projects: &projects::Projects,
+        session_groups: &hisyocode_core::project::session_groups::SessionGroups,
         sections: Sections,
         membership: &BTreeMap<ThreadKey, (String, String)>,
         parents: &mut BTreeMap<ThreadKey, ThreadKey>,
@@ -235,6 +239,11 @@ impl RootView {
         type StatusBuckets = BTreeMap<&'static str, Vec<ThreadKey>>;
         let mut groups: Vec<(String, String, StatusBuckets)> = Vec::new();
         let mut indices = BTreeMap::new();
+        for group in &session_groups.groups {
+            let section = session_groups_ui::group_section(&group.id);
+            indices.insert(section.clone(), groups.len());
+            groups.push((section, group.name.clone(), Default::default()));
+        }
         for project in &projects.entries {
             let (group, name) = projects::Projects::group(project);
             indices.insert(group.clone(), groups.len());
@@ -260,16 +269,20 @@ impl RootView {
                     groups.push((group.clone(), name.clone(), Default::default()));
                     groups.len() - 1
                 });
-                let status = match (group.starts_with("workspace:") || projects::is_group(group), section.as_str()) {
-                    (_, "pinned") => "pinned",
-                    (true, _) if coordinators.contains(&key) => "coordinator",
-                    (_, "settled") => "settled",
-                    (false, "snoozed") => "snoozed",
-                    _ => match statuses.get(&key) {
-                        RowStatus::Attention(_) => "active",
-                        RowStatus::Running => "working",
-                        RowStatus::Completed => "settled",
-                    },
+                let status = if session_groups_ui::is_group(group) {
+                    "members"
+                } else {
+                    match (group.starts_with("workspace:") || projects::is_group(group), section.as_str()) {
+                        (_, "pinned") => "pinned",
+                        (true, _) if coordinators.contains(&key) => "coordinator",
+                        (_, "settled") => "settled",
+                        (false, "snoozed") => "snoozed",
+                        _ => match statuses.get(&key) {
+                            RowStatus::Attention(_) => "active",
+                            RowStatus::Running => "working",
+                            RowStatus::Completed => "settled",
+                        },
+                    }
                 };
                 groups[index].2.entry(status).or_default().push(key);
             }
@@ -277,9 +290,35 @@ impl RootView {
         let mut result = Vec::new();
         // 順番を決めていないフォルダは名前順に置き、会話の状態で動かさない。
         groups[found..].sort_by(|(a, a_name, _), (b, b_name, _)| (a_name, a).cmp(&(b_name, b)));
-        groups.sort_by_key(|(group, _, _)| (!projects::is_group(group), group_order(group)));
+        let tier = |group: &str| {
+            if session_groups_ui::is_group(group) {
+                0u8
+            } else if projects::is_group(group) {
+                1u8
+            } else {
+                2u8
+            }
+        };
+        let session_group_pos = |group: &str| {
+            session_groups_ui::group_id(group)
+                .and_then(|id| session_groups.groups.iter().position(|g| g.id == id))
+                .unwrap_or(usize::MAX)
+        };
+        groups.sort_by_key(|(group, _, _)| (tier(group), session_group_pos(group), group_order(group)));
         for (group, label, mut buckets) in groups {
             result.push((group.clone(), label, Vec::new()));
+            if session_groups_ui::is_group(&group) {
+                if let Some(mut keys) = buckets.remove("members") {
+                    if let Some(order) = session_groups_ui::group_id(&group)
+                        .and_then(|id| session_groups.get(id))
+                        .map(|g| g.threads.as_slice())
+                    {
+                        keys.sort_by_key(|key| order.iter().position(|t| t == key).unwrap_or(usize::MAX));
+                    }
+                    result.push((format!("{group}/members"), String::new(), keys));
+                }
+                continue;
+            }
             let order: &[&str] = if group.starts_with("workspace:") || projects::is_group(&group) {
                 &["coordinator", "pinned", "working", "active", "settled"]
             } else {
@@ -301,6 +340,8 @@ impl RootView {
     pub(in crate::root) fn sidebar_group_open(&self, group: &str) -> bool {
         if let Some(id) = workspace_section_id(group) {
             !self.workspaces.all_collapsed && !self.workspaces.collapsed.contains(&id)
+        } else if let Some(id) = session_groups_ui::group_id(group) {
+            !self.session_groups.all_collapsed && !self.session_groups.is_collapsed(id)
         } else {
             !self.workspaces.collapsed_sections.contains(group)
                 && (!projects::is_group(group) || !self.workspaces.collapsed_sections.contains(projects::PROJECTS_SECTION))
@@ -320,6 +361,13 @@ impl RootView {
     pub(in crate::root) fn reveal_sidebar_section(&mut self, section: &str) -> Result<(), String> {
         if self.section_open(section) {
             return Ok(());
+        }
+        if let Some(id) = session_groups_ui::group_id(section) {
+            let id = id.to_owned();
+            return self.change_session_groups(|groups| {
+                groups.all_collapsed = false;
+                groups.collapsed.remove(&id);
+            });
         }
         self.change_workspaces(|workspaces| {
             if section == crate::sidebar::ARCHIVE_SECTION {
@@ -527,15 +575,26 @@ impl RootView {
                             cx.notify();
                         })))
                     .when_some(board_project, |actions, project| {
+                        let grid_selector = format!("project-grid-{project}");
+                        let grid_project = project.to_string();
                         let selector = format!("project-board-{project}");
-                        actions.child(reveal_workspace_action(
-                            workspace_button(SharedString::from(selector.clone()), Icon::Activity, self.label("状況"), theme),
-                            selected, &hover_group, theme,
-                        ).debug_selector(move || selector).on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.open_project_board(project.clone());
-                            root.ensure_focus(cx).focus(window);
-                            cx.notify();
-                        })))
+                        actions
+                            .child(reveal_workspace_action(
+                                workspace_button(SharedString::from(grid_selector.clone()), Icon::Columns2, self.label("まとめて表示"), theme),
+                                selected, &hover_group, theme,
+                            ).debug_selector(move || grid_selector).on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                root.open_project_grid(&grid_project, window, cx);
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            })))
+                            .child(reveal_workspace_action(
+                                workspace_button(SharedString::from(selector.clone()), Icon::Activity, self.label("状況"), theme),
+                                selected, &hover_group, theme,
+                            ).debug_selector(move || selector).on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                root.open_project_board(project.clone());
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            })))
                     })
                     .when(can_start, |actions| actions.child(reveal_workspace_action(workspace_button(
                         SharedString::from(new_selector.clone()), Icon::Plus,

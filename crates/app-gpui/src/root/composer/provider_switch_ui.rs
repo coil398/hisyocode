@@ -475,7 +475,21 @@ impl RootView {
     fn save_provider_switch(&mut self, next: ProviderSwitchStore) -> Result<(), String> {
         provider_switch::save(&self.worktree_home(), &next)
             .map_err(|error| format!("AI の切り替えを保存できませんでした\n{error}"))?;
+        let mut changed = Vec::new();
+        for (key, chain) in &next.chains {
+            if self.provider_switch.store.chains.get(key) != Some(chain) {
+                changed.push(key.clone());
+            }
+        }
+        for key in self.provider_switch.store.chains.keys() {
+            if !next.chains.contains_key(key) {
+                changed.push(key.clone());
+            }
+        }
         self.provider_switch.store = next;
+        for key in changed {
+            self.bump_thread_revision(&key);
+        }
         Ok(())
     }
 
@@ -632,6 +646,7 @@ impl RootView {
         }
         if let Err(error) = self.save_provider_switch(next.clone()) {
             self.provider_switch.store = next;
+            self.bump_thread_revision(key);
             self.last_error = Some(error);
         }
         if ultracode.is_some() || service_tier.is_some() {

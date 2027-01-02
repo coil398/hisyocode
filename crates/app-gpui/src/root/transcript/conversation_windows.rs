@@ -14,15 +14,15 @@ const MIN_PANE_WIDTH: f32 = 180.;
 
 #[derive(Default)]
 pub(in crate::root) struct ConversationWindows {
-    split: Option<gpui::Entity<RootView>>,
+    pub(super) split: Option<gpui::Entity<RootView>>,
     width: std::cell::Cell<gpui::Pixels>,
-    split_key: Option<ThreadKey>,
+    pub(super) split_key: Option<ThreadKey>,
     companion_active: bool,
-    primary_on_right: bool,
+    pub(super) primary_on_right: bool,
     ratio: Option<f32>,
     drag: Option<(gpui::Pixels, f32, f32)>,
     picking: bool,
-    main_window: Option<gpui::AnyWindowHandle>,
+    pub(super) main_window: Option<gpui::AnyWindowHandle>,
     requests: Vec<(String, Option<ThreadKey>)>,
     palette_input: Option<PaletteConversationAction>,
     detached: Vec<(ThreadKey, gpui::WindowHandle<RootView>)>,
@@ -35,10 +35,21 @@ struct PaletteConversationAction {
     argument: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::root) enum CompanionRole {
+    Split,
+    Detached,
+    GridTile,
+}
+
 pub(in crate::root) struct Companion {
-    owner: gpui::WeakEntity<RootView>,
-    key: ThreadKey,
-    detached: bool,
+    pub(super) owner: gpui::WeakEntity<RootView>,
+    pub(super) key: ThreadKey,
+    pub(super) role: CompanionRole,
+    pub(super) allocated_width: f32,
+    pub(super) show_composer: bool,
+    pub(super) is_active_tile: bool,
+    pub(super) sync_stamp: Option<session_grid::TileSyncStamp>,
     draft: PromptStash,
     history_request: Option<HistoryVersion>,
     main_closed: Option<gpui::Subscription>,
@@ -50,6 +61,16 @@ pub(in crate::root) struct Companion {
     inputs: Vec<ConversationInput>,
 }
 
+impl Companion {
+    pub(super) fn is_detached(&self) -> bool {
+        self.role == CompanionRole::Detached
+    }
+
+    pub(super) fn tracked_draft(&self) -> &PromptStash {
+        &self.draft
+    }
+}
+
 impl ConversationWindows {
     pub(in crate::root) fn reset_active(&mut self) {
         self.companion_active = false;
@@ -59,7 +80,7 @@ impl ConversationWindows {
         self.picking = false;
     }
 
-    fn left_width(&self, available: f32) -> f32 {
+    pub(super) fn left_width(&self, available: f32) -> f32 {
         let min_width = MIN_PANE_WIDTH.min(available * 0.5);
         (available * self.ratio.unwrap_or(0.5)).clamp(min_width, available - min_width)
     }
@@ -67,7 +88,8 @@ impl ConversationWindows {
 
 impl RootView {
     pub(in crate::root) fn conversation_split_shown(&self) -> bool {
-        self.conversations.split.is_some()
+        !self.session_grid.open
+            && self.conversations.split.is_some()
             && self.displayed_key().is_some()
             && !self.file_preview_visible()
             && !self.settings.open
@@ -76,15 +98,17 @@ impl RootView {
     }
 
     pub(in crate::root) fn companion_owns_focus(&self) -> bool {
-        self.conversation_split_shown()
+        let pair_owns = self.conversation_split_shown()
             && self.conversations.companion_active
             && !self.palette.open
             && self.pending_confirm.is_none()
-            && self.focus == Focus::Composer
+            && self.focus == Focus::Composer;
+        pair_owns || self.tile_owns_focus()
     }
 
     pub(in crate::root) fn restore_companion_focus(&self, window: &mut Window, cx: &Context<Self>) {
-        if !self.companion_owns_focus()
+        let tile_owns = self.tile_owns_focus() || self.tile_find_owns_focus(cx);
+        if !(self.companion_owns_focus() || tile_owns)
             || !self
                 .focus_handle
                 .as_ref()
@@ -92,12 +116,15 @@ impl RootView {
         {
             return;
         }
-        if let Some(focus) = self
-            .conversations
-            .split
-            .as_ref()
-            .and_then(|pane| pane.read(cx).focus_handle.clone())
-        {
+        let target = if tile_owns {
+            self.active_grid_tile_focus(cx)
+        } else {
+            self.conversations
+                .split
+                .as_ref()
+                .and_then(|pane| pane.read(cx).focus_handle.clone())
+        };
+        if let Some(focus) = target {
             focus.focus(window);
         }
     }
@@ -108,6 +135,34 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.session_grid_shown() && !self.palette.open {
+            if self.composer_menu == Some(ComposerMenu::Approval)
+                && self.companion_owns_focus()
+                && self.composer_menu_key(stroke)
+            {
+                cx.notify();
+                return true;
+            }
+            let Some(command) = self.lookup_key(stroke) else {
+                return false;
+            };
+            if command == "conversation.focus" {
+                self.conversations.main_window = Some(window.window_handle());
+                self.cycle_grid_focus(cx);
+            } else if command == "find.open" {
+                self.conversations.main_window = Some(window.window_handle());
+                let _ = self.open_active_grid_tile_find(Some(window), cx);
+            } else if command == "palette.open"
+                && (self.tile_owns_focus() || self.tile_find_owns_focus(cx))
+            {
+                let _ = self.dispatch(&command);
+                self.ensure_focus(cx).focus(window);
+            } else {
+                return false;
+            }
+            cx.notify();
+            return true;
+        }
         if !self.conversation_split_shown() || self.palette.open {
             return false;
         }
@@ -141,6 +196,10 @@ impl RootView {
     }
 
     pub(in crate::root) fn conversation_content_width(&self, widths: &WindowWidths) -> f32 {
+        if self.session_grid_shown() {
+            return (widths.conversation - f32::from(crate::theme::SP_4 * 2.) - 2.)
+                .clamp(0., widths.content);
+        }
         if !self.conversation_split_shown() {
             return widths.content;
         }
@@ -172,13 +231,29 @@ impl RootView {
         widths: &WindowWidths,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let theme = Theme::current();
         let Some(pane) = self
             .conversations
             .split
             .as_ref()
             .filter(|_| self.conversation_split_shown())
         else {
-            return primary.into_any_element();
+            let promo = if self.displayed_key().is_some()
+                && !self.file_preview_visible()
+                && !self.settings.open
+                && !self.usage_page.open
+                && !self.new_thread.open
+                && !self.fullscreen_terminal()
+            {
+                let existing = self.displayed_key().into_iter().collect();
+                self.render_edge_promotion_overlay(None, existing, theme, cx)
+            } else {
+                Vec::new()
+            };
+            if promo.is_empty() {
+                return primary.into_any_element();
+            }
+            return primary.relative().children(promo).into_any_element();
         };
         let (left, right) = self.split_widths(widths);
         let secondary_width = if self.conversations.primary_on_right {
@@ -187,11 +262,28 @@ impl RootView {
             right
         };
         self.conversations.width.set(px(secondary_width));
-        let theme = Theme::current();
         let active = self.conversations.companion_active;
+        let pair_keys: Vec<ThreadKey> = self
+            .displayed_key()
+            .into_iter()
+            .chain(self.conversations.split_key.clone())
+            .collect();
+        let primary_promo = self.render_edge_promotion_overlay(
+            self.displayed_key(),
+            pair_keys.clone(),
+            theme,
+            cx,
+        );
+        let secondary_promo = self.render_edge_promotion_overlay(
+            self.conversations.split_key.clone(),
+            pair_keys,
+            theme,
+            cx,
+        );
         let primary = primary
             .id("conversation-primary")
             .debug_selector(|| "conversation-primary".into())
+            .relative()
             .overflow_hidden()
             .border_1()
             .border_color(rgb(if active { theme.line } else { theme.ring }))
@@ -201,10 +293,12 @@ impl RootView {
                     root.ensure_focus(cx).focus(window);
                     cx.notify();
                 }
-            }));
+            }))
+            .children(primary_promo);
         let secondary = div()
             .id("conversation-secondary")
             .debug_selector(|| "conversation-secondary".into())
+            .relative()
             .w(px(secondary_width))
             .min_w_0()
             .h_full()
@@ -212,7 +306,8 @@ impl RootView {
             .overflow_hidden()
             .border_1()
             .border_color(rgb(if active { theme.ring } else { theme.line }))
-            .child(pane.clone());
+            .child(pane.clone())
+            .children(secondary_promo);
         let available = (left + right).max(1.);
         let divider = div()
             .id("conversation-divider")
@@ -294,7 +389,7 @@ impl RootView {
             .collect()
     }
 
-    fn conversation_exists(&self, key: &ThreadKey) -> bool {
+    pub(in crate::root) fn conversation_exists(&self, key: &ThreadKey) -> bool {
         !hisyocode_core::threads::is_deleted(self.sidebar.store.threads.get(key))
             && (self.list.index_of(key).is_some() || self.remote_conversation(key).is_some())
     }
@@ -342,6 +437,37 @@ impl RootView {
     }
 
     pub(in crate::root) fn select_sidebar_conversation(&mut self, key: &ThreadKey) {
+        let anchor = self.thread_anchor(key);
+        let archived = hisyocode_core::threads::is_archived(self.sidebar.store.threads.get(&anchor));
+        if !archived {
+            if let Some(group) = self.session_group_of(key) {
+                let group_id = group.id.clone();
+                if self.session_grid.open
+                    && self.session_grid.source.as_ref()
+                        == Some(&session_grid::GridSource::Group(group_id.clone()))
+                    && self.session_grid.threads.contains(&anchor)
+                {
+                    self.session_grid.active_key = Some(anchor.clone());
+                    self.session_grid
+                        .requests
+                        .push(session_grid::GridRequest::Activate(anchor));
+                } else {
+                    self.session_grid
+                        .requests
+                        .push(session_grid::GridRequest::OpenGroup {
+                            group_id,
+                            focus_key: Some(anchor),
+                        });
+                }
+                return;
+            }
+        }
+        if self.session_grid.open {
+            self.session_grid
+                .requests
+                .push(session_grid::GridRequest::CloseAndSelect(key.clone()));
+            return;
+        }
         if !self.select_conversation_in_sidebar(key) {
             self.select_key(key);
             self.focus = Focus::List;
@@ -349,6 +475,9 @@ impl RootView {
     }
 
     pub(in crate::root) fn pick_split_conversation(&mut self, key: &ThreadKey) -> bool {
+        if self.pick_grid_conversation(key) {
+            return true;
+        }
         if !std::mem::take(&mut self.conversations.picking) {
             return false;
         }
@@ -369,7 +498,12 @@ impl RootView {
             if command.starts_with("conversation.") && command != "conversation.split" {
                 return self.request_conversation(command, Some(key));
             }
-            if self.displayed_key().as_ref() != Some(&key) {
+            let route_to_grid_tile = self.session_grid_shown()
+                && self.session_grid.tiles.contains_key(&key)
+                && (self.session_grid.input_mode
+                    == hisyocode_core::project::session_groups::GridInputMode::PerTile
+                    || command == "find.open");
+            if route_to_grid_tile || self.displayed_key().as_ref() != Some(&key) {
                 if command == "thread.delete" {
                     return self.delete_keys(&[key]);
                 }
@@ -390,12 +524,23 @@ impl RootView {
     }
 
     pub(in crate::root) fn conversation_queue_action(&self, cx: &App) -> QueueSendAction {
-        let pane = self
-            .conversations
-            .split
-            .as_ref()
-            .filter(|_| self.palette.conversation.as_ref() == self.conversations.split_key.as_ref())
-            .map_or(self, |pane| pane.read(cx));
+        let pane = if self.session_grid_shown()
+            && self.session_grid.input_mode == hisyocode_core::project::session_groups::GridInputMode::PerTile
+        {
+            self.palette
+                .conversation
+                .as_ref()
+                .and_then(|key| self.session_grid.tiles.get(key))
+                .map_or(self, |pane| pane.read(cx))
+        } else {
+            self.conversations
+                .split
+                .as_ref()
+                .filter(|_| {
+                    self.palette.conversation.as_ref() == self.conversations.split_key.as_ref()
+                })
+                .map_or(self, |pane| pane.read(cx))
+        };
         pane.selected_queue_item()
             .ok()
             .and_then(|item| pane.queue_send_plan(item).ok())
@@ -412,6 +557,86 @@ impl RootView {
         let shown = action.queue_send_action;
         if !self.conversation_exists(key) {
             return Err(NOT_FOUND.into());
+        }
+        if self.session_grid_shown() && command == "find.open" && self.session_grid.tiles.contains_key(key) {
+            return self.open_grid_tile_find(key, None, cx);
+        }
+        if self.session_grid_shown()
+            && self.session_grid.input_mode == hisyocode_core::project::session_groups::GridInputMode::PerTile
+        {
+            if let Some(tile) = self.session_grid.tiles.get(key).cloned() {
+                if is_pane_command(command) || command == window_capture_ui::COMMAND {
+                    let result = tile.update(cx, |pane, cx| {
+                        let result = pane.dispatch_with_queue_action(command, shown);
+                        cx.notify();
+                        result
+                    });
+                    return result;
+                }
+                let sync_composer = command.starts_with("composer.")
+                    || command.starts_with("queue.")
+                    || command == "diff.insertComments";
+                let pane_state = tile.read(cx);
+                let composer_state = sync_composer.then(|| {
+                    (
+                        pane_state.conversation_prompt(),
+                        pane_state.composer.reply.clone(),
+                        pane_state.queue_selected.clone(),
+                        pane_state.queue_editing.clone(),
+                    )
+                });
+                self.save_unshared_pane_draft(&tile, cx);
+                self.select_key(key);
+                if let Some((draft, reply, queue_selected, queue_editing)) = composer_state {
+                    self.composer.swap_draft(draft);
+                    self.composer.reply = reply;
+                    self.queue_selected = queue_selected;
+                    self.queue_editing = queue_editing;
+                    self.reset_composer_input();
+                }
+                self.marked.clear();
+                let result = if let Some(argument) = action.argument {
+                    let generation = self.palette.generation;
+                    let previous = std::mem::replace(&mut self.palette.query, argument);
+                    let result = self.dispatch_with_queue_action(command, shown);
+                    if self.palette.generation == generation {
+                        self.palette.query = previous;
+                    }
+                    result
+                } else {
+                    self.dispatch_with_queue_action(command, shown)
+                };
+                if matches!(command, "thread.copyRef" | "thread.copyLink") && result.is_ok() {
+                    self.write_thread_copy_to_clipboard(cx);
+                }
+                let updated = sync_composer.then(|| {
+                    (
+                        self.conversation_prompt(),
+                        self.composer.reply.clone(),
+                        self.queue_selected.clone(),
+                        self.queue_editing.clone(),
+                    )
+                });
+                self.claim_thread_draft();
+                self.persist_thread_drafts();
+                tile.update(cx, |pane, cx| {
+                    if let Some((draft, reply, queue_selected, queue_editing)) = updated {
+                        pane.composer.swap_draft(draft.clone());
+                        pane.composer.reply = reply;
+                        pane.queue_selected = queue_selected;
+                        pane.queue_editing = queue_editing;
+                        pane.reset_composer_input();
+                        if let Some(comp) = pane.companion.as_mut() {
+                            comp.draft = draft;
+                            comp.sync_stamp = None;
+                        }
+                    } else if let Some(comp) = pane.companion.as_mut() {
+                        comp.sync_stamp = None;
+                    }
+                    cx.notify();
+                });
+                return result;
+            }
         }
         if self.conversations.split_key.as_ref() == Some(key) {
             let pane = self
@@ -499,6 +724,13 @@ impl RootView {
     }
 
     pub(in crate::root) fn active_conversation_key(&self) -> Option<ThreadKey> {
+        if self.session_grid_shown() {
+            return self
+                .session_grid
+                .active_key
+                .clone()
+                .or_else(|| self.displayed_key());
+        }
         if self.conversation_split_shown() && self.conversations.companion_active {
             self.conversations
                 .split_key
@@ -509,13 +741,74 @@ impl RootView {
         }
     }
 
-    fn change_conversation(
+    pub(in crate::root) fn change_conversation(
         &mut self,
         command: &str,
         key: Option<ThreadKey>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let selected = key.or_else(|| self.active_conversation_key());
+        if self.session_grid_shown() {
+            match command {
+                "conversation.focus" => {
+                    self.cycle_grid_focus(cx);
+                    return Ok(());
+                }
+                "conversation.full" => {
+                    self.close_session_grid(cx);
+                    if let Some(key) = selected.filter(|key| self.conversation_exists(key)) {
+                        self.select_key(&key);
+                    }
+                    self.show_conversation();
+                    self.focus_conversation(false, cx);
+                    return Ok(());
+                }
+                "conversation.window" => {
+                    let key = selected
+                        .filter(|key| self.conversation_exists(key))
+                        .ok_or(NOT_FOUND)?;
+                    self.collect_grid_drafts(cx);
+                    self.open_conversation_window(key.clone(), cx)?;
+                    self.remove_tile_from_grid(&key, cx);
+                    return Ok(());
+                }
+                "conversation.split" => {
+                    let Some(target) = self
+                        .session_grid
+                        .active_key
+                        .clone()
+                        .or_else(|| self.session_grid.threads.first().cloned())
+                    else {
+                        return Err(NOT_FOUND.into());
+                    };
+                    match selected {
+                        Some(incoming) if incoming != target && self.conversation_exists(&incoming) => {
+                            self.apply_grid_split(
+                                &target,
+                                incoming,
+                                hisyocode_core::project::session_groups::DropEdge::Right,
+                                cx,
+                            );
+                        }
+                        _ => {
+                            self.open_grid_thread_picker(session_grid::GridPickTarget::Split {
+                                target,
+                                edge: hisyocode_core::project::session_groups::DropEdge::Right,
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
+                "conversation.swap" => return Ok(()),
+                "conversation.activate" => {
+                    if let Some(key) = selected {
+                        self.activate_grid_tile(&key, None, cx);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         match command {
             "conversation.split" => {
                 let key = selected
@@ -588,7 +881,7 @@ impl RootView {
         Ok(())
     }
 
-    fn close_conversation_split(&mut self) {
+    pub(super) fn close_conversation_split(&mut self) {
         self.conversations.split = None;
         self.conversations.split_key = None;
         self.conversations.companion_active = false;
@@ -617,10 +910,14 @@ impl RootView {
         }
     }
 
-    fn new_companion(
+    fn make_companion_entity(
         &self,
         key: ThreadKey,
-        detached: bool,
+        role: CompanionRole,
+        allocated_width: f32,
+        show_composer: bool,
+        is_active_tile: bool,
+        sync_stamp: Option<session_grid::TileSyncStamp>,
         cx: &mut Context<Self>,
     ) -> gpui::Entity<Self> {
         let owner = cx.entity();
@@ -642,7 +939,11 @@ impl RootView {
             pane.companion = Some(Companion {
                 owner: owner.downgrade(),
                 key,
-                detached,
+                role,
+                allocated_width,
+                show_composer,
+                is_active_tile,
+                sync_stamp,
                 draft: PromptStash::default(),
                 history_request: None,
                 main_closed: None,
@@ -655,14 +956,50 @@ impl RootView {
             });
             let request = pane.sync_conversation(self);
             pane.load_conversation_history(request, cx);
-            cx.observe(&owner, |pane, owner, cx| {
-                let request = pane.sync_conversation(owner.read(cx));
-                pane.load_conversation_history(request, cx);
-                cx.notify();
-            })
-            .detach();
+            if role != CompanionRole::GridTile {
+                cx.observe(&owner, |pane, owner, cx| {
+                    let request = pane.sync_conversation(owner.read(cx));
+                    pane.load_conversation_history(request, cx);
+                    cx.notify();
+                })
+                .detach();
+            }
             pane
         })
+    }
+
+    fn new_companion(
+        &self,
+        key: ThreadKey,
+        detached: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<Self> {
+        let role = if detached {
+            CompanionRole::Detached
+        } else {
+            CompanionRole::Split
+        };
+        self.make_companion_entity(key, role, 0., true, false, None, cx)
+    }
+
+    pub(in crate::root) fn new_grid_tile(
+        &self,
+        key: ThreadKey,
+        allocated_width: f32,
+        show_composer: bool,
+        is_active_tile: bool,
+        sync_stamp: session_grid::TileSyncStamp,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<Self> {
+        self.make_companion_entity(
+            key,
+            CompanionRole::GridTile,
+            allocated_width,
+            show_composer,
+            is_active_tile,
+            Some(sync_stamp),
+            cx,
+        )
     }
 
     fn open_conversation_window(
@@ -729,6 +1066,7 @@ impl RootView {
         if let Some(pane) = self.conversations.split.clone() {
             self.save_unshared_pane_draft(&pane, cx);
         }
+        self.collect_grid_drafts(cx);
         for (_, handle) in self.conversations.detached.clone() {
             if let Ok(pane) = handle.read(cx) {
                 if let Some(draft) = pane.unshared_conversation_draft() {
@@ -799,7 +1137,7 @@ impl RootView {
         }
     }
 
-    fn save_unshared_pane_draft(&mut self, pane: &gpui::Entity<Self>, cx: &App) {
+    pub(in crate::root) fn save_unshared_pane_draft(&mut self, pane: &gpui::Entity<Self>, cx: &App) {
         let pane = pane.read(cx);
         if let Some(draft) = pane.unshared_conversation_draft() {
             self.save_conversation_draft(&pane.companion.as_ref().unwrap().key, draft);
@@ -875,7 +1213,7 @@ impl RootView {
 #[derive(Clone, PartialEq, Eq)]
 struct HistoryVersion(u64, Option<hisyocode_core::providers::provider_switch::SwitchChain>, bool);
 
-struct ConversationHistory {
+pub(in crate::root) struct ConversationHistory {
     version: HistoryVersion,
     home: std::path::PathBuf,
     anchor: Session,

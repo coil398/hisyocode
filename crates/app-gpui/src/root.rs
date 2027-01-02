@@ -73,7 +73,8 @@ use plugins::{hermes, plugins_ui};
 pub(crate) use plugins::plugin_host;
 use preview::{file_preview, link_menu, project_files};
 use project::{
-    project_assignments, project_board, project_memory, project_thread_picker, projects, workspaces,
+    project_assignments, project_board, project_memory, project_thread_picker, projects,
+    session_groups_ui, workspaces,
 };
 use settings::{app_update, guest_ui, ops, provider_config, resources_view, usage_view};
 pub(crate) use settings::{provider_accounts, provider_updates, remote_routes_ui};
@@ -85,7 +86,7 @@ use thread_ops::{
     child_controls_ui, delegate_ui, fanout_ui, finish_archive, thread_actions, transfer_ui,
     work_split_ui,
 };
-use transcript::{conversation_windows, side_session, turn_spinner};
+use transcript::{conversation_windows, session_grid, side_session, turn_spinner};
 pub(crate) use transcript::{conversation_preview_view, live_duration};
 
 mod approval;
@@ -310,6 +311,8 @@ impl TurnProgress {
 
 pub struct RootView {
     conversations: conversation_windows::ConversationWindows,
+    session_grid: session_grid::SessionGrid,
+    per_thread_revision: BTreeMap<ThreadKey, u64>,
     companion: Option<conversation_windows::Companion>,
     provider_switch: provider_switch_ui::ProviderSwitchUi,
     fork_dialog: Option<ForkDialog>,
@@ -449,6 +452,9 @@ pub struct RootView {
     project_memory_revision: u64,
     agent_projects: Arc<projects::Projects>,
     agent_projects_revision: u64,
+    session_groups: Arc<hisyocode_core::project::session_groups::SessionGroups>,
+    session_group_editor: Option<session_groups_ui::SessionGroupEditor>,
+    session_group_picker: Option<session_groups_ui::SessionGroupPicker>,
     workspace_error: Option<String>,
     open_children: BTreeMap<ThreadKey, bool>,
     pub focus: Focus,

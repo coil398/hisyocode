@@ -31,6 +31,7 @@ pub(in crate::root) struct SidebarThreadRow {
 pub(in crate::root) enum SidebarContext {
     Thread(ThreadKey),
     Folder(String),
+    SessionGroup(String),
     Unread { keys: Vec<ThreadKey>, web: Vec<String>, workspace: Option<u64>, group: Option<String> },
 }
 
@@ -57,6 +58,7 @@ impl RootView {
     pub(in crate::root) fn reveal_thread_in_sidebar(&mut self, key: &ThreadKey, has_parent: bool) {
         if !has_parent && !self.workspaces.all_collapsed
             && self.workspaces.collapsed.is_empty() && self.workspaces.collapsed_sections.is_empty()
+            && !self.session_groups.all_collapsed && self.session_groups.collapsed.is_empty()
             && (self.workspaces.archive_expanded || !threads::is_archived(self.sidebar.store.threads.get(key)))
         {
             return;

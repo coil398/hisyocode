@@ -685,6 +685,12 @@ impl RemotePanel {
         self.displays.get(thread).map(|entry| entry.session.as_ref())
     }
 
+    pub(crate) fn display_ptr(&self, thread: &ThreadId) -> Option<usize> {
+        self.displays
+            .get(thread)
+            .map(|entry| Arc::as_ptr(entry) as usize)
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_test_session(&mut self, thread: ThreadId, session: Session) {
         let plan = crate::session_list::TranscriptPlan::prepare(&session, None);

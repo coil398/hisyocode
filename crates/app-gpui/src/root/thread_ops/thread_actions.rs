@@ -48,6 +48,7 @@ pub(in crate::root) enum ThreadSubmenu {
     Pr,
     Other,
     Project,
+    Group,
 }
 
 struct ThreadMenu {
@@ -377,7 +378,11 @@ impl RootView {
             "thread.pinUp" => return self.move_thread_pin(key, -1),
             "thread.pinDown" => return self.move_thread_pin(key, 1),
             "thread.archive" => return self.archive_keys(&self.menu_keys(key)),
-            "thread.unarchive" => return self.sidebar.unarchive(&self.list.sessions, key),
+            "thread.unarchive" => {
+                self.sidebar.unarchive(&self.list.sessions, key)?;
+                self.request_grid_sync();
+                return Ok(());
+            }
             "thread.delete" => return self.delete_keys(&self.menu_keys(key)),
             "thread.settle" => return self.settle_keys(std::slice::from_ref(key)),
             "thread.unsettle" => return self.sidebar.unsettle(&self.list.sessions, key),
@@ -500,11 +505,21 @@ impl RootView {
                                 .when_some(*workspace, |menu, id| menu.child(self.workspace_mute_row(id, theme, cx)))
                                 .when_some(group.clone(), |menu, group| menu.child(self.group_mute_row(group, theme, cx)))
                                 .when_some(group.as_deref().and_then(projects::group_project_id), |menu, id| {
+                                    let grid_project = id.to_string();
                                     let board = self.project_board_button(crate::ui::menu_row(
                                         "project-board-menu", None, self.label("状況"), false, true, theme,
                                     ).debug_selector(|| "project-board-menu".into()), id.clone(), cx);
                                     let add_project = id.clone();
                                     menu.child(crate::ui::menu_row(
+                                        "project-grid-menu", None, self.label("まとめて表示"), false, true, theme,
+                                    ).debug_selector(|| "project-grid-menu".into())
+                                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                            root.sidebar_context = None;
+                                            root.open_project_grid(&grid_project, window, cx);
+                                            root.ensure_focus(cx).focus(window);
+                                            cx.notify();
+                                        })))
+                                        .child(crate::ui::menu_row(
                                         "project-add-threads-menu", None, self.label("スレッドを追加"), false, true, theme,
                                     ).debug_selector(|| "project-add-threads-menu".into())
                                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
@@ -521,6 +536,12 @@ impl RootView {
                                             cx.notify();
                                         }))).child(board)
                                 })),
+                    ),
+                    SidebarContext::SessionGroup(id) => div().absolute().child(
+                        gpui::anchored()
+                            .position(*position)
+                            .snap_to_window_with_margin(crate::theme::SP_2)
+                            .child(self.session_group_menu(id.clone(), theme, cx)),
                     ),
                     SidebarContext::Folder(group) => div().absolute().child(
                         gpui::anchored()
@@ -614,18 +635,20 @@ impl RootView {
             (ThreadSubmenu::Other, "thread-menu-other", "その他", !items.other.is_empty()),
             (ThreadSubmenu::Project, "thread-menu-project", "プロジェクト",
                 !self.agent_projects.entries.is_empty() && !key.0.starts_with('@') && !key.0.starts_with("hermes:")),
+            (ThreadSubmenu::Group, "thread-menu-group", "グループ",
+                self.session_group_eligible(key)),
         ];
         let groups: Vec<_> = groups.into_iter().filter(|group| group.3)
             .map(|(group, id, label, _)| (group, id, label)).collect();
         let group_count = groups.len();
-        let group_rows = Rc::new(Cell::new([Bounds::default(); 4]));
+        let group_rows = Rc::new(Cell::new([Bounds::default(); 5]));
         let delete = items.primary.iter().copied().find(|(id, _)| *id == "thread.delete");
         let trailing = usize::from(delete.is_some()) * 2;
         let mut primary = thread_menu_surface(theme)
             .on_children_prepainted({
                 let group_rows = group_rows.clone();
                 move |bounds, _, _| {
-                    let mut rows = [Bounds::default(); 4];
+                    let mut rows = [Bounds::default(); 5];
                     let end = bounds.len() - trailing;
                     rows[..group_count].copy_from_slice(&bounds[end - group_count..end]);
                     group_rows.set(rows);
@@ -665,12 +688,73 @@ impl RootView {
                     ThreadSubmenu::Copy => items.copy,
                     ThreadSubmenu::Pr => items.pr,
                     ThreadSubmenu::Other => items.other,
-                    ThreadSubmenu::Project => Vec::new(),
+                    ThreadSubmenu::Project | ThreadSubmenu::Group => Vec::new(),
                 };
                 let menu = thread_menu_surface(theme).id("thread-submenu")
                     .debug_selector(|| "thread-submenu".into())
                     .overflow_y_scroll()
                     .children(actions.into_iter().map(&mut action))
+                    .when(groups[index].0 == ThreadSubmenu::Group, |menu| {
+                        let selected = self.session_group_of(key).map(|group| group.id.as_str());
+                        let create_key = key.clone();
+                        let clear_key = key.clone();
+                        menu.child(
+                            thread_menu_row("thread-group-create", self.label("新規グループを作成"), theme)
+                                .debug_selector(|| "thread-group-create".into())
+                                .flex_shrink_0()
+                                .child(crate::ui::icon(crate::ui::Icon::Plus, crate::theme::SP_3, theme.fg[1]))
+                                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                    root.sidebar_context = None;
+                                    root.thread_actions_open = false;
+                                    root.thread_submenu = None;
+                                    root.open_session_group_creator(Some(create_key.clone()));
+                                    root.ensure_focus(cx).focus(window);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().mx_1().my_1().h(px(1.)).flex_shrink_0().bg(rgb(theme.line)))
+                        .child(
+                            crate::ui::menu_row(
+                                ("thread-group-option", 0usize),
+                                None,
+                                self.label("なし"),
+                                selected.is_none(),
+                                true,
+                                theme,
+                            )
+                            .debug_selector(|| "thread-group-option-0".into())
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.sidebar_context = None;
+                                root.thread_actions_open = false;
+                                root.thread_submenu = None;
+                                root.last_error = root.remove_thread_from_session_group(&clear_key).err();
+                                root.notify_sidebar(cx);
+                            })),
+                        )
+                        .children(self.session_groups.groups.iter().enumerate().map(|(idx, group)| {
+                            let key = key.clone();
+                            let id = group.id.clone();
+                            let option_idx = idx + 1;
+                            crate::ui::menu_row(
+                                ("thread-group-option", option_idx),
+                                None,
+                                group.name.clone(),
+                                selected == Some(group.id.as_str()),
+                                true,
+                                theme,
+                            )
+                            .debug_selector(move || format!("thread-group-option-{option_idx}"))
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.sidebar_context = None;
+                                root.thread_actions_open = false;
+                                root.thread_submenu = None;
+                                root.last_error = root.add_thread_to_session_group(&id, &key).err();
+                                root.notify_sidebar(cx);
+                            }))
+                        }))
+                    })
                     .when(groups[index].0 == ThreadSubmenu::Project, |menu| {
                         let selected = self.thread_agent_project(key);
                         menu.when(self.can_become_coordinator(key), |menu| {

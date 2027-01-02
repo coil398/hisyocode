@@ -71,6 +71,8 @@ pub(crate) enum InputField {
     ProjectRoleName(usize),
     ProjectRoleModelQuery,
     ProjectThreadQuery,
+    SessionGroupName,
+    SessionGroupQuery,
     FileFilter,
     DiffSearch,
     CommitMessage,

@@ -15,6 +15,7 @@ pub(super) struct SidebarInputs {
     filter: SidebarFilter,
     workspaces: Workspaces,
     agent_projects: Arc<projects::Projects>,
+    session_groups: Arc<hisyocode_core::project::session_groups::SessionGroups>,
     fresh_projects: BTreeMap<ThreadKey, hisyocode_core::project::work_split::UuidString>,
     projects: project_meta::Store,
     project_order: Vec<String>,
@@ -72,6 +73,7 @@ impl SidebarInputs {
             && self.live == root.live.threads && self.pending == root.live.pending
             && self.workspaces == root.workspaces && self.projects == root.refresh.frame.projects
             && self.agent_projects == root.agent_projects
+            && self.session_groups == root.session_groups
             && self.fresh_projects.iter().map(|(key, id)| (key, id)).eq(Self::fresh_projects(root))
             && self.project_order == root.fill.sidebar.project_order && self.meta == root.sidebar.store
             && self.defaults == root.frame_data().defaults && self.open_children == root.open_children
@@ -96,6 +98,7 @@ impl SidebarInputs {
             filter: root.sidebar_filter.clone(),
             workspaces: root.workspaces.clone(),
             agent_projects: root.agent_projects.clone(),
+            session_groups: root.session_groups.clone(),
             fresh_projects: Self::fresh_projects(root).map(|(key, id)| (key.clone(), id.clone())).collect(),
             projects: root.refresh.frame.projects.clone(),
             project_order: root.fill.sidebar.project_order.clone(),
@@ -336,7 +339,7 @@ impl RootView {
         let chat = available - sidebar;
         let side_min = side_session::SIDE_MIN_W;
         let preferred_side = self.fill.prefs.side.width.map_or(side_session::SIDE_W, |width| width as f32);
-        let split = self.conversation_split_shown();
+        let split = self.conversation_split_shown() || self.session_grid_shown();
         let side_allowed = self.side_session_shown()
             && (!split || chat - side_min >= f32::from(crate::theme::SIDE_FLOW_MIN_W));
         let wanted_panel = if self.popout_open() {

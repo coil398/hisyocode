@@ -1,15 +1,19 @@
 use super::*;
 
 impl RootView {
-    pub(super) fn sync_conversation(&mut self, owner: &Self) -> Option<ConversationHistory> {
+    pub(in crate::root) fn sync_conversation(&mut self, owner: &Self) -> Option<ConversationHistory> {
         let mut request = None;
         let was_secret = self.composer_secret() || self.text_input.composer_secret.get();
         let pane = self.companion.as_mut().unwrap();
         let key = pane.key.clone();
+        let is_grid_tile = pane.role == CompanionRole::GridTile;
         pane.supervisor = owner.conversation_supervisor();
         pane.queue_waiting = owner.conversation_queue_waiting(&key);
         pane.queue_send_when_ready = owner.conversation_queue_send_when_ready(&key);
         self.fill.prefs = owner.fill.prefs.clone();
+        if is_grid_tile {
+            self.live_durations = owner.live_durations.clone();
+        }
         self.app_control.controller = owner.app_control.controller.clone();
         self.thread_errors = owner
             .thread_errors
@@ -17,27 +21,90 @@ impl RootView {
             .map(|error| (key.clone(), error.clone()))
             .into_iter()
             .collect();
-        self.queue = owner.queue.clone();
-        self.approval_answers = owner.approval_answers.clone();
-        self.input_answers = owner.input_answers.clone();
-        self.input_choices = owner.input_choices.clone();
+
+        let active = owner.active_switch_key(&key).clone();
+        let local_session_opt = owner
+            .list
+            .selected_session()
+            .filter(|session| ThreadKey::of(session) == key)
+            .or_else(|| owner.sidebar_session(&key));
+        let local_active_id = (owner.remote_conversation(&key).is_none())
+            .then(|| local_session_opt.map(|session| owner.active_switch_thread_id(session)))
+            .flatten();
+        let mut scope_keys = BTreeSet::from([key.clone(), active.clone()]);
+        if let Some(id) = local_active_id {
+            scope_keys.insert(ThreadKey(id.to_owned()));
+        }
+
+        let mut scoped_queue = QueueStore::default();
+        scoped_queue.version = owner.queue.version;
+        scoped_queue.next_id = owner.queue.next_id;
+        for scope_key in [&key, &active] {
+            if let Some(thread_queue) = owner.queue.threads.get(scope_key) {
+                scoped_queue.threads.insert(scope_key.clone(), thread_queue.clone());
+            }
+            if let Some(resume) = owner.queue.auto_resume.get(scope_key) {
+                scoped_queue.auto_resume.insert(scope_key.clone(), resume.clone());
+            }
+        }
+        self.queue = scoped_queue;
+        self.approval_answers = owner
+            .approval_answers
+            .iter()
+            .filter(|((owner_key, _), _)| scope_keys.contains(owner_key))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        self.input_answers = owner
+            .input_answers
+            .iter()
+            .filter(|((owner_key, _), _)| scope_keys.contains(owner_key))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.input_choices = owner
+            .input_choices
+            .iter()
+            .filter(|((owner_key, _), _)| scope_keys.contains(owner_key))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.sidebar.store.threads = owner
+            .sidebar
+            .store
+            .threads
+            .iter()
+            .filter(|(k, _)| scope_keys.contains(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         self.live.providers = owner.live.providers.clone();
-        self.live.threads = owner.live.threads.clone();
-        self.live.pending = owner.live.pending.clone();
+        self.live.threads = local_active_id
+            .map(|id| {
+                owner
+                    .live
+                    .threads
+                    .iter()
+                    .filter(|info| info.thread_id.0 == id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.live.pending = local_active_id
+            .map(|id| {
+                owner
+                    .live
+                    .pending
+                    .iter()
+                    .filter(|(owner_id, _)| owner_id.0 == id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some((remote, thread)) = owner.remote_conversation(&key) {
             self.remote_selected = Some((remote.remote.id.clone(), thread.clone()));
             if self.remotes.is_empty() {
                 self.remotes.push(RemotePanel::new(remote.remote.clone()));
             }
             self.remotes[0].sync_conversation(remote, thread);
-        } else if let Some(session) = owner
-            .list
-            .selected_session()
-            .filter(|session| ThreadKey::of(session) == key)
-            .or_else(|| owner.sidebar_session(&key))
-        {
+        } else if let Some(session) = local_session_opt {
             self.remote_selected = None;
-            let active = owner.active_switch_key(&key).clone();
             let chain = owner.provider_switch.store.chains.get(&key);
             let previous = self.provider_switch.store.chains.remove(&key);
             if let Some(chain) = chain {
@@ -48,7 +115,12 @@ impl RootView {
             }
             let switched = chain.filter(|chain| chain.segments.len() > 1);
             let load = owner.owned_history_target(session);
-            let version = HistoryVersion(owner.refresh.revision, switched.cloned(), load.is_some());
+            let revision = owner.thread_revision(&key).wrapping_add(if active != key {
+                owner.thread_revision(&active)
+            } else {
+                0
+            });
+            let version = HistoryVersion(revision, switched.cloned(), load.is_some());
             let active_session = (active != key).then(|| owner.sidebar_session(&active)).flatten();
             let memory_changed = load.is_none() && (self.list.selected_session() != Some(session)
                 || self.sidebar_session(&active).filter(|_| active != key) != active_session);
@@ -149,7 +221,7 @@ impl RootView {
         self.companion.as_ref()?.local_plan.as_ref()
     }
 
-    pub(super) fn load_conversation_history(
+    pub(in crate::root) fn load_conversation_history(
         &self,
         request: Option<ConversationHistory>,
         cx: &mut Context<Self>,
@@ -373,7 +445,7 @@ impl RootView {
         };
         let owner = pane.owner.clone();
         let key = pane.key.clone();
-        let detached = pane.detached;
+        let detached = pane.is_detached();
         let open = self.new_thread_from_message(text)?;
         cx.defer(move |cx| {
             let main = owner.update(cx, |root, cx| {
@@ -574,9 +646,20 @@ impl RootView {
         self.persist_companion_input(cx);
         self.drive_window_picker(cx);
         let pane = self.companion.as_ref().unwrap();
-        let detached = pane.detached;
+        let role = pane.role;
+        let detached = role == CompanionRole::Detached;
+        let is_grid_tile = role == CompanionRole::GridTile;
+        let show_composer = pane.show_composer;
+        let is_active_tile = pane.is_active_tile;
+        let allocated_width = pane.allocated_width;
         let owner = pane.owner.clone();
         let key = pane.key.clone();
+        if is_grid_tile {
+            if let Some(durations) = &self.live_durations {
+                let entity_id = cx.entity_id();
+                durations.retain(|view| view != entity_id);
+            }
+        }
         let theme = Theme::current();
         if detached {
             self.palette.refresh_pane_commands(self.fill.prefs.language, |command| {
@@ -588,11 +671,14 @@ impl RootView {
             focus.focus(window);
         }
         self.sync_text_input(window, cx);
+        self.sync_find(cx);
         if detached {
             window.set_rem_size(crate::theme::text_rem_size(self.fill.prefs.text_size));
         }
         let width = if detached {
             window.viewport_size().width
+        } else if is_grid_tile {
+            px((allocated_width - 2.).max(0.))
         } else {
             owner.upgrade().map_or(px(0.), |owner| {
                 owner.read(cx).conversations.width.get() - px(2.)
@@ -605,6 +691,11 @@ impl RootView {
         }
         self.text_input.composer_secret.set(self.composer_secret());
         let shown_approval = self.conversation_approval_target();
+        let is_running = status == Some(RowStatus::Running)
+            || self.live.threads.iter().any(|info| info.status == SessionStatus::Running)
+            || self
+                .selected_remote()
+                .is_some_and(|(remote, thread)| remote.thread_status(thread) == RowStatus::Running);
         let controls = div()
             .flex()
             .flex_wrap()
@@ -661,78 +752,297 @@ impl RootView {
                     cx.notify();
                 })),
             );
-        let editor = self.composer.element(
-            &self.text_input,
-            controls.into_any_element(),
-            self.render_window_picker(cx),
-            width,
-            focus.is_focused(window) && window.is_window_active(),
-            self.label(if self.composer_answers_question() {
-                "ほかの答えを入力"
-            } else {
-                "指示を入力"
-            }),
-            self.fill.prefs.composer_wysiwyg,
-            self.fill.prefs.language,
-            window,
-            cx,
-        );
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px(crate::theme::SP_3)
-            .child(
-                crate::theme::single_line(title.unwrap_or_else(|| key.0.clone()))
-                    .flex_1()
-                    .min_w_0(),
+        let editor = show_composer.then(|| {
+            self.composer.element(
+                &self.text_input,
+                controls.into_any_element(),
+                self.render_window_picker(cx),
+                width,
+                focus.is_focused(window) && window.is_window_active(),
+                self.label(if self.composer_answers_question() {
+                    "ほかの答えを入力"
+                } else {
+                    "指示を入力"
+                }),
+                self.fill.prefs.composer_wysiwyg,
+                self.fill.prefs.language,
+                window,
+                cx,
             )
-            .when_some(status, |header, status| {
-                header.child(session_list::status_badge_label(
-                    status,
-                    self.label(status.label()),
-                    theme,
-                ))
-            })
-            .when(detached, |header| {
-                header.child(
+        });
+        let display_title = title.unwrap_or_else(|| key.0.clone());
+        let header = if is_grid_tile {
+            let drag_selector = format!("grid-tile-drag-{}", key.0);
+            let drag_handle = session_grid::grid_drag_handle(
+                div()
+                    .id(SharedString::from(drag_selector.clone()))
+                    .debug_selector(move || drag_selector)
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .child(
+                        crate::theme::single_line(display_title.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(if is_active_tile {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            }),
+                    ),
+                key.clone(),
+                display_title,
+                theme,
+            );
+            let split_right_owner = owner.clone();
+            let split_right_key = key.clone();
+            let split_down_owner = owner.clone();
+            let split_down_key = key.clone();
+            let window_owner = owner.clone();
+            let window_key = key.clone();
+            let full_owner = owner.clone();
+            let full_key = key.clone();
+            let close_owner = owner.clone();
+            let close_key = key.clone();
+            let interrupt_sel = format!("grid-tile-interrupt-{}", key.0);
+            let split_right_sel = format!("grid-tile-split-right-{}", key.0);
+            let split_down_sel = format!("grid-tile-split-down-{}", key.0);
+            let window_sel = format!("grid-tile-window-{}", key.0);
+            let full_sel = format!("grid-tile-full-{}", key.0);
+            let close_sel = format!("grid-tile-close-{}", key.0);
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .h(crate::theme::CONTROL_H)
+                .px(crate::theme::SP_2)
+                .border_b_1()
+                .border_color(rgb(theme.line))
+                .bg(rgb(if is_active_tile { theme.bg[2] } else { theme.bg[0] }))
+                .child(drag_handle)
+                .when_some(status, |header, status| {
+                    header.child(session_list::status_badge_label(
+                        status,
+                        self.label(status.label()),
+                        theme,
+                    ))
+                })
+                .when(is_running, |header| {
+                    header.child(
+                        crate::ui::compact_button(
+                            SharedString::from(interrupt_sel.clone()),
+                            self.label("中断"),
+                            ButtonVariant::Ghost,
+                            false,
+                            true,
+                            theme,
+                        )
+                        .debug_selector(move || interrupt_sel)
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            root.submit_companion_input(
+                                ConversationInput::Command("thread.interrupt".into(), None),
+                                cx,
+                            );
+                        })),
+                    )
+                })
+                .child(
                     crate::ui::icon_button(
-                        "conversation-return",
-                        Icon::Minimize2,
-                        self.label(RETURN_LABEL),
+                        SharedString::from(split_right_sel.clone()),
+                        Icon::Columns2,
+                        self.label("右に分割"),
                         ButtonVariant::Ghost,
                         false,
                         true,
                         theme,
                     )
-                    .debug_selector(|| "conversation-return".into())
-                    .on_click({
-                        let key = key.clone();
-                        let owner = owner.clone();
-                        let view = cx.weak_entity();
-                        move |_, window, cx| {
-                            let main = owner
-                                .upgrade()
-                                .and_then(|owner| owner.read(cx).conversations.main_window);
-                            Self::save_and_return_conversation(
-                                &view,
-                                owner.clone(),
-                                main,
-                                key.clone(),
-                                cx,
-                            );
-                            window.remove_window();
-                        }
-                    }),
+                    .size(px(22.))
+                    .debug_selector(move || split_right_sel)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let owner = split_right_owner.clone();
+                        let target = split_right_key.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |root, cx| {
+                                root.open_grid_thread_picker(session_grid::GridPickTarget::Split {
+                                    target,
+                                    edge: hisyocode_core::project::session_groups::DropEdge::Right,
+                                });
+                                cx.notify();
+                            });
+                        });
+                    })),
                 )
-            })
-            .when(!detached, |header| {
-                header.children(self.conversation_buttons(Some(&key), true, theme, cx))
-            });
+                .child(
+                    crate::ui::icon_button(
+                        SharedString::from(split_down_sel.clone()),
+                        Icon::ArrowDown,
+                        self.label("下に分割"),
+                        ButtonVariant::Ghost,
+                        false,
+                        true,
+                        theme,
+                    )
+                    .size(px(22.))
+                    .debug_selector(move || split_down_sel)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let owner = split_down_owner.clone();
+                        let target = split_down_key.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |root, cx| {
+                                root.open_grid_thread_picker(session_grid::GridPickTarget::Split {
+                                    target,
+                                    edge: hisyocode_core::project::session_groups::DropEdge::Bottom,
+                                });
+                                cx.notify();
+                            });
+                        });
+                    })),
+                )
+                .child(
+                    crate::ui::icon_button(
+                        SharedString::from(window_sel.clone()),
+                        Icon::ExternalLink,
+                        self.label(WINDOW_LABEL),
+                        ButtonVariant::Ghost,
+                        false,
+                        true,
+                        theme,
+                    )
+                    .size(px(22.))
+                    .debug_selector(move || window_sel)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let owner = window_owner.clone();
+                        let key = window_key.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |root, cx| {
+                                root.last_error = root
+                                    .change_conversation("conversation.window", Some(key), cx)
+                                    .err();
+                                cx.notify();
+                            });
+                        });
+                    })),
+                )
+                .child(
+                    crate::ui::icon_button(
+                        SharedString::from(full_sel.clone()),
+                        Icon::Maximize2,
+                        self.label(FULL_LABEL),
+                        ButtonVariant::Ghost,
+                        false,
+                        true,
+                        theme,
+                    )
+                    .size(px(22.))
+                    .debug_selector(move || full_sel)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let owner = full_owner.clone();
+                        let key = full_key.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |root, cx| {
+                                root.last_error = root
+                                    .change_conversation("conversation.full", Some(key), cx)
+                                    .err();
+                                cx.notify();
+                            });
+                        });
+                    })),
+                )
+                .child(
+                    crate::ui::icon_button(
+                        SharedString::from(close_sel.clone()),
+                        Icon::X,
+                        self.label("タイルを閉じる"),
+                        ButtonVariant::Ghost,
+                        false,
+                        true,
+                        theme,
+                    )
+                    .size(px(22.))
+                    .debug_selector(move || close_sel)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let owner = close_owner.clone();
+                        let key = close_key.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |root, cx| {
+                                root.remove_tile_from_grid(&key, cx);
+                            });
+                        });
+                    })),
+                )
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(crate::theme::SP_3)
+                .child(
+                    crate::theme::single_line(display_title)
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .when_some(status, |header, status| {
+                    header.child(session_list::status_badge_label(
+                        status,
+                        self.label(status.label()),
+                        theme,
+                    ))
+                })
+                .when(detached, |header| {
+                    header.child(
+                        crate::ui::icon_button(
+                            "conversation-return",
+                            Icon::Minimize2,
+                            self.label(RETURN_LABEL),
+                            ButtonVariant::Ghost,
+                            false,
+                            true,
+                            theme,
+                        )
+                        .debug_selector(|| "conversation-return".into())
+                        .on_click({
+                            let key = key.clone();
+                            let owner = owner.clone();
+                            let view = cx.weak_entity();
+                            move |_, window, cx| {
+                                let main = owner
+                                    .upgrade()
+                                    .and_then(|owner| owner.read(cx).conversations.main_window);
+                                Self::save_and_return_conversation(
+                                    &view,
+                                    owner.clone(),
+                                    main,
+                                    key.clone(),
+                                    cx,
+                                );
+                                window.remove_window();
+                            }
+                        }),
+                    )
+                })
+                .when(!detached, |header| {
+                    header.children(self.conversation_buttons(Some(&key), true, theme, cx))
+                })
+        };
         let detail = self.render_detail(width, cx);
+        let root_selector = if is_grid_tile {
+            format!("grid-tile-companion-{}", key.0)
+        } else {
+            "conversation-companion".into()
+        };
+        let key_for_click = key.clone();
         div()
-            .id("conversation-companion")
-            .debug_selector(|| "conversation-companion".into())
+            .id(SharedString::from(root_selector.clone()))
+            .debug_selector(move || root_selector)
             .track_focus(&focus)
             .key_context("hisyocode")
             .size_full()
@@ -748,17 +1058,30 @@ impl RootView {
                     if event.button != gpui::MouseButton::Left {
                         return;
                     }
-                    if !detached {
+                    if is_grid_tile {
                         let owner = owner.clone();
+                        let key = key_for_click.clone();
                         cx.defer(move |cx| {
                             let _ = owner.update(cx, |root, cx| {
-                                root.conversations.companion_active = true;
-                                root.focus_composer();
-                                cx.notify();
+                                root.activate_grid_tile(&key, None, cx);
                             });
                         });
+                        if show_composer {
+                            pane.ensure_focus(cx).focus(window);
+                        }
+                    } else {
+                        if !detached {
+                            let owner = owner.clone();
+                            cx.defer(move |cx| {
+                                let _ = owner.update(cx, |root, cx| {
+                                    root.conversations.companion_active = true;
+                                    root.focus_composer();
+                                    cx.notify();
+                                });
+                            });
+                        }
+                        pane.ensure_focus(cx).focus(window);
                     }
-                    pane.ensure_focus(cx).focus(window);
                     cx.notify();
                 },
             ))
@@ -790,6 +1113,50 @@ impl RootView {
                     && matches!(stroke.as_str(), "up" | "down" | "enter" | "escape" | "backspace")
                 {
                     pane.handle_key(&stroke).is_ok()
+                } else if !pane.palette.open && pane.find.open && pane.focus == Focus::Find {
+                    match stroke.as_str() {
+                        "escape" => {
+                            if !pane.find.query.is_empty() {
+                                pane.set_find_query(String::new());
+                            } else {
+                                pane.find.close();
+                                pane.focus = Focus::Composer;
+                                if !show_composer {
+                                    if let Some(owner) = pane.companion.as_ref().map(|c| c.owner.clone()) {
+                                        cx.defer(move |cx| {
+                                            let _ = owner.update(cx, |root, cx| {
+                                                root.focus = Focus::Composer;
+                                                cx.notify();
+                                            });
+                                        });
+                                    }
+                                }
+                            }
+                            true
+                        }
+                        "enter" => {
+                            pane.find.next();
+                            true
+                        }
+                        "shift-enter" => {
+                            pane.find.prev();
+                            true
+                        }
+                        "backspace" => {
+                            let mut query = pane.find.query.clone();
+                            query.pop();
+                            pane.set_find_query(query);
+                            true
+                        }
+                        _ => pane.lookup_key(&stroke).is_some_and(|command| {
+                            if matches!(command.as_str(), "find.open" | "find.next" | "find.prev") {
+                                let _ = pane.dispatch(&command);
+                                true
+                            } else {
+                                false
+                            }
+                        }),
+                    }
                 } else if !pane.palette.open && pane.composer_menu_key(&stroke) {
                     true
                 } else {
@@ -814,7 +1181,10 @@ impl RootView {
                         _ => pane
                             .lookup_key(&stroke)
                             .is_some_and(|command| {
-                                if command == window_capture_ui::COMMAND || detached && command == "palette.open" {
+                                if command == window_capture_ui::COMMAND
+                                    || matches!(command.as_str(), "find.open" | "find.next" | "find.prev")
+                                    || detached && command == "palette.open"
+                                {
                                     let _ = pane.dispatch(&command);
                                     true
                                 } else {
@@ -831,27 +1201,38 @@ impl RootView {
             .child(header)
             .child(detail)
             .when(!self.showing_external_thread(), |pane| {
-                pane.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .min_h_0()
-                        .w(width)
-                        .mx_auto()
-                        .pb(crate::theme::SP_4)
-                        .child(
-                            div()
-                                .id("companion-dock")
-                                .min_h_0()
-                                .max_h(window.viewport_size().height * 0.35)
-                                .overflow_y_scroll()
-                                .child(self.render_queue(cx))
-                                .child(self.render_composer_notices(width, cx))
-                                .child(self.render_approval_dock(cx)),
-                        )
-                        .child(editor),
-                )
+                let has_approval = self.conversation_approval_target().is_some();
+                pane.when(show_composer || has_approval, |pane| {
+                    pane.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_shrink_0()
+                            .min_h_0()
+                            .w(width)
+                            .mx_auto()
+                            .pb(if show_composer {
+                                crate::theme::SP_4
+                            } else {
+                                crate::theme::SP_2
+                            })
+                            .child(
+                                div()
+                                    .id("companion-dock")
+                                    .min_h_0()
+                                    .max_h(window.viewport_size().height * 0.35)
+                                    .overflow_y_scroll()
+                                    .when(show_composer, |dock| dock.child(self.render_queue(cx)))
+                                    .when(show_composer, |dock| {
+                                        dock.child(self.render_composer_notices(width, cx))
+                                    })
+                                    .when(show_composer || has_approval, |dock| {
+                                        dock.child(self.render_approval_dock(cx))
+                                    }),
+                            )
+                            .children(editor),
+                    )
+                })
             })
             .child(self.text_mouse_capture(cx))
             .children(self.render_context_menu(cx))

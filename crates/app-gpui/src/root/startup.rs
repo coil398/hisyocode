@@ -22,6 +22,8 @@ impl RootView {
         }
         Self {
             conversations: Default::default(),
+            session_grid: Default::default(),
+            per_thread_revision: BTreeMap::new(),
             companion: None,
             provider_switch: Default::default(),
             fork_dialog: None,
@@ -120,6 +122,9 @@ impl RootView {
             project_memory_revision: 0,
             agent_projects: Default::default(),
             agent_projects_revision: 0,
+            session_groups: Default::default(),
+            session_group_editor: None,
+            session_group_picker: None,
             workspace_error: None,
             open_children: BTreeMap::new(),
             focus: Focus::Composer,
@@ -319,6 +324,7 @@ pub fn open(cx: &mut App, cwd: Option<String>, urls: Rc<RefCell<Vec<String>>>) {
             sidebar: Sidebar::load_from(home.clone()),
             project_terminals: ProjectTerminals::load(&home), workspaces: Workspaces::load(&home),
             agent_projects: projects::Projects::load(&home),
+            session_groups: hisyocode_core::project::session_groups::SessionGroups::load(&home),
             remote_delegations: delegate::remote_delegations(&home).map(|links| {
                 let native_ids = child_controls_ui::saved_delegation_native_ids(&home, &links);
                 (links, native_ids)
@@ -359,6 +365,7 @@ pub(super) struct StartupData {
     pub(super) project_terminals: ProjectTerminals,
     pub(super) workspaces: Result<hisyocode_core::project::workspaces::Workspaces, String>,
     pub(super) agent_projects: Result<projects::Projects, String>,
+    pub(super) session_groups: Result<hisyocode_core::project::session_groups::SessionGroups, String>,
     pub(super) remote_delegations: Result<(Vec<delegate::RemoteDelegation>, BTreeMap<String, String>), String>,
     pub(super) recent_folders: Result<hisyocode_core::project::workspaces::RecentFolders, String>,
     pub(super) hermes: hisyocode_core::hermes::Config,
@@ -445,6 +452,7 @@ pub(super) fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_di
                 root.refresh_system_motion(cx);
                 root.apply_workspaces(startup.workspaces, startup.recent_folders);
                 root.apply_agent_projects(startup.agent_projects);
+                root.apply_session_groups(startup.session_groups);
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
                 cx.on_app_quit(|root, cx| {

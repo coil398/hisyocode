@@ -243,7 +243,20 @@ impl RootView {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.find.close();
                                 if this.focus == Focus::Find {
-                                    this.focus = Focus::List;
+                                    if let Some(companion) = &this.companion {
+                                        this.focus = Focus::Composer;
+                                        if !companion.show_composer {
+                                            let owner = companion.owner.clone();
+                                            cx.defer(move |cx| {
+                                                let _ = owner.update(cx, |root, cx| {
+                                                    root.focus = Focus::Composer;
+                                                    cx.notify();
+                                                });
+                                            });
+                                        }
+                                    } else {
+                                        this.focus = Focus::List;
+                                    }
                                 }
                                 cx.notify();
                             })),

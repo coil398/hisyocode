@@ -55,6 +55,57 @@ impl RootView {
         self.history_pos = self.thread_history.len() - 1;
     }
 
+    fn active_selection_key(&self) -> Option<ThreadKey> {
+        if self.session_grid.open {
+            self.session_grid
+                .active_key
+                .clone()
+                .or_else(|| self.displayed_key())
+        } else {
+            self.displayed_key()
+        }
+    }
+
+    pub(in crate::root) fn select_key_grid_aware(&mut self, key: &ThreadKey) {
+        if !self.session_grid.open {
+            self.select_key(key);
+            return;
+        }
+        self.pending_deep_link = None;
+        let anchor = self.provider_switch.store.resolve_anchor(key);
+        if self.session_grid.threads.contains(&anchor) {
+            if !self.history_navigating {
+                self.record_thread_history(&anchor);
+            }
+            self.session_grid.active_key = Some(anchor.clone());
+            if self.session_grid.input_mode
+                == hisyocode_core::project::session_groups::GridInputMode::SharedComposer
+            {
+                self.select_key_for_grid(&anchor);
+            }
+            self.session_grid
+                .requests
+                .push(session_grid::GridRequest::Activate(anchor));
+            return;
+        }
+        let archived = threads::is_archived(self.sidebar.store.threads.get(&anchor));
+        if !archived {
+            if let Some(group) = self.session_group_of(&anchor) {
+                let group_id = group.id.clone();
+                self.session_grid
+                    .requests
+                    .push(session_grid::GridRequest::OpenGroup {
+                        group_id,
+                        focus_key: Some(anchor),
+                    });
+                return;
+            }
+        }
+        self.session_grid
+            .requests
+            .push(session_grid::GridRequest::CloseAndSelect(anchor));
+    }
+
     /// 見た順に戻る（-1）・進む（1）。消えたスレッドは飛ばす。
     pub(in crate::root) fn step_thread_history(&mut self, delta: isize) {
         let mut index = self.history_pos as isize;
@@ -68,7 +119,7 @@ impl RootView {
             if exists {
                 self.history_pos = index as usize;
                 self.history_navigating = true;
-                self.select_key(&key);
+                self.select_key_grid_aware(&key);
                 self.history_navigating = false;
                 return;
             }
@@ -78,7 +129,7 @@ impl RootView {
     /// 一覧の表示順で n 番目（0 始まり）のスレッドを開く。フォーカスは動かさない。
     pub(in crate::root) fn goto_thread(&mut self, n: usize) {
         if let Some(key) = self.visible_sidebar_keys().get(n).cloned() {
-            self.select_key(&key);
+            self.select_key_grid_aware(&key);
             self.marked.clear();
         }
     }
@@ -90,13 +141,13 @@ impl RootView {
             return;
         }
         let len = keys.len() as isize;
-        let current = self.displayed_key().and_then(|key| keys.iter().position(|row| row == &key));
+        let current = self.active_selection_key().and_then(|key| keys.iter().position(|row| row == &key));
         let next = match current {
             Some(index) => (index as isize + delta).rem_euclid(len),
             None if delta < 0 => len - 1,
             None => 0,
         };
-        self.select_key(&keys[next as usize]);
+        self.select_key_grid_aware(&keys[next as usize]);
         self.marked.clear();
     }
 
@@ -139,7 +190,7 @@ impl RootView {
             self.fill.note("要対応の会話はありません");
             return;
         }
-        let current = self.displayed_key().and_then(|key| candidates.iter().position(|candidate| candidate == &key));
+        let current = self.active_selection_key().and_then(|key| candidates.iter().position(|candidate| candidate == &key));
         let next = current.map_or(0, |index| (index + 1) % candidates.len());
         let key = candidates[next].clone();
         if self.settings.open { let _ = self.dispatch("settings.close"); }
@@ -150,7 +201,7 @@ impl RootView {
             let _ = self.select_hermes(id.to_owned(), None);
         } else {
             self.reveal_thread_in_sidebar(&key, true);
-            self.select_key(&key);
+            self.select_key_grid_aware(&key);
             self.show_conversation();
         }
     }
@@ -270,7 +321,7 @@ impl RootView {
                     } else if self.sidebar_session(&key).is_none() {
                         return if self.refresh.revision == 0 { Ok(false) } else { Err(NOT_FOUND.into()) };
                     }
-                    self.select_key(&key);
+                    self.select_key_grid_aware(&key);
                 }
                 self.close_settings();
                 self.palette.close();
@@ -374,11 +425,11 @@ impl RootView {
         if keys.is_empty() {
             return;
         }
-        let current = self.displayed_key().and_then(|key| keys.iter().position(|row| row == &key));
+        let current = self.active_selection_key().and_then(|key| keys.iter().position(|row| row == &key));
         let next = current.map_or(if delta < 0 { keys.len() - 1 } else { 0 }, |index| {
             index.saturating_add_signed(delta as isize).min(keys.len() - 1)
         });
-        self.select_key(&keys[next]);
+        self.select_key_grid_aware(&keys[next]);
         self.marked.clear();
         self.focus = Focus::List;
         self.keyboard_navigation = true;

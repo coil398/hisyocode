@@ -154,28 +154,53 @@ impl RootView {
                     .child(self.render_sidebar_plugin_block(block, theme, cx)),
             );
         }
-        let mut group_summaries = BTreeMap::<&str, (usize, bool)>::new();
+        let mut group_summaries = BTreeMap::<&str, session_groups_ui::GroupSummary>::new();
         for (name, _, keys) in section_list {
             if let Some(group) = workspaces::sidebar_group(name) {
-                let (count, attention) = group_summaries.entry(group).or_default();
-                *count += keys.len();
-                *attention |= !self.sidebar_group_open(group)
-                    && Self::section_has_pending(keys, parents, statuses);
+                let summary = group_summaries.entry(group).or_default();
+                let is_custom = session_groups_ui::is_group(group);
+                summary.count += if is_custom {
+                    keys.iter().filter(|key| !parents.contains_key(*key)).count()
+                } else {
+                    keys.len()
+                };
+                if !self.sidebar_group_open(group) {
+                    if is_custom {
+                        summary.running |= keys.iter().any(|key| !parents.contains_key(key) && statuses.get(key) == RowStatus::Running);
+                        summary.attention |= keys.iter().any(|key| {
+                            !parents.contains_key(key)
+                                && (statuses.pending(key) || matches!(statuses.get(key), RowStatus::Attention(_)))
+                        });
+                    } else {
+                        summary.attention |= Self::section_has_pending(keys, parents, statuses);
+                    }
+                }
+                summary.unread = unread.groups.get(group).copied().unwrap_or(0);
             }
         }
+        let session_groups_summary = group_summaries.iter()
+            .filter(|(name, _)| session_groups_ui::is_group(name))
+            .fold(session_groups_ui::GroupSummary::default(), |mut acc, (_, next)| {
+                acc.count += next.count;
+                acc.running |= next.running;
+                acc.attention |= next.attention;
+                acc.unread += next.unread;
+                acc
+            });
         let workspace_summary = self.workspace_grouped().then(|| {
             group_summaries.iter().filter(|(name, _)| name.starts_with("workspace:"))
-                .fold((0, false), |(count, attention), (_, (next_count, next_attention))| {
-                    (count + next_count, attention || (self.workspaces.all_collapsed && *next_attention))
+                .fold((0, false), |(count, attention), (_, next)| {
+                    (count + next.count, attention || (self.workspaces.all_collapsed && next.attention))
                 })
         }).filter(|_| !self.workspaces.workspaces.is_empty());
         let (project_count, project_attention) = group_summaries.iter()
             .filter(|(name, _)| projects::is_group(name))
-            .fold((0, false), |(count, attention), (_, (next_count, next_attention))|
-                (count + next_count, attention || *next_attention));
+            .fold((0, false), |(count, attention), (_, next)|
+                (count + next.count, attention || next.attention));
         let project_unread = unread.groups.iter().filter(|(name, _)| projects::is_group(name))
             .map(|(_, count)| count).sum();
-        list = list.child(self.projects_sidebar_heading(project_count, project_attention, project_unread, theme, cx));
+        list = list.child(self.groups_sidebar_heading(session_groups_summary, theme, cx));
+        let mut projects_heading_pending = true;
         let mut workspace_heading_pending = true;
         let reveal = self.reveal_sidebar_selection.replace(false);
         let reveal_archive = self.reveal_sidebar_archive.replace(false);
@@ -194,7 +219,12 @@ impl RootView {
             let selected_key = self.displayed_key();
             let selected_workspace = self.current_workspace().map(|workspace| workspace.id);
             for (name, label, keys) in section_list {
-                if workspace_heading_pending && !projects::is_group(name) {
+                if projects_heading_pending && !session_groups_ui::is_group(name) {
+                    list = list.child(self.projects_sidebar_heading(project_count, project_attention, project_unread, theme, cx));
+                    item_index += 1;
+                    projects_heading_pending = false;
+                }
+                if workspace_heading_pending && !session_groups_ui::is_group(name) && !projects::is_group(name) {
                     list = list.child(self.workspace_sidebar_heading(workspace_summary, unread.workspaces, theme, cx));
                     item_index += 1;
                     workspace_heading_pending = false;
@@ -242,7 +272,11 @@ impl RootView {
                 if group == Some(name.as_str()) {
                     let summary = group_summaries[name.as_str()];
                     item_index += 1;
-                    list = list.child(self.sidebar_group_header(name.clone(), label.clone(), (summary.0, summary.1, unread.groups.get(name).copied().unwrap_or(0)), selected_workspace, index.project_pins.contains(name), theme, cx));
+                    if session_groups_ui::is_group(name) {
+                        list = list.child(self.session_group_header(name.clone(), label.clone(), summary, theme, cx));
+                    } else {
+                        list = list.child(self.sidebar_group_header(name.clone(), label.clone(), (summary.count, summary.attention, summary.unread), selected_workspace, index.project_pins.contains(name), theme, cx));
+                    }
                     continue;
                 }
                 let remote = self.remotes.iter().find(|remote| &remote.section() == name);
@@ -339,6 +373,9 @@ impl RootView {
                 }
             }
         }
+        if projects_heading_pending {
+            list = list.child(self.projects_sidebar_heading(project_count, project_attention, project_unread, theme, cx));
+        }
         if workspace_heading_pending {
             list = list.child(self.workspace_sidebar_heading(workspace_summary, unread.workspaces, theme, cx));
         }
@@ -421,11 +458,15 @@ impl RootView {
 
     pub(in crate::root) fn sidebar_section_visible(&self, name: &str) -> bool {
         !(name.starts_with("workspace:") && self.workspaces.all_collapsed
-            || projects::is_group(name) && self.workspaces.collapsed_sections.contains(projects::PROJECTS_SECTION))
+            || projects::is_group(name) && self.workspaces.collapsed_sections.contains(projects::PROJECTS_SECTION)
+            || session_groups_ui::is_group(name) && self.session_groups.all_collapsed)
             && workspaces::sidebar_group(name).is_none_or(|group| group == name || self.sidebar_group_open(group))
     }
 
     pub(in crate::root) fn sidebar_section_heading(&self, name: &str, open: bool) -> bool {
+        if session_groups_ui::is_members_section(name) {
+            return false;
+        }
         let status = name.rsplit_once('/').map_or(name, |(_, status)| status);
         status != "coordinator" && (name.starts_with("workspace:") || projects::is_group(name)
             || status != "working" || self.fill.prefs.show_working || !open)
@@ -692,7 +733,7 @@ impl RootView {
                     })),
             );
         }
-        if *depth == 0 && !archived && (!key.0.starts_with('@') || pinned) {
+        if *depth == 0 && !archived {
             let item = sidebar_reorder::SidebarItem::Thread(key.clone());
             row = sidebar_reorder::reorder_target(
                 sidebar_reorder::drag_handle(row, item.clone(), drag_label, theme).cursor_pointer(),

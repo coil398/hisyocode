@@ -42,6 +42,10 @@ impl RootView {
             } else {
                 self.hermes.editing
             }
+        } else if self.session_group_editor.is_some() {
+            Some(InputField::SessionGroupName)
+        } else if let Some(dialog) = &self.session_group_picker {
+            dialog.input_target()
         } else if let Some(dialog) = &self.project_thread_picker {
             dialog.input_target()
         } else if self.project_board.is_some() {
@@ -244,6 +248,8 @@ impl RootView {
             InputField::ProjectRoleName(index) => self.project_assignments.as_ref().map_or("", |dialog| dialog.name(index)),
             InputField::ProjectRoleModelQuery => self.project_assignments.as_ref().map_or("", |dialog| dialog.model_query()),
             InputField::ProjectThreadQuery => self.project_thread_picker.as_ref().map_or("", |dialog| &dialog.query),
+            InputField::SessionGroupName => self.session_group_editor.as_ref().map_or("", |editor| editor.name.as_str()),
+            InputField::SessionGroupQuery => self.session_group_picker.as_ref().map_or("", |dialog| dialog.query.as_str()),
             InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
             InputField::Terminal => "",
         }
@@ -410,6 +416,16 @@ impl RootView {
 
     pub(in crate::root) fn reset_project_thread_query(&mut self) {
         self.reset_project_inputs(|field| field == InputField::ProjectThreadQuery);
+        self.text_input.single_scroll.set_offset(gpui::Point::default());
+    }
+
+    pub(in crate::root) fn reset_session_group_name(&mut self) {
+        self.reset_project_inputs(|field| field == InputField::SessionGroupName);
+        self.text_input.single_scroll.set_offset(gpui::Point::default());
+    }
+
+    pub(in crate::root) fn reset_session_group_query(&mut self) {
+        self.reset_project_inputs(|field| field == InputField::SessionGroupQuery);
         self.text_input.single_scroll.set_offset(gpui::Point::default());
     }
 
@@ -686,6 +702,12 @@ impl RootView {
             }
             InputField::ProjectThreadQuery => {
                 if let Some(dialog) = &mut self.project_thread_picker { dialog.set_query(text); }
+            }
+            InputField::SessionGroupName => {
+                if let Some(editor) = &mut self.session_group_editor { editor.name = text; }
+            }
+            InputField::SessionGroupQuery => {
+                if let Some(dialog) = &mut self.session_group_picker { dialog.set_query(text); }
             }
             InputField::WorkspaceName => {
                 if let Some(editor) = &mut self.workspace_editor {

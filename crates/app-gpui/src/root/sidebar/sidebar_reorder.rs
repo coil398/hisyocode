@@ -7,7 +7,7 @@ use hisyocode_core::{
     settings::sidebar_plugins::{self, SidebarBlock, SidebarPluginsConfig, SidebarPosition},
 };
 
-use super::{workspaces, RootView, Theme};
+use super::{projects, workspaces, RootView, Theme};
 use hisyocode_core::threads::ThreadKey;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -15,6 +15,7 @@ pub(in crate::root) enum SidebarItem {
     Block(SidebarBlock),
     Plugin(String),
     Project { id: String, pinned: bool },
+    SessionGroup(String),
     Thread(ThreadKey),
 }
 
@@ -24,6 +25,11 @@ impl SidebarItem {
             && match (self, source) {
                 (Self::Block(_), Self::Block(_)) | (Self::Plugin(_), Self::Plugin(_)) => true,
                 (Self::Project { pinned: a, .. }, Self::Project { pinned: b, .. }) => a == b,
+                (Self::Project { id, .. }, Self::Thread(_)) => {
+                    id.starts_with("folder:") || id.starts_with("workspace:") || projects::is_group(id)
+                }
+                (Self::SessionGroup(_), Self::SessionGroup(_)) => true,
+                (Self::SessionGroup(_), Self::Thread(_)) => true,
                 (Self::Thread(_), Self::Thread(_)) => true,
                 _ => false,
             }
@@ -200,8 +206,34 @@ impl RootView {
         after: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if let (SidebarItem::Thread(source), SidebarItem::Thread(target)) = (source, target) {
-            return self.reorder_threads(source, target, after);
+        match (source, target) {
+            (SidebarItem::SessionGroup(source), SidebarItem::SessionGroup(target)) => {
+                return self.reorder_session_group(source, target, after);
+            }
+            (SidebarItem::Thread(source), SidebarItem::SessionGroup(group_id)) => {
+                return self.add_thread_to_session_group(group_id, source);
+            }
+            (SidebarItem::Thread(source), SidebarItem::Project { id, .. })
+                if id.starts_with("folder:")
+                    || id.starts_with("workspace:")
+                    || projects::is_group(id) =>
+            {
+                return self.remove_thread_from_session_group(source);
+            }
+            (SidebarItem::Thread(source), SidebarItem::Thread(target)) => {
+                let source_anchor = self.thread_anchor(source);
+                let target_anchor = self.thread_anchor(target);
+                let source_group = self.session_groups.group_id_of(&source_anchor).map(str::to_owned);
+                let target_group = self.session_groups.group_id_of(&target_anchor).map(str::to_owned);
+                if let Some(group_id) = target_group {
+                    return self.reorder_session_group_thread(&group_id, source, target, after);
+                }
+                if source_group.is_some() {
+                    return self.remove_thread_from_session_group(source);
+                }
+                return self.reorder_threads(source, target, after);
+            }
+            _ => {}
         }
         if self.sidebar_order_saving || !target.accepts(source) {
             return Ok(());

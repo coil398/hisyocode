@@ -78,6 +78,9 @@ impl RootView {
             InputField::ProjectThreadQuery => {
                 if let Some(dialog) = &mut self.project_thread_picker { dialog.focus_query(); }
             }
+            InputField::SessionGroupQuery => {
+                if let Some(dialog) = &mut self.session_group_picker { dialog.focus_query(); }
+            }
             InputField::ProjectMemory(field) => {
                 if let Some(dialog) = &mut self.project_memory { dialog.focus_field(field); }
             }

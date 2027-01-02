@@ -478,6 +478,22 @@ impl RootView {
                                 root.reconcile_background_prompts();
                                 root.resolve_pending_deep_link(cx);
                                 if changed || root.unread.revision != shown.1 {
+                                    let remote_keys: BTreeSet<ThreadKey> = root
+                                        .session_grid
+                                        .threads
+                                        .iter()
+                                        .filter(|key| {
+                                            key.0
+                                                .strip_prefix('@')
+                                                .and_then(|rest| rest.strip_prefix(&id))
+                                                .is_some_and(|rest| rest.starts_with(':'))
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    for key in &remote_keys {
+                                        root.bump_thread_revision(key);
+                                    }
+                                    root.sync_grid_tiles_for(&remote_keys, cx);
                                     cx.notify();
                                 }
                             }
